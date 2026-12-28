@@ -20,6 +20,7 @@ import {
   recordCouncilFeed,
   requestProviderCouncil,
   sanitizeCouncilText,
+  strategicFallbackBrief,
   validateCouncilEndpoint,
   validCouncilModel,
   COUNCIL_CALL_LIMIT_PRESETS,
@@ -48,6 +49,8 @@ export type PhoneDecisionTrace={
   blocker?:string;
   directives?:LeaderCivDirectives;
   strategicNote?:string;
+  leaderSpeech?:string;
+  crewSpeech?:string;
 };
 type Model={slug:string;display_name:string};
 type Link={
@@ -91,6 +94,13 @@ const links=new WeakMap<GameState,Link>();
 const device=()=>typeof location!=='undefined'&&typeof document!=='undefined'&&location.hostname==='127.0.0.1'&&!!document.querySelector('meta[name="rimfront-device"][content="local"]');
 const hidden=()=>typeof document!=='undefined'&&document.hidden;
 export const PHONE_SESSION_LIMIT=6;
+export const PHONE_INTERVAL_PRESETS=[30000,60000,120000,300000] as const;
+export const DEFAULT_PHONE_INTERVAL=60000;
+export function normalizePhoneInterval(raw:unknown,fallback:number=DEFAULT_PHONE_INTERVAL):number{
+  const parsed=typeof raw==='number'?raw:typeof raw==='string'&&/^\d+$/.test(raw.trim())?Number(raw.trim()):NaN;
+  if((PHONE_INTERVAL_PRESETS as readonly number[]).includes(parsed))return parsed;
+  return (PHONE_INTERVAL_PRESETS as readonly number[]).includes(fallback)?fallback:DEFAULT_PHONE_INTERVAL;
+}
 const PROVIDER_ORDER:CouncilProviderId[]=['openai','gemini','anthropic','custom_bridge'];
 // Fresh per authorization, private to this document. Never use sessionStorage:
 // browsers can copy it into a duplicated tab.
@@ -171,7 +181,7 @@ function normalizeStickyProfile(raw:unknown):StickyDeviceAIProfile|null{
   const crew=typeof obj.crew==='string'?obj.crew.trim():'local';
   if(!isValidProviderModel(pid,leader))return null;
   if(crew!=='local'&&!isValidProviderModel(pid,crew))return null;
-  const interval=obj.interval===60000?60000:300000;
+  const interval=normalizePhoneInterval(obj.interval,DEFAULT_PHONE_INTERVAL);
   const callLimit=normalizeCouncilCallLimit(obj.callLimit as CouncilCallLimit|number|string|undefined,PHONE_SESSION_LIMIT);
   const rememberOnDevice=obj.rememberOnDevice!==false;
   if(!rememberOnDevice)return null;
@@ -310,7 +320,7 @@ export function startPhoneAPI(s:GameState,config:{
   const models=dedupeModels(config.models.filter(m=>checkModel(m.slug)&&typeof m.display_name==='string'));
   const crewPool=dedupeModels((config.crewModels??config.models).filter(m=>checkModel(m.slug)&&typeof m.display_name==='string'));
   const trimmed=config.key.trim();
-  const interval=config.interval===60000?60000:300000;
+  const interval=normalizePhoneInterval(config.interval,DEFAULT_PHONE_INTERVAL);
   const callLimit=normalizeCouncilCallLimit(config.callLimit??config.sessionCap,PHONE_SESSION_LIMIT);
   const cap=callLimit==='unlimited'?Infinity:callLimit;
   if(!handsFreeActive(s)||!s.living||(preset.requiresKey&&!trimmed)||!models.some(m=>m.slug===config.leader)||
@@ -355,6 +365,34 @@ export function setPhoneCallLimit(s:GameState,nextLimit:CouncilCallLimit):boolea
     }
   }
   return true;
+}
+export function setPhoneInterval(s:GameState,nextInterval:number):boolean{
+  const link=links.get(s);
+  if(!link||!Number.isFinite(link.next)||isCallLimitReached(link.used,link.callLimit))return false;
+  const normalized=normalizePhoneInterval(nextInterval,link.interval);
+  link.interval=normalized;
+  if(link.next>performance.now()+normalized){
+    link.next=performance.now()+normalized;
+  }
+  if(link.kind==='API'){
+    const saved=loadStickyPhoneProfile();
+    if(saved&&saved.provider===link.provider){
+      saveStickyPhoneProfile({...saved,interval:normalized});
+    }
+  }
+  return true;
+}
+export function askPhoneNow(s:GameState):boolean{
+  if(!handsFreeActive(s)||s.gameOver||s.victory||hidden())return false;
+  let link=links.get(s);
+  if(!link){
+    if(!attachStickyPhoneAPI(s,false))return false;
+    link=links.get(s);
+  }
+  if(!link||link.pending||!Number.isFinite(link.next)||isCallLimitReached(link.used,link.callLimit))return false;
+  link.next=0;
+  tickPhone(s);
+  return Boolean(links.get(s)?.pending);
 }
 export function setPhoneModel(s:GameState,role:'leader'|'crew',slug:string):boolean{
   const link=links.get(s);
@@ -410,10 +448,14 @@ export function tickPhone(s:GameState){
   const wait=adviceHold(s);
   if(wait){x.message=wait;return true}
   const direct=briefFor(s);
-  const strategy=direct.options.length<2||direct.meals<direct.crew*2||
-      direct.wood<(s.autonomy?.policy.reserve??0)?planningBrief(s):undefined;
+  const needsStrategy=direct.options.length<2||direct.meals<direct.crew*2||
+      direct.wood<(s.autonomy?.policy.reserve??0);
+  const planned=needsStrategy?planningBrief(s):undefined;
+  const fallback=planned&&planned.brief.options.length<2&&x.kind==='API'?strategicFallbackBrief(s):null;
+  const strategy=fallback??planned;
+  const strategicReview=Boolean(fallback?.strategicReview);
   const brief=strategy?.brief??direct;
-  if(brief.options.length<2){
+  if(brief.options.length<(strategicReview?1:2)){
     x.message='No choice between work roles. Check who is on duty and which roles are enabled.';return true
   }
   const req=x.pending=new AbortController();
@@ -424,14 +466,14 @@ export function tickPhone(s:GameState){
   const active=()=>links.get(s)===x&&handsFreeActive(s)&&x.grant===s.living?.sessions&&!req.signal.aborted&&
     !s.gameOver&&!s.victory&&!hidden();
   const reserve=()=>{if(!active()||isCallLimitReached(x.used,x.callLimit))return false;x.used++;return true};
-  x.message=(strategy?'Planning the next shifts · ':'Comparing ')+brief.options.map(o=>o.job).join(', ')+'…';
+  x.message=(strategicReview?'Strategic council review · ':strategy?'Planning the next shifts · ':'Comparing ')+brief.options.map(o=>o.job).join(', ')+'…';
   x.next=performance.now()+x.interval;
   const timer=setTimeout(()=>req.abort(),60000);
   const request=x.kind==='ChatGPT'
     ? requestPhoneAdvice(body,async({model,instructions,prompt},signal)=>(await local('respond',{model,instructions,prompt},signal,x.owner)).text,req.signal,reserve)
     : requestProviderCouncil({
         provider:x.provider,endpoint:x.endpoint,key:x.key,
-        leaderModel:x.leader,crewModel:x.crew,planning:Boolean(strategy),civContext,
+        leaderModel:x.leader,crewModel:x.crew,planning:Boolean(strategy),strategicReview,civContext,
       },brief,x.crew==='local'?undefined:crewRows,req.signal,reserve);
   void request.then(a=>{
     if(links.get(s)!==x)return;
@@ -442,6 +484,9 @@ export function tickPhone(s:GameState){
     const leaderTokens='leaderTokens' in a&&typeof a.leaderTokens==='number'?a.leaderTokens:estimateSingleCallTokens('leader',brief.options.length);
     const crewTokens='crewTokens' in a&&typeof a.crewTokens==='number'?a.crewTokens:(a.worker!==undefined?estimateSingleCallTokens('crew',crewRows?.[a.choice]?.length??2):0);
     const directives:LeaderCivDirectives|undefined='directives' in a?(a as {directives?:LeaderCivDirectives}).directives:undefined;
+    const crewSpeech:string|undefined='crewSpeech' in a&&(a as {crewSpeech?:unknown}).crewSpeech&&typeof (a as {crewSpeech?:unknown}).crewSpeech==='string'
+      ? (a as {crewSpeech?:string}).crewSpeech
+      : undefined;
     const meta={
       provider:x.provider,
       leaderModel:body.model,
@@ -449,6 +494,7 @@ export function tickPhone(s:GameState){
       crewModel:x.crew==='local'?undefined:x.crew,
       crewTokens,
       crewReason:a.workerReason,
+      crewSpeech,
       crewFallback:Boolean(a.memberFailed),
       directives,
       secrets:x.key?[x.key]:undefined,
@@ -472,7 +518,9 @@ export function tickPhone(s:GameState){
       x.trace={mode,job:outcome.job,provider:x.provider,leaderModel:body.model,crewModel,accepted:true,
         actor:outcome.actor,actorId:outcome.actorId,plan:outcome.plan,
         ...(directives?{directives}:{}),
-        ...(directives?.strategic_note?{strategicNote:directives.strategic_note}:{})};
+        ...(directives?.strategic_note?{strategicNote:directives.strategic_note}:{}),
+        ...(directives?.leader_speech?{leaderSpeech:directives.leader_speech}:{}),
+        ...(crewSpeech&&!a.memberFailed?{crewSpeech}:{})};
       x.message=a.reason+(a.workerReason?' '+a.workerReason:
         a.memberFailed?' Local AI chose the worker.':body.members?' Only one worker qualified.':'');
     }else{
@@ -632,6 +680,20 @@ export function maskSavedApiKey(raw:string):string{
   if(trimmed.length<=8)return '••••••••';
   return `${trimmed.slice(0,4)}••••••${trimmed.slice(-4)}`;
 }
+function IntervalSelect({value,onChange,disabled=false,testId}:{
+  value:number;onChange:(next:number)=>void;disabled?:boolean;testId?:string;
+}){
+  return <label className="block">Decision interval
+    <select className={field} data-testid={testId} aria-label="Decision interval" disabled={disabled}
+      value={normalizePhoneInterval(value,DEFAULT_PHONE_INTERVAL)}
+      onChange={e=>onChange(normalizePhoneInterval(Number(e.target.value),DEFAULT_PHONE_INTERVAL))}>
+      <option value={30000}>30 seconds</option>
+      <option value={60000}>1 minute</option>
+      <option value={120000}>2 minutes</option>
+      <option value={300000}>5 minutes</option>
+    </select>
+  </label>;
+}
 export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>void;update:()=>void;startPilot?:()=>void}){
   const [savedProfile,setSavedProfile]=useState<StickyDeviceAIProfile|null>(()=>loadStickyPhoneProfile());
   const [rememberOnDevice,setRememberOnDevice]=useState<boolean>(()=>savedProfile?.rememberOnDevice??true);
@@ -643,7 +705,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
   const [key,setKey]=useState(()=>savedProfile?.key??''),[editingKey,setEditingKey]=useState(false),[busy,setBusy]=useState(false),[msg,setMsg]=useState('');
   const [list,options]=useState<Model[]>([]),[crewList,setCrewList]=useState<Model[]>([]),[kind,method]=useState<Kind>('API');
   const [leader,pick]=useState(()=>savedProfile?.leader??''),[crew,pickCrew]=useState(()=>savedProfile?.crew??'');
-  const [interval,period]=useState(()=>savedProfile?.interval??300000);
+  const [interval,period]=useState(()=>normalizePhoneInterval(savedProfile?.interval,DEFAULT_PHONE_INTERVAL));
   const [account,identify]=useState<{owner:string;label:string;used:number}>();
   const [closing,setClosing]=useState(false),[warning,warn]=useState('');
   const attempt=useRef<AbortController|undefined>(undefined);
@@ -725,7 +787,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       setEndpoint(saved.endpoint);
       setKey(saved.key);
       setCallLimit(saved.callLimit);
-      period(saved.interval);
+      period(normalizePhoneInterval(saved.interval,DEFAULT_PHONE_INTERVAL));
       setRememberOnDevice(saved.rememberOnDevice);
       if(saved.provider==='openai'){
         const p=PROVIDER_PRESETS.openai;
@@ -751,7 +813,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       setKey(saved.key);
       setEditingKey(false);
       setCallLimit(saved.callLimit);
-      period(saved.interval);
+      period(normalizePhoneInterval(saved.interval,DEFAULT_PHONE_INTERVAL));
       if(next==='openai'){
         options(saved.models?.length?saved.models:nextPreset.leaderModels);
         setCrewList(saved.crewModels?.length?saved.crewModels:nextPreset.crewModels);
@@ -931,6 +993,14 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       update();
     }
   }
+  function changeInterval(next:number){
+    const normalized=normalizePhoneInterval(next,DEFAULT_PHONE_INTERVAL);
+    period(normalized);
+    if(link&&links.get(s)===link&&setPhoneInterval(s,normalized)){
+      syncSaved();
+      update();
+    }
+  }
   const limitReached=Boolean(link&&isCallLimitReached(link.used,link.callLimit));
   const seconds=link&&Number.isFinite(link.next)?Math.max(0,Math.ceil((link.next-performance.now())/1000)):0;
   const status=link?link.message+(!link.pending&&limitReached?' Limit reached. Local AI continues.':''):msg;
@@ -989,9 +1059,17 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
         <span><strong>API Key Filled:</strong> <code className="font-mono text-emerald-200">{maskSavedApiKey(link.key)}</code></span>
         <span className="text-[11px] text-emerald-300 font-semibold">Saved</span>
       </div>}
+      {enabled&&Number.isFinite(link.next)&&!limitReached&&!link.pending&&<button
+        type="button"
+        data-testid="ask-leader-now"
+        className="w-full rounded-xl min-h-[44px] px-3 py-2 font-bold rim-btn-brass"
+        onClick={()=>{askPhoneNow(s);update()}}>
+        Ask Leader Now
+      </button>}
       {Number.isFinite(link.next)&&!limitReached?<><ModelControls kind={link.kind}
           leaderModels={link.models} crewModels={link.crewModels??link.models}
           leader={link.leader} crew={link.crew} chooseLeader={id=>changeModel('leader',id)} chooseCrew={id=>changeModel('crew',id)}/>
+        <IntervalSelect value={link.interval} onChange={changeInterval} testId="connected-interval-select"/>
         {link.kind==='API'&&<CallLimitControls callLimit={link.callLimit} onChange={changeCallLimit}/>}
         {link.kind==='API'&&rememberToggle}
         <p className="text-xs text-[#bfcdcd]">Changes apply to the next decision. Choosing Local AI for Crew saves calls and tokens.</p>
@@ -1017,6 +1095,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
             Civilization Brief · {stationTotal} stations · {venueTotal} venues · {civSnap.districts.thermal.coldCellars} cellars · Stress {civSnap.society.topStressed.stress}/400 · {civSnap.economy.forgedHeirlooms} heirlooms
           </p>
           {civLabel&&<p className="text-[#f6c987] break-words">Active Directives · {civLabel}</p>}
+          {activeCiv?.lastLeaderSpeech&&<p className="text-[#f7d996] break-words">Leader Decree · &ldquo;{activeCiv.lastLeaderSpeech}&rdquo;</p>}
           {activeCiv?.strategicNote&&<p className="text-[#d6e7e5] break-words italic">Leader Rationale · {activeCiv.strategicNote}</p>}
         </div>
         {link.result&&<p className="break-words" data-testid="shift-result"><strong>Last decision</strong><br/>{link.result}</p>}
@@ -1033,11 +1112,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       </div>}
       <ModelControls kind={kind} leaderModels={list} crewModels={crewList.length?crewList:list}
         leader={leader} crew={crew} chooseLeader={pick} chooseCrew={pickCrew}/>
-      <label className="block">Decision interval
-        <select className={field} value={interval} onChange={e=>period(Number(e.target.value))}>
-          <option value={300000}>5 minutes</option><option value={60000}>1 minute</option>
-        </select>
-      </label>
+      <IntervalSelect value={interval} onChange={period} testId="setup-interval-select"/>
       {kind==='API'&&<CallLimitControls callLimit={callLimit} onChange={setCallLimit}/>}
       {kind==='API'&&rememberToggle}
       <div data-testid="council-cost-readout" className="rounded-lg bg-[#101c20] border border-white/10 p-2 text-xs text-[#cfddde] space-y-0.5">
@@ -1138,11 +1213,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
             <ModelControls kind="API" leaderModels={preset.leaderModels} crewModels={preset.crewModels}
               leader={leader||preset.defaultLeader} crew={crew||preset.defaultCrew}
               chooseLeader={pick} chooseCrew={pickCrew}/>
-            <label className="block">Decision interval
-              <select className={field} value={interval} onChange={e=>period(Number(e.target.value))}>
-                <option value={300000}>5 minutes</option><option value={60000}>1 minute</option>
-              </select>
-            </label>
+            <IntervalSelect value={interval} onChange={period} disabled={busy} testId="setup-interval-select"/>
             <CallLimitControls callLimit={callLimit} onChange={setCallLimit} disabled={busy}/>
             <div data-testid="council-cost-readout" className="rounded-lg bg-[#101c20] border border-white/10 p-2 text-xs text-[#cfddde] space-y-0.5">
               <strong className="text-[#b6e9d6]">Estimated Usage / Budget</strong>

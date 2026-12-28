@@ -110,6 +110,10 @@ import { runWave11SocialDramaTests } from './wave11SocialDrama.test';
 import { runWave11LivingWorldTests } from './wave11LivingWorld.test';
 import { runWave11AutoEraGrowthTests } from './wave11AutoEraGrowth.test';
 import { runWave11MobilePolishTests } from './wave11MobilePolish.test';
+import { runWave12EnclosedVillageTests } from './wave12EnclosedVillage.test';
+import { runWave12SmartSimsTests } from './wave12SmartSims.test';
+import { runWave12InstantLlmBrainTests } from './wave12InstantLlmBrain.test';
+import { runWave12PhysicalVisitorsTests } from './wave12PhysicalVisitors.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5800,6 +5804,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 158 (Wave 11 Organic Living World — Histfigs Dispatches, Faction Commissions, Demands & Frontier Inn)',fn:async()=>{const r=await runWave11LivingWorldTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 159 (Wave 11 Auto Era Growth — Stone Cold Cellars, Clinics, Leader District Focus & Living Heirlooms)',fn:async()=>{const r=await runWave11AutoEraGrowthTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 160 (Wave 11 390px Mobile Polish — Society, WatchBar, Drama Ribbon, Profile & EraForge touch/fit)',fn:async()=>{const r=await runWave11MobilePolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 161 (Wave 12 Real Enclosed Frontier Village — Production/Tavern/Cafe Halls, Entry Walkways & Knife->Rifle Defense)',fn:async()=>{const r=await runWave12EnclosedVillageTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 162 (Wave 12 Smart Zero-Idle Sims — Time-of-Day Venue Rotation, Active Tavern/Cafe/Game Life & Research Balance)',fn:async()=>{const r=await runWave12SmartSimsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 163 (Wave 12 Instant Visible LLM Leader+Crew — 30s/1m/2m/5m Cadence, Ask Leader Now, On-Map Speech & Storylets)',fn:async()=>{const r=await runWave12InstantLlmBrainTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 164 (Wave 12 Physical Frontier Inn Guests & Tavern Traders — On-Map Sprites, Banter, Overnight Beds & Zero Recruitment)',fn:async()=>{const r=await runWave12PhysicalVisitorsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

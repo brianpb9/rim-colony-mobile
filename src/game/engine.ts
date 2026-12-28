@@ -50,7 +50,7 @@ import { projectOnHold } from './ai/projectWork';
 import { applyZones, hasStorage, mayHarvest, routeDelivery } from './zones';
 import { readyToHarvest } from './harvest';
 import { stepDeerShelter } from './story/deerShelter';
-import { isResting, planRest, prepareRestRoute, restJobLabel } from './character/rest';
+import { isResting, planRest, prepareRestRoute, restJobLabel, tryRestAt } from './character/rest';
 import {
   COLONY_EDICTS,
   DEFAULT_TRADER_SILVER,
@@ -66,7 +66,8 @@ import {
   TRADE_OFFERS,
   WEAPONS,
 } from './constants';
-import { getColonyIndex, getRoomAt, isTileIndoors, markGridDirty, type RoomKind } from './colonyIndex';
+import { getColonyIndex, getRoomAt, isTileEnclosed, isTileIndoors, markGridDirty, type RoomKind } from './colonyIndex';
+import type { GeopoliticsLegacy17State, LodgingGuest } from './world/geopoliticsLegacy17';
 import { isAtCamp } from './character/journey';
 import { chooseUtilityJob, sampleColonyActivity, shouldPreemptJob } from './ai/utility';
 import { computeRoomTemperatures, stepLoadShedding, type RoomThermalState } from './ai/roomDynamics';
@@ -3533,11 +3534,16 @@ export function triggerStorytellerEvent(
     };
     const pos = pickEdgeSpawn();
     const center = getColonyCenter(state);
+    const hasVenues = hasBuiltSocialVenues(state);
     for (let i = 0; i < 2; i++) {
       const spot = findGroupSpawnSpot(state, pos.x, pos.y, i, pos.reachable, 'trader');
       const { pawn } = createProfiledStranger(state, spot.x, spot.y, 'trader');
-      const dest = findNearestWalkable(state, center.x + (i === 0 ? -3 : 3), center.y + 2, 'trader');
-      pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'trader' });
+      if (hasVenues) {
+        routeVisitorToSocialVenue(state, pawn, 'colony');
+      } else {
+        const dest = findNearestWalkable(state, center.x + (i === 0 ? -3 : 3), center.y + 2, 'trader');
+        pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'trader' });
+      }
       state.pawns.push(pawn);
     }
     addAlert(
@@ -3551,12 +3557,17 @@ export function triggerStorytellerEvent(
   } else if (kind === 'visitor') {
     const pos = pickEdgeSpawn();
     const center = getColonyCenter(state);
+    const hasVenues = hasBuiltSocialVenues(state);
     const spawnedNames: string[] = [];
     for (let i = 0; i < 2; i++) {
       const spot = findGroupSpawnSpot(state, pos.x, pos.y, i, pos.reachable, 'visitor');
       const { pawn } = createProfiledStranger(state, spot.x, spot.y, 'visitor');
-      const dest = findNearestWalkable(state, center.x + (i === 0 ? -4 : 4), center.y - 2, 'visitor');
-      pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'visitor' });
+      if (hasVenues) {
+        routeVisitorToSocialVenue(state, pawn, 'colony');
+      } else {
+        const dest = findNearestWalkable(state, center.x + (i === 0 ? -4 : 4), center.y - 2, 'visitor');
+        pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: 'visitor' });
+      }
       state.pawns.push(pawn);
       spawnedNames.push(pawn.name);
     }
@@ -6003,14 +6014,24 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
     const ptx = Math.max(0, Math.min(state.width - 1, Math.floor(pawn.x)));
     const pty = Math.max(0, Math.min(state.height - 1, Math.floor(pawn.y)));
     const standingTile = state.tiles[pty]?.[ptx];
-    // A personal invitation lets this visitor use the dorm door, including
-    // on the way out. Everyone else keeps the normal faction access rules.
+    // A personal invitation, Frontier Inn lodging status, or public social venue lets
+    // friendly visitors/traders pass through camp doors (including on the way out).
+    // Everyone else keeps the normal faction access rules.
     const jacket = state.storyPrototypes?.enabled && state.storyPrototypes.bedJacket;
     const invited = pawn.faction === 'visitor' && jacket && jacket.decision === 'yield_to_victim' &&
       jacket.occupantId === pawn.id;
-    const access = invited ? 'colony' : pawn.faction;
+    const isInnGuest = pawn.faction === 'visitor' && pawn.id.startsWith('inn_');
+    const hasSocialVenues =
+      (idx.structureCounts.tavern_bar ?? 0) +
+      (idx.structureCounts.hearth_cafe ?? 0) +
+      (idx.structureCounts.game_hall ?? 0) +
+      (idx.structureCounts.table ?? 0) > 0;
+    const socialGuestAccess =
+      (pawn.faction === 'visitor' || pawn.faction === 'trader') &&
+      (hasSocialVenues || standingTile?.structure?.type === 'door' || isTileEnclosed(state, ptx, pty));
+    const access: PawnFaction = invited || isInnGuest || socialGuestAccess ? 'colony' : pawn.faction;
     if (standingTile && !isTileWalkable(standingTile, access)) {
-      const exit = findBestExitTile(state, ptx, pty, pawn.faction);
+      const exit = findBestExitTile(state, ptx, pty, access);
       pawn.x = exit.x;
       pawn.y = exit.y;
       pawn.path = [];
@@ -6174,6 +6195,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
         pawn.job = { type: 'attack', label: 'Defending caravan!' };
       } else {
         const leaving = pawn.leavesAt !== undefined && state.gameTime >= pawn.leavesAt;
+        const isNight = state.hour >= 22 || state.hour < 6;
         if (leaving) {
           if (pawn.job.label !== 'Leaving map') {
             pawn.path = [];
@@ -6202,18 +6224,62 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
             pawn.hp = Math.min(pawn.maxHp, pawn.hp + dt * 1.5);
             if (pawn.rest >= 96) pawn.job = { type: 'idle', label: 'Visiting' };
           }
+        } else if (isInnGuest && pawn.job.type === 'sleep') {
+          if (!isNight) {
+            // Wake cleanly at dawn (06:00) and resume daytime tavern/camp life
+            pawn.path = [];
+            pawn.job = { type: 'idle', label: 'Frontier Inn guest' };
+            pawn.idleWaitUntil = state.gameTime + 1.0;
+            setSpeechBubble(pawn, '☀️', state.gameTime, 3.6, 'Good morning, frontier!');
+          } else if (pawn.downed || !prepareRestRoute(state, pawn)) {
+            pawn.path = [];
+            pawn.job = { type: 'idle', label: 'Frontier Inn guest' };
+            pawn.idleWaitUntil = state.gameTime + 3.0;
+          } else if (!isResting(pawn)) {
+            movePawnAlongPath(state, pawn, dt * 0.85);
+          } else {
+            pawn.job.label = 'Sleeping in Bed';
+            pawn.rest = Math.min(100, pawn.rest + dt * 10);
+            pawn.hp = Math.min(pawn.maxHp, pawn.hp + dt * 0.8);
+          }
+        } else if (isInnGuest && isNight) {
+          // Overnight lodging: Inn guest seeks an unoccupied sheltered bed indoors
+          if (!pawn.idleWaitUntil || state.gameTime >= pawn.idleWaitUntil) {
+            const bookedBed = assignInnGuestNightBed(state, pawn);
+            if (!bookedBed) {
+              if (pawn.path.length === 0) {
+                routeVisitorToSocialVenue(state, pawn, access);
+              }
+              pawn.idleWaitUntil = state.gameTime + 4.5;
+            }
+          } else if (pawn.path.length > 0) {
+            movePawnAlongPath(state, pawn, dt * 0.78);
+          }
         } else {
+          // Daytime / Evening Socializing: venue-seeking, atmospheric bubbles & two-way colonist banter
+          if (isInnGuest) {
+            pawn.rest = Math.max(30, pawn.rest - dt * 0.25);
+          }
+          const hadPath = pawn.path.length > 0;
           const arrived = movePawnAlongPath(state, pawn, dt * 0.72);
-          if (arrived && (!pawn.idleWaitUntil || state.gameTime >= pawn.idleWaitUntil)) {
-            const center = getColonyCenter(state);
-            const dest = findNearestWalkable(
-              state,
-              center.x + (simulationRandom() - 0.5) * 9,
-              center.y + (simulationRandom() - 0.5) * 7,
-              pawn.faction
+          // Friendly two-way exchange when a colonist is within 3.5 tiles (cooldown-gated, zero free items)
+          maybeTriggerVisitorColonistBanter(state, pawn, idx);
+          if (hadPath && arrived) {
+            const pauseHash = hashLivingDeterministic(
+              `vpause:${pawn.id}:${state.day}:${Math.floor(state.gameTime)}`
             );
-            pawn.path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: access });
-            pawn.idleWaitUntil = state.gameTime + 3 + simulationRandom() * 3;
+            pawn.idleWaitUntil = state.gameTime + 4.5 + (pauseHash % 3);
+            maybeEmitVisitorVenueBubble(state, pawn, idx);
+          }
+          if (arrived && (!pawn.idleWaitUntil || state.gameTime >= pawn.idleWaitUntil)) {
+            const routed = routeVisitorToSocialVenue(state, pawn, access);
+            if (!routed.moved) {
+              const waitHash = hashLivingDeterministic(
+                `vwait:${pawn.id}:${state.day}:${Math.floor(state.gameTime / 4)}`
+              );
+              pawn.idleWaitUntil = state.gameTime + 4.5 + (waitHash % 3);
+              maybeEmitVisitorVenueBubble(state, pawn, idx);
+            }
           }
         }
       }
@@ -7894,5 +7960,527 @@ export function stepAmbientColonistChatter(
     reply: exchange.reply,
   };
 }
+
+// ============================================================================
+// Wave 12: Physical Frontier Inn Guests & Lively Visitor / Trader Map AI
+// ============================================================================
+
+const MAX_PHYSICAL_INN_GUESTS = 3;
+const VISITOR_CHAT_COOLDOWN_SEC = 28;
+const VISITOR_VENUE_BUBBLE_COOLDOWN_SEC = 18;
+const VISITOR_BANTER_RADIUS = 3.5;
+
+interface VisitorSocialTracker {
+  lastSimTime: number;
+  pawnChatCooldownUntil: Map<string, number>;
+  pawnVenueBubbleCooldownUntil: Map<string, number>;
+}
+
+const visitorSocialTrackers = new WeakMap<GameState, VisitorSocialTracker>();
+
+function getVisitorSocialTracker(state: GameState): VisitorSocialTracker {
+  let tracker = visitorSocialTrackers.get(state);
+  if (!tracker || state.gameTime < tracker.lastSimTime) {
+    tracker = {
+      lastSimTime: state.gameTime,
+      pawnChatCooldownUntil: new Map<string, number>(),
+      pawnVenueBubbleCooldownUntil: new Map<string, number>(),
+    };
+    visitorSocialTrackers.set(state, tracker);
+  }
+  tracker.lastSimTime = state.gameTime;
+  return tracker;
+}
+
+type SocialVenueKind = 'tavern_bar' | 'hearth_cafe' | 'game_hall' | 'table' | 'campfire' | 'camp_center';
+
+function hasBuiltSocialVenues(state: GameState): boolean {
+  const counts = getColonyIndex(state).structureCounts;
+  return (
+    (counts.tavern_bar ?? 0) +
+      (counts.hearth_cafe ?? 0) +
+      (counts.game_hall ?? 0) +
+      (counts.table ?? 0) >
+    0
+  );
+}
+
+function venueJobLabel(kind: SocialVenueKind, pawn: Pawn, arrived: boolean): string {
+  const isTrader = pawn.faction === 'trader';
+  const isInn = pawn.id.startsWith('inn_');
+  switch (kind) {
+    case 'tavern_bar':
+      return arrived
+        ? 'At Frontier Tavern'
+        : isTrader
+          ? 'Trading at Tavern'
+          : 'Visiting Frontier Tavern';
+    case 'hearth_cafe':
+      return arrived ? 'At Hearth Cafe' : 'Visiting Hearth Cafe';
+    case 'game_hall':
+      return arrived ? 'At Entertainment Hall' : 'Visiting Game Hall';
+    case 'table':
+      return arrived ? 'At Dining Hall' : 'Visiting Dining Table';
+    case 'campfire':
+      return arrived ? 'Warming by Campfire' : 'Heading to Campfire';
+    default:
+      return isTrader ? 'Trading caravan' : isInn ? 'Frontier Inn guest' : 'Visiting camp';
+  }
+}
+
+function routeVisitorToSocialVenue(
+  state: GameState,
+  pawn: Pawn,
+  access: PawnFaction
+): { moved: boolean; venue: SocialVenueKind } {
+  const idx = getColonyIndex(state);
+  const candidates: Array<{ tile: Tile; kind: SocialVenueKind }> = [];
+  const primaryKinds: readonly ('tavern_bar' | 'hearth_cafe' | 'game_hall')[] = [
+    'tavern_bar',
+    'hearth_cafe',
+    'game_hall',
+  ];
+  for (const kind of primaryKinds) {
+    for (const tile of idx.structureTiles[kind] ?? []) {
+      if (tile.structure && tile.structure.hp > 0 && !tile.fire) {
+        candidates.push({ tile, kind });
+      }
+    }
+  }
+  for (const tile of idx.structureTiles.table ?? []) {
+    if (tile.structure && tile.structure.hp > 0 && !tile.fire) {
+      candidates.push({ tile, kind: 'table' });
+    }
+  }
+
+  const px = Math.floor(pawn.x);
+  const py = Math.floor(pawn.y);
+
+  if (candidates.length > 0) {
+    const startIdx =
+      hashLivingDeterministic(
+        `vdest:${pawn.id}:${state.day}:${Math.floor(state.gameTime / 7)}`
+      ) % candidates.length;
+    let alreadyAtVenue: { tile: Tile; kind: SocialVenueKind } | null = null;
+
+    for (let offset = 0; offset < candidates.length; offset++) {
+      const entry = candidates[(startIdx + offset) % candidates.length];
+      const adjacent =
+        Math.abs(px - entry.tile.x) <= 1 && Math.abs(py - entry.tile.y) <= 1;
+      if (adjacent) {
+        alreadyAtVenue = entry;
+        if (candidates.length > 1) continue; // Stroll to a different venue if another exists
+        pawn.path = [];
+        pawn.job = {
+          type: 'idle',
+          targetX: entry.tile.x,
+          targetY: entry.tile.y,
+          label: venueJobLabel(entry.kind, pawn, true),
+        };
+        return { moved: false, venue: entry.kind };
+      }
+
+      const path = findPath(state, pawn.x, pawn.y, entry.tile.x, entry.tile.y, {
+        faction: access,
+        adjacentOk: true,
+      });
+      if (path.length > 0) {
+        pawn.path = path;
+        pawn.job = {
+          type: 'move',
+          targetX: entry.tile.x,
+          targetY: entry.tile.y,
+          label: venueJobLabel(entry.kind, pawn, false),
+        };
+        return { moved: true, venue: entry.kind };
+      }
+    }
+
+    if (alreadyAtVenue) {
+      pawn.path = [];
+      pawn.job = {
+        type: 'idle',
+        targetX: alreadyAtVenue.tile.x,
+        targetY: alreadyAtVenue.tile.y,
+        label: venueJobLabel(alreadyAtVenue.kind, pawn, true),
+      };
+      return { moved: false, venue: alreadyAtVenue.kind };
+    }
+  }
+
+  // Fallback 1: standing campfire hearth
+  const campfires = (idx.structureTiles.campfire ?? []).filter(
+    (t) => t.structure && t.structure.hp > 0 && !t.fire
+  );
+  if (campfires.length > 0) {
+    const cf = campfires[hashLivingDeterministic(`vcf:${pawn.id}:${state.day}`) % campfires.length];
+    if (Math.abs(px - cf.x) <= 1 && Math.abs(py - cf.y) <= 1) {
+      pawn.path = [];
+      pawn.job = {
+        type: 'idle',
+        targetX: cf.x,
+        targetY: cf.y,
+        label: venueJobLabel('campfire', pawn, true),
+      };
+      return { moved: false, venue: 'campfire' };
+    }
+    const cfPath = findPath(state, pawn.x, pawn.y, cf.x, cf.y, {
+      faction: access,
+      adjacentOk: true,
+    });
+    if (cfPath.length > 0) {
+      pawn.path = cfPath;
+      pawn.job = {
+        type: 'move',
+        targetX: cf.x,
+        targetY: cf.y,
+        label: venueJobLabel('campfire', pawn, false),
+      };
+      return { moved: true, venue: 'campfire' };
+    }
+  }
+
+  // Fallback 2: camp center promenade (deterministic offset, no RNG drift)
+  const center = getColonyCenter(state);
+  const h = hashLivingDeterministic(
+    `vctr:${pawn.id}:${state.day}:${Math.floor(state.gameTime / 6)}`
+  );
+  const ox = ((h % 7) - 3);
+  const oy = (((h >>> 4) % 5) - 2);
+  const dest = findNearestWalkable(state, center.x + ox, center.y + oy, access);
+  const path = findPath(state, pawn.x, pawn.y, dest.x, dest.y, { faction: access });
+  if (path.length > 0) {
+    pawn.path = path;
+    pawn.job = {
+      type: 'move',
+      targetX: Math.floor(dest.x),
+      targetY: Math.floor(dest.y),
+      label: venueJobLabel('camp_center', pawn, false),
+    };
+    return { moved: true, venue: 'camp_center' };
+  }
+  return { moved: false, venue: 'camp_center' };
+}
+
+function assignInnGuestNightBed(state: GameState, pawn: Pawn): boolean {
+  const idx = getColonyIndex(state);
+  const jacket = state.storyPrototypes?.enabled && state.storyPrototypes.bedJacket;
+  const allShelteredBeds = (idx.structureTiles.bed ?? []).filter(
+    (t) => Boolean(t.structure && t.structure.hp > 0 && !t.fire && isTileEnclosed(state, t.x, t.y))
+  );
+  if (allShelteredBeds.length === 0) return false;
+
+  const livingColonists = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && isAtCamp(p)
+  );
+  const livingColIds = new Set(livingColonists.map((p) => p.id));
+  const awakeTiredColonists = livingColonists.filter(
+    (p) => !p.downed && p.job.type !== 'sleep' && p.rest < 55
+  ).length;
+
+  const freeShelteredBeds = allShelteredBeds.filter((t) => {
+    const claimedBy = t.structure?.claimedBy;
+    if (claimedBy && livingColIds.has(claimedBy)) return false;
+    if (
+      jacket &&
+      (jacket.stage === 'on_bed' || jacket.stage === 'victim_waiting') &&
+      t.x === jacket.bedX &&
+      t.y === jacket.bedY
+    ) {
+      return false;
+    }
+    const occupied = state.pawns.some(
+      (other) =>
+        other.id !== pawn.id &&
+        (other.faction === 'colony' || other.faction === 'visitor') &&
+        isAtCamp(other) &&
+        !other.dead &&
+        !other.downed &&
+        !other.drafted &&
+        other.job.type === 'sleep' &&
+        other.job.targetX === t.x &&
+        other.job.targetY === t.y
+    );
+    return !occupied;
+  });
+
+  if (freeShelteredBeds.length === 0) return false;
+
+  // Never take the last sheltered bed away from tired colonists when camp has no spare bed
+  const hasSpareCapacity =
+    allShelteredBeds.length > livingColonists.length ||
+    freeShelteredBeds.length > awakeTiredColonists;
+  if (!hasSpareCapacity) return false;
+
+  freeShelteredBeds.sort((a, b) => {
+    const aUnused = a.structure?.history?.firstUserId ? 1 : 0;
+    const bUnused = b.structure?.history?.firstUserId ? 1 : 0;
+    if (aUnused !== bUnused) return aUnused - bUnused;
+    return (
+      Math.hypot(a.x + 0.5 - pawn.x, a.y + 0.5 - pawn.y) -
+      Math.hypot(b.x + 0.5 - pawn.x, b.y + 0.5 - pawn.y)
+    );
+  });
+
+  for (const bed of freeShelteredBeds) {
+    if (tryRestAt(state, pawn, bed)) {
+      if (!hasActiveSpeechBubble(state, pawn)) {
+        setSpeechBubble(pawn, '🌙', state.gameTime, 3.6, 'Turning in for the night.');
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function maybeEmitVisitorVenueBubble(
+  state: GameState,
+  pawn: Pawn,
+  idx: ReturnType<typeof getColonyIndex>
+): void {
+  if (hasActiveSpeechBubble(state, pawn)) return;
+  const tracker = getVisitorSocialTracker(state);
+  const cd = tracker.pawnVenueBubbleCooldownUntil.get(pawn.id) ?? -Infinity;
+  if (state.gameTime < cd) return;
+
+  const h = hashLivingDeterministic(
+    `vbub:${pawn.id}:${state.day}:${Math.floor(state.gameTime / 6)}`
+  );
+  let icon = '🧭';
+  let text = 'Warm hearth, fair roads.';
+
+  if (isPawnNearStructure(idx, pawn, 'tavern_bar', 2.8)) {
+    const lines = ['Best mug on the frontier!', 'Lively tavern tonight!'];
+    icon = '🍺';
+    text = lines[h % lines.length];
+  } else if (isPawnNearStructure(idx, pawn, 'hearth_cafe', 2.8)) {
+    const lines = ['Warm hearth, fair roads.', 'Fresh brew smells grand!'];
+    icon = '☕';
+    text = lines[h % lines.length];
+  } else if (isPawnNearStructure(idx, pawn, 'game_hall', 2.8)) {
+    const lines = ['Fine music in this hall!', 'Any takers for a game?'];
+    icon = '🎲';
+    text = lines[h % lines.length];
+  } else if (pawn.faction === 'trader') {
+    const lines = ['Fresh wares from the caravan!', 'Fair trade on the frontier!'];
+    icon = '💰';
+    text = lines[h % lines.length];
+  } else if (
+    isPawnNearStructure(idx, pawn, 'table', 2.8) ||
+    isPawnNearStructure(idx, pawn, 'campfire', 3.0)
+  ) {
+    icon = '☕';
+    text = 'Warm hearth, fair roads.';
+  } else {
+    return;
+  }
+
+  setSpeechBubble(pawn, icon, state.gameTime, 3.8, text);
+  tracker.pawnVenueBubbleCooldownUntil.set(
+    pawn.id,
+    state.gameTime + VISITOR_VENUE_BUBBLE_COOLDOWN_SEC
+  );
+}
+
+function maybeTriggerVisitorColonistBanter(
+  state: GameState,
+  pawn: Pawn,
+  idx: ReturnType<typeof getColonyIndex>
+): boolean {
+  if (hasActiveSpeechBubble(state, pawn)) return false;
+  const tracker = getVisitorSocialTracker(state);
+  if (state.gameTime < (tracker.pawnChatCooldownUntil.get(pawn.id) ?? -Infinity)) {
+    return false;
+  }
+
+  let bestColonist: Pawn | null = null;
+  let bestDist = VISITOR_BANTER_RADIUS + 0.001;
+  for (let i = 0; i < state.pawns.length; i++) {
+    const c = state.pawns[i];
+    if (
+      c.faction !== 'colony' ||
+      c.dead ||
+      c.downed ||
+      c.drafted ||
+      !isAtCamp(c) ||
+      c.job.type === 'sleep' ||
+      c.job.type === 'social_fight' ||
+      c.bleeding > 0.15 ||
+      (c.mentalBreakUntil ?? 0) > state.gameTime ||
+      hasActiveSpeechBubble(state, c)
+    ) {
+      continue;
+    }
+    if (state.gameTime < (tracker.pawnChatCooldownUntil.get(c.id) ?? -Infinity)) {
+      continue;
+    }
+    const dist = Math.hypot(c.x - pawn.x, c.y - pawn.y);
+    if (dist <= VISITOR_BANTER_RADIUS && dist < bestDist) {
+      bestDist = dist;
+      bestColonist = c;
+    }
+  }
+
+  if (!bestColonist) return false;
+
+  const h = hashLivingDeterministic(
+    `vbanter:${pawn.id}:${bestColonist.id}:${state.day}:${Math.floor(state.gameTime / 5)}`
+  );
+  let vIcon = '🧭';
+  let vLine = 'Warm hearth, fair roads.';
+  let cIcon = '👋';
+  let cReply = 'Welcome to our camp!';
+
+  if (pawn.faction === 'trader') {
+    const lines = [
+      { vIcon: '💰', vLine: 'Fresh wares from the caravan!', cIcon: '🤝', cReply: 'Good to see your caravan!' },
+      { vIcon: '📦', vLine: 'Fair rates for frontier folk.', cIcon: '🙂', cReply: 'Safe roads, merchant!' },
+    ];
+    ({ vIcon, vLine, cIcon, cReply } = lines[h % lines.length]);
+  } else if (isPawnNearStructure(idx, pawn, 'tavern_bar', 3.4)) {
+    const lines = [
+      { vIcon: '🍺', vLine: 'Best mug on the frontier!', cIcon: '🍻', cReply: 'Cheers, traveler!' },
+      { vIcon: '🍺', vLine: 'Heard news from the border roads.', cIcon: '💬', cReply: 'Pull up a stool and tell us!' },
+    ];
+    ({ vIcon, vLine, cIcon, cReply } = lines[h % lines.length]);
+  } else if (isPawnNearStructure(idx, pawn, 'hearth_cafe', 3.4)) {
+    const lines = [
+      { vIcon: '☕', vLine: 'Warm hearth, fair roads.', cIcon: '😊', cReply: 'Stay warm as long as you like!' },
+      { vIcon: '☕', vLine: 'Best brew this side of the ridge.', cIcon: '🙂', cReply: 'Glad you enjoy the cafe!' },
+    ];
+    ({ vIcon, vLine, cIcon, cReply } = lines[h % lines.length]);
+  } else if (isPawnNearStructure(idx, pawn, 'game_hall', 3.4)) {
+    const lines = [
+      { vIcon: '♟️', vLine: 'Care for a friendly match?', cIcon: '🎲', cReply: 'Deal me in, guest!' },
+    ];
+    ({ vIcon, vLine, cIcon, cReply } = lines[h % lines.length]);
+  } else {
+    const lines = [
+      { vIcon: '🧭', vLine: 'Fine settlement you built here.', cIcon: '👋', cReply: 'Make yourself at home!' },
+      { vIcon: '☕', vLine: 'Warm hearth, fair roads.', cIcon: '🙂', cReply: 'Always glad for company!' },
+    ];
+    ({ vIcon, vLine, cIcon, cReply } = lines[h % lines.length]);
+  }
+
+  setSpeechBubble(pawn, vIcon, state.gameTime, 3.8, vLine);
+  setSpeechBubble(bestColonist, cIcon, state.gameTime, 4.2, cReply);
+  // Gentle +2 joy on both participants (strictly clamped, zero free resources/items, zero recruitment)
+  pawn.joy = Math.min(100, (pawn.joy ?? 70) + 2);
+  bestColonist.joy = Math.min(100, (bestColonist.joy ?? 70) + 2);
+
+  tracker.pawnChatCooldownUntil.set(pawn.id, state.gameTime + VISITOR_CHAT_COOLDOWN_SEC);
+  tracker.pawnChatCooldownUntil.set(bestColonist.id, state.gameTime + VISITOR_CHAT_COOLDOWN_SEC);
+  tracker.pawnVenueBubbleCooldownUntil.set(
+    pawn.id,
+    state.gameTime + VISITOR_VENUE_BUBBLE_COOLDOWN_SEC
+  );
+  return true;
+}
+
+/**
+ * Synchronizes physical map pawns (`faction: 'visitor'`, `id: 'inn_' + guest.id`)
+ * with active Frontier Inn guests in `geopoliticsLegacy17.lodgingGuests`.
+ * - Capped at max 3 concurrent physical inn pawns to preserve mobile perf & < 120 KB saves.
+ * - Departed/non-staying guests have `leavesAt` clamped to `state.gameTime` so they walk off
+ *   the map edge naturally and despawn cleanly (pruned once `dead`).
+ * - Strictly NEVER auto-recruits inn guests into `faction: 'colony'`.
+ */
+export function syncPhysicalInnGuests(state: GameState): {
+  spawned: number;
+  departing: number;
+  pruned: number;
+  activeInnPawns: number;
+} {
+  const geo = (state as GameState & { geopoliticsLegacy17?: GeopoliticsLegacy17State })
+    .geopoliticsLegacy17;
+  const guests: LodgingGuest[] = Array.isArray(geo?.lodgingGuests) ? geo.lodgingGuests : [];
+
+  const stayingGuests = guests.filter((g) => g && g.status === 'staying');
+  const stayingPawnIds = new Set(stayingGuests.map((g) => `inn_${g.id}`));
+
+  let departing = 0;
+  let pruned = 0;
+
+  // 1. Send departed / non-staying inn pawns back off the map edge and prune dead departed ones
+  for (let i = state.pawns.length - 1; i >= 0; i--) {
+    const p = state.pawns[i];
+    if (!p.id.startsWith('inn_')) continue;
+    if (stayingPawnIds.has(p.id)) continue;
+
+    if (p.dead) {
+      state.pawns.splice(i, 1);
+      pruned += 1;
+      continue;
+    }
+
+    // Never touch colony pawns (invariant guard; inn_* are always visitor)
+    if (p.faction !== 'visitor') continue;
+    const prevLeavesAt = p.leavesAt;
+    p.leavesAt = Math.min(p.leavesAt ?? state.gameTime, state.gameTime);
+    if (p.job.type === 'sleep') {
+      p.path = [];
+      p.job = { type: 'move', label: 'Leaving map' };
+    }
+    if (prevLeavesAt === undefined || prevLeavesAt > state.gameTime) {
+      departing += 1;
+      if (!hasActiveSpeechBubble(state, p)) {
+        setSpeechBubble(p, '👋', state.gameTime, 4.0, 'Safe roads ahead!');
+      }
+    }
+  }
+
+  // 2. Count currently living inn pawns on the map (strict cap: MAX_PHYSICAL_INN_GUESTS = 3)
+  let activeInnPawns = state.pawns.filter((p) => p.id.startsWith('inn_') && !p.dead).length;
+  let spawned = 0;
+
+  if (stayingGuests.length > 0) {
+    const center = getColonyCenter(state);
+    const edges: readonly CardinalEdge[] = ['N', 'S', 'E', 'W'];
+
+    for (const guest of stayingGuests) {
+      const pawnId = `inn_${guest.id}`;
+      const remainingDaysRaw =
+        (guest as LodgingGuest & { stayDaysRemaining?: number }).stayDaysRemaining ??
+        guest.seasonLengthDays - guest.daysStayed;
+      const remainingDays = Math.max(1, Number.isFinite(remainingDaysRaw) ? remainingDaysRaw : 1);
+      const targetLeavesAt = state.gameTime + remainingDays * SECONDS_PER_DAY;
+
+      const existing = state.pawns.find((p) => p.id === pawnId);
+      if (existing) {
+        if (!existing.dead && existing.faction === 'visitor') {
+          if (existing.leavesAt === undefined || existing.leavesAt < targetLeavesAt) {
+            existing.leavesAt = targetLeavesAt;
+          }
+        }
+        continue;
+      }
+
+      if (activeInnPawns >= MAX_PHYSICAL_INN_GUESTS) break;
+
+      const preferredEdge =
+        edges[hashLivingDeterministic(`inn_edge:${guest.id}:${guest.arrivedWorldDay}`) % edges.length];
+      const spot = findReachableEdgeSpawn(state, preferredEdge, center.x, center.y);
+      const { pawn } = createProfiledStranger(state, spot.x, spot.y, 'visitor');
+      pawn.id = pawnId;
+      pawn.name = guest.name;
+      pawn.faction = 'visitor';
+      pawn.factionId = guest.originFactionId;
+      if (guest.skill && guest.skill in pawn.skills) {
+        pawn.skills[guest.skill] = Math.max(pawn.skills[guest.skill], guest.skillLevel);
+      }
+      pawn.leavesAt = targetLeavesAt;
+      pawn.idleWaitUntil = 0;
+
+      routeVisitorToSocialVenue(state, pawn, 'colony');
+      setSpeechBubble(pawn, '🧭', state.gameTime, 5.0, 'Stopping by the Frontier Inn!');
+      state.pawns.push(pawn);
+      spawned += 1;
+      activeInnPawns += 1;
+    }
+  }
+
+  return { spawned, departing, pruned, activeInnPawns };
+}
+
 
 

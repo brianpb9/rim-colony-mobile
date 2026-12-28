@@ -1,8 +1,8 @@
 import { releasePickups, stepAutoEquip } from './autoEquip';
 import {canDispatch} from './ai/stockDelivery';
 import { emitLiving, handsFreeActive } from './ai/living';
-import { neighborhoodDemand } from './ai/neighborhood';
-import { findSites, withinArea } from './ai/projectSites';
+import { civilizationWoodDemand, findIndoorWorkshopSite, neighborhoodDemand } from './ai/neighborhood';
+import { findSites, safeTrees, withinArea } from './ai/projectSites';
 import { isScheduleSleepHour } from './ai/utility';
 import { availableForAssignment, isAtCamp } from './character/journey';
 import { clothStock, fiberShort, isKit, kitPatterns, pendingSewing, sewingSpots, startTailoring,
@@ -700,9 +700,17 @@ export function stepAutoIndustry(s:GameState) {
   const builder=s.pawns.filter(p=>ablePawn(s,p) && role(p,'builder') && p.rest>35 && p.food>35)
     .sort((a,b)=>b.skills.construction-a.skills.construction)[0];
   if(!builder){r.note='Waiting for a builder.';return;}
-  // The same size and collision rules as a research bench. Reuse the
-  // access-preserving survey and keep player clearings and job sites free.
-  const pt=findSites(s,'desk',a.policy.radius).find(({x,y})=>{
+  // Prefer placing the sewing table inside an existing enclosed Production Hall / workshop room.
+  const indoorPt=findIndoorWorkshopSite(s,'sewing_table',a.policy.radius,builder);
+  if(!indoorPt && s.day>=3 && s.day<=8 && a.policy.woodTarget>0 &&
+     (a.policy.overrides.dorm??'delegate')==='delegate' &&
+     (a.policy.overrides.wood??'delegate')==='delegate' &&
+     safeTrees(s,a.policy.radius).length>=3 &&
+     civilizationWoodDemand(s)>0){
+    r.note='Saving timber for enclosed Production Hall before placing sewing table.';return;
+  }
+  // Otherwise reuse the access-preserving survey and keep player clearings and job sites free.
+  const pt=indoorPt ?? findSites(s,'desk',a.policy.radius).find(({x,y})=>{
     const t=s.tiles[y][x];
     return !t.zonePolicy && t.terrain!=='rich_soil' &&
       !s.pawns.some(p=>!p.dead&&isAtCamp(p)&&Math.floor(p.x)===x&&Math.floor(p.y)===y) &&

@@ -496,6 +496,7 @@ export function salvageRaiderWeapon(
 export const STARTER_WEAPON_TYPES: ReadonlySet<WeaponType> = new Set([
   'fists',
   'club',
+  'knife',
   'pistol',
   'bow',
 ]);

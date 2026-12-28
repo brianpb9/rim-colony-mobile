@@ -1285,15 +1285,57 @@ export function chooseUtilityJob(
         const focused=researchOnly(pawn);
         const techName =
           TECH_TREE.find((t) => t.id === state.research.activeTech)?.name ?? 'Tech';
+        const primeDayWork = state.hour >= 8 && state.hour < 17;
+        const haulPrioPreview = getRolePriority(pawn, 'hauler');
+        const hasWaitingBlueprints =
+          buildPrio > 0 &&
+          idx.blueprints.some(
+            (t) =>
+              !(t.blueprint?.playerOrder && handsFreeActive(state)) &&
+              !projectOnHold(state, t) &&
+              !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+          );
+        const hasReadyCrops =
+          growPrio > 0 &&
+          (idx.designations.harvest.some(
+            (t) => readyToHarvest(t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+          ) ||
+            idx.harvestTiles.some(
+              (t) =>
+                t.natural === 'crop_rice' &&
+                t.cropGrowth >= 1 &&
+                !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+            ));
+        const hasLooseItems =
+          haulPrioPreview > 0 &&
+          idx.stockpileTiles.length > 0 &&
+          state.groundItems.some((gi) => {
+            const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
+            return Boolean(
+              t &&
+                t.zone !== 'stockpile' &&
+                !isItemClaimedByOther(state, gi.id, pawn.id) &&
+                hasStorage(state, gi)
+            );
+          });
+        const hasActiveWorkshopOrders = Boolean(batch) || workshop(state).orders.length > 0;
+        const villageWorkSoftener =
+          !focused &&
+          resPrio >= 2 &&
+          primeDayWork &&
+          (hasWaitingBlueprints || hasReadyCrops || hasLooseItems || hasActiveWorkshopOrders)
+            ? -8
+            : 0;
         candidates.push({
           jobType: 'research', adviserSite: desk,
           label: 'Research',
           score: Math.max(focused ? 81 : 0, priorityScore(resPrio) +
-            pawn.skills.intellectual * 1.3 + mentorResearch.bonus + workSchedMod),
+            pawn.skills.intellectual * 1.3 + mentorResearch.bonus + workSchedMod + villageWorkSoftener),
           reason: joinReason(
             focused ? 'Research is my only assigned work. Studying '+techName :
             `researching ${techName} (Tech priority ${resPrio}, Intellect ${pawn.skills.intellectual})`,
-            mentorResearch.note
+            mentorResearch.note,
+            villageWorkSoftener < 0 ? 'yielding to daytime village work (-8)' : ''
           ),
           apply: () => {
             if(owner) {
@@ -1492,52 +1534,76 @@ export function chooseUtilityJob(
       ? socialVenue.tile
       : nearestFromList(idx.structureTiles.horseshoe_pin ?? [], pawn.x, pawn.y);
   const recKind = recTile?.structure?.type;
+  const isRealSocialVenue =
+    recKind === 'tavern_bar' || recKind === 'hearth_cafe' || recKind === 'game_hall';
+  const hasRealSocialVenue =
+    (idx.structureCounts.tavern_bar ?? 0) > 0 ||
+    (idx.structureCounts.hearth_cafe ?? 0) > 0 ||
+    (idx.structureCounts.game_hall ?? 0) > 0;
   const pawnStress = (pawn as Pawn & { psychology?: { stress?: number } }).psychology?.stress ?? 0;
   const venueStressBonus =
     recKind === 'tavern_bar' ? 8 : recKind === 'hearth_cafe' || recKind === 'game_hall' ? 6 : 0;
-  if (recTile && (joyNeed > 20 || hearthTime || protestingPromise || pawnStress >= 65)) {
-    const rawRecScore =
-      35 +
-      joyNeed * 0.45 +
-      (hearthTime ? 12 : 0) +
-      venueStressBonus +
-      (pawnStress >= 65 ? 10 : 0) +
-      protestLeisureBoost;
-    const recScore = calmWorkday && (pawn.joy ?? 75) >= 60 && pawnStress < 65 ? Math.min(rawRecScore, 34) : rawRecScore;
+  const venueEveningWindow = hearthTime || state.hour >= 17 || state.hour < 7;
+  const recentlyVisitedVenue = pawn.thoughts.some(
+    (t) =>
+      (t.id === 'visited_tavern' || t.id === 'visited_cafe' || t.id === 'visited_game_hall') &&
+      t.expiresAt > state.gameTime
+  );
+  const recEligible = isRealSocialVenue
+    ? venueEveningWindow || joyNeed > 12 || pawnStress >= 35 || protestingPromise
+    : joyNeed > 20 || hearthTime || protestingPromise || pawnStress >= 65;
+
+  const pushVenueCandidate = (
+    targetTile: Tile,
+    kind: string | undefined,
+    score: number,
+    customReason?: string
+  ) => {
     const venueActionLabel =
-      recKind === 'tavern_bar'
+      kind === 'tavern_bar'
         ? 'Unwinding at Frontier Tavern'
-        : recKind === 'hearth_cafe'
+        : kind === 'hearth_cafe'
           ? 'Relaxing at Hearth Cafe'
-          : recKind === 'game_hall'
+          : kind === 'game_hall'
             ? 'Playing at Entertainment Hall'
             : 'Playing Horseshoes';
     const venueReason =
-      recKind === 'tavern_bar'
+      customReason ??
+      (kind === 'tavern_bar'
         ? `unwinding at the Frontier Tavern (joy ${Math.round(pawn.joy ?? 75)}%)`
-        : recKind === 'hearth_cafe'
+        : kind === 'hearth_cafe'
           ? `warming up at the Hearth Cafe (joy ${Math.round(pawn.joy ?? 75)}%)`
-          : recKind === 'game_hall'
+          : kind === 'game_hall'
             ? `enjoying games & music at the Entertainment Hall (joy ${Math.round(pawn.joy ?? 75)}%)`
-            : `joy is at ${Math.round(pawn.joy ?? 75)}% — playing horseshoes`;
+            : `joy is at ${Math.round(pawn.joy ?? 75)}% — playing horseshoes`);
     candidates.push({
       jobType: 'recreation',
-      label: recKind === 'tavern_bar' ? 'Tavern' : recKind === 'hearth_cafe' ? 'Cafe' : recKind === 'game_hall' ? 'Game Hall' : 'Recreation',
-      score: recScore,
+      label:
+        kind === 'tavern_bar'
+          ? 'Tavern'
+          : kind === 'hearth_cafe'
+            ? 'Cafe'
+            : kind === 'game_hall'
+              ? 'Game Hall'
+              : 'Recreation',
+      score,
       reason: joinReason(
         protestingPromise ? 'Protesting broken promise' : venueReason,
         protestingPromise ? 'refusing routine chores for recreation' : ''
       ),
       apply: () => {
-        const path = findPath(state, pawn.x, pawn.y, recTile.x, recTile.y, {
+        const path = findPath(state, pawn.x, pawn.y, targetTile.x, targetTile.y, {
           adjacentOk: true,
           faction: 'colony',
         });
+        if (!path.length && dist(pawn.x, pawn.y, targetTile.x + 0.5, targetTile.y + 0.5) > 1.8) {
+          return false;
+        }
         pawn.path = path;
         pawn.job = {
           type: 'recreation',
-          targetX: recTile.x,
-          targetY: recTile.y,
+          targetX: targetTile.x,
+          targetY: targetTile.y,
           progress: 0,
           progressMax: 4.0,
           label: protestingPromise ? 'Protesting broken promise' : venueActionLabel,
@@ -1545,6 +1611,76 @@ export function chooseUtilityJob(
         return true;
       },
     });
+  };
+
+  if (recTile && recEligible) {
+    let recScore: number;
+    if (isRealSocialVenue) {
+      const highPriorityVenueNeed =
+        venueEveningWindow || pawnStress >= 45 || (pawn.joy ?? 75) < 70 || protestingPromise;
+      const alreadyRefreshed =
+        recentlyVisitedVenue && (pawn.joy ?? 75) >= 88 && pawnStress < 25 && !protestingPromise;
+      const rawVenueScore =
+        42 +
+        Math.min(18, joyNeed * 0.42) +
+        (hearthTime ? 12 : venueEveningWindow ? 8 : 0) +
+        venueStressBonus +
+        (pawnStress >= 65 ? 10 : pawnStress >= 45 ? 7 : pawnStress >= 35 ? 3 : 0) +
+        protestLeisureBoost;
+      if (highPriorityVenueNeed && !alreadyRefreshed) {
+        if (protestingPromise) {
+          recScore = Math.min(78, Math.max(58, rawVenueScore));
+        } else if (sleepHour) {
+          // Keep below scheduled sleep (68) for tired colonists while staying decisive for rested/Night Owls
+          recScore = Math.min(62, Math.max(54, rawVenueScore));
+        } else if (!venueEveningWindow) {
+          // Daytime stressed/low-joy break: decisive over routine chores while letting urgent work + morale directives coordinate
+          recScore = Math.min(66, Math.max(54, rawVenueScore));
+        } else {
+          // Evening/morning social hour: decisive 54..72 so colonists actually visit Tavern / Cafe / Game Hall!
+          recScore = Math.min(72, Math.max(54, rawVenueScore));
+        }
+      } else if (pawnStress >= 35 && !alreadyRefreshed) {
+        recScore = Math.min(46, rawVenueScore);
+      } else {
+        recScore = Math.min(35, rawVenueScore);
+      }
+    } else {
+      const rawRecScore =
+        35 +
+        joyNeed * 0.45 +
+        (hearthTime ? 12 : 0) +
+        venueStressBonus +
+        (pawnStress >= 65 ? 10 : 0) +
+        protestLeisureBoost;
+      recScore =
+        calmWorkday && (pawn.joy ?? 75) >= 60 && pawnStress < 65 ? Math.min(rawRecScore, 34) : rawRecScore;
+    }
+
+    pushVenueCandidate(recTile, recKind, recScore);
+
+    // Expose alternate built social venues at -4 so council morale directives & fallback routing can target any built hall
+    if (isRealSocialVenue) {
+      const altKinds: Array<'tavern_bar' | 'hearth_cafe' | 'game_hall'> = [
+        'tavern_bar',
+        'hearth_cafe',
+        'game_hall',
+      ];
+      for (const altKind of altKinds) {
+        if (altKind === recKind) continue;
+        const altTile = nearestFromList(
+          idx.structureTiles[altKind] ?? [],
+          pawn.x,
+          pawn.y,
+          (t) =>
+            Boolean(t.structure && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct') &&
+            canColonyReach(state, pawn.x, pawn.y, t.x, t.y, true)
+        );
+        if (altTile) {
+          pushVenueCandidate(altTile, altKind, Math.max(30, recScore - 4));
+        }
+      }
+    }
   }
 
   // Fallback protest vigil when no campfire/table/venue is built yet
@@ -1569,9 +1705,16 @@ export function chooseUtilityJob(
 
   // 8d. Play with Pet (Rex)
   const pet = state.pawns.find((p) => p.faction === 'pet' && !p.dead);
-  const opportunity=pet && petBreak(state,pawn,pet);
-  if (pet && (joyNeed > 20 || simulationRandom() < 0.25 || (opportunity?.busy && joyNeed>4))) {
-    const rawPetScore = 32 + joyNeed * 0.32 + (opportunity?.busy?16:0) + (opportunity?.preferred?5:0);
+  const opportunity = pet && petBreak(state, pawn, pet);
+  const productiveWorkHours = !hearthTime && !sleepHour && state.hour >= 7 && state.hour < 17;
+  const allowCasualPetRoll = !hasRealSocialVenue && !productiveWorkHours;
+  if (
+    pet &&
+    (joyNeed > 20 ||
+      (allowCasualPetRoll && simulationRandom() < 0.25) ||
+      (opportunity?.busy && joyNeed > 4))
+  ) {
+    const rawPetScore = 32 + joyNeed * 0.32 + (opportunity?.busy ? 16 : 0) + (opportunity?.preferred ? 5 : 0);
     const petScore = calmWorkday && !opportunity?.busy && (pawn.joy ?? 75) >= 60 ? Math.min(rawPetScore, 33) : rawPetScore;
     candidates.push({
       jobType: 'play_pet',
@@ -1591,7 +1734,7 @@ export function chooseUtilityJob(
           progressMax: 2.5,
           label: `Playing with ${pet.name}`,
         };
-        startGame(state,pawn,pet,opportunity);
+        startGame(state, pawn, pet, opportunity);
         return true;
       },
     });
@@ -1690,6 +1833,224 @@ export function chooseUtilityJob(
       recordDecisionTrace(state, pawn, candidates, i);
       recordIdleEvaluation(state, pawn, true, ambientTemp, isPowered);
       return true;
+    }
+  }
+
+  // 8g. Proactive Camp Upkeep Fallback (avoid dumb idle when rested & fed, strictly respecting work-priority locks)
+  if (
+    !researchOnly(pawn) &&
+    pawn.rest > 45 &&
+    pawn.food > 45 &&
+    (!sleepHour || pawn.rest >= 86) &&
+    !needsMedicalRest &&
+    pawn.bleeding <= 0 &&
+    !campHasActiveThreat(state)
+  ) {
+    const upkeepCandidates: CandidateAction[] = [];
+
+    if (haulPrio > 0 && idx.filthTiles.length > 0) {
+      const { tile: upkeepFilth } = workSite(
+        state,
+        pawn,
+        idx.filthTiles,
+        (t) => !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      );
+      if (upkeepFilth) {
+        upkeepCandidates.push({
+          jobType: 'clean',
+          label: 'Proactive Cleaning',
+          score: 24,
+          reason: 'proactive camp upkeep — tidying colony floors instead of idling',
+          apply: () => {
+            const path = routeToWork(state, pawn, upkeepFilth);
+            if (!path) return false;
+            pawn.path = path;
+            pawn.job = {
+              type: 'clean',
+              targetX: upkeepFilth.x,
+              targetY: upkeepFilth.y,
+              progress: 0,
+              progressMax: 1.5,
+              label: 'Cleaning floor',
+            };
+            return true;
+          },
+        });
+      }
+    }
+
+    if (haulPrio > 0 && idx.stockpileTiles.length > 0) {
+      const upkeepItem = nearestGroundItem(state.groundItems, pawn.x, pawn.y, (gi) => {
+        const t = state.tiles[Math.floor(gi.y)]?.[Math.floor(gi.x)];
+        return Boolean(
+          t &&
+            t.zone !== 'stockpile' &&
+            !isItemClaimedByOther(state, gi.id, pawn.id) &&
+            hasStorage(state, gi) &&
+            canColonyReach(state, pawn.x, pawn.y, gi.x, gi.y, true)
+        );
+      });
+      if (upkeepItem) {
+        const d = dist(pawn.x, pawn.y, upkeepItem.x, upkeepItem.y);
+        upkeepCandidates.push({
+          jobType: 'haul',
+          label: 'Proactive Hauling',
+          score: 23,
+          reason: `proactive camp upkeep — storing loose ${upkeepItem.type.replace(/_/g, ' ')}`,
+          apply: () => {
+            const path = findPath(state, pawn.x, pawn.y, upkeepItem.x, upkeepItem.y, {
+              adjacentOk: true,
+              faction: 'colony',
+            });
+            if (!path.length && d > 1.8) return false;
+            pawn.path = path;
+            pawn.job = {
+              type: 'haul',
+              targetId: upkeepItem.id,
+              targetX: Math.floor(upkeepItem.x),
+              targetY: Math.floor(upkeepItem.y),
+              label: `Hauling ${upkeepItem.type.replace(/_/g, ' ')}`,
+            };
+            return true;
+          },
+        });
+      }
+    }
+
+    if (buildPrio > 0 && idx.damagedStructures.length > 0) {
+      const { tile: upkeepDamaged } = workSite(
+        state,
+        pawn,
+        idx.damagedStructures,
+        (t) => !wallReserved(state, t) && !isTileClaimedByOther(state, pawn.id, t.x, t.y)
+      );
+      if (upkeepDamaged && upkeepDamaged.structure) {
+        const stName = STRUCTURES[upkeepDamaged.structure.type].shortName;
+        upkeepCandidates.push({
+          jobType: 'repair',
+          label: 'Proactive Repair',
+          score: 22,
+          reason: `proactive camp upkeep — maintaining worn ${stName}`,
+          apply: () => {
+            const path = routeToWork(state, pawn, upkeepDamaged);
+            if (!path) return false;
+            pawn.path = path;
+            pawn.job = {
+              type: 'repair',
+              targetX: upkeepDamaged.x,
+              targetY: upkeepDamaged.y,
+              progress: 0,
+              progressMax: 1.6,
+              label: `Repairing ${stName}`,
+            };
+            return true;
+          },
+        });
+      }
+    }
+
+    if (isRealSocialVenue && recTile) {
+      const venueActionLabel =
+        recKind === 'tavern_bar'
+          ? 'Unwinding at Frontier Tavern'
+          : recKind === 'hearth_cafe'
+            ? 'Relaxing at Hearth Cafe'
+            : 'Playing at Entertainment Hall';
+      upkeepCandidates.push({
+        jobType: 'recreation',
+        label: recKind === 'tavern_bar' ? 'Tavern' : recKind === 'hearth_cafe' ? 'Cafe' : 'Game Hall',
+        score: 20,
+        reason: `proactive camp break at the ${socialVenue?.venueName ?? 'social hall'} instead of idling`,
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, recTile.x, recTile.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (!path.length && dist(pawn.x, pawn.y, recTile.x + 0.5, recTile.y + 0.5) > 1.8) {
+            return false;
+          }
+          pawn.path = path;
+          pawn.job = {
+            type: 'recreation',
+            targetX: recTile.x,
+            targetY: recTile.y,
+            progress: 0,
+            progressMax: 4.0,
+            label: venueActionLabel,
+          };
+          return true;
+        },
+      });
+    }
+
+    if (pawn.trait !== 'Loner') {
+      const upkeepFriend = findCompanion(state, pawn, 16, false);
+      if (upkeepFriend) {
+        upkeepCandidates.push({
+          jobType: 'socialize',
+          label: 'Camp Camaraderie',
+          score: 18,
+          reason: `proactive camp camaraderie — checking in with ${upkeepFriend.name}`,
+          apply: () => {
+            const path = findPath(state, pawn.x, pawn.y, upkeepFriend.x, upkeepFriend.y, {
+              adjacentOk: true,
+              faction: 'colony',
+            });
+            if (!path.length && dist(pawn.x, pawn.y, upkeepFriend.x, upkeepFriend.y) > 2.2) return false;
+            pawn.path = path;
+            pawn.job = {
+              type: 'socialize',
+              targetId: upkeepFriend.id,
+              targetX: Math.floor(upkeepFriend.x),
+              targetY: Math.floor(upkeepFriend.y),
+              progress: 0,
+              progressMax: 2.4,
+              label: `Chatting with ${upkeepFriend.name}`,
+            };
+            return true;
+          },
+        });
+      }
+    }
+
+    if (hearthSpot && canColonyReach(state, pawn.x, pawn.y, hearthSpot.x, hearthSpot.y, true)) {
+      upkeepCandidates.push({
+        jobType: 'hearth',
+        label: 'Hearthside Break',
+        score: 16,
+        reason: 'taking a warm hearthside breather between shifts',
+        apply: () => {
+          const path = findPath(state, pawn.x, pawn.y, hearthSpot.x, hearthSpot.y, {
+            adjacentOk: true,
+            faction: 'colony',
+          });
+          if (!path.length && dist(pawn.x, pawn.y, hearthSpot.x + 0.5, hearthSpot.y + 0.5) > 2.0) {
+            return false;
+          }
+          pawn.path = path;
+          pawn.job = {
+            type: 'hearth',
+            targetX: hearthSpot.x,
+            targetY: hearthSpot.y,
+            progress: 0,
+            progressMax: 4.0,
+            label: hearthSpot.structure?.type === 'table' ? 'Relaxing at the table' : 'Relaxing by hearth',
+          };
+          return true;
+        },
+      });
+    }
+
+    for (let i = upkeepCandidates.length - 1; i >= 0; i--) {
+      if (needsInterrupt(state, pawn, upkeepCandidates[i].jobType)) upkeepCandidates.splice(i, 1);
+    }
+    upkeepCandidates.sort((a, b) => b.score - a.score);
+    for (let i = 0; i < upkeepCandidates.length; i++) {
+      if (upkeepCandidates[i].apply()) {
+        recordDecisionTrace(state, pawn, upkeepCandidates, i);
+        recordIdleEvaluation(state, pawn, true, ambientTemp, isPowered);
+        return true;
+      }
     }
   }
 

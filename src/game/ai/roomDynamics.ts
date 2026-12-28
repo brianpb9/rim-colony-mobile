@@ -1696,7 +1696,7 @@ const SOCIAL_VENUE_PROFILES: Record<
     stressRelief: 28,
     joyGain: 26,
     baseAppeal: 38,
-    indoorBonus: 8,
+    indoorBonus: 14,
   },
   hearth_cafe: {
     venueName: 'Hearth Cafe',
@@ -1704,7 +1704,7 @@ const SOCIAL_VENUE_PROFILES: Record<
     stressRelief: 26,
     joyGain: 24,
     baseAppeal: 36,
-    indoorBonus: 8,
+    indoorBonus: 14,
   },
   game_hall: {
     venueName: 'Entertainment Hall',
@@ -1712,7 +1712,7 @@ const SOCIAL_VENUE_PROFILES: Record<
     stressRelief: 30,
     joyGain: 28,
     baseAppeal: 37,
-    indoorBonus: 8,
+    indoorBonus: 14,
   },
   horseshoe_pin: {
     venueName: 'Horseshoe Pin',
@@ -1740,22 +1740,58 @@ const SOCIAL_VENUE_TYPES: readonly SocialVenueKind[] = [
   'table',
 ];
 
+const CAFE_TRAITS = new Set(['Gourmand', 'Kind', 'Optimist', 'Wimp']);
+const TAVERN_TRAITS = new Set(['Socialite', 'Brave', 'Tough', 'Night Owl', 'Abrasive', 'Bloodlust']);
+const GAME_HALL_TRAITS = new Set(['Fast Walker', 'Lazy', 'Trigger-Happy', 'Loner', 'Industrious']);
+
+function venueVarietyBias(pawnId: string | undefined, day: number, kind: SocialVenueKind): number {
+  if (!pawnId) return 0;
+  let hash = (day * 31) ^ kind.length;
+  for (let i = 0; i < pawnId.length; i++) {
+    hash = Math.imul(hash ^ pawnId.charCodeAt(i), 2654435761);
+  }
+  for (let i = 0; i < kind.length; i++) {
+    hash = Math.imul(hash ^ kind.charCodeAt(i), 2246822519);
+  }
+  const norm = ((hash >>> 0) % 1000) / 1000; // [0, 1)
+  return Number((norm * 2.4).toFixed(2));
+}
+
+function venueTraitBonus(trait: string | undefined, kind: SocialVenueKind): number {
+  if (!trait) return 0;
+  if (kind === 'hearth_cafe' && CAFE_TRAITS.has(trait)) return 2.5;
+  if (kind === 'tavern_bar' && TAVERN_TRAITS.has(trait)) return 2.5;
+  if (kind === 'game_hall' && GAME_HALL_TRAITS.has(trait)) return 2.5;
+  return 0;
+}
+
 /**
  * Selects the best reachable social/entertainment venue for a colonist after shifts
- * (prioritizing real Frontier Tavern, Hearth Cafe, and Game Hall venues over plain tables,
- * weighted by indoor shelter, room quality, and walking distance).
+ * (rotating across Hearth Cafe in the morning/cold, Entertainment Hall in the afternoon,
+ * and Frontier Tavern in the evening/night, weighted by enclosed indoor halls, room quality,
+ * personality/variety bias, friend company, and walking distance).
  */
 export function findSocialVenueTile(
   s: GameState,
   pawn: Pick<Pawn, 'x' | 'y'> & Partial<Pawn>
 ): SocialVenueChoice | null {
   const idx = getColonyIndex(s);
+  const hour = s.hour;
+  const ambientTemp = getAmbientTemperature(s);
+  const isMorningOrCold = (hour >= 6 && hour < 12) || ambientTemp <= 10;
+  const isAfternoon = hour >= 12 && hour < 17;
+  const isEveningOrNight = hour >= 17 || hour < 6;
+  const realVenueKindsBuilt =
+    ((idx.structureCounts.tavern_bar ?? 0) > 0 ? 1 : 0) +
+    ((idx.structureCounts.hearth_cafe ?? 0) > 0 ? 1 : 0) +
+    ((idx.structureCounts.game_hall ?? 0) > 0 ? 1 : 0);
   let best: SocialVenueChoice | null = null;
 
   for (const kind of SOCIAL_VENUE_TYPES) {
     const tiles = idx.structureTiles[kind];
     if (!tiles?.length) continue;
     const profile = SOCIAL_VENUE_PROFILES[kind];
+    const isSocialHallKind = kind === 'tavern_bar' || kind === 'hearth_cafe' || kind === 'game_hall';
 
     for (const tile of tiles) {
       if (!tile.structure || tile.structure.hp <= 0 || tile.fire || tile.designation === 'deconstruct') {
@@ -1779,17 +1815,70 @@ export function findSocialVenueTile(
         : 'Outdoors';
       const distance = Number(Math.hypot(tile.x + 0.5 - pawn.x, tile.y + 0.5 - pawn.y).toFixed(2));
       const roomQualityBoost = room ? Math.round((room.impressiveness - 30) * 0.12) : 0;
-      // Night/cold preference for warm indoor Cafe/Tavern; low-joy preference for Game Hall
-      const joyNeedBoost = kind === 'game_hall' && (pawn.joy ?? 75) < 45 ? 4 : 0;
-      const coldCafeBoost =
-        (kind === 'hearth_cafe' || kind === 'tavern_bar') && indoors && getAmbientTemperature(s) <= 8 ? 5 : 0;
+
+      // Time-of-day & cold-weather rotation across Cafe, Game Hall, and Tavern
+      let timeOfDayBoost = 0;
+      if (kind === 'hearth_cafe' && isMorningOrCold) {
+        timeOfDayBoost += 10;
+      } else if (kind === 'game_hall' && isAfternoon) {
+        timeOfDayBoost += 9;
+      } else if (kind === 'tavern_bar' && isEveningOrNight) {
+        timeOfDayBoost += 12;
+      }
+
+      // Low-joy boost for Entertainment Hall; extra cold indoor comfort for Cafe/Tavern
+      const pawnJoy = pawn.joy ?? 75;
+      const joyNeedBoost = kind === 'game_hall' && pawnJoy < 45 ? (pawnJoy < 30 ? 9 : 5) : 0;
+      const coldIndoorBoost =
+        indoors && ambientTemp <= 8
+          ? kind === 'hearth_cafe'
+            ? 2
+            : kind === 'tavern_bar'
+              ? 1
+              : 0
+          : 0;
+
+      // Personality & deterministic per-pawn variety bias when multiple real venues exist
+      const traitBoost = isSocialHallKind ? venueTraitBonus(pawn.trait, kind) : 0;
+      const varietyBoost =
+        isSocialHallKind && realVenueKindsBuilt >= 2 ? venueVarietyBias(pawn.id, s.day, kind) : 0;
+
+      // Friend company & anti-pileup crowding balance across active visitors
+      let companyMod = 0;
+      if (isSocialHallKind) {
+        let visitors = 0;
+        let friendPresent = false;
+        for (const other of s.pawns) {
+          if (other.faction !== 'colony' || other.dead || !isAtCamp(other) || other.id === pawn.id) continue;
+          const visitingTile =
+            (other.job.type === 'recreation' || other.job.type === 'hearth') &&
+            other.job.targetX === tile.x &&
+            other.job.targetY === tile.y;
+          if (!visitingTile) continue;
+          visitors++;
+          if (pawn.id) {
+            const opinion = s.relationships?.[pawn.id]?.[other.id]?.opinion ?? 0;
+            if (opinion >= 15) friendPresent = true;
+          }
+        }
+        if (visitors >= 1 && visitors <= 2) {
+          companyMod = friendPresent ? 3 : 1.5;
+        } else if (visitors >= 3 && realVenueKindsBuilt >= 2) {
+          companyMod = -4;
+        }
+      }
+
       const score = Number(
         (
           profile.baseAppeal +
           (indoors ? profile.indoorBonus : 0) +
           roomQualityBoost +
+          timeOfDayBoost +
           joyNeedBoost +
-          coldCafeBoost -
+          coldIndoorBoost +
+          traitBoost +
+          varietyBoost +
+          companyMod -
           distance * 1.15
         ).toFixed(2)
       );
@@ -1816,4 +1905,5 @@ export function findSocialVenueTile(
 
   return best;
 }
+
 

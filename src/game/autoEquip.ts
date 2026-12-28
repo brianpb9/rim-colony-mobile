@@ -139,7 +139,7 @@ export function stepAutoEquip(s:GameState,unsafe:(s:GameState)=>unknown){
   if((reviews.get(s)??0)>s.gameTime)return;
   reviews.set(s,s.gameTime+.7);
   if(unsafe(s))return;
-  const air=getAmbientTemperature(s),candidates=s.pawns.filter(p=>p.job.type==='idle'&&free(s,p))
+  const air=getAmbientTemperature(s),candidates=s.pawns.filter(p=>(p.job.type==='idle'||p.job.type==='hearth'||p.job.type==='recreation'||p.job.type==='play_pet'||(p.job.type==='socialize'&&!p.job.lesson))&&free(s,p))
     .flatMap(p=>options(s,p,air).map(o=>({p,o}))).sort((a,b)=>b.o.score-a.o.score);
   if(!candidates.length)return;
   const zones=storageTiles(s);

@@ -960,9 +960,18 @@ export function stepSettlementExpansion(s: GameState): SettlementWave | null {
   const pol = s.autonomy.policy;
   const cost = expansionRoomCost(next.kind);
   const woodReserve = Math.max(pol.reserve, 25);
+  const needsDefenseSteel =
+    Boolean(s.autopilot?.enabled) &&
+    s.day >= 6 &&
+    s.day <= 12 &&
+    cost.steel > 0 &&
+    ((Boolean(s.research.unlocked.armory) && residents.some((p) => (p.age ?? 18) >= 18 && !p.hasArmor)) ||
+      ((Boolean(s.research.unlocked.precision_turrets) || s.research.activeTech === 'precision_turrets') &&
+        !(idx.structureCounts.turret ?? 0)));
+  const expansionSteelReserve = needsDefenseSteel ? 45 : 10;
   if (
     s.resources.wood < cost.wood + woodReserve ||
-    (cost.steel > 0 && s.resources.steel < cost.steel + 10) ||
+    (cost.steel > 0 && s.resources.steel < cost.steel + expansionSteelReserve) ||
     (cost.stone > 0 && s.resources.stone < cost.stone + 15)
   ) {
     return null;
@@ -1457,6 +1466,98 @@ function findIndoorDistrictSite(
   for (const c of candidates.slice(0, 12)) {
     if (canColonyReach(s, builder.x, builder.y, c.x, c.y, true)) {
       return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
+/** Finds an open accessible indoor tile inside an enclosed workshop / production hall. */
+export function findIndoorWorkshopSite(
+  s: GameState,
+  structure: StructureType,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  return findIndoorDistrictSite(s, structure, ['workshop'], radius, builder);
+}
+
+/**
+ * Finds 1-3 unpaved exterior tiles directly outside a completed enclosed hall doorway
+ * leading toward camp center so completed frontier halls connect visually to town.
+ */
+function findHallEntryWalkway(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number },
+  floor: 'wood_floor' | 'stone_floor',
+  vetoedKeys: ReadonlySet<string>,
+  completedKeys: ReadonlySet<string>
+): { key: string; cells: Cell[] } | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const doors = (idx.structureTiles.door ?? []).filter((d) => withinArea(s, d, radius));
+
+  const isEligibleTile = (t: Tile | undefined): t is Tile =>
+    Boolean(
+      t &&
+        free(t) &&
+        !paved(t) &&
+        t.terrain !== 'rich_soil' &&
+        !isTileEnclosed(s, t.x, t.y) &&
+        withinArea(s, t, radius) &&
+        !s.groundItems.some((g) => Math.floor(g.x) === t.x && Math.floor(g.y) === t.y) &&
+        !s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === t.x && Math.floor(p.y) === t.y)
+    );
+
+  for (const d of doors) {
+    const key = `walkway_${d.x}_${d.y}`;
+    if (vetoedKeys.has(key) || completedKeys.has(key)) continue;
+
+    // Identify whether this door belongs to a spacious enclosed hall (area >= 9) or clinic/cellar.
+    let hallArea = 0;
+    let exterior: Tile | undefined;
+    for (const [dx, dy] of offsets) {
+      const n = s.tiles[d.y + dy]?.[d.x + dx];
+      if (!n) continue;
+      const rid = idx.roomGrid[n.y * s.width + n.x];
+      if (rid > 0) {
+        const room = idx.rooms.get(rid);
+        if (room && room.tileCount > hallArea) hallArea = room.tileCount;
+      } else if (!exterior && !n.structure && !isTileEnclosed(s, n.x, n.y) && n.terrain !== 'water') {
+        exterior = n;
+      }
+    }
+    if (hallArea < 9 || !exterior) continue;
+    // Skip if doorway threshold is already paved or blocked.
+    if (paved(exterior) || !isEligibleTile(exterior)) continue;
+
+    const path: Tile[] = [exterior];
+    const used = new Set<string>([`${exterior.x},${exterior.y}`]);
+    let cur = exterior;
+    for (let step = 0; step < 2; step++) {
+      const curDist = Math.abs(cur.x - home.x) + Math.abs(cur.y - home.y);
+      const next = offsets
+        .map(([dx, dy]) => s.tiles[cur.y + dy]?.[cur.x + dx])
+        .filter((n): n is Tile => {
+          if (!n || used.has(`${n.x},${n.y}`)) return false;
+          if (Math.abs(n.x - home.x) + Math.abs(n.y - home.y) >= curDist) return false;
+          return isEligibleTile(n);
+        })
+        .sort(
+          (a, b) =>
+            Math.hypot(a.x - home.x, a.y - home.y) - Math.hypot(b.x - home.x, b.y - home.y)
+        )[0];
+      if (!next) break;
+      path.push(next);
+      used.add(`${next.x},${next.y}`);
+      cur = next;
+    }
+
+    if (path.length > 0 && canColonyReach(s, builder.x, builder.y, path[0].x, path[0].y, true)) {
+      return {
+        key,
+        cells: path.map((t) => ({ x: t.x, y: t.y, structure: floor })),
+      };
     }
   }
   return null;
@@ -1961,20 +2062,21 @@ export function evaluateCivilizationPhase(s: GameState): CivilizationPhaseStatus
 const civDemandCache = new WeakMap<GameState, { next: number; demand: number }>();
 
 /**
- * Returns honest timber demand (cost + reserve) when a thriving Day 4+ Autopilot colony
- * has a real, clear plot ready for a Production Hall, Social Venue Hall (honoring Leader
- * `district_focus`), or Infirmary Clinic. Respects manual/ask policy, woodTarget === 0,
- * reserves, safety, and active milestones.
+ * Returns honest timber demand (cost + reserve) when a thriving Day 3+ Autopilot colony
+ * has a real, clear plot ready for the village hall progression: Production Hall ->
+ * Frontier Tavern -> Hearth Cafe -> Entertainment Hall -> Infirmary Clinic (honoring Leader
+ * `district_focus`). Respects manual/ask policy, woodTarget === 0, safe trees, reserves,
+ * safety, and active milestones.
  */
 export function civilizationWoodDemand(s: GameState): number {
   if (!s.autopilot?.enabled || !handsFreeActive(s) || !s.autonomy || s.gameOver || s.victory) return 0;
   const pol = s.autonomy.policy;
-  if (pol.woodTarget <= 0 || s.day < 4) return 0;
+  if (pol.woodTarget <= 0 || s.day < 3) return 0;
   if (!goalDelegated(s, 'dorm') || !goalDelegated(s, 'table') || !goalDelegated(s, 'wood')) return 0;
   const cached = civDemandCache.get(s);
   if (cached && cached.next > s.gameTime) return cached.demand;
 
-  const setResult = (demand: number, ttl = 10) => {
+  const setResult = (demand: number, ttl = 8) => {
     civDemandCache.set(s, { next: s.gameTime + ttl, demand });
     return demand;
   };
@@ -1988,12 +2090,14 @@ export function civilizationWoodDemand(s: GameState): number {
   if (
     residents.length < 2 ||
     idx.shelteredBeds < residents.length ||
-    !(c.research_bench ?? 0) ||
     !(c.table ?? 0) ||
     s.resources.meal < residents.length * 2 ||
     idx.blueprints.length > 0
   ) {
     return setResult(0, 5);
+  }
+  if (s.biome === 'desert' && safeTrees(s, pol.radius).length < 3) {
+    return setResult(0, 10);
   }
   if (s.autonomy.projects.some((p) => p.goal !== 'wood' && (p.status === 'gathering' || p.status === 'building'))) {
     return setResult(0, 5);
@@ -2017,11 +2121,32 @@ export function civilizationWoodDemand(s: GameState): number {
   );
   const focus = getCivDirectives(s)?.districtFocus ?? 'balanced';
 
+  const adults = residents.filter((p) => (p.age ?? 18) >= 18);
+  const riflesOwned =
+    adults.filter((p) => WEAPONS[p.weapon].range >= 12).length +
+    (s.weaponStash?.rifle ?? 0) +
+    (s.weaponStash?.charge_rifle ?? 0);
+  const unarmed = riflesOwned < adults.length;
+  const unarmored = Boolean(s.research.unlocked.armory) && adults.some((p) => !p.hasArmor);
+  const corePowerSteelShield =
+    (s.research.unlocked.electricity || s.research.activeTech === 'electricity') &&
+    (!(c.solar_panel ?? 0) || !(c.battery ?? 0))
+      ? (!(c.solar_panel ?? 0) ? 35 : 0) + (!(c.battery ?? 0) ? 20 : 0)
+      : 0;
+  const coreReadinessSteelShield = (unarmed ? 36 : 0) + (unarmored ? 20 : 0) + corePowerSteelShield;
+  const coreGridReady =
+    s.day >= 4 &&
+    !unarmed &&
+    !unarmored &&
+    (c.solar_panel ?? 0) >= 1 &&
+    (c.battery ?? 0) >= 1;
+  const venueSteelFloor = coreGridReady ? 10 : 30 + coreReadinessSteelShield;
+
   const checkHallDemand = (kind: ExpansionRoomKind, vetoKey: string): number => {
     if (ledger.vetoedKeys.has(vetoKey)) return 0;
     const shape = EXPANSION_SHAPES[kind];
     if (!findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height)) return 0;
-    const need = Math.min(175, expansionRoomCost(kind).wood + woodReserve);
+    const need = Math.min(200, expansionRoomCost(kind).wood + woodReserve);
     return s.resources.wood < need ? need : 0;
   };
 
@@ -2036,17 +2161,37 @@ export function civilizationWoodDemand(s: GameState): number {
     if (need > 0) return setResult(need, 8);
   }
 
-  if (!hasSpaciousProductionHall) {
+  // 1. Production Hall (6×5)
+  if (!hasSpaciousProductionHall && s.resources.stone < 95) {
     const need = checkHallDemand('production_hall', 'production_hall');
     if (need > 0) return setResult(need, 8);
   }
 
-  if (!(c.hearth_cafe ?? 0) && s.resources.stone >= 20) {
+  // 2. Frontier Tavern Hall (6×5)
+  if (!(c.tavern_bar ?? 0) && s.resources.stone < 115 && s.resources.steel >= 8 + venueSteelFloor) {
+    const need = checkHallDemand('tavern_hall', 'tavern_hall');
+    if (need > 0) return setResult(need, 8);
+  }
+
+  // 3. Hearth Cafe Hall (5×5, 0 steel)
+  if (!(c.hearth_cafe ?? 0) && s.resources.stone >= 10 && s.resources.stone < 95) {
     const need = checkHallDemand('hearth_cafe_hall', 'hearth_cafe_hall');
     if (need > 0) return setResult(need, 8);
   }
 
-  if (s.research.unlocked.medicine_craft && !(c.med_bed ?? 0) && s.resources.steel >= 25) {
+  // 4. Entertainment Hall (6×5)
+  if (!(c.game_hall ?? 0) && s.resources.stone < 115 && s.resources.steel >= 6 + venueSteelFloor) {
+    const need = checkHallDemand('entertainment_hall', 'entertainment_hall');
+    if (need > 0) return setResult(need, 8);
+  }
+
+  // 5. Infirmary Clinic (4×4)
+  if (
+    s.research.unlocked.medicine_craft &&
+    !(c.med_bed ?? 0) &&
+    s.resources.stone < 69 &&
+    s.resources.steel >= 15 + venueSteelFloor
+  ) {
     const need = checkHallDemand('clinic', 'clinic_room');
     if (need > 0) return setResult(need, 8);
   }
@@ -2247,15 +2392,29 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       : 0;
   const coreReadinessSteelShield = (unarmed ? 36 : 0) + (unarmored ? 20 : 0) + corePowerSteelShield;
   const readinessSteelShield = coreReadinessSteelShield + (wantsCarbine ? 55 : 0);
-  // Once core power grid (solar + battery) and rifles are online (plus armor on non-chill),
+  // Once core power grid (solar + battery), rifles, and armory vests are online,
   // allow low-steel civic benches (mill/herb_bench/loom) and social venues (game_hall/tavern_bar)
   // to build without requiring a 30+55 luxury carbine steel hoard on ore-tight maps.
   const coreGridAndRiflesReady =
-    s.day >= 5 &&
+    s.day >= 4 &&
     !unarmed &&
-    (!unarmored || s.difficulty === 'chill') &&
+    !unarmored &&
     (c.solar_panel ?? 0) >= 1 &&
     (c.battery ?? 0) >= 1;
+  // Day 6-10 5-raider survival hardening: require core grid + rifles/armor AND either
+  // at least min(residents, 3) colonists equipped with rifles/SMGs or a built Auto-Turret
+  // (when Precision Turrets is unlocked) before spending steel on non-combat Cold Cellar / Clinic!
+  const rangedFirearmsEquipped = adults.filter(
+    (p) => p.weapon === 'rifle' || p.weapon === 'smg' || p.weapon === 'charge_rifle'
+  ).length;
+  const rangedGoal = Math.min(residents.length, 3);
+  const turretBuilt = (c.turret ?? 0) >= 1;
+  const combatReadyForDay6to10Steel =
+    s.day < 6 ||
+    s.day > 10 ||
+    (coreGridAndRiflesReady &&
+      (rangedFirearmsEquipped >= rangedGoal || (Boolean(s.research.unlocked.precision_turrets) && turretBuilt)) &&
+      (!s.research.unlocked.precision_turrets || turretBuilt));
 
   const placeSingle = (
     key: string,
@@ -2275,6 +2434,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     if (!applyToolAtTile(s, site.x, site.y, { category: 'build', structure }, true)) return false;
     const orderId = `civ-${key}-${++ledger.serial}`;
     s.tiles[site.y][site.x].blueprint!.projectId = orderId;
+    civDemandCache.delete(s);
     const decision = emitLiving(s, {
       kind: 'decision',
       actor: builder.id,
@@ -2333,6 +2493,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       s.tiles[o.y][o.x].blueprint!.projectId = orderId;
       placed.push(o);
     }
+    civDemandCache.delete(s);
     const decision = emitLiving(s, {
       kind: 'decision',
       actor: builder.id,
@@ -2381,10 +2542,26 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
   const hadCombat = s.stats.raidersDefeated > 0 || !!s.living?.readiness?.report;
   const defenseThreatened = s.day >= 3 && (hadCombat || s.difficulty !== 'chill');
-  const districtSurplusReady = s.day >= 4 && s.resources.wood >= woodReserve + 28;
+  const districtSurplusReady =
+    (s.day >= 4 || (s.day >= 3 && hasSpaciousProductionHall)) && s.resources.wood >= woodReserve + 28;
   const prodHallWoodNeed = expansionRoomCost('production_hall').wood + woodReserve;
   const activeDirective = getCivDirectives(s);
   const districtFocus = activeDirective?.districtFocus ?? 'balanced';
+
+  const hasSafeHallTimber =
+    Boolean(s.autopilot?.enabled) &&
+    s.day >= 2 &&
+    s.day <= 8 &&
+    pol.woodTarget > 0 &&
+    goalDelegated(s, 'dorm') &&
+    goalDelegated(s, 'wood') &&
+    safeTrees(s, pol.radius).length >= 3;
+
+  const canHoldForEnclosedHall = (kind: ExpansionRoomKind, vetoKey: string): boolean => {
+    if (!hasSafeHallTimber || ledger.vetoedKeys.has(vetoKey)) return false;
+    const shape = EXPANSION_SHAPES[kind];
+    return Boolean(findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height));
+  };
 
   const steelTight = s.resources.steel < 60 + coreReadinessSteelShield;
   const workshopCatalog: Array<{
@@ -2438,7 +2615,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       !(
         needsHeaterRoom ||
         needsCoolerRoom ||
-        ((focused || s.day >= 4) && (s.resources.wood >= prodHallWoodNeed || s.resources.stone >= 95))
+        ((focused || s.day >= 3) && (s.resources.wood >= prodHallWoodNeed || s.resources.stone >= 95))
       )
     ) {
       return false;
@@ -2462,9 +2639,11 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
   const tryBuildWorkshops = (cap: number): boolean => {
     if (!goalDelegated(s, 'table') || idx.productionStationCount >= cap) return false;
+    const holdOutdoor = !hasSpaciousProductionHall && canHoldForEnclosedHall('production_hall', 'production_hall');
     for (const w of prioritizedWorkshops) {
       if (c[w.type] ?? 0) continue;
       const indoorSite = findIndoorDistrictSite(s, w.type, ['workshop'], pol.radius, builder);
+      if (!indoorSite && holdOutdoor) return false;
       const site = indoorSite ?? findCivicBuildSite(s, w.type, pol.radius, builder);
       const sp = workshopSteelPolicy(w.type);
       if (placeSingle(w.type, w.type, site, w.label, w.why, sp.shield, sp.reserve)) {
@@ -2477,24 +2656,31 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   const tryBuildTavern = (): boolean => {
     if (c.tavern_bar ?? 0) return false;
     const vp = venueSteelPolicy();
-    const tavernHallWoodNeed = Math.max(170, expansionRoomCost('tavern_hall').wood + woodReserve);
-    if (s.resources.wood >= tavernHallWoodNeed && goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('tavern_hall')) {
+    const tavernHallWoodNeed = expansionRoomCost('tavern_hall').wood + woodReserve;
+    const stoneTavernReady = s.resources.stone >= 115 && s.resources.wood >= 60 + woodReserve;
+    if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('tavern_hall')) {
       const shape = EXPANSION_SHAPES.tavern_hall;
       const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height);
       if (plot) {
-        const useStone = s.resources.stone >= 95;
-        const cells = buildDistrictHallCells(plot, 'tavern_hall', useStone ? 'stone_wall' : 'wood_wall');
-        if (
-          placeMulti(
-            'tavern_hall',
-            cells,
-            useStone ? 'Stone Frontier Tavern' : 'Frontier Tavern',
-            'Invest colony surplus into a warm Frontier Tavern for evening drinks, stories, and high morale.',
-            vp.shield,
-            vp.reserve
-          )
-        ) {
-          return true;
+        if (s.resources.wood >= tavernHallWoodNeed || stoneTavernReady) {
+          const useStone = stoneTavernReady;
+          const cells = buildDistrictHallCells(plot, 'tavern_hall', useStone ? 'stone_wall' : 'wood_wall');
+          if (
+            placeMulti(
+              'tavern_hall',
+              cells,
+              useStone ? 'Stone Frontier Tavern' : 'Frontier Tavern',
+              'Invest colony surplus into a warm Frontier Tavern for evening drinks, stories, and high morale.',
+              vp.shield,
+              vp.reserve
+            )
+          ) {
+            return true;
+          }
+        }
+        // Hold outdoor single-station fallback during Days 2-8 on forested maps so builders erect a real Frontier Tavern hall!
+        if (hasSafeHallTimber) {
+          return false;
         }
       }
     }
@@ -2515,12 +2701,13 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   const tryBuildHearthCafe = (): boolean => {
     if ((c.hearth_cafe ?? 0) || s.resources.stone < 10) return false;
     const cafeHallWoodNeed = expansionRoomCost('hearth_cafe_hall').wood + woodReserve;
+    const stoneCafeReady = s.resources.stone >= 115 && s.resources.wood >= 49 + woodReserve;
     if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('hearth_cafe_hall')) {
       const shape = EXPANSION_SHAPES.hearth_cafe_hall;
       const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height);
       if (plot) {
-        if (s.resources.wood >= cafeHallWoodNeed || s.resources.stone >= 95) {
-          const useStone = s.resources.stone >= 95;
+        if (s.resources.wood >= cafeHallWoodNeed || stoneCafeReady) {
+          const useStone = stoneCafeReady;
           const cells = buildDistrictHallCells(plot, 'hearth_cafe_hall', useStone ? 'stone_wall' : 'wood_wall');
           if (
             placeMulti(
@@ -2529,21 +2716,15 @@ export function stepCivilizationArchitect(s: GameState): boolean {
               useStone ? 'Stone Hearth Cafe' : 'Hearth Cafe',
               'Build a cozy Hearth Cafe with a brick hearth oven for warm brews, comfort, and winter warmth.',
               0,
-              0
+              0,
+              useStone ? 10 : 0
             )
           ) {
             return true;
           }
-        } else if (
-          districtFocus !== 'hearth_cafe' &&
-          s.day <= 7 &&
-          s.autopilot?.enabled &&
-          pol.woodTarget > 0 &&
-          goalDelegated(s, 'wood') &&
-          s.resources.stone >= 20 &&
-          safeTrees(s, pol.radius).length >= 3
-        ) {
-          // Give woodcutters a short window on Days 4-7 to finish chopping timber for a full enclosed Hearth Cafe Hall.
+        }
+        // Hold outdoor single-station fallback during Days 2-8 on forested maps so builders erect a real Hearth Cafe hall!
+        if (hasSafeHallTimber) {
           return false;
         }
       }
@@ -2561,26 +2742,33 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   };
 
   const tryBuildGameHall = (focused = false): boolean => {
-    if ((c.game_hall ?? 0) || (!focused && !(s.day >= 5 || s.resources.wood >= 165))) return false;
+    const gameHallWoodNeed = expansionRoomCost('entertainment_hall').wood + woodReserve;
+    if ((c.game_hall ?? 0) || (!focused && !(s.day >= 5 || s.resources.wood >= gameHallWoodNeed))) return false;
     const vp = venueSteelPolicy();
-    const gameHallWoodNeed = Math.max(165, expansionRoomCost('entertainment_hall').wood + woodReserve);
-    if (s.resources.wood >= gameHallWoodNeed && goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('entertainment_hall')) {
+    const stoneGameReady = s.resources.stone >= 115 && s.resources.wood >= 48 + woodReserve;
+    if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('entertainment_hall')) {
       const shape = EXPANSION_SHAPES.entertainment_hall;
       const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height);
       if (plot) {
-        const useStone = s.resources.stone >= 95;
-        const cells = buildDistrictHallCells(plot, 'entertainment_hall', useStone ? 'stone_wall' : 'wood_wall');
-        if (
-          placeMulti(
-            'entertainment_hall',
-            cells,
-            useStone ? 'Stone Entertainment Hall' : 'Entertainment Hall',
-            'Build an Entertainment Hall with board games, music, and recreation to relieve frontier stress.',
-            vp.shield,
-            vp.reserve
-          )
-        ) {
-          return true;
+        if (s.resources.wood >= gameHallWoodNeed || stoneGameReady) {
+          const useStone = stoneGameReady;
+          const cells = buildDistrictHallCells(plot, 'entertainment_hall', useStone ? 'stone_wall' : 'wood_wall');
+          if (
+            placeMulti(
+              'entertainment_hall',
+              cells,
+              useStone ? 'Stone Entertainment Hall' : 'Entertainment Hall',
+              'Build an Entertainment Hall with board games, music, and recreation to relieve frontier stress.',
+              vp.shield,
+              vp.reserve
+            )
+          ) {
+            return true;
+          }
+        }
+        // Hold outdoor single-station fallback during Days 2-8 on forested maps so builders erect a real Entertainment Hall!
+        if (hasSafeHallTimber) {
+          return false;
         }
       }
     }
@@ -2598,8 +2786,35 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     );
   };
 
+  const tryBuildHallEntryWalkway = (): boolean => {
+    if (s.day < 3 || !goalDelegated(s, 'dorm') || !goalDelegated(s, 'table')) return false;
+    const useStone = s.resources.stone >= 30;
+    const useWood = !useStone && s.resources.wood >= woodReserve + 30;
+    if (!useStone && !useWood) return false;
+    const floor: 'wood_floor' | 'stone_floor' = useStone ? 'stone_floor' : 'wood_floor';
+    const walkway = findHallEntryWalkway(
+      s,
+      pol.radius,
+      builder,
+      floor,
+      ledger.vetoedKeys,
+      ledger.completedKeys
+    );
+    if (!walkway) return false;
+    return placeMulti(
+      walkway.key,
+      walkway.cells,
+      useStone ? 'Stone Entry Walkway' : 'Timber Entry Walkway',
+      'Pave a connecting entry walkway outside the hall doorway leading toward camp center.',
+      0,
+      0,
+      useStone ? 20 : 0
+    );
+  };
+
   const tryBuildColdCellar = (): boolean => {
     if (
+      !combatReadyForDay6to10Steel ||
       !s.research.unlocked.electricity ||
       (c.solar_panel ?? 0) < 1 ||
       (c.battery ?? 0) < 1 ||
@@ -2652,7 +2867,12 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   };
 
   const tryBuildClinicDistrict = (): boolean => {
-    if (!s.research.unlocked.medicine_craft || (c.med_bed ?? 0) > 0 || !goalDelegated(s, 'dorm')) {
+    if (
+      !combatReadyForDay6to10Steel ||
+      !s.research.unlocked.medicine_craft ||
+      (c.med_bed ?? 0) > 0 ||
+      !goalDelegated(s, 'dorm')
+    ) {
       return false;
     }
     const sp = venueSteelPolicy();
@@ -2728,7 +2948,8 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     s.research.unlocked.medicine_craft &&
     !(c.med_bed ?? 0) &&
     goalDelegated(s, 'dorm') &&
-    (!s.autopilot?.enabled || s.resources.wood < expansionRoomCost('clinic').wood + woodReserve)
+    (!s.autopilot?.enabled ||
+      (combatReadyForDay6to10Steel && s.resources.wood < expansionRoomCost('clinic').wood + woodReserve))
   ) {
     const site = findCivicBuildSite(s, 'med_bed', pol.radius, builder);
     if (
@@ -2757,13 +2978,16 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const site =
       findStoneStorageCoolerSite(s, pol.radius, builder, rooms) ??
       findCivicBuildSite(s, 'cooler', pol.radius, builder);
+    const coolerSteelShield =
+      s.biome === 'desert' ? 0 : s.autopilot?.enabled ? coreReadinessSteelShield : 0;
     if (
       placeSingle(
         'cooler',
         'cooler',
         site,
         'Freezer Cooler',
-        'High heat spoils meals and strains colonists; install indoor cooling on the solar grid.'
+        'High heat spoils meals and strains colonists; install indoor cooling on the solar grid.',
+        coolerSteelShield
       )
     ) {
       return true;
@@ -2899,7 +3123,9 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           'turret',
           site,
           'Auto-Turret',
-          'Precision Turrets unlocked with grid headroom; reinforce the camp perimeter.'
+          'Precision Turrets unlocked with grid headroom; reinforce the camp perimeter.',
+          0,
+          hadCombat && !unarmed ? 5 : steelReserve
         )
       ) {
         return true;
@@ -2983,20 +3209,19 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   }
 
   // =========================================================================
+  // CONNECTING VILLAGE WALKWAYS — 1-3 paid wood/stone floor tiles outside hall doors
+  // =========================================================================
+  if (tryBuildHallEntryWalkway()) {
+    return true;
+  }
+
+  // =========================================================================
   // DISTRICT 1B — Expand Full Production Suite (Mill, Loom, Sewing Table, Forge, Herb Bench)
   // =========================================================================
   if (s.day >= 5 && goalDelegated(s, 'table') && s.resources.wood >= woodReserve + 30) {
     const fullWorkshopCap = s.day >= 8 || s.resources.wood >= 200 ? 5 : 3;
-    if (idx.productionStationCount < fullWorkshopCap) {
-      for (const w of prioritizedWorkshops) {
-        if (c[w.type] ?? 0) continue;
-        const indoorSite = findIndoorDistrictSite(s, w.type, ['workshop'], pol.radius, builder);
-        const site = indoorSite ?? findCivicBuildSite(s, w.type, pol.radius, builder);
-        const sp = workshopSteelPolicy(w.type);
-        if (placeSingle(w.type, w.type, site, w.label, w.why, sp.shield, sp.reserve)) {
-          return true;
-        }
-      }
+    if (tryBuildWorkshops(fullWorkshopCap)) {
+      return true;
     }
   }
 
@@ -3130,8 +3355,9 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   }
 
   // Storage Shelves, Standing Lamps & Horseshoe Pin
+  const savingTimberForHall = hasSafeHallTimber && civilizationWoodDemand(s) > s.resources.wood;
   const civicWoodFloor = s.autopilot?.enabled ? woodReserve + 40 : Math.max(woodReserve + 55, 110);
-  if (s.day >= 4 && goalDelegated(s, 'table') && s.resources.wood >= civicWoodFloor) {
+  if (!savingTimberForHall && s.day >= 4 && goalDelegated(s, 'table') && s.resources.wood >= civicWoodFloor) {
     const targetShelves = s.day >= 8 ? 2 : 1;
     if ((c.shelf ?? 0) < targetShelves) {
       const site = findCivicBuildSite(s, 'shelf', pol.radius, builder);

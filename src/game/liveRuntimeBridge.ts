@@ -15,7 +15,7 @@ import {
   type CardinalFlank,
   type TacticalMedicine17State,
 } from './combat/tacticalMedicine17';
-import { getCachedRoomThermalMap, getColonyPower } from './engine';
+import { getCachedRoomThermalMap, getColonyPower, syncPhysicalInnGuests } from './engine';
 import {
   collectOnMapSceneCandidates,
   prioritizeSingleMapEvent,
@@ -1146,6 +1146,14 @@ function stepGeopoliticsTacticalAndEndingsLive(
         geo.lodgingGuests = [...staying, ...departed];
       }
     }
+  }
+
+  // 3b. Wave 12: Sync physical walking map pawns for Frontier Inn guests (strictly visitor faction, max 3)
+  if (
+    geo.lodgingGuests.length > 0 ||
+    s.pawns.some((p) => p.id.startsWith('inn_'))
+  ) {
+    syncPhysicalInnGuests(s);
   }
 
   // 4. Orbital program check when active or starship unlocked (RF-238 / transportAndOrbit17)

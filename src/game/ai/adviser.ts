@@ -8,7 +8,7 @@ import { canColonyReach } from '../pathfinding';
 import { listTrackedItems } from '../production/itemLineage';
 import { getDominantPersonalityAxis, type PersonalityAxis } from '../social/bonds';
 import { peekPawnPsychology } from '../social/social';
-import { peekStoryletDirectorState } from '../story/storyletDirector18';
+import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/storyletDirector18';
 import type { GameState, Pawn, PawnJob, StructureType, Tile } from '../types';
 import { getActiveFactionCommissions } from '../world/economy';
 import { mayHarvest } from '../zones';
@@ -225,6 +225,33 @@ export function planningBrief(s:GameState){
   }
   return {brief,profiles};
 }
+function hasStrategicCouncilScope(s:GameState):boolean{
+  const idx=getColonyIndex(s);
+  const counts=idx.structureCounts;
+  const hasDistricts=
+    (counts.forge??0)+(counts.mill??0)+(counts.loom??0)+(counts.sewing_table??0)+(counts.herb_bench??0)+
+    (counts.tavern_bar??0)+(counts.hearth_cafe??0)+(counts.game_hall??0)>0 ||
+    idx.rooms.size>0 ||
+    idx.blueprints.length>0;
+  const hasPendingStorylet=peekStoryletDirectorState(s)?.activeStorylet?.status==='pending';
+  const hasConfiguredQuotas=Object.keys(s.autoIndustry?.quotas??{}).length>0;
+  return hasDistricts||hasPendingStorylet||hasConfiguredQuotas;
+}
+/**
+ * Safe strategic review fallback when direct & routine planning yields fewer than 2 work roles,
+ * yet the colony has active districts, pending storylets, or configured quotas plus >= 1 active role.
+ */
+export function strategicFallbackBrief(s:GameState):{brief:Brief;profiles:Profile[][];strategicReview:boolean}|null{
+  if(!calm(s))return null;
+  const plan=planningBrief(s);
+  if(plan.brief.options.length>=2){
+    return {...plan,strategicReview:false};
+  }
+  if(plan.brief.options.length===1&&hasStrategicCouncilScope(s)){
+    return {...plan,strategicReview:true};
+  }
+  return null;
+}
 export function adoptFocusResult(s:GameState,brief:Brief,choice:number,reason:string,worker=0,meta?:CouncilDecisionMeta):AdviceOutcome{
   const f=future.get(brief);future.delete(brief);
   const proposedJob=Number.isSafeInteger(choice)&&choice>=0&&brief?.options?.[choice]?.job
@@ -255,6 +282,9 @@ export function adoptFocusResult(s:GameState,brief:Brief,choice:number,reason:st
   sessions.delete(s);
   focuses.set(s,{job:o.job,worker:p,until:s.gameTime+3*SECONDS_PER_DAY,grant:f.grant,decision,reason:why,plan,changes:0});
   const dirOut=meta?.directives?applyCivDirectives(s,meta.directives,meta):undefined;
+  if(meta?.crewSpeech&&!meta.crewFallback&&(!p.speechBubble||p.speechBubble.icon!=='👑'||p.speechBubble.until<=s.gameTime)){
+    applyCrewSpeechBubble(s,p,meta.crewSpeech,meta.secrets);
+  }
   recordCouncilFeed(s,{
     role:'leader',provider,model:leaderModel,proposal:'priority:'+o.job+' -> '+p.name,
     status:'applied',reason:why||'Standing priority approved.',estTokens:leaderTokens,
@@ -394,6 +424,9 @@ function acceptOutcome(s:GameState,brief:Brief,choice:number,reason:string,live:
   sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,plan,
     ...candidate,until:s.gameTime+SECONDS_PER_DAY}});
   const dirOut=meta?.directives?applyCivDirectives(s,meta.directives,meta):undefined;
+  if(meta?.crewSpeech&&!meta.crewFallback&&(!candidate.worker.speechBubble||candidate.worker.speechBubble.icon!=='👑'||candidate.worker.speechBubble.until<=s.gameTime)){
+    applyCrewSpeechBubble(s,candidate.worker,meta.crewSpeech,meta.secrets);
+  }
   recordCouncilFeed(s,{
     role:'leader',provider,model:leaderModel,proposal:option.job+' -> '+candidate.worker.name,
     status:'applied',reason:note,estTokens:leaderTokens,
@@ -683,6 +716,7 @@ export interface CouncilDecisionMeta {
   crewModel?: string;
   crewTokens?: number;
   crewReason?: string;
+  crewSpeech?: string;
   crewFallback?: boolean;
   directives?: LeaderCivDirectives;
   secrets?: string[];
@@ -712,6 +746,52 @@ export function sanitizeCouncilText(raw: string, maxLen = 140, extraSecrets?: st
     .replace(/\bBearer\s+[a-zA-Z0-9._-]{8,}\b/gi, 'Bearer [redacted]')
     .replace(/\b(?:api[_-]?key|x-api-key|x-goog-api-key|access[_-]?token|secret[_-]?key)\s*[:=]\s*[^\s,;]{6,}/gi, '[redacted-secret]');
   return text.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+/** Sanitize on-map speech bubble text: <= 72 chars, zero URLs, zero HTML, zero API keys/secrets. */
+export function sanitizeSpeechBubbleText(raw: string, maxLen = 72, extraSecrets?: string[]): string {
+  if (typeof raw !== 'string') return '';
+  const redacted = sanitizeCouncilText(raw, Math.max(maxLen * 3, 240), extraSecrets);
+  const cleaned = redacted
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/\bwww\.\S+/gi, '')
+    .replace(/[<>]/g, '')
+    .replace(/\[redacted-(?:key|secret)\]/gi, '')
+    .replace(/\bBearer\s+\[redacted\]/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.slice(0, maxLen).trim();
+}
+
+function findColonyLeaderPawn(s: GameState): Pawn | undefined {
+  const locals = s.pawns.filter(local);
+  if (!locals.length) return undefined;
+  if (s.mayorId) {
+    const byId = locals.find(p => p.id === s.mayorId);
+    if (byId) return byId;
+  }
+  const byFlag = locals.find(p => p.isMayor);
+  if (byFlag) return byFlag;
+  return locals[0];
+}
+
+/** Place a transient, sanitized 💬 speech bubble (4.5s) on the assigned crew worker on the live map. */
+export function applyCrewSpeechBubble(
+  s: GameState,
+  worker: Pawn,
+  rawSpeech: string,
+  extraSecrets?: string[],
+): string | undefined {
+  if (!worker || worker.dead || !s.pawns.includes(worker)) return undefined;
+  const clean = sanitizeSpeechBubbleText(rawSpeech, 72, extraSecrets);
+  if (clean.length < 2) return undefined;
+  worker.speechBubble = {
+    from: s.gameTime,
+    icon: '💬',
+    text: clean,
+    until: s.gameTime + 4.5,
+  };
+  return clean;
 }
 
 export function recordCouncilFeed(
@@ -1029,6 +1109,8 @@ export interface LeaderCivDirectives {
   quota_priority?: QuotaPriorityDirective;
   crew_morale_plan?: CrewMoralePlan;
   strategic_note?: string;
+  leader_speech?: string;
+  storylet_option?: number;
 }
 
 export interface ProductionStationCounts {
@@ -1063,11 +1145,21 @@ export interface CivStressSnapshot {
   stressedCount: number;
 }
 
+export interface CivStoryletPromptOption {
+  index: number;
+  label: string;
+  tradeoff: string;
+}
+
 export interface CivSocietySnapshot {
   topStressed: CivStressSnapshot;
   bonds: number;
   rivalries: number;
   pendingStorylets: number;
+  activeStorylet?: {
+    category: string;
+    options: CivStoryletPromptOption[];
+  };
   innGuests: number;
   factionCommissions: number;
 }
@@ -1116,6 +1208,8 @@ export interface ActiveCivDirectivesView {
   moralePlan?: { venue: CrewMoraleVenue; minStress: number };
   lastQuota?: QuotaPriorityDirective;
   strategicNote?: string;
+  lastLeaderSpeech?: string;
+  lastStoryletOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -1128,6 +1222,8 @@ type StoredCivDirector = {
   moralePlan?: { venue: CrewMoraleVenue; minStress: number; until: number };
   lastQuota?: QuotaPriorityDirective;
   strategicNote?: string;
+  lastLeaderSpeech?: string;
+  lastStoryletOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -1189,6 +1285,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.moralePlan ? { moralePlan: { venue: d.moralePlan.venue, minStress: d.moralePlan.minStress } } : {}),
     ...(d.lastQuota ? { lastQuota: { ...d.lastQuota } } : {}),
     ...(d.strategicNote ? { strategicNote: d.strategicNote } : {}),
+    ...(d.lastLeaderSpeech ? { lastLeaderSpeech: d.lastLeaderSpeech } : {}),
+    ...(d.lastStoryletOutcome ? { lastStoryletOutcome: d.lastStoryletOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -1237,11 +1335,13 @@ export interface CivDirectiveOutcome {
   rejected: string[];
   summary: string;
   strategicNote?: string;
+  leaderSpeech?: string;
+  storyletResolved?: string;
 }
 
 /**
  * Strictly validate and safely apply Leader civilizational directives.
- * Never spawns free buildings/items, never touches resources, and never overrides emergencies or player pauses.
+ * Never spawns free buildings/items, never touches resources without honest costs, and never overrides emergencies or player pauses.
  */
 export function applyCivDirectives(
   s: GameState,
@@ -1353,6 +1453,64 @@ export function applyCivDirectives(
     }
   }
 
+  let leaderSpeech: string | undefined;
+  if (directives.leader_speech !== undefined) {
+    const cleanSpeech = sanitizeSpeechBubbleText(directives.leader_speech, 72, meta?.secrets);
+    if (cleanSpeech.length >= 2) {
+      const leaderPawn = findColonyLeaderPawn(s);
+      if (leaderPawn) {
+        leaderPawn.speechBubble = {
+          from: s.gameTime,
+          icon: '👑',
+          text: cleanSpeech,
+          until: s.gameTime + 5.5,
+        };
+        emitLiving(s, {
+          kind: 'fact',
+          actor: leaderPawn.id,
+          action: 'council_speech',
+          plan: `council-speech-${grant}-${s.living.serial}`,
+          text: `${leaderPawn.name} proclaimed: "${cleanSpeech}"`,
+          x: Math.floor(leaderPawn.x),
+          y: Math.floor(leaderPawn.y),
+        });
+        leaderSpeech = cleanSpeech;
+        next.lastLeaderSpeech = cleanSpeech;
+        applied.push('leader_speech');
+        changed = true;
+      } else {
+        rejected.push('No camp colonist available to deliver leader speech.');
+      }
+    } else {
+      rejected.push('Empty or unsafe leader_speech rejected.');
+    }
+  }
+
+  let storyletResolved: string | undefined;
+  if (directives.storylet_option !== undefined) {
+    const idx = directives.storylet_option;
+    const sd = peekStoryletDirectorState(s);
+    const active = sd?.activeStorylet;
+    if (!Number.isSafeInteger(idx) || idx < 0) {
+      rejected.push('Invalid storylet_option index rejected.');
+    } else if (!active || active.status !== 'pending') {
+      rejected.push('No pending storylet available to resolve.');
+    } else if (idx >= active.choices.length) {
+      rejected.push(`Storylet option index ${idx} is out of range.`);
+    } else {
+      const chosen = active.choices[idx];
+      const res = resolveStoryletChoice(s, active.id, chosen.id);
+      if (res.ok) {
+        storyletResolved = chosen.id;
+        next.lastStoryletOutcome = sanitizeCouncilText(`${active.title}: ${chosen.label}`, 96, meta?.secrets);
+        applied.push(`storylet:${chosen.id}`);
+        changed = true;
+      } else {
+        rejected.push(res.reason || 'Unable to resolve pending storylet.');
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -1363,6 +1521,8 @@ export function applyCivDirectives(
     rejected,
     summary: applied.join(' · '),
     ...(strategicNote ? { strategicNote } : {}),
+    ...(leaderSpeech ? { leaderSpeech } : {}),
+    ...(storyletResolved ? { storyletResolved } : {}),
   };
 }
 
@@ -1535,6 +1695,29 @@ export function adviserContext(s: GameState): CivilizationContext {
 
   const sd = peekStoryletDirectorState(s);
   const pendingStorylets = sd?.activeStorylet && sd.activeStorylet.status === 'pending' ? 1 : 0;
+  const scrubPii = (text: string): string => {
+    let out = text;
+    for (const p of s.pawns) {
+      if (p.name && p.name.length >= 2 && out.includes(p.name)) {
+        out = out.split(p.name).join('a settler');
+      }
+      if (p.id && p.id.length >= 3 && out.includes(p.id)) {
+        out = out.split(p.id).join('settler');
+      }
+    }
+    return out;
+  };
+  const activeStoryletPrompt =
+    sd?.activeStorylet && sd.activeStorylet.status === 'pending' && sd.activeStorylet.choices.length > 0
+      ? {
+          category: sanitizeCouncilText(sd.activeStorylet.category, 20) || 'event',
+          options: sd.activeStorylet.choices.slice(0, 4).map((c, idx) => ({
+            index: idx,
+            label: sanitizeCouncilText(scrubPii(c.label), 48) || `Option ${idx + 1}`,
+            tradeoff: sanitizeCouncilText(scrubPii(c.tradeoff), 36),
+          })),
+        }
+      : undefined;
 
   type ExternalCivProbe = GameState & {
     geopoliticsLegacy17?: {
@@ -1611,6 +1794,7 @@ export function adviserContext(s: GameState): CivilizationContext {
       bonds: bounded(bonds, 99),
       rivalries: bounded(rivalries, 99),
       pendingStorylets: bounded(pendingStorylets, 9),
+      ...(activeStoryletPrompt ? { activeStorylet: activeStoryletPrompt } : {}),
       innGuests,
       factionCommissions: bounded(commissionIds.size, 99),
     },
@@ -1664,6 +1848,18 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationCont
   const sv = civ.districts.socialVenues;
   const th = civ.districts.thermal;
   const ts = civ.society.topStressed;
+  const rawStorylet = civ.society.activeStorylet;
+  const safeStorylet =
+    rawStorylet && Array.isArray(rawStorylet.options) && rawStorylet.options.length > 0
+      ? {
+          category: sanitizeCouncilText(rawStorylet.category || 'event', 20) || 'event',
+          options: rawStorylet.options.slice(0, 4).map((o, idx) => ({
+            index: bounded(o.index ?? idx, 9, 0),
+            label: sanitizeCouncilText(o.label || `Option ${idx + 1}`, 48) || `Option ${idx + 1}`,
+            tradeoff: sanitizeCouncilText(o.tradeoff || '', 36),
+          })),
+        }
+      : undefined;
   return {
     districts: {
       productionStations: {
@@ -1699,6 +1895,7 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext): CivilizationCont
       bonds: bounded(civ.society.bonds, 99),
       rivalries: bounded(civ.society.rivalries, 99),
       pendingStorylets: bounded(civ.society.pendingStorylets, 9),
+      ...(safeStorylet ? { activeStorylet: safeStorylet } : {}),
       innGuests: bounded(civ.society.innGuests, 99),
       factionCommissions: bounded(civ.society.factionCommissions, 99),
     },
@@ -1758,6 +1955,7 @@ export interface CouncilVoteResult {
   directives?: LeaderCivDirectives;
   worker?: number;
   workerReason?: string;
+  crewSpeech?: string;
   memberFailed?: boolean;
   used: 1 | 2;
   leaderTokens: number;
@@ -1792,7 +1990,11 @@ const ALLOWED_LEADER_VOTE_KEYS = new Set([
   'quota_priority',
   'crew_morale_plan',
   'strategic_note',
+  'leader_speech',
+  'storylet_option',
 ]);
+
+const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
 
 function parseLeaderDirectives(
   parsed: Record<string, unknown>,
@@ -1887,6 +2089,26 @@ function parseLeaderDirectives(
     hasAny = true;
   }
 
+  if (parsed.leader_speech !== undefined && parsed.leader_speech !== null) {
+    if (!isSafeCouncilString(parsed.leader_speech, 2, 160, secretToBlock)) {
+      throw new CouncilError('Unsafe leader_speech rejected. Local AI continues.', 502);
+    }
+    const cleanSpeech = sanitizeSpeechBubbleText(parsed.leader_speech, 72, secretToBlock ? [secretToBlock] : undefined);
+    if (cleanSpeech.length < 2) {
+      throw new CouncilError('Empty leader_speech rejected. Local AI continues.', 502);
+    }
+    directives.leader_speech = cleanSpeech;
+    hasAny = true;
+  }
+
+  if (parsed.storylet_option !== undefined && parsed.storylet_option !== null) {
+    if (!Number.isSafeInteger(parsed.storylet_option) || (parsed.storylet_option as number) < 0 || (parsed.storylet_option as number) > 10) {
+      throw new CouncilError('Out-of-range storylet_option directive rejected. Local AI continues.', 502);
+    }
+    directives.storylet_option = parsed.storylet_option as number;
+    hasAny = true;
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -1895,8 +2117,8 @@ function parseStrictCouncilVote(
   count: number,
   secretToBlock?: string,
   role: 'leader' | 'crew' = 'leader',
-): { choice: number; reason: string; directives?: LeaderCivDirectives } {
-  const maxRawLen = role === 'leader' ? 1200 : 650;
+): { choice: number; reason: string; directives?: LeaderCivDirectives; crewSpeech?: string } {
+  const maxRawLen = role === 'leader' ? 1200 : 750;
   if (typeof raw !== 'string' || raw.length > maxRawLen) {
     throw new CouncilError('No usable suggestion received. Local AI continues.', 502);
   }
@@ -1915,8 +2137,8 @@ function parseStrictCouncilVote(
     throw new CouncilError('Missing required fields in council reply rejected. Local AI continues.', 502);
   }
   if (role === 'crew') {
-    if (keys.length !== 2) {
-      throw new CouncilError('Crew model may only return tactical choice and reason. Local AI continues.', 502);
+    if (keys.some(k => !ALLOWED_CREW_VOTE_KEYS.has(k))) {
+      throw new CouncilError('Crew model may only return tactical choice, reason, and optional crew_speech. Local AI continues.', 502);
     }
   } else if (keys.some(k => !ALLOWED_LEADER_VOTE_KEYS.has(k))) {
     throw new CouncilError('Unexpected fields in council reply rejected. Local AI continues.', 502);
@@ -1929,11 +2151,23 @@ function parseStrictCouncilVote(
   if (!isSafeCouncilString(reason, 4, 160, secretToBlock)) {
     throw new CouncilError('Unsafe council reason rejected. Local AI continues.', 502);
   }
+  let crewSpeech: string | undefined;
+  if (role === 'crew' && parsed.crew_speech !== undefined && parsed.crew_speech !== null) {
+    if (!isSafeCouncilString(parsed.crew_speech, 2, 160, secretToBlock)) {
+      throw new CouncilError('Unsafe crew_speech rejected. Local AI continues.', 502);
+    }
+    const cleanCrew = sanitizeSpeechBubbleText(parsed.crew_speech, 72, secretToBlock ? [secretToBlock] : undefined);
+    if (cleanCrew.length < 2) {
+      throw new CouncilError('Empty crew_speech rejected. Local AI continues.', 502);
+    }
+    crewSpeech = cleanCrew;
+  }
   const directives = role === 'leader' ? parseLeaderDirectives(parsed, secretToBlock) : undefined;
   return {
     choice: choice as number,
     reason: reason.trim(),
     ...(directives ? { directives } : {}),
+    ...(crewSpeech ? { crewSpeech } : {}),
   };
 }
 
@@ -1944,6 +2178,7 @@ export async function requestCouncilAdvice(
     leaderModel: string;
     crewModel?: string;
     planning?: boolean;
+    strategicReview?: boolean;
     civContext?: CivilizationContext;
     secretToBlock?: string;
   },
@@ -1960,7 +2195,8 @@ export async function requestCouncilAdvice(
   if (useCrew && !validCouncilModel(config.provider, config.crewModel)) {
     throw new CouncilError('Selected crew model is not valid for this provider.', 422);
   }
-  if (!Array.isArray(brief.options) || brief.options.length < 2) {
+  const minOptions = config.strategicReview ? 1 : 2;
+  if (!Array.isArray(brief.options) || brief.options.length < minOptions) {
     throw new CouncilError('At least two safe job options are required.', 422);
   }
   // Snapshot only anonymous scalar fields — never names, pawn IDs, or save state.
@@ -1973,6 +2209,7 @@ export async function requestCouncilAdvice(
     wood: bounded(brief.wood),
     steel: bounded(brief.steel),
     ...(config.planning ? { planning: true } : {}),
+    ...(config.strategicReview ? { strategicReview: true } : {}),
     options: brief.options.map(o => ({
       job: o.job,
       skill: bounded(o.skill, 20),
@@ -2000,13 +2237,17 @@ export async function requestCouncilAdvice(
   }
 
   const leaderInstructions =
-    (config.planning
-      ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, and heirlooms.'
-      : 'Civilization Leader: choose one routine job and optional safe civilizational directives. Protect two meals per person (two raw food make a meal). Priority 1 is highest. Never spawn free items or override emergencies.') +
+    (config.strategicReview
+      ? 'Civilization Leader Strategic Review: review active districts, auto-supply quotas, crew morale venues, and any pending storylet. Protect two meals per person and never spawn free items or override emergencies.'
+      : config.planning
+        ? 'Civilization Leader: set a standing multi-day colony work priority and optional safe civilizational directives using districts, thermal cellars, crew stress, bonds, storylets, inn guests, commissions, quotas, and heirlooms.'
+        : 'Civilization Leader: choose one routine job and optional safe civilizational directives. Protect two meals per person (two raw food make a meal). Priority 1 is highest. Never spawn free items or override emergencies.') +
     ' Return JSON only: {"choice":0,"reason":"short English reason"} plus optional safe fields: ' +
     '"district_focus":"production_hall|tavern|hearth_cafe|entertainment|fortify|balanced", ' +
     '"quota_priority":{"id":"tools|dressing|flour|weapons","action":"boost|tune","target":10}, ' +
     '"crew_morale_plan":{"venue":"tavern|hearth_cafe|entertainment|auto"}, ' +
+    '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
+    '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';
   const leaderRaw = await infer(
     {
@@ -2055,7 +2296,7 @@ export async function requestCouncilAdvice(
     used = 2;
     const crewInstructions =
       'Tactical Crew Advisor: choose one eligible worker for this shift based on skill (0-20), rest and food (0-100, higher is better). Speak in crisp tactical colonist shift voice only; never emit colony-wide district or quota directives.' +
-      ' Return JSON only: {"choice":0,"reason":"short English tactical shift reason"}. Use a zero-based candidates index under 100 chars. No extra fields, links or commands.';
+      ' Return JSON only: {"choice":0,"reason":"short English tactical shift reason","crew_speech":"vivid <=72 char in-character callout shown above the assigned worker"}. crew_speech is optional. Use a zero-based candidates index under 100 chars for reason. No extra fields, links or commands.';
     const crewRaw = await infer(
       {
         provider: config.provider,
@@ -2079,6 +2320,7 @@ export async function requestCouncilAdvice(
       ...(leaderVote.directives ? { directives: leaderVote.directives } : {}),
       worker: crewVote.choice,
       workerReason: crewVote.reason,
+      ...(crewVote.crewSpeech ? { crewSpeech: crewVote.crewSpeech } : {}),
       used,
       leaderTokens,
       crewTokens: estimateSingleCallTokens('crew', candidates.length),
@@ -2118,6 +2360,7 @@ export async function requestProviderCouncil(
     leaderModel: string;
     crewModel?: string;
     planning?: boolean;
+    strategicReview?: boolean;
     civContext?: CivilizationContext;
   },
   brief: Brief,
@@ -2144,6 +2387,7 @@ export async function requestProviderCouncil(
       leaderModel: config.leaderModel,
       crewModel: config.crewModel,
       planning: config.planning,
+      strategicReview: config.strategicReview,
       civContext: config.civContext,
       secretToBlock: trimmedKey || undefined,
     },
@@ -2157,7 +2401,7 @@ export async function requestProviderCouncil(
       try {
         let url = validEp.url;
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        const maxTokens = req.role === 'leader' ? 360 : 180;
+        const maxTokens = req.role === 'leader' ? 400 : 220;
         let body: object;
 
         if (config.provider === 'gemini') {

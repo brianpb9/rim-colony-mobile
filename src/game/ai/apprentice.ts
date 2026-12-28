@@ -142,7 +142,7 @@ export function stepWorkshop(s:GameState) {
       (s.campLife?.arc && ['decide','deliver','recover'].includes(s.campLife.arc.stage))) return;
   const q=s.living?.readiness?.quarry;
   const ready = s.pawns.filter(p=>p.id!==q?.worker && p.id!==q?.wood && p.id!==q?.food && !p.job.care && canAttend(s,p) && !p.path.length &&
-    (p.job.type==='idle' || (p.job.type==='socialize' && !p.job.progress)) && w!.last[p.id]!==s.day)
+    (p.job.type==='idle' || p.job.type==='hearth' || p.job.type==='recreation' || (p.job.type==='socialize' && !p.job.lesson)) && w!.last[p.id]!==s.day)
     .sort((a,b)=>(w!.last[a.id]??0)-(w!.last[b.id]??0)||a.id.localeCompare(b.id));
   const pairRequest=matchingRequest(s);
   if(pairRequest && ready.includes(pairRequest.student) && ready.includes(pairRequest.teacher) &&
