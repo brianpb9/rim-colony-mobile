@@ -5,6 +5,7 @@ import {
   ensureStickyPhoneAPI,
   forgetStickyPhoneProfile,
   loadStickyPhoneProfile,
+  maskSavedApiKey,
   PHONE_DEVICE_PROFILE_KEY,
   phoneLink,
   saveStickyPhoneProfile,
@@ -487,6 +488,13 @@ export async function runPhoneBrainStickyTests(): Promise<{ assertions: number; 
       check(src.includes('Forget saved key'), 'PhoneBrain.tsx renders Forget saved key button');
       check(src.includes('data-testid="remember-key-toggle"') && src.includes('data-testid="forget-saved-key"'),
         'PhoneBrain.tsx exposes sticky key testids');
+      check(src.includes('data-testid="api-key-filled-banner"') && src.includes('data-testid="saved-key-mask"'),
+        'PhoneBrain.tsx shows filled/masked API key badges instead of blank input');
+      check(src.includes('useState(()=>savedProfile?.key??\'\')'),
+        'PhoneBrain.tsx initializes key state from savedProfile so saved key never starts blank');
+      check(maskSavedApiKey('sk-proj-1234567890abcdef') === 'sk-p••••••cdef',
+        'maskSavedApiKey masks middle of key while preserving prefix/suffix recognition');
+      check(maskSavedApiKey('') === '', 'maskSavedApiKey returns empty string for blank key');
     }
 
     check(queue.length === 0, 'all mocked fetch responses consumed');

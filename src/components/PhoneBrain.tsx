@@ -626,6 +626,12 @@ function CallLimitControls({callLimit,onChange,disabled=false}:{
     </div>
   </div>;
 }
+export function maskSavedApiKey(raw:string):string{
+  const trimmed=raw.trim();
+  if(!trimmed)return '';
+  if(trimmed.length<=8)return '••••••••';
+  return `${trimmed.slice(0,4)}••••••${trimmed.slice(-4)}`;
+}
 export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>void;update:()=>void;startPilot?:()=>void}){
   const [savedProfile,setSavedProfile]=useState<StickyDeviceAIProfile|null>(()=>loadStickyPhoneProfile());
   const [rememberOnDevice,setRememberOnDevice]=useState<boolean>(()=>savedProfile?.rememberOnDevice??true);
@@ -634,7 +640,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
   const [provider,setProvider]=useState<CouncilProviderId>(()=>savedProfile?.provider??'openai');
   const [endpoint,setEndpoint]=useState(()=>savedProfile?.endpoint??PROVIDER_PRESETS.openai.defaultEndpoint);
   const [callLimit,setCallLimit]=useState<CouncilCallLimit>(()=>savedProfile?.callLimit??PHONE_SESSION_LIMIT);
-  const [key,setKey]=useState(''),[busy,setBusy]=useState(false),[msg,setMsg]=useState('');
+  const [key,setKey]=useState(()=>savedProfile?.key??''),[editingKey,setEditingKey]=useState(false),[busy,setBusy]=useState(false),[msg,setMsg]=useState('');
   const [list,options]=useState<Model[]>([]),[crewList,setCrewList]=useState<Model[]>([]),[kind,method]=useState<Kind>('API');
   const [leader,pick]=useState(()=>savedProfile?.leader??''),[crew,pickCrew]=useState(()=>savedProfile?.crew??'');
   const [interval,period]=useState(()=>savedProfile?.interval??300000);
@@ -713,6 +719,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
   function openSetupForm(){
     const saved=loadStickyPhoneProfile();
     setSavedProfile(saved);
+    setEditingKey(false);
     if(saved){
       setProvider(saved.provider);
       setEndpoint(saved.endpoint);
@@ -721,8 +728,9 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       period(saved.interval);
       setRememberOnDevice(saved.rememberOnDevice);
       if(saved.provider==='openai'){
-        options([]);
-        setCrewList([]);
+        const p=PROVIDER_PRESETS.openai;
+        options(saved.models?.length?saved.models:p.leaderModels);
+        setCrewList(saved.crewModels?.length?saved.crewModels:p.crewModels);
       }else{
         const p=PROVIDER_PRESETS[saved.provider];
         options(p.leaderModels);
@@ -741,10 +749,13 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     if(saved&&saved.provider===next){
       setEndpoint(saved.endpoint);
       setKey(saved.key);
+      setEditingKey(false);
       setCallLimit(saved.callLimit);
       period(saved.interval);
       if(next==='openai'){
-        options([]);setCrewList([]);pick(saved.leader);pickCrew(saved.crew);
+        options(saved.models?.length?saved.models:nextPreset.leaderModels);
+        setCrewList(saved.crewModels?.length?saved.crewModels:nextPreset.crewModels);
+        pick(saved.leader);pickCrew(saved.crew);
       }else{
         options(nextPreset.leaderModels);
         setCrewList(nextPreset.crewModels);
@@ -755,6 +766,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     }
     setEndpoint(nextPreset.defaultEndpoint);
     setKey('');
+    setEditingKey(true);
     if(next==='openai'){
       options([]);setCrewList([]);pick('');pickCrew('');
     }else{
@@ -765,7 +777,8 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
     }
   }
   function cancel(){
-    attempt.current?.abort();setBusy(false);setKey('');options([]);setCrewList([]);identify(undefined);setMsg('');setShow(false);method('API');
+    const saved=loadStickyPhoneProfile();
+    attempt.current?.abort();setBusy(false);setKey(saved?.key??'');setEditingKey(false);options([]);setCrewList([]);identify(undefined);setMsg('');setShow(false);method('API');
   }
   async function check(){
     const request=attempt.current=new AbortController();
@@ -835,8 +848,10 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
   }
   function forgetSavedKey(){
     const owner=link?.owner||account?.owner||signing.current;
-    cancel();
     disconnectPhone(s,true);
+    cancel();
+    setKey('');
+    setEditingKey(false);
     setRememberOnDevice(true);
     setSavedProfile(null);
     setMsg('Saved device key forgotten.');
@@ -970,6 +985,10 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           {stickyStateText}
         </span>}
       </div>
+      {link.kind==='API'&&link.key&&<div data-testid="saved-key-mask" className="flex items-center justify-between gap-2 rounded-lg bg-emerald-950/40 border border-emerald-500/35 px-2.5 py-2 text-xs text-emerald-100">
+        <span><strong>API Key Filled:</strong> <code className="font-mono text-emerald-200">{maskSavedApiKey(link.key)}</code></span>
+        <span className="text-[11px] text-emerald-300 font-semibold">Saved</span>
+      </div>}
       {Number.isFinite(link.next)&&!limitReached?<><ModelControls kind={link.kind}
           leaderModels={link.models} crewModels={link.crewModels??link.models}
           leader={link.leader} crew={link.crew} chooseLeader={id=>changeModel('leader',id)} chooseCrew={id=>changeModel('crew',id)}/>
@@ -1008,6 +1027,10 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       {link.kind==='API'&&savedProfile&&<button type="button" data-testid="forget-saved-key" className={btn+'rim-btn-steel text-xs text-amber-200'} onClick={forgetSavedKey}>Forget saved key</button>}
     </div>:list.length&&(kind==='ChatGPT'||provider==='openai')?<div className={box}>
       {account&&<p>ChatGPT · {account.label} · {PHONE_SESSION_LIMIT-account.used} requests left</p>}
+      {kind==='API'&&key.trim()&&<div data-testid="api-key-filled-banner" className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-950/40 border border-emerald-500/35 px-2.5 py-2 text-xs text-emerald-100">
+        <span><strong>API Key Filled:</strong> <code className="font-mono text-emerald-200">{maskSavedApiKey(key)}</code> · Saved on this device</span>
+        <button type="button" className="min-h-11 rounded-lg bg-[#152429] border border-white/15 px-3 py-1.5 text-xs font-semibold text-[#f6c987]" onClick={()=>{options([]);setCrewList([]);setEditingKey(true);setShow(true);}}>Change key</button>
+      </div>}
       <ModelControls kind={kind} leaderModels={list} crewModels={crewList.length?crewList:list}
         leader={leader} crew={crew} chooseLeader={pick} chooseCrew={pickCrew}/>
       <label className="block">Decision interval
@@ -1053,6 +1076,9 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           <p data-testid="sticky-status-badge" className="text-[#b6e9d6] font-semibold">
             {stickyStateText}
           </p>
+          {savedProfile.key&&<p data-testid="saved-key-mask" className="text-emerald-200 font-semibold">
+            API Key Filled: <code className="font-mono">{maskSavedApiKey(savedProfile.key)}</code> (already saved on this device)
+          </p>}
           <p className="text-[#f6c987]">
             {PROVIDER_PRESETS[savedProfile.provider].label} · Leader: {savedProfile.leader} · Budget: {savedProfile.callLimit==='unlimited'?'0 / Unlimited':'0 / '+savedProfile.callLimit}
           </p>
@@ -1081,9 +1107,28 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
             <input className={field} type="url" aria-label="Bridge endpoint URL" value={endpoint} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" maxLength={256} disabled={busy} onChange={e=>setEndpoint(e.target.value)}/>
             {!endpointCheck.ok&&<span role="alert" className="block text-xs text-amber-200 mt-1">{endpointCheck.error}</span>}
           </label>}
-          <label className="block">{preset.label} {preset.requiresKey?'API key':'token (optional)'}
-            <input className={field} type="password" aria-label={preset.label+' API key'} placeholder={preset.keyPlaceholder} value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
-          </label>
+          {savedProfile&&savedProfile.provider===provider&&savedProfile.key&&!editingKey?(
+            <div data-testid="api-key-filled-banner" className="rounded-lg bg-emerald-950/45 border border-emerald-500/40 p-2.5 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-emerald-200 font-semibold">
+                  {preset.label} API Key: Filled &amp; Saved (<code className="font-mono">{maskSavedApiKey(savedProfile.key)}</code>)
+                </span>
+              </div>
+              <p className="text-[#c5dfd9]">Already entered and saved on this device. No need to re-enter unless you want to switch keys.</p>
+              <button type="button" data-testid="change-saved-key" className="min-h-11 rounded-lg bg-[#152429] border border-white/15 px-3 py-2 text-xs font-semibold text-[#f6c987]" disabled={busy} onClick={()=>{setKey('');setEditingKey(true);}}>
+                Replace API key
+              </button>
+            </div>
+          ):(
+            <label className="block">{preset.label} {preset.requiresKey?'API key':'token (optional)'}
+              <input className={field} type="password" aria-label={preset.label+' API key'} placeholder={preset.keyPlaceholder} value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
+              {savedProfile&&savedProfile.provider===provider&&savedProfile.key&&editingKey&&(
+                <button type="button" className="mt-1.5 min-h-11 rounded-lg bg-[#152429] border border-white/15 px-3 py-1.5 text-xs font-semibold text-emerald-200" disabled={busy} onClick={()=>{setKey(savedProfile.key);setEditingKey(false);}}>
+                  Keep saved key ({maskSavedApiKey(savedProfile.key)})
+                </button>
+              )}
+            </label>
+          )}
           {rememberToggle}
           {provider==='openai'?<>
             <p className="text-xs">Check key only lists models (zero inference calls). Grant Models read and Responses write access only, or load safe presets.</p>
