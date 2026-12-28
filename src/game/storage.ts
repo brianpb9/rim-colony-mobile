@@ -755,17 +755,17 @@ function compactRuntimeBridgeMetadata(
     if (gw && typeof gw === 'object' && !Array.isArray(gw)) {
       compactedLe.grandWorld = {
         ...gw,
-        ...(Array.isArray(gw.ch) ? { ch: tailCap(gw.ch, aggressivePrune ? 2 : 3) } : {}),
+        ...(Array.isArray(gw.ch) ? { ch: tailCap(gw.ch, aggressivePrune ? 1 : 2) } : {}),
       };
     }
     const am = le.aiMind as Record<string, unknown> | undefined;
     if (am && typeof am === 'object' && !Array.isArray(am)) {
       compactedLe.aiMind = {
         ...am,
-        ...(Array.isArray(am.t) ? { t: tailCap(am.t, aggressivePrune ? 1 : 2) } : {}),
-        ...(Array.isArray(am.d) ? { d: tailCap(am.d, aggressivePrune ? 2 : 3) } : {}),
-        ...(Array.isArray(am.thoughts) ? { thoughts: tailCap(am.thoughts, aggressivePrune ? 1 : 2) } : {}),
-        ...(Array.isArray(am.dialogues) ? { dialogues: tailCap(am.dialogues, aggressivePrune ? 2 : 3) } : {}),
+        ...(Array.isArray(am.t) ? { t: tailCap(am.t, 1) } : {}),
+        ...(Array.isArray(am.d) ? { d: tailCap(am.d, aggressivePrune ? 1 : 2) } : {}),
+        ...(Array.isArray(am.thoughts) ? { thoughts: tailCap(am.thoughts, 1) } : {}),
+        ...(Array.isArray(am.dialogues) ? { dialogues: tailCap(am.dialogues, aggressivePrune ? 1 : 2) } : {}),
       };
     }
     if (le.professionsByColonist && typeof le.professionsByColonist === 'object') {
@@ -804,8 +804,8 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
     projectiles: [],
     floatingTexts: [],
     crashPods: [],
-    decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-10) : [],
-    timelapseFrames: aggressivePrune ? [] : (state.timelapseFrames ?? []).slice(-5),
+    decals: aggressivePrune ? [] : Array.isArray(state.decals) ? state.decals.slice(-6) : [],
+    timelapseFrames: aggressivePrune ? [] : (state.timelapseFrames ?? []).slice(-3),
     resourceFlowSamples: aggressivePrune ? [] : state.resourceFlowSamples,
     ...(aggressivePrune && Array.isArray(state.artisanContracts) && state.artisanContracts.length > 2
       ? {

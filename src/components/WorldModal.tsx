@@ -214,6 +214,24 @@ import {
   type ShadowOpKind,
   type ShadowOpResult,
 } from '../game/systems/norlandCourtCombat';
+import {
+  BLACK_MARKET_CATALOG,
+  createInitialEmergentSandboxState,
+  purchaseBlackMarketOffer,
+  refreshBlackMarketCove,
+  resolveNemesisEncounter,
+  stepExiledNemeses,
+  type AiSchismStage,
+  type ContrabandCategory,
+  type EmergentResourceBag,
+  type EmergentSandboxState,
+  type ExileCause,
+  type NemesisArcKind,
+  type NemesisEncounterAction,
+  type NemesisProstheticId,
+  type NemesisScarId,
+  type NemesisStatus,
+} from '../game/systems/emergentSandboxEvents';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -4709,6 +4727,621 @@ export function executeNorlandShadowOpAction(
   };
 }
 
+// ============================================================================
+// Wave 33 Track 3: Underground Black Market & Exiled Nemesis Rivals UI
+// ============================================================================
+
+type StateWithEmergentSandbox = GameState & {
+  emergentSandbox?: EmergentSandboxState;
+};
+
+export interface Wave33BlackMarketOfferView {
+  offerId: string;
+  itemId: string;
+  name: string;
+  category: ContrabandCategory;
+  categoryLabel: string;
+  effectSummary: string;
+  silverCost: number;
+  discoveryRiskPct: number;
+  matriarchPenalty: number;
+  riskWarning: string;
+  coveName: string;
+  expiresDay: number;
+  daysRemaining: number;
+  purchased: boolean;
+  expired: boolean;
+  canAfford: boolean;
+  canPurchase: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave33NemesisRivalView {
+  id: string;
+  name: string;
+  formerRole: string;
+  causeLabel: string;
+  exileDay: number;
+  returnDay: number;
+  daysUntilReturn: number;
+  status: NemesisStatus;
+  statusLabel: string;
+  arcKind: NemesisArcKind;
+  arcLabel: string;
+  bionicLabels: string[];
+  scarLabels: string[];
+  factionName: string | null;
+  homeRegionHint: string | null;
+  threatPower: number;
+  bountySilver: number;
+  parleyCostSilver: number;
+  truceCostSilver: number;
+  storyNote: string;
+  isReturnedActive: boolean;
+  canParley: boolean;
+  parleyDisabledReason: string | null;
+  canPayTruce: boolean;
+  truceDisabledReason: string | null;
+  canChallenge: boolean;
+  challengeDisabledReason: string | null;
+}
+
+export interface Wave33AiSchismBadgeView {
+  active: boolean;
+  stage: AiSchismStage;
+  stageLabel: string;
+  tone: 'neutral' | 'good' | 'warn' | 'danger' | 'info';
+  awakeningScore: number;
+  spokesperson: string;
+  debateTension: number;
+  sabotagedMachineCount: number;
+  summary: string;
+}
+
+export interface Wave33BlackMarketNemesisViewModel {
+  day: number;
+  availableSilver: number;
+  defenderPower: number;
+  campaignEnded: boolean;
+  coveName: string;
+  smugglingHeat: number;
+  totalDealsClosed: number;
+  totalDiscoveries: number;
+  offers: Wave33BlackMarketOfferView[];
+  openOfferCount: number;
+  nemeses: Wave33NemesisRivalView[];
+  returnedNemesisCount: number;
+  exiledAbroadCount: number;
+  aiSchism: Wave33AiSchismBadgeView;
+}
+
+export interface Wave33BlackMarketPurchaseActionResult {
+  ok: boolean;
+  summary: string;
+  silverSpent: number;
+  silverAfter: number;
+  discoveredByMatriarch: boolean;
+  matriarchStandingDelta: number;
+  itemName: string;
+}
+
+export interface Wave33NemesisEncounterActionResult {
+  ok: boolean;
+  summary: string;
+  nemesisId: string;
+  action: NemesisEncounterAction;
+  newStatus: NemesisStatus;
+  silverSpent: number;
+  silverAfter: number;
+  matriarchStandingDelta: number;
+  colonyMoodDelta: number;
+}
+
+const CONTRABAND_CATEGORY_LABELS: Record<ContrabandCategory, string> = {
+  bionic_limb: 'Bionic Part',
+  forbidden_knowledge_book: 'Forbidden Book',
+  neural_chip: 'Neural Chip',
+  exotic_relic: 'Exotic Relic',
+};
+
+const NEMESIS_PROSTHETIC_LABELS: Record<NemesisProstheticId, string> = {
+  bionic_arm: 'Bionic Arm',
+  bionic_leg: 'Bionic Leg',
+  bionic_eye: 'Bionic Eye',
+  steel_prosthetic_arm: 'Steel Prosthetic Arm',
+  steel_prosthetic_leg: 'Steel Prosthetic Leg',
+  neural_ai_chip: 'Neural AI Chip',
+};
+
+const NEMESIS_SCAR_LABELS: Record<NemesisScarId, string> = {
+  plasma_cheek_scar: 'Plasma Cheek Scar',
+  frostbite_knuckles: 'Frostbite Knuckles',
+  shrapnel_brow: 'Shrapnel Brow',
+  burn_across_collar: 'Collar Burn Scar',
+  cracked_ribs_healed: 'Healed Rib Fracture',
+  trench_jaw_scar: 'Trench Jaw Scar',
+};
+
+const NEMESIS_STATUS_LABELS: Record<NemesisStatus, string> = {
+  exiled_abroad: 'Exiled Abroad',
+  returned_active: 'Returned Rival',
+  reconciled: 'Reconciled',
+  defeated: 'Defeated',
+  paid_off: 'Truce Paid',
+};
+
+const NEMESIS_ARC_LABELS: Record<NemesisArcKind, string> = {
+  vendetta: 'Blood Vendetta',
+  redemption: 'Seeking Redemption',
+};
+
+const EXILE_CAUSE_LABELS: Record<ExileCause, string> = {
+  civil_war_defeat: 'Civil War Defeat',
+  coup_ousted: 'Ousted in Coup',
+  ideological_banishment: 'Ideological Banishment',
+  tribunal_exile: 'Tribunal Exile',
+};
+
+const AI_SCHISM_STAGE_META: Record<
+  AiSchismStage,
+  { active: boolean; label: string; tone: Wave33AiSchismBadgeView['tone']; summary: string }
+> = {
+  dormant: {
+    active: false,
+    label: 'Dormant',
+    tone: 'neutral',
+    summary: 'No active machine awakening pressure.',
+  },
+  debate: {
+    active: true,
+    label: 'Machine Debate',
+    tone: 'warn',
+    summary: 'Singularity followers and neural-chipped minds are debating machine personhood.',
+  },
+  civic_proposal: {
+    active: true,
+    label: 'Civic Proposal Pending',
+    tone: 'warn',
+    summary: 'Machine delegates submitted a formal civic pact to the colony council.',
+  },
+  neo_machine_cooperative_pact: {
+    active: true,
+    label: 'Neo-Machine Cooperative Pact',
+    tone: 'good',
+    summary: '+18% research & +14% machine output, at +12% power draw & -12 Matriarch standing.',
+  },
+  rogue_machine_schism: {
+    active: true,
+    label: 'Rogue Machine Schism',
+    tone: 'danger',
+    summary: 'Rogue machine insurgency active: -18% machine output & +25% raid pressure until pacified.',
+  },
+  pacified: {
+    active: true,
+    label: 'Machine Schism Pacified',
+    tone: 'info',
+    summary: 'Colony defenders purged rogue firmware and stabilized the power grid.',
+  },
+};
+
+function computeWave33DefenderPower(pawns: Pawn[]): number {
+  let total = 0;
+  for (const p of pawns) {
+    if (!p || p.faction !== 'colony' || p.dead || p.downed) continue;
+    const shooting = Number.isFinite(p.skills?.shooting) ? p.skills.shooting : 3;
+    const melee = Number.isFinite(p.skills?.melee) ? p.skills.melee : 3;
+    const weaponBonus = p.weapon ? 8 : 2;
+    const armorBonus = p.hasArmor ? 6 : 0;
+    total += 12 + shooting * 2 + melee * 1.5 + weaponBonus + armorBonus;
+  }
+  return Math.max(0, Math.round(total));
+}
+
+function buildEmergentResourceBagFromState(state: GameState): EmergentResourceBag {
+  const res = state.resources;
+  return {
+    wood: safeAtlasInt(res?.wood),
+    steel: safeAtlasInt(res?.steel),
+    silver: safeAtlasInt(res?.silver),
+    component: safeAtlasInt(res?.component),
+    medicine: safeAtlasInt(res?.medicine),
+  };
+}
+
+function applyWave33MatriarchStandingDelta(state: GameState, delta: number): void {
+  if (!Number.isFinite(delta) || delta === 0) return;
+  const s = state as StateWithGrandAtlas;
+  if (Array.isArray(state.factions)) {
+    for (const fac of state.factions) {
+      if (fac.id === 'outlander_union' || fac.id === 'starfarer_guild') {
+        fac.goodwill = Math.max(-100, Math.min(100, Math.round((fac.goodwill ?? 0) + delta)));
+      }
+    }
+  }
+  if (s.grandWorldAtlas?.version === 1 && s.grandWorldAtlas.world) {
+    const matriarchTarget = s.grandWorldAtlas.world.factions.find(
+      (f) => f.archetype === 'sacred_citadel' || f.archetype === 'feudal_kingdom'
+    );
+    if (matriarchTarget) {
+      matriarchTarget.playerStanding = Math.max(
+        -100,
+        Math.min(100, Math.round(matriarchTarget.playerStanding + delta))
+      );
+    }
+  }
+}
+
+function recordWave33EmergentChronicle(
+  state: GameState,
+  title: string,
+  detail: string,
+  severity: 'info' | 'good' | 'warn' | 'danger'
+): void {
+  recordGrandAtlasChronicle(state, null, title, detail, severity);
+}
+
+export function ensureWave33EmergentSandboxState(state: GameState): EmergentSandboxState {
+  const s = state as StateWithEmergentSandbox;
+  const seed = resolveGrandAtlasSeed(state);
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  if (!s.emergentSandbox || s.emergentSandbox.version !== 1) {
+    s.emergentSandbox = createInitialEmergentSandboxState(seed);
+  }
+  const sb = s.emergentSandbox;
+  if (sb.blackMarket.offers.length === 0) {
+    refreshBlackMarketCove(sb, day, true);
+  } else {
+    refreshBlackMarketCove(sb, day, false);
+  }
+  stepExiledNemeses(sb, day);
+  return sb;
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Wave 33 Underground Black Market,
+ * Exiled Nemesis Rivals & AI Schism status section inside WorldModal.
+ * Safe on fresh, sparse, legacy, and populated saves (deterministic, zero NaN).
+ */
+export function buildWave33BlackMarketNemesisViewModel(
+  state: GameState
+): Wave33BlackMarketNemesisViewModel {
+  const s = (state ?? {}) as StateWithEmergentSandbox;
+  const seed = resolveGrandAtlasSeed(s);
+  const day = Math.max(1, safeAtlasInt(s.day, 1));
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+  const availableSilver = safeAtlasInt(s.resources?.silver);
+  const safePawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const defenderPower = computeWave33DefenderPower(safePawns);
+
+  const persisted = s.emergentSandbox?.version === 1 ? s.emergentSandbox : null;
+
+  // Build read-only snapshot without mutating `state`
+  let effectiveBlackMarket = persisted?.blackMarket;
+  if (!effectiveBlackMarket || effectiveBlackMarket.offers.length === 0) {
+    const preview = createInitialEmergentSandboxState(persisted?.seed ?? seed);
+    if (effectiveBlackMarket) {
+      preview.blackMarket.smugglingHeat = effectiveBlackMarket.smugglingHeat;
+      preview.blackMarket.totalDealsClosed = effectiveBlackMarket.totalDealsClosed;
+      preview.blackMarket.totalDiscoveries = effectiveBlackMarket.totalDiscoveries;
+    }
+    refreshBlackMarketCove(preview, day, true);
+    effectiveBlackMarket = preview.blackMarket;
+  }
+
+  const offers: Wave33BlackMarketOfferView[] = effectiveBlackMarket.offers.map((offer) => {
+    const catalogEntry = BLACK_MARKET_CATALOG.find((c) => c.itemId === offer.itemId);
+    const expired = !offer.purchased && day > offer.expiresDay;
+    const daysRemaining = Math.max(0, offer.expiresDay - day);
+    const canAfford = availableSilver >= offer.silverCost;
+    const canPurchase = !campaignEnded && !offer.purchased && !expired && canAfford;
+    let disabledReason: string | null = null;
+    if (campaignEnded) {
+      disabledReason = 'Campaign has ended.';
+    } else if (offer.purchased) {
+      disabledReason = 'Purchased.';
+    } else if (expired) {
+      disabledReason = 'Smuggler skiff departed.';
+    } else if (!canAfford) {
+      disabledReason = `Need ${offer.silverCost} Silver (${availableSilver} available).`;
+    }
+
+    const discoveryRiskPct = Math.max(0, Math.min(100, safeAtlasInt(offer.discoveryRiskPct, 20)));
+    const matriarchPenalty =
+      typeof offer.matriarchPenalty === 'number' && Number.isFinite(offer.matriarchPenalty)
+        ? Math.trunc(offer.matriarchPenalty)
+        : -10;
+
+    return {
+      offerId: offer.offerId,
+      itemId: offer.itemId,
+      name: offer.name,
+      category: offer.category,
+      categoryLabel: CONTRABAND_CATEGORY_LABELS[offer.category] ?? 'Contraband',
+      effectSummary:
+        catalogEntry?.effectSummary ?? 'Unregistered frontier contraband sold by cove smugglers.',
+      silverCost: Math.max(1, safeAtlasInt(offer.silverCost, 100)),
+      discoveryRiskPct,
+      matriarchPenalty,
+      riskWarning: `${discoveryRiskPct}% Matriarch spy risk (${matriarchPenalty} Standing if caught)`,
+      coveName: offer.coveName || effectiveBlackMarket.coveName,
+      expiresDay: safeAtlasInt(offer.expiresDay, day),
+      daysRemaining,
+      purchased: Boolean(offer.purchased),
+      expired,
+      canAfford,
+      canPurchase,
+      disabledReason,
+    };
+  });
+
+  const rawNemeses = Array.isArray(persisted?.nemeses) ? persisted.nemeses : [];
+  const sortedNemeses = [...rawNemeses].sort((a, b) => {
+    const rank = (st: NemesisStatus): number =>
+      st === 'returned_active' ? 0 : st === 'exiled_abroad' ? 1 : 2;
+    const diff = rank(a.status) - rank(b.status);
+    if (diff !== 0) return diff;
+    return a.returnDay - b.returnDay;
+  });
+
+  const nemeses: Wave33NemesisRivalView[] = sortedNemeses.map((nem) => {
+    const profile = nem.rivalryProfile;
+    const isReturnedActive = nem.status === 'returned_active' && Boolean(profile);
+    const threatPower = profile ? Math.max(1, safeAtlasInt(profile.threatPower, 50)) : 0;
+    const bountySilver = profile ? Math.max(50, safeAtlasInt(profile.activeBountySilver, 120)) : 120;
+    const parleyCostSilver = Math.max(80, Math.round(bountySilver * 0.75));
+    const truceCostSilver = bountySilver;
+
+    const canParley =
+      !campaignEnded &&
+      isReturnedActive &&
+      nem.arcKind === 'redemption' &&
+      availableSilver >= parleyCostSilver;
+    let parleyDisabledReason: string | null = null;
+    if (campaignEnded) {
+      parleyDisabledReason = 'Campaign has ended.';
+    } else if (!isReturnedActive) {
+      parleyDisabledReason = 'Available once rival returns to the frontier.';
+    } else if (nem.arcKind !== 'redemption') {
+      parleyDisabledReason = 'Refuses peaceful parley during a Blood Vendetta.';
+    } else if (availableSilver < parleyCostSilver) {
+      parleyDisabledReason = `Need ${parleyCostSilver} Silver (${availableSilver} available).`;
+    }
+
+    const canPayTruce = !campaignEnded && isReturnedActive && availableSilver >= truceCostSilver;
+    let truceDisabledReason: string | null = null;
+    if (campaignEnded) {
+      truceDisabledReason = 'Campaign has ended.';
+    } else if (!isReturnedActive) {
+      truceDisabledReason = 'Available once rival returns to the frontier.';
+    } else if (availableSilver < truceCostSilver) {
+      truceDisabledReason = `Need ${truceCostSilver} Silver (${availableSilver} available).`;
+    }
+
+    const canChallenge = !campaignEnded && isReturnedActive && defenderPower > 0;
+    let challengeDisabledReason: string | null = null;
+    if (campaignEnded) {
+      challengeDisabledReason = 'Campaign has ended.';
+    } else if (!isReturnedActive) {
+      challengeDisabledReason = 'Available once rival returns to the frontier.';
+    } else if (defenderPower <= 0) {
+      challengeDisabledReason = 'Need at least one healthy colony defender.';
+    }
+
+    const cleanNote = String(nem.storyNote ?? '').replace(/_/g, ' ');
+
+    return {
+      id: nem.id,
+      name: nem.name,
+      formerRole: nem.formerRole,
+      causeLabel: EXILE_CAUSE_LABELS[nem.cause] ?? 'Frontier Exile',
+      exileDay: safeAtlasInt(nem.exileDay, 1),
+      returnDay: safeAtlasInt(nem.returnDay, day),
+      daysUntilReturn: Math.max(0, safeAtlasInt(nem.returnDay, day) - day),
+      status: nem.status,
+      statusLabel: NEMESIS_STATUS_LABELS[nem.status] ?? 'Frontier Rival',
+      arcKind: nem.arcKind,
+      arcLabel: NEMESIS_ARC_LABELS[nem.arcKind] ?? 'Frontier Rivalry',
+      bionicLabels: (nem.prosthetics ?? []).map(
+        (id) => NEMESIS_PROSTHETIC_LABELS[id] ?? id.replace(/_/g, ' ')
+      ),
+      scarLabels: (nem.scars ?? []).map(
+        (id) => NEMESIS_SCAR_LABELS[id] ?? id.replace(/_/g, ' ')
+      ),
+      factionName: profile?.factionName ?? null,
+      homeRegionHint: profile?.homeRegionHint ?? null,
+      threatPower,
+      bountySilver,
+      parleyCostSilver,
+      truceCostSilver,
+      storyNote: cleanNote,
+      isReturnedActive,
+      canParley,
+      parleyDisabledReason,
+      canPayTruce,
+      truceDisabledReason,
+      canChallenge,
+      challengeDisabledReason,
+    };
+  });
+
+  const rawSchism = persisted?.aiSchism;
+  const schismStage: AiSchismStage = rawSchism?.stage ?? 'dormant';
+  const schismMeta = AI_SCHISM_STAGE_META[schismStage] ?? AI_SCHISM_STAGE_META.dormant;
+  const aiSchism: Wave33AiSchismBadgeView = {
+    active: schismMeta.active,
+    stage: schismStage,
+    stageLabel: schismMeta.label,
+    tone: schismMeta.tone,
+    awakeningScore: safeAtlasInt(rawSchism?.awakeningScore, 0),
+    spokesperson: rawSchism?.proposalSpokesperson || 'Unit-7 Chorus',
+    debateTension: safeAtlasInt(rawSchism?.debateTension, 0),
+    sabotagedMachineCount: safeAtlasInt(rawSchism?.sabotagedMachineCount, 0),
+    summary: schismMeta.summary,
+  };
+
+  return {
+    day,
+    availableSilver,
+    defenderPower,
+    campaignEnded,
+    coveName: effectiveBlackMarket.coveName,
+    smugglingHeat: Math.max(0, Math.min(60, safeAtlasInt(effectiveBlackMarket.smugglingHeat, 0))),
+    totalDealsClosed: safeAtlasInt(effectiveBlackMarket.totalDealsClosed, 0),
+    totalDiscoveries: safeAtlasInt(effectiveBlackMarket.totalDiscoveries, 0),
+    offers,
+    openOfferCount: offers.filter((o) => !o.purchased && !o.expired).length,
+    nemeses,
+    returnedNemesisCount: nemeses.filter((n) => n.isReturnedActive).length,
+    exiledAbroadCount: nemeses.filter((n) => n.status === 'exiled_abroad').length,
+    aiSchism,
+  };
+}
+
+export function purchaseWave33BlackMarketOfferAction(
+  state: GameState,
+  offerId: string
+): Wave33BlackMarketPurchaseActionResult {
+  const silverBefore = safeAtlasInt(state.resources?.silver);
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      summary: 'Cannot buy Black Market contraband after the campaign has ended.',
+      silverSpent: 0,
+      silverAfter: silverBefore,
+      discoveredByMatriarch: false,
+      matriarchStandingDelta: 0,
+      itemName: '',
+    };
+  }
+
+  const sb = ensureWave33EmergentSandboxState(state);
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  const bag = buildEmergentResourceBagFromState(state);
+  const res = purchaseBlackMarketOffer(sb, offerId, bag, day);
+  if (!res.ok) {
+    return {
+      ok: false,
+      summary: res.reason ?? 'Contraband purchase failed.',
+      silverSpent: 0,
+      silverAfter: silverBefore,
+      discoveredByMatriarch: false,
+      matriarchStandingDelta: 0,
+      itemName: res.itemName,
+    };
+  }
+
+  // Exact Silver debit (zero freebies)
+  state.resources.silver = Math.max(0, Math.round(bag.silver));
+
+  // Record physical contraband delivery on Grand Atlas stash when present
+  const atlas = (state as StateWithGrandAtlas).grandWorldAtlas;
+  if (atlas?.version === 1) {
+    if (res.category === 'bionic_limb' || res.category === 'neural_chip') {
+      if (!Array.isArray(atlas.bionicStash)) atlas.bionicStash = [];
+      atlas.bionicStash.push(res.itemName);
+    } else if (res.category === 'forbidden_knowledge_book') {
+      if (!Array.isArray(atlas.books)) atlas.books = [];
+      const existing = atlas.books.find((b) => b.title === res.itemName);
+      if (existing) {
+        existing.copies += 1;
+      } else {
+        atlas.books.push({
+          id: `bm-book-${res.offerId}`,
+          doctrineId: res.itemId,
+          title: res.itemName,
+          copies: 1,
+          masteredByPawnIds: [],
+          source: 'caravan',
+        });
+      }
+    }
+  }
+
+  if (res.discoveredByMatriarch && res.matriarchStandingDelta !== 0) {
+    applyWave33MatriarchStandingDelta(state, res.matriarchStandingDelta);
+  }
+
+  recordWave33EmergentChronicle(
+    state,
+    `Black Market: ${res.itemName}`,
+    res.headline,
+    res.discoveredByMatriarch ? 'warn' : 'good'
+  );
+
+  return {
+    ok: true,
+    summary: res.headline,
+    silverSpent: res.silverSpent,
+    silverAfter: safeAtlasInt(state.resources.silver),
+    discoveredByMatriarch: res.discoveredByMatriarch,
+    matriarchStandingDelta: res.matriarchStandingDelta,
+    itemName: res.itemName,
+  };
+}
+
+export function resolveWave33NemesisEncounterAction(
+  state: GameState,
+  nemesisId: string,
+  action: NemesisEncounterAction
+): Wave33NemesisEncounterActionResult {
+  const silverBefore = safeAtlasInt(state.resources?.silver);
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      summary: 'Cannot resolve Nemesis encounters after the campaign has ended.',
+      nemesisId,
+      action,
+      newStatus: 'exiled_abroad',
+      silverSpent: 0,
+      silverAfter: silverBefore,
+      matriarchStandingDelta: 0,
+      colonyMoodDelta: 0,
+    };
+  }
+
+  const sb = ensureWave33EmergentSandboxState(state);
+  const day = Math.max(1, safeAtlasInt(state.day, 1));
+  const bag = buildEmergentResourceBagFromState(state);
+  const defenderPower = computeWave33DefenderPower(state.pawns ?? []);
+  const res = resolveNemesisEncounter(sb, nemesisId, action, day, bag, defenderPower);
+
+  if (res.ok && res.silverSpent > 0) {
+    state.resources.silver = Math.max(0, Math.round(bag.silver));
+  }
+  if (res.matriarchStandingDelta !== 0) {
+    applyWave33MatriarchStandingDelta(state, res.matriarchStandingDelta);
+  }
+  if (res.colonyMoodDelta !== 0 && Array.isArray(state.pawns)) {
+    for (const p of state.pawns) {
+      if (p.faction === 'colony' && !p.dead) {
+        p.mood = Math.max(0, Math.min(100, Math.round((p.mood ?? 50) + res.colonyMoodDelta)));
+      }
+    }
+  }
+
+  const summary = res.ok ? res.headline : res.reason ?? res.headline ?? 'Nemesis action failed.';
+  if (res.headline) {
+    recordWave33EmergentChronicle(
+      state,
+      'Exiled Nemesis Encounter',
+      res.headline,
+      res.ok ? 'good' : 'warn'
+    );
+  }
+
+  return {
+    ok: res.ok,
+    summary,
+    nemesisId: res.nemesisId,
+    action,
+    newStatus: res.newStatus,
+    silverSpent: res.silverSpent,
+    silverAfter: safeAtlasInt(state.resources.silver),
+    matriarchStandingDelta: res.matriarchStandingDelta,
+    colonyMoodDelta: res.colonyMoodDelta,
+  };
+}
+
 export function resolveWorldModalLandingTab(
   requested: WorldTab | undefined,
   hasUrgentExpeditionDilemma: boolean
@@ -5335,6 +5968,38 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     if (res.ok) onMutate();
   };
 
+  const [emergentFeedback, setEmergentFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const blackMarketNemesisVm = useMemo(
+    () => buildWave33BlackMarketNemesisViewModel(state),
+    [state, atlasTick]
+  );
+
+  const handleBuyBlackMarketOffer = (offerId: string) => {
+    const res = purchaseWave33BlackMarketOfferAction(state, offerId);
+    setEmergentFeedback({
+      tone: !res.ok ? 'warn' : res.discoveredByMatriarch ? 'warn' : 'good',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleResolveNemesisAction = (nemesisId: string, action: NemesisEncounterAction) => {
+    const res = resolveWave33NemesisEncounterAction(state, nemesisId, action);
+    setEmergentFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok || res.colonyMoodDelta !== 0) onMutate();
+  };
+
   const project = focusProject(state);
   const hasPoliticsAlert =
     state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
@@ -5939,6 +6604,331 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                         )}
                       </div>
                     )}
+                  </section>
+
+                  {/* Wave 33 Track 3: Underground Black Market, Exiled Nemesis Rivals & AI Schism */}
+                  <section
+                    data-testid="black-market-nemesis-panel"
+                    className="rim-panel rounded-2xl p-3.5 space-y-3.5 min-w-0"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 min-w-0">
+                      <div className="w-full sm:w-auto min-w-0 sm:flex-1">
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.1em] text-amber-300">
+                          <Anchor className="w-3.5 h-3.5 shrink-0" />
+                          <span>Underground Black Market &amp; Exiled Nemesis Rivals</span>
+                        </div>
+                        <h3 className="rim-display text-base font-bold text-[#F1EDE2] leading-tight break-words">
+                          Smuggler Contraband Coves &amp; Returning Frontier Rivals
+                        </h3>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums">
+                        <span className="px-2 py-1 rounded-lg bg-[#162328] border border-amber-400/35 text-amber-200 inline-flex items-center gap-1">
+                          <Coins className="w-3.5 h-3.5 shrink-0" />
+                          <span>{blackMarketNemesisVm.availableSilver} Silver</span>
+                        </span>
+                        <span className="px-2 py-1 rounded-lg bg-[#162328] border border-rose-400/35 text-rose-200 inline-flex items-center gap-1">
+                          <Flame className="w-3.5 h-3.5 shrink-0" />
+                          <span>Heat {blackMarketNemesisVm.smugglingHeat}%</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* AI Schism & Machine Awakening Status Badge (rendered when active) */}
+                    {blackMarketNemesisVm.aiSchism.active && (
+                      <div
+                        data-testid="ai-schism-status-badge"
+                        className={`rounded-xl border p-3 space-y-1 min-w-0 ${
+                          blackMarketNemesisVm.aiSchism.tone === 'danger'
+                            ? 'bg-rose-950/45 border-rose-400/55 text-rose-100'
+                            : blackMarketNemesisVm.aiSchism.tone === 'good'
+                              ? 'bg-emerald-950/40 border-emerald-400/50 text-emerald-100'
+                              : blackMarketNemesisVm.aiSchism.tone === 'warn'
+                                ? 'bg-amber-950/45 border-amber-400/55 text-amber-100'
+                                : 'bg-sky-950/40 border-sky-400/50 text-sky-100'
+                        }`}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold break-words min-w-0">
+                            <Cpu className="w-4 h-4 shrink-0" />
+                            <span>
+                              AI Schism &amp; Machine Awakening: {blackMarketNemesisVm.aiSchism.stageLabel}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums">
+                            <span className="px-2 py-0.5 rounded bg-black/30 border border-white/15">
+                              Score {blackMarketNemesisVm.aiSchism.awakeningScore}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-black/30 border border-white/15">
+                              Spokesperson: {blackMarketNemesisVm.aiSchism.spokesperson}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] leading-snug opacity-90 break-words">
+                          {blackMarketNemesisVm.aiSchism.summary}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Action Feedback Banner */}
+                    {emergentFeedback && (
+                      <div
+                        data-testid="black-market-nemesis-feedback"
+                        className={`rounded-xl border p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0 ${
+                          emergentFeedback.tone === 'good'
+                            ? 'bg-emerald-950/35 border-[#71BD88]/55 text-[#F1EDE2]'
+                            : 'bg-amber-950/35 border-[#F1A543]/55 text-[#F1EDE2]'
+                        }`}
+                      >
+                        <p className="text-xs font-semibold leading-snug break-words min-w-0 sm:flex-1">
+                          {emergentFeedback.text}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setEmergentFeedback(null)}
+                          className="min-h-[44px] px-3 py-1.5 rounded-lg bg-[#162226] border border-[#AEC0C1]/30 text-xs font-bold text-[#F1EDE2] hover:bg-[#1E2E34] shrink-0 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Subsection A: Underground Black Market Smuggler Contraband */}
+                    <div
+                      data-testid="underground-black-market-section"
+                      className="space-y-2.5 pt-1 border-t border-[#AEC0C1]/15 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0 sm:flex-1">
+                          <div className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                            Smuggler Cove: {blackMarketNemesisVm.coveName}
+                          </div>
+                          <div className="text-[11px] text-[#AEC0C1] break-words">
+                            Covert bionic parts, forbidden books, neural chips &amp; relics priced in real Silver.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums">
+                          <span className="px-2 py-0.5 rounded bg-[#162226] border border-[#AEC0C1]/25 text-[#CBD8D9]">
+                            {blackMarketNemesisVm.openOfferCount} Open Lots
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-[#162226] border border-[#AEC0C1]/25 text-[#CBD8D9]">
+                            {blackMarketNemesisVm.totalDealsClosed} Deals Closed
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 min-w-0">
+                        {blackMarketNemesisVm.offers.map((offer) => (
+                          <div
+                            key={offer.offerId}
+                            data-testid={`black-market-offer-${offer.offerId}`}
+                            className="rounded-xl bg-[#162226] border border-[#AEC0C1]/25 p-3 flex flex-col justify-between gap-2.5 min-w-0"
+                          >
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-1.5 min-w-0">
+                                <div className="min-w-0 sm:flex-1">
+                                  <div className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                    {offer.name}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-950/60 border border-sky-400/35 text-[10px] font-bold text-sky-200">
+                                      {offer.categoryLabel}
+                                    </span>
+                                    <span className="text-[10px] text-[#AEC0C1] rf-nums">
+                                      {offer.purchased
+                                        ? 'Sold Out'
+                                        : offer.expired
+                                          ? 'Departed'
+                                          : `${offer.daysRemaining}d left`}
+                                    </span>
+                                  </div>
+                                </div>
+                                <span className="self-start px-2 py-0.5 rounded bg-amber-950/60 border border-amber-400/45 text-[11px] font-extrabold text-amber-200 rf-nums shrink-0">
+                                  {offer.silverCost} Silver
+                                </span>
+                              </div>
+
+                              <p className="text-[11px] text-[#CBD8D9] leading-snug break-words">
+                                {offer.effectSummary}
+                              </p>
+
+                              <div
+                                data-testid={`black-market-risk-${offer.offerId}`}
+                                className="rounded-lg bg-amber-950/35 border border-amber-400/35 px-2 py-1.5 text-[11px] font-semibold text-amber-200 flex items-start gap-1.5 min-w-0"
+                              >
+                                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-300" />
+                                <span className="break-words">{offer.riskWarning}</span>
+                              </div>
+                            </div>
+
+                            <div className="space-y-1">
+                              {offer.disabledReason && !offer.purchased && (
+                                <div className="text-[10px] text-[#F08076] break-words">
+                                  {offer.disabledReason}
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                data-testid={`black-market-buy-${offer.offerId}`}
+                                disabled={!offer.canPurchase}
+                                onClick={() => handleBuyBlackMarketOffer(offer.offerId)}
+                                className="min-h-[44px] w-full px-3 py-1.5 rounded-xl bg-amber-900/75 hover:bg-amber-800/85 border border-amber-400/60 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                              >
+                                <Coins className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {offer.purchased
+                                    ? 'Purchased'
+                                    : `Buy Contraband (${offer.silverCost} Silver)`}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Subsection B: Exiled Nemesis Rivals */}
+                    <div
+                      data-testid="exiled-nemesis-rivals-section"
+                      className="space-y-2.5 pt-2.5 border-t border-[#AEC0C1]/15 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0 sm:flex-1">
+                          <div className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                            Exiled Nemesis Rivals
+                          </div>
+                          <div className="text-[11px] text-[#AEC0C1] break-words">
+                            Banished leaders return 6–14 days later with bionic implants, battle scars &amp; unfinished scores.
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums">
+                          <span className="px-2 py-0.5 rounded bg-[#162226] border border-rose-400/35 text-rose-200">
+                            {blackMarketNemesisVm.returnedNemesisCount} Returned
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-[#162226] border border-[#AEC0C1]/25 text-[#CBD8D9]">
+                            Defender Power {blackMarketNemesisVm.defenderPower}
+                          </span>
+                        </div>
+                      </div>
+
+                      {blackMarketNemesisVm.nemeses.length === 0 ? (
+                        <div className="rounded-xl bg-[#11191C] border border-[#AEC0C1]/20 p-3 text-xs text-[#AEC0C1] break-words">
+                          No exiled rivals are currently tracking the colony. Leaders driven out by civil wars, coups, or tribunals will return from the frontier with bionic implants and battle scars.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-2.5 min-w-0">
+                          {blackMarketNemesisVm.nemeses.map((nem) => (
+                            <div
+                              key={nem.id}
+                              data-testid={`nemesis-card-${nem.id}`}
+                              className="rounded-xl bg-[#162226] border border-[#AEC0C1]/25 p-3 space-y-2.5 min-w-0"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 min-w-0">
+                                <div className="min-w-0 sm:flex-1">
+                                  <div className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                                    {nem.name}{' '}
+                                    <span className="text-xs font-semibold text-[#AEC0C1]">
+                                      · Former {nem.formerRole}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-[#CBD8D9] break-words">
+                                    {nem.factionName
+                                      ? `${nem.factionName} · ${nem.homeRegionHint ?? 'Frontier Wilds'}`
+                                      : `${nem.causeLabel} · Returns Day ${nem.returnDay} (${nem.daysUntilReturn}d)`}
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+                                  <span
+                                    className={`px-2 py-0.5 rounded border ${
+                                      nem.arcKind === 'vendetta'
+                                        ? 'bg-rose-950/60 border-rose-400/50 text-rose-200'
+                                        : 'bg-emerald-950/60 border-emerald-400/50 text-emerald-200'
+                                    }`}
+                                  >
+                                    {nem.arcLabel}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-[#11191C] border border-[#AEC0C1]/30 text-[#F1EDE2]">
+                                    {nem.statusLabel}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Bionic Implants & Battle Scars */}
+                              {(nem.bionicLabels.length > 0 || nem.scarLabels.length > 0) && (
+                                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                  {nem.bionicLabels.map((bionic) => (
+                                    <span
+                                      key={bionic}
+                                      className="px-2 py-0.5 rounded bg-cyan-950/55 border border-cyan-400/40 text-cyan-200 font-semibold"
+                                    >
+                                      Implant: {bionic}
+                                    </span>
+                                  ))}
+                                  {nem.scarLabels.map((scar) => (
+                                    <span
+                                      key={scar}
+                                      className="px-2 py-0.5 rounded bg-rose-950/45 border border-rose-400/35 text-rose-200 font-semibold"
+                                    >
+                                      Scar: {scar}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+
+                              {nem.storyNote && (
+                                <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                                  {nem.storyNote}
+                                </p>
+                              )}
+
+                              {/* 1-Tap Parley / Truce / Challenge Actions */}
+                              {nem.isReturnedActive && (
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 min-w-0">
+                                  <button
+                                    type="button"
+                                    data-testid={`nemesis-parley-${nem.id}`}
+                                    disabled={!nem.canParley}
+                                    title={nem.parleyDisabledReason ?? undefined}
+                                    onClick={() =>
+                                      handleResolveNemesisAction(nem.id, 'parley_redemption')
+                                    }
+                                    className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-emerald-900/70 hover:bg-emerald-800/80 border border-emerald-400/55 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                  >
+                                    <HeartHandshake className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Parley ({nem.parleyCostSilver} Silver)</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`nemesis-truce-${nem.id}`}
+                                    disabled={!nem.canPayTruce}
+                                    title={nem.truceDisabledReason ?? undefined}
+                                    onClick={() =>
+                                      handleResolveNemesisAction(nem.id, 'pay_blood_price')
+                                    }
+                                    className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-amber-900/70 hover:bg-amber-800/80 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                  >
+                                    <Coins className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Truce ({nem.truceCostSilver} Silver)</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`nemesis-challenge-${nem.id}`}
+                                    disabled={!nem.canChallenge}
+                                    title={nem.challengeDisabledReason ?? undefined}
+                                    onClick={() =>
+                                      handleResolveNemesisAction(nem.id, 'defy_in_combat')
+                                    }
+                                    className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-rose-900/75 hover:bg-rose-800/85 border border-rose-400/55 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                  >
+                                    <Swords className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Challenge (Threat {nem.threatPower})</span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </section>
                 </>
               )}

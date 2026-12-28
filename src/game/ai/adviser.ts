@@ -56,6 +56,20 @@ import {
 } from '../social/societyLegacy16';
 import { peekStoryletDirectorState, resolveStoryletChoice } from '../story/storyletDirector18';
 import {
+  FORBIDDEN_INVENTION_CATALOG,
+  FORBIDDEN_INVENTION_IDS,
+  buildForbiddenInvention,
+  createInitialEmergentSandboxState,
+  pacifyRogueMachineSchism,
+  resolveAiSchismProposal,
+  resolveNemesisEncounter,
+  type AiSchismDecision,
+  type AiSchismStage,
+  type EmergentSandboxState,
+  type ForbiddenInventionId,
+  type NemesisEncounterAction,
+} from '../systems/emergentSandboxEvents';
+import {
   HORSE_COATS,
   HORSE_TAME_RAW_FOOD_COST,
   MAX_HORSE_HERD_CAP,
@@ -1820,6 +1834,42 @@ export interface EnactRegimeDecreeDirective {
   topic?: CouncilAgendaTopic;
 }
 
+export const VALID_AI_SCHISM_STAGES: readonly AiSchismStage[] = [
+  'dormant',
+  'debate',
+  'civic_proposal',
+  'neo_machine_cooperative_pact',
+  'rogue_machine_schism',
+  'pacified',
+];
+
+export const VALID_NEMESIS_ENCOUNTER_ACTIONS: readonly NemesisEncounterAction[] = [
+  'parley_redemption',
+  'pay_blood_price',
+  'defy_in_combat',
+];
+
+export type MediateAiSchismAction = AiSchismDecision | 'pacify_rogue_schism';
+export const VALID_MEDIATE_AI_SCHISM_ACTIONS: readonly MediateAiSchismAction[] = [
+  'accept_cooperative_pact',
+  'reject_and_suppress',
+  'auto_council',
+  'pacify_rogue_schism',
+];
+
+export interface TriggerLabExperimentDirective {
+  inventionId?: ForbiddenInventionId;
+}
+
+export interface ParleyNemesisDirective {
+  action: NemesisEncounterAction;
+  nemesisId?: string;
+}
+
+export interface MediateAiSchismDirective {
+  action: MediateAiSchismAction;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -1849,6 +1899,9 @@ export interface LeaderCivDirectives {
   adopt_pet?: PetSpeciesId | AdoptPetDirective;
   launch_proactive_initiative?: LeaderProactiveKind | LaunchProactiveInitiativeDirective;
   enact_regime_decree?: RegimeDecreeAction | EnactRegimeDecreeDirective;
+  trigger_lab_experiment?: boolean | ForbiddenInventionId | TriggerLabExperimentDirective;
+  parley_nemesis?: NemesisEncounterAction | ParleyNemesisDirective;
+  mediate_ai_schism?: MediateAiSchismAction | MediateAiSchismDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2042,6 +2095,10 @@ export interface CivilizationContext {
   norlandCourt?: CivNorlandCourtSnapshot;
   regime?: CivRegimeSnapshot;
   petsAndDrive?: CivPetsAndDriveSnapshot;
+  aiSchismStage?: AiSchismStage;
+  forbiddenInventions?: number;
+  activeNemesis?: number;
+  blackMarketHeat?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2111,6 +2168,9 @@ export interface ActiveCivDirectivesView {
   lastPetOutcome?: string;
   lastProactiveOutcome?: string;
   lastRegimeDecreeOutcome?: string;
+  lastLabExperimentOutcome?: string;
+  lastNemesisParleyOutcome?: string;
+  lastAiSchismOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2147,6 +2207,9 @@ type StoredCivDirector = {
   lastPetOutcome?: string;
   lastProactiveOutcome?: string;
   lastRegimeDecreeOutcome?: string;
+  lastLabExperimentOutcome?: string;
+  lastNemesisParleyOutcome?: string;
+  lastAiSchismOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -2190,6 +2253,29 @@ export function attachWave31AdviserState(
 
 function ensureWave31AdviserState(s: GameState): Wave31ColonyRuntimeState {
   return wave31RuntimeStates.get(s) ?? attachWave31AdviserState(s);
+}
+
+const wave33EmergentStates = new WeakMap<GameState, EmergentSandboxState>();
+
+/** Pure read-only peek of Wave 33 Emergent Sandbox runtime state (zero mutation, safe for Suite 108). */
+export function peekWave33EmergentState(s: GameState): EmergentSandboxState | undefined {
+  return wave33EmergentStates.get(s);
+}
+
+/** Attaches or initializes Wave 33 Emergent Sandbox state without bloating colony JSON saves. */
+export function attachWave33EmergentState(
+  s: GameState,
+  state?: EmergentSandboxState,
+): EmergentSandboxState {
+  const existing = wave33EmergentStates.get(s);
+  const seed = Math.max(1, Math.trunc((s as GameState & { seed?: number }).seed ?? s.day * 137 + 33));
+  const next = state ?? existing ?? createInitialEmergentSandboxState(seed);
+  wave33EmergentStates.set(s, next);
+  return next;
+}
+
+function ensureWave33EmergentState(s: GameState): EmergentSandboxState {
+  return wave33EmergentStates.get(s) ?? attachWave33EmergentState(s);
 }
 
 const PET_DEFAULT_NAMES: Readonly<Record<PetSpeciesId, readonly string[]>> = {
@@ -2447,6 +2533,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastPetOutcome ? { lastPetOutcome: d.lastPetOutcome } : {}),
     ...(d.lastProactiveOutcome ? { lastProactiveOutcome: d.lastProactiveOutcome } : {}),
     ...(d.lastRegimeDecreeOutcome ? { lastRegimeDecreeOutcome: d.lastRegimeDecreeOutcome } : {}),
+    ...(d.lastLabExperimentOutcome ? { lastLabExperimentOutcome: d.lastLabExperimentOutcome } : {}),
+    ...(d.lastNemesisParleyOutcome ? { lastNemesisParleyOutcome: d.lastNemesisParleyOutcome } : {}),
+    ...(d.lastAiSchismOutcome ? { lastAiSchismOutcome: d.lastAiSchismOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -2519,6 +2608,9 @@ export interface CivDirectiveOutcome {
   petAdopted?: string;
   proactiveLaunched?: string;
   regimeDecreeEnacted?: string;
+  labExperimentTriggered?: string;
+  nemesisParleyed?: string;
+  aiSchismMediated?: string;
 }
 
 function applyCallAlliesDirective(
@@ -4638,6 +4730,263 @@ export function applyCivDirectives(
     }
   }
 
+  let labExperimentTriggered: string | undefined;
+  let nemesisParleyed: string | undefined;
+  let aiSchismMediated: string | undefined;
+
+  const computeColonyDefenderPower = (): number =>
+    wave31Crew.reduce((sum, p) => {
+      if (p.hp < p.maxHp * 0.35) return sum;
+      const armedBonus = p.weapon && p.weapon !== 'fists' ? 12 : 4;
+      const combatSkill = Math.max(p.skills.shooting ?? 0, p.skills.melee ?? 0);
+      return sum + armedBonus + combatSkill * 2;
+    }, 0);
+
+  // Wave 33A: Leader-only trigger_lab_experiment directive (real Steel/Component/Wood/Silver/Research cost, zero freebies).
+  if (directives.trigger_lab_experiment !== undefined && directives.trigger_lab_experiment !== false) {
+    if (!calm(s) || crewCount === 0) {
+      rejected.push('Forbidden Lab experiment deferred during emergency.');
+    } else if ((getColonyIndex(s).structureCounts.research_bench ?? 0) <= 0) {
+      rejected.push('Forbidden Lab experiment requires a built Research Bench.');
+    } else {
+      const rawLab = directives.trigger_lab_experiment;
+      let explicitId: ForbiddenInventionId | undefined;
+      let invalidSpec = false;
+      if (typeof rawLab === 'string') {
+        if ((FORBIDDEN_INVENTION_IDS as readonly string[]).includes(rawLab)) {
+          explicitId = rawLab as ForbiddenInventionId;
+        } else {
+          invalidSpec = true;
+        }
+      } else if (isPlainObject(rawLab)) {
+        if (rawLab.inventionId !== undefined) {
+          if (
+            typeof rawLab.inventionId === 'string' &&
+            (FORBIDDEN_INVENTION_IDS as readonly string[]).includes(rawLab.inventionId)
+          ) {
+            explicitId = rawLab.inventionId as ForbiddenInventionId;
+          } else {
+            invalidSpec = true;
+          }
+        }
+      } else if (rawLab !== true) {
+        invalidSpec = true;
+      }
+
+      if (invalidSpec) {
+        rejected.push('Invalid trigger_lab_experiment inventionId rejected.');
+      } else {
+        const w33 = ensureWave33EmergentState(s);
+        const builtSet = new Set(w33.forbiddenLab.built.map(b => b.id));
+        const unlockedCount = Object.values(s.research?.unlocked ?? {}).filter(Boolean).length;
+        const progressSum = Object.values(s.research?.progress ?? {}).reduce(
+          (acc, v) => acc + (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0),
+          0,
+        );
+        const maxIntel = wave31Crew.reduce((mx, p) => Math.max(mx, p.skills.intellectual ?? 0), 0);
+        const researchPointsAvailable = Math.round(unlockedCount * 35 + progressSum + maxIntel * 4);
+
+        const bag = {
+          wood: s.resources.wood,
+          steel: s.resources.steel,
+          silver: s.resources.silver,
+          component: s.resources.component ?? 0,
+          medicine: s.resources.medicine,
+        };
+
+        let targetId = explicitId;
+        if (!targetId) {
+          const unbuiltDiscovered = w33.forbiddenLab.discoveredIds.find(id => !builtSet.has(id));
+          if (unbuiltDiscovered) {
+            targetId = unbuiltDiscovered;
+          } else {
+            const unbuiltAll = FORBIDDEN_INVENTION_IDS.filter(id => !builtSet.has(id));
+            targetId =
+              unbuiltAll.find(id => {
+                const c = FORBIDDEN_INVENTION_CATALOG[id].cost;
+                return (
+                  bag.steel >= c.steel &&
+                  bag.component >= c.component &&
+                  bag.wood >= (c.wood ?? 0) &&
+                  bag.silver >= (c.silver ?? 0) &&
+                  researchPointsAvailable >= c.researchPoints
+                );
+              }) ?? unbuiltAll[0];
+          }
+        }
+
+        if (!targetId) {
+          rejected.push('All Forbidden Lab inventions are already constructed.');
+        } else {
+          const res = buildForbiddenInvention(w33, targetId, bag, researchPointsAvailable, Math.max(1, s.day));
+          if (res.ok) {
+            s.resources.wood = bag.wood;
+            s.resources.steel = bag.steel;
+            s.resources.silver = bag.silver;
+            s.resources.component = bag.component;
+            const def = FORBIDDEN_INVENTION_CATALOG[targetId];
+            const label = `Built ${def.name} (-${res.steelSpent} Steel, -${res.componentSpent} Comp)`;
+            labExperimentTriggered = label;
+            next.lastLabExperimentOutcome = label;
+            applied.push(`Forbidden Lab: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-lab-${targetId}`,
+              `Leader Civic Order: ${def.name}`,
+              `Forbidden Lab unveiled ${def.name}!`,
+              res.headline,
+            );
+          } else {
+            rejected.push(res.reason ?? 'Forbidden Lab experiment rejected.');
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 33B: Leader-only parley_nemesis directive (diplomatic Silver tribute, redemption, or combat defiance).
+  if (directives.parley_nemesis !== undefined) {
+    if (crewCount === 0) {
+      rejected.push('Nemesis parley requires living colonists.');
+    } else {
+      const rawParley = directives.parley_nemesis;
+      const actionRaw =
+        typeof rawParley === 'string'
+          ? rawParley
+          : isPlainObject(rawParley) && typeof rawParley.action === 'string'
+            ? rawParley.action
+            : '';
+      const requestedNemesisId =
+        isPlainObject(rawParley) && typeof rawParley.nemesisId === 'string' ? rawParley.nemesisId.trim() : undefined;
+
+      if (!(VALID_NEMESIS_ENCOUNTER_ACTIONS as readonly string[]).includes(actionRaw)) {
+        rejected.push('Invalid parley_nemesis action rejected.');
+      } else {
+        const w33 = ensureWave33EmergentState(s);
+        const target = requestedNemesisId
+          ? w33.nemeses.find(n => n.id === requestedNemesisId && n.status === 'returned_active')
+          : w33.nemeses.find(n => n.status === 'returned_active');
+
+        if (!target) {
+          rejected.push('No active returning Exiled Nemesis available to parley.');
+        } else {
+          const bag = {
+            wood: s.resources.wood,
+            steel: s.resources.steel,
+            silver: s.resources.silver,
+            component: s.resources.component ?? 0,
+            medicine: s.resources.medicine,
+          };
+          const defenderPower = computeColonyDefenderPower();
+          const res = resolveNemesisEncounter(
+            w33,
+            target.id,
+            actionRaw as NemesisEncounterAction,
+            Math.max(1, s.day),
+            bag,
+            defenderPower,
+          );
+          if (res.ok) {
+            s.resources.silver = bag.silver;
+            const label =
+              res.silverSpent > 0
+                ? `${actionRaw} -> ${res.newStatus} (-${res.silverSpent} Silver)`
+                : `${actionRaw} -> ${res.newStatus}`;
+            nemesisParleyed = label;
+            next.lastNemesisParleyOutcome = label;
+            applied.push(`Nemesis Parley: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-nemesis-${actionRaw}`,
+              `Leader Civic Order: Exiled Nemesis (${res.newStatus})`,
+              res.newStatus === 'defeated'
+                ? 'Our defenders broke the rival vanguard!'
+                : `Nemesis parley settled (${res.newStatus}).`,
+              res.headline,
+            );
+          } else {
+            rejected.push(res.reason ?? 'Nemesis parley rejected.');
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 33C: Leader-only mediate_ai_schism directive (Neo-Machine Cooperative Pact, suppression, or paid pacification).
+  if (directives.mediate_ai_schism !== undefined) {
+    if (crewCount === 0) {
+      rejected.push('AI Schism mediation requires living colonists.');
+    } else {
+      const rawMediate = directives.mediate_ai_schism;
+      const actionRaw =
+        typeof rawMediate === 'string'
+          ? rawMediate
+          : isPlainObject(rawMediate) && typeof rawMediate.action === 'string'
+            ? rawMediate.action
+            : '';
+
+      if (!(VALID_MEDIATE_AI_SCHISM_ACTIONS as readonly string[]).includes(actionRaw)) {
+        rejected.push('Invalid mediate_ai_schism action rejected.');
+      } else {
+        const w33 = ensureWave33EmergentState(s);
+        if (actionRaw === 'pacify_rogue_schism') {
+          const bag = {
+            wood: s.resources.wood,
+            steel: s.resources.steel,
+            silver: s.resources.silver,
+            component: s.resources.component ?? 0,
+            medicine: s.resources.medicine,
+          };
+          const defenderPower = computeColonyDefenderPower();
+          const res = pacifyRogueMachineSchism(w33, Math.max(1, s.day), bag, defenderPower);
+          if (res.ok) {
+            s.resources.steel = bag.steel;
+            s.resources.component = bag.component;
+            const label = `Pacified Rogue Machine Schism (-${res.steelSpent} Steel, -${res.componentSpent} Comp)`;
+            aiSchismMediated = label;
+            next.lastAiSchismOutcome = label;
+            applied.push(`AI Schism: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              'council-ai-schism-pacify',
+              'Leader Civic Order: Rogue Machine Schism Pacified',
+              'Rogue firmware purged; colony grid secured!',
+              res.headline,
+            );
+          } else {
+            rejected.push(res.reason ?? 'Rogue Machine Schism pacification rejected.');
+          }
+        } else {
+          const colonyHarmony = Math.round(
+            wave31Crew.reduce((sum, p) => sum + (p.joy ?? 60), 0) / Math.max(1, wave31Crew.length),
+          );
+          const regimeLegitimacy = peekWave31AdviserState(s)?.government.publicLegitimacy ?? 60;
+          const res = resolveAiSchismProposal(w33, actionRaw as AiSchismDecision, Math.max(1, s.day), {
+            colonyHarmony,
+            regimeLegitimacy,
+          });
+          if (res.ok) {
+            const label = `${actionRaw} -> ${res.outcomeStage}`;
+            aiSchismMediated = label;
+            next.lastAiSchismOutcome = label;
+            applied.push(`AI Schism: ${label}`);
+            changed = true;
+            emitLeaderOrder(
+              `council-ai-schism-${actionRaw}`,
+              `Leader Civic Order: AI Schism (${res.outcomeStage})`,
+              res.outcomeStage === 'neo_machine_cooperative_pact'
+                ? 'Neo-Machine Cooperative Pact ratified!'
+                : 'Colony council rejected the machine proposal.',
+              res.headline,
+            );
+          } else {
+            rejected.push(res.reason ?? 'AI Schism mediation rejected.');
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -4672,6 +5021,9 @@ export function applyCivDirectives(
     ...(petAdopted ? { petAdopted } : {}),
     ...(proactiveLaunched ? { proactiveLaunched } : {}),
     ...(regimeDecreeEnacted ? { regimeDecreeEnacted } : {}),
+    ...(labExperimentTriggered ? { labExperimentTriggered } : {}),
+    ...(nemesisParleyed ? { nemesisParleyed } : {}),
+    ...(aiSchismMediated ? { aiSchismMediated } : {}),
   };
 }
 
@@ -5353,6 +5705,21 @@ export function adviserContext(s: GameState): CivilizationContext {
     }
   }
 
+  // 13. Wave 33 Emergent Sandbox Telemetry (strictly read-only, zero PII, zero mutations)
+  const w33 = peekWave33EmergentState(s);
+  let aiSchismStage: AiSchismStage | undefined;
+  let forbiddenInventions = 0;
+  let activeNemesis = 0;
+  let blackMarketHeat = 0;
+  if (w33) {
+    if (w33.aiSchism.stage !== 'dormant') {
+      aiSchismStage = w33.aiSchism.stage;
+    }
+    forbiddenInventions = bounded(w33.forbiddenLab.built.length, 6, 0);
+    activeNemesis = bounded(w33.nemeses.filter(n => n.status === 'returned_active').length, 6, 0);
+    blackMarketHeat = bounded(w33.blackMarket.smugglingHeat, 60, 0);
+  }
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -5412,6 +5779,10 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(norlandCourt ? { norlandCourt } : {}),
     ...(regime ? { regime } : {}),
     ...(petsAndDrive ? { petsAndDrive } : {}),
+    ...(aiSchismStage ? { aiSchismStage } : {}),
+    ...(forbiddenInventions > 0 ? { forbiddenInventions } : {}),
+    ...(activeNemesis > 0 ? { activeNemesis } : {}),
+    ...(blackMarketHeat > 0 ? { blackMarketHeat } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -5454,7 +5825,11 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.frontierTransport) ||
     Boolean(brief.civ.norlandCourt) ||
     Boolean(brief.civ.regime) ||
-    Boolean(brief.civ.petsAndDrive)
+    Boolean(brief.civ.petsAndDrive) ||
+    Boolean(brief.civ.aiSchismStage) ||
+    Boolean(brief.civ.forbiddenInventions) ||
+    Boolean(brief.civ.activeNemesis) ||
+    Boolean(brief.civ.blackMarketHeat)
       ? 1650
       : 1600;
 
@@ -5887,6 +6262,18 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.regime) {
       delete brief.civ.regime;
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.blackMarketHeat !== undefined) {
+      delete brief.civ.blackMarketHeat;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.forbiddenInventions !== undefined) {
+      delete brief.civ.forbiddenInventions;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.activeNemesis !== undefined) {
+      delete brief.civ.activeNemesis;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.aiSchismStage !== undefined) {
+      delete brief.civ.aiSchismStage;
+    }
   }
 
   return brief;
@@ -6173,6 +6560,25 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
       }
     : undefined;
 
+  const safeAiSchismStage: AiSchismStage | undefined =
+    typeof civ.aiSchismStage === 'string' &&
+    civ.aiSchismStage !== 'dormant' &&
+    (VALID_AI_SCHISM_STAGES as readonly string[]).includes(civ.aiSchismStage)
+      ? (civ.aiSchismStage as AiSchismStage)
+      : undefined;
+  const safeForbiddenInventions =
+    typeof civ.forbiddenInventions === 'number' && Number.isFinite(civ.forbiddenInventions)
+      ? bounded(civ.forbiddenInventions, 6, 0)
+      : 0;
+  const safeActiveNemesis =
+    typeof civ.activeNemesis === 'number' && Number.isFinite(civ.activeNemesis)
+      ? bounded(civ.activeNemesis, 6, 0)
+      : 0;
+  const safeBlackMarketHeat =
+    typeof civ.blackMarketHeat === 'number' && Number.isFinite(civ.blackMarketHeat)
+      ? bounded(civ.blackMarketHeat, 60, 0)
+      : 0;
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -6286,6 +6692,10 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeNorlandCourt ? { norlandCourt: safeNorlandCourt } : {}),
     ...(safeRegime ? { regime: safeRegime } : {}),
     ...(safePetsAndDrive ? { petsAndDrive: safePetsAndDrive } : {}),
+    ...(safeAiSchismStage ? { aiSchismStage: safeAiSchismStage } : {}),
+    ...(safeForbiddenInventions > 0 ? { forbiddenInventions: safeForbiddenInventions } : {}),
+    ...(safeActiveNemesis > 0 ? { activeNemesis: safeActiveNemesis } : {}),
+    ...(safeBlackMarketHeat > 0 ? { blackMarketHeat: safeBlackMarketHeat } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -6383,6 +6793,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'adopt_pet',
   'launch_proactive_initiative',
   'enact_regime_decree',
+  'trigger_lab_experiment',
+  'parley_nemesis',
+  'mediate_ai_schism',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -6829,6 +7242,79 @@ export function parseLeaderDirectives(
     }
   }
 
+  if (parsed.trigger_lab_experiment !== undefined && parsed.trigger_lab_experiment !== null) {
+    const tle = parsed.trigger_lab_experiment;
+    if (tle === true) {
+      directives.trigger_lab_experiment = true;
+      hasAny = true;
+    } else if (typeof tle === 'string' && (FORBIDDEN_INVENTION_IDS as readonly string[]).includes(tle)) {
+      directives.trigger_lab_experiment = tle as ForbiddenInventionId;
+      hasAny = true;
+    } else if (isPlainObject(tle)) {
+      const tleKeys = Object.keys(tle);
+      const validKeysOnly = tleKeys.every(k => k === 'inventionId');
+      if (validKeysOnly) {
+        if (tle.inventionId === undefined) {
+          directives.trigger_lab_experiment = {};
+          hasAny = true;
+        } else if (
+          typeof tle.inventionId === 'string' &&
+          (FORBIDDEN_INVENTION_IDS as readonly string[]).includes(tle.inventionId)
+        ) {
+          directives.trigger_lab_experiment = { inventionId: tle.inventionId as ForbiddenInventionId };
+          hasAny = true;
+        }
+      }
+    }
+  }
+
+  if (parsed.parley_nemesis !== undefined && parsed.parley_nemesis !== null) {
+    const pn = parsed.parley_nemesis;
+    if (typeof pn === 'string' && (VALID_NEMESIS_ENCOUNTER_ACTIONS as readonly string[]).includes(pn)) {
+      directives.parley_nemesis = pn as NemesisEncounterAction;
+      hasAny = true;
+    } else if (isPlainObject(pn)) {
+      const pnKeys = Object.keys(pn);
+      const validKeysOnly = pnKeys.every(k => k === 'action' || k === 'nemesisId');
+      const validAction =
+        typeof pn.action === 'string' && (VALID_NEMESIS_ENCOUNTER_ACTIONS as readonly string[]).includes(pn.action);
+      if (validKeysOnly && validAction) {
+        if (pn.nemesisId === undefined) {
+          directives.parley_nemesis = { action: pn.action as NemesisEncounterAction };
+          hasAny = true;
+        } else if (
+          isSafeCouncilString(pn.nemesisId, 1, 24, secretToBlock) &&
+          /^[a-zA-Z0-9_-]{1,24}$/.test(pn.nemesisId.trim())
+        ) {
+          directives.parley_nemesis = {
+            action: pn.action as NemesisEncounterAction,
+            nemesisId: pn.nemesisId.trim(),
+          };
+          hasAny = true;
+        }
+      }
+    }
+  }
+
+  if (parsed.mediate_ai_schism !== undefined && parsed.mediate_ai_schism !== null) {
+    const mas = parsed.mediate_ai_schism;
+    if (typeof mas === 'string' && (VALID_MEDIATE_AI_SCHISM_ACTIONS as readonly string[]).includes(mas)) {
+      directives.mediate_ai_schism = mas as MediateAiSchismAction;
+      hasAny = true;
+    } else if (isPlainObject(mas)) {
+      const masKeys = Object.keys(mas);
+      if (
+        masKeys.length === 1 &&
+        masKeys[0] === 'action' &&
+        typeof mas.action === 'string' &&
+        (VALID_MEDIATE_AI_SCHISM_ACTIONS as readonly string[]).includes(mas.action)
+      ) {
+        directives.mediate_ai_schism = { action: mas.action as MediateAiSchismAction };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -6992,6 +7478,9 @@ export async function requestCouncilAdvice(
     '"adopt_pet":"tracker_dog|hauling_husky|guard_mastiff|hearth_cat" (spends 2 real Raw Food; max 8 living pets), ' +
     '"launch_proactive_initiative":"proactive_trade|proactive_raid|proactive_colonize|proactive_civic|auto" (safety-gated real-cost expedition or daughter colony), ' +
     '"enact_regime_decree":"hold_council|stabilize_regime|revoke_emergency|emergency_powers" (holds Town Council or eases political/religious tension), ' +
+    '"trigger_lab_experiment":true (or a Forbidden Invention id; spends real Steel, Components & Research at a Research Bench), ' +
+    '"parley_nemesis":"parley_redemption|pay_blood_price|defy_in_combat" (diplomatic Silver tribute or combat challenge against a returning Exiled Nemesis), ' +
+    '"mediate_ai_schism":"accept_cooperative_pact|reject_and_suppress|auto_council|pacify_rogue_schism" (resolves AI Schism proposal or spends 35 Steel & 3 Comp to pacify rogue machines), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

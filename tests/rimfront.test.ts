@@ -217,6 +217,10 @@ import { runWave32SocietyRegimesPetsUiTests } from './wave32SocietyRegimesPetsUi
 import { runWave32TechBooksLabUiTests } from './wave32TechBooksLabUi.test';
 import { runWave32TileFrontierUiTests } from './wave32TileFrontierUi.test';
 import { runWave32EmergentSandboxEventsTests } from './wave32EmergentSandboxEvents.test';
+import { runWave33LiveEmergentBridgeTests } from './wave33LiveEmergentBridge.test';
+import { runWave33RimworldWeaponsArmorTests } from './wave33RimworldWeaponsArmor.test';
+import { runWave33BlackMarketNemesisUiTests } from './wave33BlackMarketNemesisUi.test';
+import { runWave33LlmEmergentArmorTests } from './wave33LlmEmergentArmor.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6022,6 +6026,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 265 (Wave 32 Research UI — 6-Era 22-Node Deep Tech Tree, Norland Physical Knowledge Books & AI Innovation Lab / Mechs in ResearchTradeModal)',fn:async()=>{runWave32TechBooksLabUiTests();currentSuiteAssertions+=6;return 'Wave 32 Track 3 ResearchTradeModal Deep Tech Tree, Physical Books & AI Innovation Lab / Mechs UI verified'}},
   {name:'Suite 266 (Wave 32 1-Tap TileContextCard — Layered Defense Cover/Turrets/IEDs, Paid Wall Tier-Up Wood->Stone->Steel, Hospital Bed Rest & Riverbank Pier)',fn:async()=>{const r=await runWave32TileFrontierUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 267 (Wave 32 Out-of-the-Box Emergent Sandbox — AI Schism/Machine Awakening, 6 Forbidden Lab Accidental Inventions, Exiled Nemesis Rivals & Underground Black Market)',fn:async()=>{const r=await runWave32EmergentSandboxEventsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 268 (Wave 33 Live Bridge Emergent Sandbox — Day 10+ AI Schism, Forbidden Lab, Exiled Nemesis Returns & Black Market Heat — <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave33LiveEmergentBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 269 (Wave 33 RimWorld Weapons & Layered Power Armor — 10 Weapons, 7 Quality Tiers, Sharp/Blunt/Heat 3-Tier Armor Roll, Flak->Cataphract, Shield Belts & Zero Arbitrage)',fn:async()=>{const r=await runWave33RimworldWeaponsArmorTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 270 (Wave 33 Underground Black Market, Exiled Nemesis Rivals & AI Schism UI in WorldModal — 390x844 Zero-Overflow, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave33BlackMarketNemesisUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 271 (Wave 33 Leader LLM Emergent Sandbox Directives — trigger_lab_experiment, parley_nemesis & mediate_ai_schism — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave33LlmEmergentArmorTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

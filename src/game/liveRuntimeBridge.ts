@@ -33,6 +33,7 @@ import {
   executeTrade,
   getCachedRoomThermalMap,
   getColonyPower,
+  getPawnImplants,
   isWithdrawingUnderTruce,
   syncPhysicalInnGuests,
 } from './engine';
@@ -276,6 +277,45 @@ import {
   type FrontierTransportState,
   type TransportModeId,
 } from './systems/frontierTransport';
+import {
+  AI_SCHISM_THRESHOLD_SCORE,
+  FORBIDDEN_INVENTION_CATALOG,
+  FORBIDDEN_INVENTION_IDS,
+  buildEmergentChronicleDigest,
+  buildEmergentSituationSummary,
+  buildForbiddenInvention,
+  createInitialEmergentSandboxState,
+  deserializeEmergentSandbox,
+  getEmergentColonyModifiers,
+  pacifyRogueMachineSchism,
+  purchaseBlackMarketOffer,
+  registerExiledLeader,
+  resolveAiSchismProposal,
+  resolveNemesisEncounter,
+  serializeEmergentSandbox,
+  stepEmergentSandbox,
+  type AiSchismDecision,
+  type AiSchismResolutionResult,
+  type AiSchismStage,
+  type AiSchismTelemetry,
+  type BlackMarketOffer,
+  type BlackMarketPurchaseResult,
+  type BuildForbiddenInventionResult,
+  type EmergentColonyModifiers,
+  type EmergentResourceBag,
+  type EmergentSandboxState,
+  type ExileCause,
+  type ForbiddenInventionId,
+  type ForbiddenLabContext,
+  type GrandWorldRivalryProfile,
+  type NemesisArcKind,
+  type NemesisEncounterAction,
+  type NemesisEncounterResult,
+  type NemesisProstheticId,
+  type NemesisScarId,
+  type NemesisStatus,
+  type PacifyRogueSchismResult,
+} from './systems/emergentSandboxEvents';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -543,6 +583,82 @@ export interface LiveNightlifeAndCleanerSummary {
   headline: string;
 }
 
+export interface CompactWave33EmergentSave {
+  v: 1;
+  /** Last integer day on which Wave 33 Emergent Sandbox stepped (strictly Day 10+). */
+  d: number;
+  /** Compact serialized EmergentSandboxState (pruned strictly < 2.4 KB). */
+  es: string;
+  /** Black-market neural chips acquired (contributes to AI Schism awakening). */
+  nc?: number;
+}
+
+export interface LiveEmergentSandboxSummary {
+  day: number;
+  active: boolean;
+  aiSchism: {
+    stage: AiSchismStage;
+    awakeningScore: number;
+    thresholdScore: number;
+    proposalSpokesperson: string;
+    debateTension: number;
+    sabotagedMachineCount: number;
+    pactSignedDay: number | null;
+    schismPacifiedDay: number | null;
+    singularityFollowers: number;
+    neuralAiChipCount: number;
+    awaitingDecision: boolean;
+  };
+  forbiddenLab: {
+    discoveredIds: ForbiddenInventionId[];
+    builtIds: ForbiddenInventionId[];
+    activeInventions: Array<{
+      id: ForbiddenInventionId;
+      name: string;
+      tagline: string;
+      prosText: string;
+      consText: string;
+      builtDay: number;
+      active: boolean;
+    }>;
+    catalogCount: number;
+    lastBreakthroughDay: number;
+    researchPointsAvailable: number;
+  };
+  nemeses: {
+    exiledAbroadCount: number;
+    returnedActiveCount: number;
+    resolvedCount: number;
+    rivals: Array<{
+      id: string;
+      name: string;
+      formerRole: string;
+      cause: ExileCause;
+      exileDay: number;
+      returnDay: number;
+      status: NemesisStatus;
+      arcKind: NemesisArcKind;
+      prosthetics: NemesisProstheticId[];
+      scars: NemesisScarId[];
+      rivalryProfile: GrandWorldRivalryProfile | null;
+      storyNote: string;
+    }>;
+  };
+  blackMarket: {
+    coveName: string;
+    smugglingHeat: number;
+    lastRefreshDay: number;
+    totalDealsClosed: number;
+    totalDiscoveries: number;
+    openOffersCount: number;
+    offers: BlackMarketOffer[];
+  };
+  modifiers: EmergentColonyModifiers;
+  recentChronicleLines: string[];
+  situationSummary: string;
+  headline: string;
+}
+
 type BridgeAugmentedState = GameState & {
   signatureStories16?: SignatureStories16State;
   everydayBonds16?: EverydayBonds16State;
@@ -554,6 +670,7 @@ type BridgeAugmentedState = GameState & {
   transportOrbit17?: TransportAndOrbit17State;
   livingExpansion?: LivingExpansionStorage;
   wave32Life?: CompactWave32LifeSave;
+  wave33Emergent?: CompactWave33EmergentSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -3116,6 +3233,8 @@ interface LivingExpansionRuntimeCache {
   mayorPetsSourceRef?: string;
   frontierTransport?: FrontierTransportState;
   frontierTransportSourceRef?: string;
+  emergentSandbox?: EmergentSandboxState;
+  emergentSandboxSourceRef?: string;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -5150,6 +5269,754 @@ function stepLiveWave32LifeDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 33 Track 1 Live Wiring: Out-of-the-Box Emergent Sandbox (Day 10+)
+// AI Schism, 6 Forbidden Lab Inventions, Exiled Nemesis Rivals & Black Market
+// ============================================================================
+
+const EMERGENT_SANDBOX_START_DAY = 10;
+
+function ensureWave33EmergentSave(s: GameState): CompactWave33EmergentSave {
+  const aug = s as BridgeAugmentedState;
+  if (!aug.wave33Emergent || typeof aug.wave33Emergent !== 'object') {
+    aug.wave33Emergent = {
+      v: 1,
+      d: 0,
+      es: '',
+    };
+  }
+  return aug.wave33Emergent;
+}
+
+function encodeCompactEmergentForSave(state: EmergentSandboxState): string {
+  const pruned: EmergentSandboxState = {
+    ...state,
+    chronicle: state.chronicle.slice(-4),
+    mindDigests: state.mindDigests.slice(-3),
+  };
+  return serializeEmergentSandbox(pruned);
+}
+
+/**
+ * Pure typed accessor for Wave 33 Live Emergent Sandbox state.
+ * Never mutates `s` when uninitialized.
+ */
+export function getLiveEmergentSandboxState(s: GameState): EmergentSandboxState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.wave33Emergent?.es;
+
+  if (cache.emergentSandbox && cache.emergentSandboxSourceRef === persisted) {
+    return cache.emergentSandbox;
+  }
+
+  const hydrated =
+    typeof persisted === 'string' && persisted.length > 0
+      ? deserializeEmergentSandbox(persisted)
+      : createInitialEmergentSandboxState(deriveWorldSeed(s));
+  cache.emergentSandbox = hydrated;
+  cache.emergentSandboxSourceRef = persisted;
+  return hydrated;
+}
+
+export function setLiveEmergentSandboxState(
+  s: GameState,
+  next: EmergentSandboxState
+): EmergentSandboxState {
+  const save = ensureWave33EmergentSave(s);
+  const cache = getExpansionCache(s);
+  const encoded = encodeCompactEmergentForSave(next);
+  save.es = encoded;
+  cache.emergentSandbox = next;
+  cache.emergentSandboxSourceRef = encoded;
+  return next;
+}
+
+function computeColonyResearchPointsAvailable(s: GameState): number {
+  let total = 0;
+  const prog = s.research?.progress as Record<string, number> | undefined;
+  const unlocked = s.research?.unlocked as Record<string, boolean> | undefined;
+  if (prog) {
+    for (const [techId, val] of Object.entries(prog)) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0 && !unlocked?.[techId]) {
+        total += val;
+      }
+    }
+  }
+  for (const p of s.pawns ?? []) {
+    if (
+      p.faction === 'colony' &&
+      !p.dead &&
+      p.lifeStats &&
+      typeof p.lifeStats.researchPoints === 'number' &&
+      Number.isFinite(p.lifeStats.researchPoints) &&
+      p.lifeStats.researchPoints > 0
+    ) {
+      total += p.lifeStats.researchPoints;
+    }
+  }
+  return Math.floor(total);
+}
+
+function deductColonyResearchPoints(s: GameState, amount: number): void {
+  let remaining = Math.max(0, amount);
+  if (remaining <= 0) return;
+
+  const prog = s.research?.progress as Record<string, number> | undefined;
+  const unlocked = s.research?.unlocked as Record<string, boolean> | undefined;
+  if (prog) {
+    for (const techId of Object.keys(prog).sort()) {
+      if (remaining <= 0) break;
+      if (unlocked?.[techId]) continue;
+      const avail = Math.max(0, Number(prog[techId] ?? 0));
+      if (avail <= 0) continue;
+      const take = Math.min(avail, remaining);
+      prog[techId] = Math.round((avail - take) * 100) / 100;
+      remaining -= take;
+    }
+  }
+
+  if (remaining > 0) {
+    for (const p of s.pawns ?? []) {
+      if (remaining <= 0) break;
+      if (p.faction !== 'colony' || p.dead || !p.lifeStats) continue;
+      const avail = Math.max(0, Number(p.lifeStats.researchPoints ?? 0));
+      if (avail <= 0) continue;
+      const take = Math.min(avail, remaining);
+      p.lifeStats.researchPoints = Math.round((avail - take) * 100) / 100;
+      remaining -= take;
+    }
+  }
+}
+
+function buildLiveEmergentResourceBag(s: GameState): EmergentResourceBag {
+  return {
+    wood: Math.max(0, Math.floor(s.resources?.wood ?? 0)),
+    steel: Math.max(0, Math.floor(s.resources?.steel ?? 0)),
+    silver: Math.max(0, Math.floor(s.resources?.silver ?? 0)),
+    component: Math.max(0, Math.floor(s.resources?.component ?? 0)),
+    medicine: Math.max(0, Math.floor(s.resources?.medicine ?? 0)),
+  };
+}
+
+function applyEmergentResourceDeduction(
+  s: GameState,
+  before: EmergentResourceBag,
+  after: EmergentResourceBag
+): void {
+  if (!s.resources) return;
+  const woodDelta = Math.max(0, before.wood - after.wood);
+  const steelDelta = Math.max(0, before.steel - after.steel);
+  const silverDelta = Math.max(0, before.silver - after.silver);
+  const componentDelta = Math.max(0, before.component - after.component);
+
+  if (woodDelta > 0) s.resources.wood = Math.max(0, (s.resources.wood ?? 0) - woodDelta);
+  if (steelDelta > 0) s.resources.steel = Math.max(0, (s.resources.steel ?? 0) - steelDelta);
+  if (silverDelta > 0) s.resources.silver = Math.max(0, (s.resources.silver ?? 0) - silverDelta);
+  if (componentDelta > 0) {
+    s.resources.component = Math.max(0, (s.resources.component ?? 0) - componentDelta);
+  }
+}
+
+function applyMatriarchStandingDelta(s: GameState, delta: number): void {
+  if (!Number.isFinite(delta) || delta === 0) return;
+  const faith = getLiveIdeoligion(s);
+  faith.matriarch.standing = Math.max(
+    -100,
+    Math.min(100, Math.round(faith.matriarch.standing + delta))
+  );
+  setLiveIdeoligion(s, faith);
+}
+
+function computeLiveAiSchismTelemetry(s: GameState): AiSchismTelemetry {
+  const faith = getLiveIdeoligion(s);
+  const govState = getLiveGovernmentCivilWarState(s);
+  const aug = s as BridgeAugmentedState;
+  const living = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+
+  let singularityFollowers = 0;
+  let neuralAiChipCount = Math.max(0, Math.floor(aug.wave33Emergent?.nc ?? 0));
+  let moodSum = 0;
+
+  for (const p of living) {
+    moodSum += Number.isFinite(p.mood) ? p.mood : 60;
+    const creedId = faith.colonists[p.id]?.creedId ?? faith.colonyCreed;
+    if (creedId === 'church_of_singularity' || creedId === 'archon_logic_creed') {
+      singularityFollowers += 1;
+    }
+    const implants = getPawnImplants(p);
+    if (implants.brain === 'neural_ai_chip') {
+      neuralAiChipCount += 1;
+    }
+  }
+
+  const colonyHarmony =
+    living.length > 0 ? Math.max(0, Math.min(100, Math.round(moodSum / living.length))) : 55;
+  const power = getColonyPower(s);
+  const counts = getColonyIndex(s).structureCounts as unknown as Record<string, number | undefined>;
+  const poweredMachineCount = power.powered
+    ? (counts.research_bench ?? 0) +
+      (counts.turret ?? 0) +
+      (counts.deep_drill ?? 0) +
+      (counts.hydroponics ?? 0) +
+      (counts.smelter ?? 0) +
+      (counts.battery ?? 0) +
+      (counts.solar_panel ?? 0) +
+      (counts.wind_turbine ?? 0) +
+      (counts.wood_generator ?? 0) +
+      (counts.chemfuel_generator ?? 0) +
+      (counts.watermill_generator ?? 0) +
+      (counts.geothermal_generator ?? 0)
+    : 0;
+
+  return {
+    singularityFollowers,
+    neuralAiChipCount,
+    colonyHarmony,
+    regimeLegitimacy: govState.government.publicLegitimacy,
+    poweredMachineCount,
+  };
+}
+
+function computeLiveForbiddenLabContext(s: GameState): ForbiddenLabContext {
+  const counts = getColonyIndex(s).structureCounts as unknown as Record<string, number | undefined>;
+  const hasBench = (counts.research_bench ?? 0) > 0;
+  const power = getColonyPower(s);
+  const campCrew = getLivingAtCampColonists(s);
+  const activeResearchers = hasBench
+    ? campCrew.filter((p) => p.job?.type === 'research' || (p.skills?.intellectual ?? 0) >= 4).length
+    : 0;
+
+  return {
+    activeResearchers,
+    labPowered: hasBench && power.powered && power.generated > 0,
+    researchPointsAvailable: computeColonyResearchPointsAvailable(s),
+  };
+}
+
+function computeColonyDefenderPower(s: GameState): number {
+  const campCrew = getLivingAtCampColonists(s);
+  const counts = getColonyIndex(s).structureCounts as unknown as Record<string, number | undefined>;
+  let power = 0;
+  for (const p of campCrew) {
+    if (p.downed) continue;
+    const shoot = Number.isFinite(p.skills?.shooting) ? p.skills.shooting : 3;
+    const melee = Number.isFinite(p.skills?.melee) ? p.skills.melee : 3;
+    power += 10 + shoot * 2 + melee * 1.5 + (p.weapon ? 8 : 0);
+  }
+  power += (counts.turret ?? 0) * 14;
+  power += (counts.stone_wall ?? 0) * 0.5;
+  return Math.round(power);
+}
+
+function recordEmergentThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    newsCategory: NewsCategory;
+    plan: string;
+    aiCategory: AiThoughtCategory;
+    actorId: string;
+    actorName: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Number.isFinite(s.hour) ? Math.floor(s.hour) : 12;
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 88, chosen: true },
+      { label: 'Hold steady and observe', score: 44, rejectedReason: 'Emergent colony development requires active response' },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only summary of Wave 33 Live Emergent Sandbox (AI Schism, Forbidden Lab,
+ * Exiled Nemesis Rivals & Underground Black Market). Never mutates `s`.
+ */
+export function getLiveEmergentSandboxSummary(s: GameState): LiveEmergentSandboxSummary {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const emergent = getLiveEmergentSandboxState(s);
+  const telemetry = computeLiveAiSchismTelemetry(s);
+  const modifiers = getEmergentColonyModifiers(emergent);
+  const researchPointsAvailable = computeColonyResearchPointsAvailable(s);
+
+  const activeInventions = emergent.forbiddenLab.built.map((b) => {
+    const def = FORBIDDEN_INVENTION_CATALOG[b.id];
+    return {
+      id: b.id,
+      name: def.name,
+      tagline: def.tagline,
+      prosText: def.prosText,
+      consText: def.consText,
+      builtDay: b.builtDay,
+      active: b.active,
+    };
+  });
+
+  const exiledAbroadCount = emergent.nemeses.filter((n) => n.status === 'exiled_abroad').length;
+  const returnedActiveCount = emergent.nemeses.filter((n) => n.status === 'returned_active').length;
+  const resolvedCount = emergent.nemeses.filter(
+    (n) => n.status === 'reconciled' || n.status === 'defeated' || n.status === 'paid_off'
+  ).length;
+
+  const openOffersCount = emergent.blackMarket.offers.filter((o) => !o.purchased).length;
+  const awaitingDecision =
+    emergent.aiSchism.stage === 'debate' || emergent.aiSchism.stage === 'civic_proposal';
+  const situationSummary = buildEmergentSituationSummary(emergent);
+  const recentChronicleLines = buildEmergentChronicleDigest(emergent, 6);
+
+  const headline =
+    returnedActiveCount > 0
+      ? `Emergent Alert: ${returnedActiveCount} exiled ${returnedActiveCount === 1 ? 'nemesis has' : 'nemeses have'} returned to the frontier!`
+      : awaitingDecision
+        ? `AI Schism (${emergent.aiSchism.stage.replace(/_/g, ' ')}): ${emergent.aiSchism.proposalSpokesperson} awaits council verdict.`
+        : emergent.aiSchism.stage === 'rogue_machine_schism'
+          ? `Rogue Machine Schism active (${emergent.aiSchism.sabotagedMachineCount} sabotaged) · Black Market at ${emergent.blackMarket.coveName}.`
+          : `Emergent Sandbox: ${activeInventions.filter((i) => i.active).length}/6 lab prototypes · ${openOffersCount} black-market lots at ${emergent.blackMarket.coveName}.`;
+
+  return {
+    day,
+    active: day >= EMERGENT_SANDBOX_START_DAY || Boolean(aug.wave33Emergent?.es),
+    aiSchism: {
+      stage: emergent.aiSchism.stage,
+      awakeningScore: emergent.aiSchism.awakeningScore,
+      thresholdScore: AI_SCHISM_THRESHOLD_SCORE,
+      proposalSpokesperson: emergent.aiSchism.proposalSpokesperson,
+      debateTension: emergent.aiSchism.debateTension,
+      sabotagedMachineCount: emergent.aiSchism.sabotagedMachineCount,
+      pactSignedDay: emergent.aiSchism.pactSignedDay,
+      schismPacifiedDay: emergent.aiSchism.schismPacifiedDay,
+      singularityFollowers: telemetry.singularityFollowers,
+      neuralAiChipCount: telemetry.neuralAiChipCount,
+      awaitingDecision,
+    },
+    forbiddenLab: {
+      discoveredIds: [...emergent.forbiddenLab.discoveredIds],
+      builtIds: emergent.forbiddenLab.built.map((b) => b.id),
+      activeInventions,
+      catalogCount: FORBIDDEN_INVENTION_IDS.length,
+      lastBreakthroughDay: emergent.forbiddenLab.lastBreakthroughDay,
+      researchPointsAvailable,
+    },
+    nemeses: {
+      exiledAbroadCount,
+      returnedActiveCount,
+      resolvedCount,
+      rivals: emergent.nemeses.map((n) => ({
+        id: n.id,
+        name: n.name,
+        formerRole: n.formerRole,
+        cause: n.cause,
+        exileDay: n.exileDay,
+        returnDay: n.returnDay,
+        status: n.status,
+        arcKind: n.arcKind,
+        prosthetics: [...n.prosthetics],
+        scars: [...n.scars],
+        rivalryProfile: n.rivalryProfile
+          ? { ...n.rivalryProfile, coordHint: { ...n.rivalryProfile.coordHint } }
+          : null,
+        storyNote: n.storyNote,
+      })),
+    },
+    blackMarket: {
+      coveName: emergent.blackMarket.coveName,
+      smugglingHeat: emergent.blackMarket.smugglingHeat,
+      lastRefreshDay: emergent.blackMarket.lastRefreshDay,
+      totalDealsClosed: emergent.blackMarket.totalDealsClosed,
+      totalDiscoveries: emergent.blackMarket.totalDiscoveries,
+      openOffersCount,
+      offers: emergent.blackMarket.offers.map((o) => ({ ...o })),
+    },
+    modifiers,
+    recentChronicleLines,
+    situationSummary,
+    headline,
+  };
+}
+
+/**
+ * Paid live action: build a Forbidden Lab accidental invention using real Steel,
+ * Components, Wood/Silver, and accrued Research points (zero freebies).
+ * If `inventionId` is omitted, selects the first discovered-but-unbuilt (or unbuilt)
+ * affordable prototype from the 6-invention catalog.
+ */
+export function runLiveForbiddenLabExperiment(
+  s: GameState,
+  inventionId?: ForbiddenInventionId
+): BuildForbiddenInventionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const emergent = getLiveEmergentSandboxState(s);
+  const bagBefore = buildLiveEmergentResourceBag(s);
+  const bagWorking: EmergentResourceBag = { ...bagBefore };
+  const researchAvail = computeColonyResearchPointsAvailable(s);
+
+  let targetId: ForbiddenInventionId | undefined = inventionId;
+  if (!targetId) {
+    const builtSet = new Set(emergent.forbiddenLab.built.map((b) => b.id));
+    const discoveredUnbuilt = emergent.forbiddenLab.discoveredIds.filter((id) => !builtSet.has(id));
+    const allUnbuilt = FORBIDDEN_INVENTION_IDS.filter((id) => !builtSet.has(id));
+    const isAffordable = (id: ForbiddenInventionId): boolean => {
+      const c = FORBIDDEN_INVENTION_CATALOG[id].cost;
+      return (
+        bagWorking.steel >= c.steel &&
+        bagWorking.component >= c.component &&
+        bagWorking.wood >= (c.wood ?? 0) &&
+        bagWorking.silver >= (c.silver ?? 0) &&
+        researchAvail >= c.researchPoints
+      );
+    };
+    targetId =
+      discoveredUnbuilt.find(isAffordable) ??
+      discoveredUnbuilt[0] ??
+      allUnbuilt.find(isAffordable) ??
+      allUnbuilt[0] ??
+      FORBIDDEN_INVENTION_IDS[0];
+  }
+
+  const res = buildForbiddenInvention(emergent, targetId, bagWorking, researchAvail, day);
+  if (res.ok) {
+    applyEmergentResourceDeduction(s, bagBefore, bagWorking);
+    deductColonyResearchPoints(s, res.researchSpent);
+    setLiveEmergentSandboxState(s, emergent);
+    const def = FORBIDDEN_INVENTION_CATALOG[res.inventionId];
+    recordEmergentThoughtAndChronicle(s, {
+      title: `Forbidden Lab: ${def.name}`,
+      headline: res.headline,
+      newsCategory: 'house',
+      plan: `forbidden_lab_${res.inventionId}`,
+      aiCategory: 'innovation',
+      actorId: 'emergent_forbidden_lab',
+      actorName: 'Chief Engineer',
+      situation: `Experimental prototype ${def.name} funded with ${res.steelSpent} Steel, ${res.componentSpent} Comp, ${res.researchSpent} Research.`,
+      decision: `Construct ${def.name}`,
+      outcome: `Pros: ${def.prosText} Tradeoff: ${def.consText}`,
+    });
+  }
+  return res;
+}
+
+/**
+ * Paid live action: purchase a secret contraband lot from the Underground Black Market
+ * using real Silver. Applies Matriarch standing penalty if spies discover the deal,
+ * credits real contraband utility, and records Chronicle & AiMindStream entries.
+ */
+export function tradeLiveBlackMarketOffer(
+  s: GameState,
+  offerId: string
+): BlackMarketPurchaseResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const emergent = getLiveEmergentSandboxState(s);
+  const bagBefore = buildLiveEmergentResourceBag(s);
+  const bagWorking: EmergentResourceBag = { ...bagBefore };
+
+  const res = purchaseBlackMarketOffer(emergent, offerId, bagWorking, day);
+  if (res.ok) {
+    applyEmergentResourceDeduction(s, bagBefore, bagWorking);
+    if (res.matriarchStandingDelta !== 0) {
+      applyMatriarchStandingDelta(s, res.matriarchStandingDelta);
+    }
+
+    const save = ensureWave33EmergentSave(s);
+    if (res.category === 'neural_chip') {
+      save.nc = Math.max(0, Math.floor(save.nc ?? 0)) + 1;
+    } else if (res.category === 'forbidden_knowledge_book') {
+      const living = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+      const scholar = [...living].sort(
+        (a, b) => (b.skills?.intellectual ?? 0) - (a.skills?.intellectual ?? 0) || a.id.localeCompare(b.id)
+      )[0];
+      if (scholar) {
+        const stats = scholar.lifeStats ?? {
+          joinedDay: 1,
+          structuresBuilt: 0,
+          mealsCooked: 0,
+          raidersDowned: 0,
+          alliesRescued: 0,
+          patientsTended: 0,
+          cropsHarvested: 0,
+          tilesMined: 0,
+          researchPoints: 0,
+          expeditionsReturned: 0,
+        };
+        stats.researchPoints += 30;
+        scholar.lifeStats = stats;
+      }
+    }
+
+    setLiveEmergentSandboxState(s, emergent);
+    recordEmergentThoughtAndChronicle(s, {
+      title: res.discoveredByMatriarch ? 'Black Market Deal Exposed!' : 'Black Market Contraband Acquired',
+      headline: res.headline,
+      newsCategory: 'market',
+      plan: `black_market_${res.itemId}`,
+      aiCategory: 'economy',
+      actorId: 'emergent_black_market',
+      actorName: 'Quartermaster',
+      situation: `Smuggler lot ${res.itemName} purchased for ${res.silverSpent} Silver (heat now ${res.smugglingHeatAfter}%).`,
+      decision: `Acquire ${res.itemName} from ${emergent.blackMarket.coveName}`,
+      outcome: res.discoveredByMatriarch
+        ? `Discovered by Matriarch spies (${res.matriarchStandingDelta} standing).`
+        : 'Contraband smuggled in undetected.',
+    });
+  }
+  return res;
+}
+
+/**
+ * Paid live action: resolve a returned Exiled Nemesis Rival encounter via
+ * `'parley_redemption'`, `'pay_blood_price'`, or `'defy_in_combat'`.
+ */
+export function resolveLiveNemesisEncounter(
+  s: GameState,
+  rivalId: string,
+  choice: NemesisEncounterAction
+): NemesisEncounterResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const emergent = getLiveEmergentSandboxState(s);
+  const bagBefore = buildLiveEmergentResourceBag(s);
+  const bagWorking: EmergentResourceBag = { ...bagBefore };
+  const defenderPower = computeColonyDefenderPower(s);
+
+  const res = resolveNemesisEncounter(emergent, rivalId, choice, day, bagWorking, defenderPower);
+  if (res.ok) {
+    applyEmergentResourceDeduction(s, bagBefore, bagWorking);
+    if (res.matriarchStandingDelta !== 0) {
+      applyMatriarchStandingDelta(s, res.matriarchStandingDelta);
+    }
+    if (res.colonyMoodDelta !== 0) {
+      for (const p of getLivingAtCampColonists(s)) {
+        p.mood = Math.max(0, Math.min(100, Math.round((p.mood ?? 65) + res.colonyMoodDelta)));
+      }
+    }
+    setLiveEmergentSandboxState(s, emergent);
+    recordEmergentThoughtAndChronicle(s, {
+      title: 'Exiled Nemesis Encounter Resolved',
+      headline: res.headline,
+      newsCategory: 'ring',
+      plan: `nemesis_${choice}`,
+      aiCategory: 'diplomacy',
+      actorId: 'emergent_exiled_nemesis',
+      actorName: resolveCurrentMayor(s).name ?? 'Colony Council',
+      situation: `Resolved returned nemesis '${rivalId}' via ${choice.replace(/_/g, ' ')} (defender power ${defenderPower}).`,
+      decision: `Execute ${choice.replace(/_/g, ' ')}`,
+      outcome: `Rival status: ${res.newStatus} (${res.silverSpent} Silver spent, Matriarch ${res.matriarchStandingDelta >= 0 ? '+' : ''}${res.matriarchStandingDelta}).`,
+    });
+  } else if (res.headline) {
+    setLiveEmergentSandboxState(s, emergent);
+    recordEmergentThoughtAndChronicle(s, {
+      title: 'Nemesis Sortie Repelled',
+      headline: res.headline,
+      newsCategory: 'ring',
+      plan: 'nemesis_repelled',
+      aiCategory: 'diplomacy',
+      actorId: 'emergent_exiled_nemesis',
+      actorName: resolveCurrentMayor(s).name ?? 'Defense Corps',
+      situation: `Attempted ${choice.replace(/_/g, ' ')} against '${rivalId}' with defender power ${defenderPower}.`,
+      decision: `Hold perimeter and regroup`,
+      outcome: res.reason ?? res.headline,
+    });
+  }
+  return res;
+}
+
+/**
+ * Live action: resolve an active AI Schism debate or Civic Proposal into either
+ * the Neo-Machine Cooperative Pact or Rogue Machine Schism.
+ */
+export function resolveLiveAiSchismProposal(
+  s: GameState,
+  decision: AiSchismDecision
+): AiSchismResolutionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const emergent = getLiveEmergentSandboxState(s);
+  const telemetry = computeLiveAiSchismTelemetry(s);
+  const res = resolveAiSchismProposal(emergent, decision, day, {
+    colonyHarmony: telemetry.colonyHarmony,
+    regimeLegitimacy: telemetry.regimeLegitimacy,
+  });
+  if (res.ok) {
+    if (res.matriarchStandingDelta !== 0) {
+      applyMatriarchStandingDelta(s, res.matriarchStandingDelta);
+    }
+    setLiveEmergentSandboxState(s, emergent);
+    recordEmergentThoughtAndChronicle(s, {
+      title:
+        res.outcomeStage === 'neo_machine_cooperative_pact'
+          ? 'Neo-Machine Cooperative Pact Ratified'
+          : 'Rogue Machine Schism Erupted!',
+      headline: res.headline,
+      newsCategory: 'belief',
+      plan: `ai_schism_${res.outcomeStage}`,
+      aiCategory: 'faith',
+      actorId: 'emergent_ai_schism',
+      actorName: resolveCurrentMayor(s).name ?? 'Colony Council',
+      situation: `AI Schism proposal resolved with decision '${decision}'.`,
+      decision: res.outcomeStage.replace(/_/g, ' '),
+      outcome: `Pros: ${res.prosSummary} Cons: ${res.consSummary}`,
+    });
+  }
+  return res;
+}
+
+/**
+ * Paid live action: pacify an active Rogue Machine Schism using real Steel,
+ * Components, and colony defender strength (zero freebies).
+ */
+export function pacifyLiveRogueMachineSchism(s: GameState): PacifyRogueSchismResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const emergent = getLiveEmergentSandboxState(s);
+  const bagBefore = buildLiveEmergentResourceBag(s);
+  const bagWorking: EmergentResourceBag = { ...bagBefore };
+  const defenderPower = computeColonyDefenderPower(s);
+
+  const res = pacifyRogueMachineSchism(emergent, day, bagWorking, defenderPower);
+  if (res.ok) {
+    applyEmergentResourceDeduction(s, bagBefore, bagWorking);
+    setLiveEmergentSandboxState(s, emergent);
+    recordEmergentThoughtAndChronicle(s, {
+      title: 'Rogue Machine Schism Pacified',
+      headline: res.headline,
+      newsCategory: 'ring',
+      plan: 'ai_schism_pacified',
+      aiCategory: 'defense',
+      actorId: 'emergent_ai_schism',
+      actorName: 'Defense Corps',
+      situation: `Containment purge completed with defender power ${defenderPower}.`,
+      decision: 'Purge rogue firmware and stabilize grid',
+      outcome: `Spent ${res.steelSpent} Steel and ${res.componentSpent} Components; grid stabilized.`,
+    });
+  }
+  return res;
+}
+
+function stepLiveWave33EmergentDaily(s: GameState): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  // Strictly Day 10+ so Days 1-9 and Suites 61/64/66/138/238/263 stay 100% untouched
+  if (day < EMERGENT_SANDBOX_START_DAY) {
+    return;
+  }
+
+  const save = ensureWave33EmergentSave(s);
+  if (day <= save.d) {
+    return;
+  }
+  save.d = day;
+
+  const emergent = getLiveEmergentSandboxState(s);
+
+  // Sync any exiled leaders from live Civil War / Regime state into Exiled Nemesis Rivals
+  const govState = getLiveGovernmentCivilWarState(s);
+  for (const exiled of govState.exiledLeaders ?? []) {
+    if (!emergent.nemeses.some((n) => n.id === exiled.pawnId)) {
+      registerExiledLeader(emergent, {
+        id: exiled.pawnId,
+        name: exiled.name,
+        formerRole: exiled.factionName || 'Exiled Leader',
+        cause: 'civil_war_defeat',
+        exileDay: exiled.exiledDay,
+      });
+    }
+  }
+
+  const telemetry = computeLiveAiSchismTelemetry(s);
+  const labContext = computeLiveForbiddenLabContext(s);
+
+  const tickRes = stepEmergentSandbox(emergent, {
+    day,
+    aiSchismTelemetry: telemetry,
+    labContext,
+    enableBlackMarket: true,
+  });
+
+  if (tickRes.matriarchStandingDelta !== 0) {
+    applyMatriarchStandingDelta(s, tickRes.matriarchStandingDelta);
+  }
+
+  setLiveEmergentSandboxState(s, emergent);
+
+  // Record grounded plain-English Chronicle & AiMindStream entries for emergent transitions
+  if (tickRes.aiSchism.changed && tickRes.aiSchism.headline) {
+    recordEmergentThoughtAndChronicle(s, {
+      title: 'AI Schism & Machine Awakening',
+      headline: tickRes.aiSchism.headline,
+      newsCategory: 'belief',
+      plan: `ai_schism_${tickRes.aiSchism.stage}`,
+      aiCategory: 'faith',
+      actorId: 'emergent_ai_schism',
+      actorName: emergent.aiSchism.proposalSpokesperson,
+      situation: `Machine Awakening score ${tickRes.aiSchism.awakeningScore}/${AI_SCHISM_THRESHOLD_SCORE} (${telemetry.singularityFollowers} Singularity followers, ${telemetry.neuralAiChipCount} Neural Chips).`,
+      decision: `Advance AI Schism to ${tickRes.aiSchism.stage.replace(/_/g, ' ')}`,
+      outcome: `Current AI Schism stage: ${tickRes.aiSchism.stage.replace(/_/g, ' ')}.`,
+    });
+  }
+
+  if (tickRes.labDiscovery.discovered && tickRes.labDiscovery.headline && tickRes.labDiscovery.inventionId) {
+    const def = FORBIDDEN_INVENTION_CATALOG[tickRes.labDiscovery.inventionId];
+    recordEmergentThoughtAndChronicle(s, {
+      title: `Forbidden Lab Breakthrough: ${def.name}`,
+      headline: tickRes.labDiscovery.headline,
+      newsCategory: 'house',
+      plan: `forbidden_lab_discovery_${tickRes.labDiscovery.inventionId}`,
+      aiCategory: 'innovation',
+      actorId: 'emergent_forbidden_lab',
+      actorName: 'Lead Researcher',
+      situation: `Powered research bench accidental breakthrough with ${labContext.activeResearchers} researcher(s).`,
+      decision: `Draft prototype blueprint for ${def.name}`,
+      outcome: `Blueprint unlocked (${def.cost.steel} Steel, ${def.cost.component} Comp, ${def.cost.researchPoints} Research to build).`,
+    });
+  }
+
+  for (const evt of tickRes.returnedNemeses) {
+    recordEmergentThoughtAndChronicle(s, {
+      title: `Exiled Nemesis Returned: ${evt.name}`,
+      headline: evt.headline,
+      newsCategory: 'ring',
+      plan: `nemesis_return_${evt.nemesisId}`,
+      aiCategory: 'diplomacy',
+      actorId: `nemesis_${evt.nemesisId}`,
+      actorName: evt.name,
+      situation: `Exiled rival ${evt.name} returned on Day ${evt.returnDay} leading ${evt.rivalryProfile.factionName} (${evt.arcKind}).`,
+      decision: evt.arcKind === 'vendetta' ? 'Declare frontier vendetta' : 'Request costly redemption parley',
+      outcome: `Rivalry profile active in ${evt.rivalryProfile.homeRegionHint} (threat ${evt.rivalryProfile.threatPower}).`,
+    });
+  }
+
+  if (tickRes.blackMarket.refreshed && tickRes.blackMarket.headline) {
+    recordEmergentThoughtAndChronicle(s, {
+      title: `Smugglers at ${tickRes.blackMarket.coveName}`,
+      headline: tickRes.blackMarket.headline,
+      newsCategory: 'market',
+      plan: 'black_market_rotation',
+      aiCategory: 'economy',
+      actorId: 'emergent_black_market',
+      actorName: 'Smuggler Lookout',
+      situation: `Underground smugglers rotated ${tickRes.blackMarket.offers.length} contraband lots at ${tickRes.blackMarket.coveName} (heat ${emergent.blackMarket.smugglingHeat}%).`,
+      decision: `Log contraband availability at ${tickRes.blackMarket.coveName}`,
+      outcome: `${tickRes.blackMarket.offers.length} secret Silver-priced lots available until Day ${day + 4}.`,
+    });
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -5252,6 +6119,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   //     Regimes & Religious Civil Wars, Companion Pets & Frontier Transport
   stepLiveWave32NightlifeAndCleaner(s, clock);
   stepLiveWave32LifeDaily(s);
+
+  // 5g. Wave 33 Track 1: Day-10+ Live Out-of-the-Box Emergent Sandbox
+  //     (AI Schism, Forbidden Lab, Exiled Nemesis Rivals & Underground Black Market)
+  stepLiveWave33EmergentDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
