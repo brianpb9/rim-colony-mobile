@@ -559,16 +559,39 @@ export interface WatchActiveDecree {
   focus?: string;
 }
 
+export interface WatchElectedLeader {
+  id: string;
+  name: string;
+  atCamp: boolean;
+}
+
 export interface WatchVillageHudSummary {
   gatesOpen: boolean;
   physicalInnGuests: WatchPhysicalInnGuest[];
   activeDecree: WatchActiveDecree | null;
+  electedLeader: WatchElectedLeader | null;
   enclosedRoomCount: number;
+}
+
+/**
+ * Formats the compact WatchBar Leader / Decree pill text cleanly for both
+ * Day-1 elected Leaders (before the first council speech) and active decrees.
+ */
+export function formatWatchLeaderPillText(
+  summary: Pick<WatchVillageHudSummary, 'electedLeader' | 'activeDecree'>
+): string | null {
+  const leaderName = summary.electedLeader?.name?.trim() || '';
+  const decreeText = summary.activeDecree?.text?.trim() || '';
+  if (leaderName && decreeText) return `Leader: ${leaderName} · ${decreeText}`;
+  if (decreeText) return `Leader Decree · ${decreeText}`;
+  if (leaderName) return `Leader: ${leaderName}`;
+  return null;
 }
 
 /**
  * Pure read-only summary for the compact Watch Mode village pulse strip:
  * wanderer gate status, physical Frontier Inn guests walking on the map,
+ * active elected Leader / Mayor (even on Day 1 before first council speech),
  * latest Leader LLM decree (leader_speech / strategic_note), and enclosed room count.
  */
 export function buildWatchVillageHudSummary(state: GameState): WatchVillageHudSummary {
@@ -582,6 +605,18 @@ export function buildWatchVillageHudSummary(state: GameState): WatchVillageHudSu
       x: p.x,
       y: p.y,
     }));
+
+  const livingColonists = (state.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const leaderPawn =
+    (state.mayorId ? livingColonists.find((p) => p.id === state.mayorId) : undefined) ??
+    livingColonists.find((p) => p.isMayor === true);
+  const electedLeader: WatchElectedLeader | null = leaderPawn
+    ? {
+        id: leaderPawn.id,
+        name: adviserModule.sanitizeCouncilText(leaderPawn.name, 24) || 'Leader',
+        atCamp: isAtCamp(leaderPawn),
+      }
+    : null;
 
   const directives = adviserModule.getCivDirectives(state);
   const rawDecreeText = directives?.lastLeaderSpeech || directives?.strategicNote || '';
@@ -601,6 +636,7 @@ export function buildWatchVillageHudSummary(state: GameState): WatchVillageHudSu
     gatesOpen,
     physicalInnGuests,
     activeDecree,
+    electedLeader,
     enclosedRoomCount,
   };
 }
@@ -946,16 +982,18 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
       spotlightBucket,
       state.autopilot?.enabled,
       state.autopilot?.invite,
+      state.mayorId,
       state.pawns.length,
       state.living?.serial,
       gatesVersion,
     ]
   );
+  const leaderPillText = formatWatchLeaderPillText(villageHud);
   const showRaidScales = hasActiveRaidForBattleScales(state);
   const showPulseStrip =
     autopilotActive ||
     villageHud.physicalInnGuests.length > 0 ||
-    Boolean(villageHud.activeDecree) ||
+    Boolean(leaderPillText) ||
     districts.length > 0 ||
     Boolean(pendingStorylet) ||
     Boolean(pendingMortalChoice);
@@ -1119,20 +1157,36 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             <span className="rf-nums">Inn: {villageHud.physicalInnGuests.length}</span>
           </button>
         )}
-        {villageHud.activeDecree && (
+        {leaderPillText && (
           <button
             type="button"
             data-testid="watch-leader-decree-pill"
             onClick={() => {
-              if (onOpenLiveDrama) onOpenLiveDrama();
-              else openPanel({ kind: 'transcript' });
+              if (villageHud.activeDecree) {
+                if (onOpenLiveDrama) onOpenLiveDrama();
+                else openPanel({ kind: 'transcript' });
+              } else if (villageHud.electedLeader?.atCamp && present(state, villageHud.electedLeader.id)) {
+                onFollow(villageHud.electedLeader.id);
+              } else if (onOpenLiveDrama) {
+                onOpenLiveDrama();
+              } else {
+                openPanel({ kind: 'transcript' });
+              }
             }}
-            aria-label={`Leader Decree: ${villageHud.activeDecree.text}`}
-            title={`Leader Decree: ${villageHud.activeDecree.text}`}
+            aria-label={
+              villageHud.activeDecree
+                ? `Leader Decree${villageHud.electedLeader ? ` (${villageHud.electedLeader.name})` : ''}: ${villageHud.activeDecree.text}`
+                : `Leader: ${villageHud.electedLeader?.name ?? 'Colony'}`
+            }
+            title={
+              villageHud.activeDecree
+                ? `Leader Decree${villageHud.electedLeader ? ` (${villageHud.electedLeader.name})` : ''}: ${villageHud.activeDecree.text}`
+                : `Leader: ${villageHud.electedLeader?.name ?? 'Colony'}`
+            }
             className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#15252E]/94 border border-[#65B5CE]/55 text-[#DCEFF5] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#98DBEC]"
           >
             <Crown size={13} className="text-[#98DBEC] shrink-0" aria-hidden />
-            <span className="max-w-[170px] truncate">Leader Decree · {villageHud.activeDecree.text}</span>
+            <span className="max-w-[170px] truncate">{leaderPillText}</span>
           </button>
         )}
         {districts.map((d) => (

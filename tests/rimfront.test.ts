@@ -122,6 +122,10 @@ import { runWave14LiveCivicLoopTests } from './wave14LiveCivicLoop.test';
 import { runWave14CivicEdictsUiTests } from './wave14CivicEdictsUi.test';
 import { runWave14LlmGovernanceTests } from './wave14LlmGovernance.test';
 import { runWave14WorldMysteryUiTests } from './wave14WorldMysteryUi.test';
+import { runWave15CombatTacticsTests } from './wave15CombatTactics.test';
+import { runWave15FamilyGenerationsTests } from './wave15FamilyGenerations.test';
+import { runWave15EchoDynastyTests } from './wave15EchoDynasty.test';
+import { runWave15LandscapeHudPolishTests } from './wave15LandscapeHudPolish.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5824,6 +5828,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 170 (Wave 14 Civic Charter Edicts, Frontier Festivals & Citizen Venues UI — Max-2 Tradeoff Controls, Meal Costs & 390px Mobile Fit)',fn:async()=>{const r=await runWave14CivicEdictsUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 171 (Wave 14 Leader LLM Civic Governance — Compact Context, Strict Edict/Festival Parser, Real Costs & On-Map Decrees)',fn:async()=>{const r=await runWave14LlmGovernanceTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 172 (Wave 14 Frontier Mystery Chains & Autonomous Scouting UI — 3 Multi-Stage Chains, Anti-Farming Clarity & Scouting Gates)',fn:async()=>{const r=await runWave14WorldMysteryUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 173 (Wave 15 Smart Armory, Tactical Defense & Raider Commander AI — Real Paid Arming, Wounded Peel-Back, Triage & Flank/Parley AI)',fn:async()=>{const r=await runWave15CombatTacticsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 174 (Wave 15 Multi-Generation Family Legacy & 2.5D Life Stages — Kinship Oaths, Open-Gate Gen-2 Births, Child/Elder Silhouettes & Hearth Sparks)',fn:async()=>{const r=await runWave15FamilyGenerationsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 175 (Wave 15 Echo Dynasty & Autonomous Sister Cities — Truthful Reserves, Ghost Outposts, Trade Pact/Federation Treaties & WorldModal UI)',fn:async()=>{const r=await runWave15EchoDynastyTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 176 (Wave 15 Landscape 844x390 Overlap Fix, 390px Colony Name Fit & Day-1 WatchBar Leader Pill — Zero Occlusion & >=44px Mobile UX)',fn:async()=>{const r=await runWave15LandscapeHudPolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

@@ -86,13 +86,17 @@ import {
   type WorldEraRecord,
 } from '../game/world/worldCalendar';
 import {
+  buildEchoDynastySummary,
   ensureDynamicHistfigsAndCorridors,
   generatePreLandingWorldHistory,
   getAutonomousScoutingState,
   loadMetaLegacyVault,
+  negotiateEchoCityTreaty,
   requestFactionFavor,
   respondToFactionDemand,
   type CityPolicyId,
+  type EchoCityProposalKind,
+  type EchoCityStance,
   type FactionDemandResponseResult,
   type FactionDemandSpec,
   type FactionFavorKind,
@@ -2602,9 +2606,37 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const [orbitalConfirmArmed, setOrbitalConfirmArmed] = useState(false);
   const [geoFeedback, setGeoFeedback] = useState<string | null>(null);
   const [factionFeedback, setFactionFeedback] = useState<string | null>(null);
+  const [echoDynastyFeedback, setEchoDynastyFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [diplomacyTick, setDiplomacyTick] = useState(0);
   const geopoliticsVm = useMemo(() => buildWorldGeopoliticsViewModel(state), [state, diplomacyTick]);
   const diplomacyVm = useMemo(() => buildInteractiveDiplomacyViewModel(state), [state, diplomacyTick]);
+  const echoDynastyVm = useMemo(() => buildEchoDynastySummary(state), [state, diplomacyTick]);
+
+  const handleEchoDynastyProposal = (
+    cityId: string,
+    proposal: EchoCityProposalKind
+  ) => {
+    const res = negotiateEchoCityTreaty(state, cityId, proposal);
+    setEchoDynastyFeedback({ ok: res.ok, text: res.message });
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const echoStanceBadgeClass = (stance: EchoCityStance): string => {
+    if (stance === 'ally') {
+      return 'bg-[#71BD88]/20 border-[#71BD88]/55 text-[#9BDFAC]';
+    }
+    if (stance === 'trade_partner') {
+      return 'bg-[#65B5CE]/20 border-[#65B5CE]/55 text-[#A1DCEB]';
+    }
+    if (stance === 'rival') {
+      return 'bg-[#E8AD55]/20 border-[#E8AD55]/55 text-[#FFCA80]';
+    }
+    return 'bg-[#E56358]/20 border-[#E56358]/55 text-[#F08076]';
+  };
 
   const handleSurveyPreLandingHistory = () => {
     const history = generatePreLandingWorldHistory(state, state.mapSeed ?? 7001);
@@ -4707,7 +4739,210 @@ export const WorldModal: React.FC<WorldModalProps> = ({
           {/* TAB 4: ECHO & TIME-LAPSE                                       */}
           {/* ============================================================== */}
           {tab === 'legacy' && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="space-y-3">
+              {/* Wave 15 Track 3: Echo Dynasty & Sister Cities */}
+              <section
+                className="rim-panel rounded-2xl p-3.5 space-y-3"
+                data-testid="echo-dynasty-panel"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Crown className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden="true" />
+                    <h3 className="rim-display text-base font-bold text-[#F1EDE2] truncate">
+                      Echo Dynasty &amp; Sister Cities
+                    </h3>
+                  </div>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums">
+                    {echoDynastyVm.totalCities === 0
+                      ? '0 sister cities'
+                      : `${echoDynastyVm.livingCities} living · ${echoDynastyVm.alliedCities} allied · ${echoDynastyVm.federatedCities} federated`}
+                  </span>
+                </div>
+
+                {echoDynastyFeedback && (
+                  <div
+                    role="status"
+                    className={`rounded-xl p-2.5 text-xs flex items-start justify-between gap-2 border ${
+                      echoDynastyFeedback.ok
+                        ? 'bg-[#193026] border-[#71BD88]/60 text-[#D6EFE0]'
+                        : 'bg-[#2C2022] border-[#E56358]/55 text-[#F5C6C1]'
+                    }`}
+                  >
+                    <span className="leading-snug">{echoDynastyFeedback.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setEchoDynastyFeedback(null)}
+                      aria-label="Dismiss Echo Dynasty status"
+                      className="min-h-[44px] min-w-[44px] -my-2 -mr-1.5 flex items-center justify-center rounded-lg text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+
+                {echoDynastyVm.cities.length === 0 ? (
+                  <div
+                    data-testid="echo-dynasty-empty"
+                    className="rounded-xl bg-[#11191C]/85 border border-[#AEC0C1]/20 p-3 space-y-1.5"
+                  >
+                    <div className="text-xs font-bold text-[#FFCA80]">
+                      {echoDynastyVm.emptyStateHeadline}
+                    </div>
+                    <p className="text-xs text-[#AEC0C1] leading-relaxed">
+                      {echoDynastyVm.emptyStateBody}
+                    </p>
+                    <div className="text-[11px] text-[#A1DCEB] rf-nums pt-0.5">
+                      Colony Treasury: <strong>{Math.max(0, Math.floor(state.resources.silver ?? 0))} Silver</strong>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    data-testid="echo-dynasty-grid"
+                    className="grid grid-cols-1 md:grid-cols-2 gap-2.5"
+                  >
+                    {echoDynastyVm.cities.map((city) => {
+                      const disabledNotes: string[] = [];
+                      if (city.isUninhabited) {
+                        disabledNotes.push(
+                          'Uninhabited outpost (0 pop) — awaits frontier migrants before treaties or aid.'
+                        );
+                      } else {
+                        if (!city.actions.tradePact.enabled && !city.actions.tradePact.active && city.actions.tradePact.disabledReason) {
+                          disabledNotes.push(`Trade Pact: ${city.actions.tradePact.disabledReason}`);
+                        }
+                        if (!city.actions.federation.enabled && !city.actions.federation.active && city.actions.federation.disabledReason) {
+                          disabledNotes.push(`Federation: ${city.actions.federation.disabledReason}`);
+                        }
+                        if (!city.actions.emergencyAid.enabled && city.actions.emergencyAid.disabledReason) {
+                          disabledNotes.push(`Aid: ${city.actions.emergencyAid.disabledReason}`);
+                        }
+                      }
+
+                      return (
+                        <article
+                          key={city.cityId}
+                          data-testid={`echo-city-${city.cityId}`}
+                          className="rounded-xl bg-[#162125] border border-[#AEC0C1]/25 p-3 space-y-2.5 min-w-0"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <h4 className="text-sm font-bold text-[#F1EDE2] truncate">
+                                  {city.cityName}
+                                </h4>
+                                {city.treaties.includes('federation_charter') && (
+                                  <span className="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-[#71BD88]/20 border border-[#71BD88]/50 text-[#9BDFAC]">
+                                    Federation
+                                  </span>
+                                )}
+                                {!city.treaties.includes('federation_charter') &&
+                                  city.treaties.includes('mutual_trade_pact') && (
+                                    <span className="text-[10px] font-extrabold uppercase px-1.5 py-0.5 rounded bg-[#65B5CE]/20 border border-[#65B5CE]/50 text-[#A1DCEB]">
+                                      Trade Pact
+                                    </span>
+                                  )}
+                              </div>
+                              <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                                <strong className={city.isUninhabited ? 'text-[#F08076]' : 'text-[#F1EDE2]'}>
+                                  {city.populationLabel}
+                                </strong>
+                                {city.leaderName
+                                  ? ` · ${city.leaderName} · ${city.policyLabel}`
+                                  : ' · No Living Council'}
+                              </div>
+                            </div>
+                            <span
+                              data-testid={`echo-stance-${city.cityId}`}
+                              className={`text-[10px] font-extrabold uppercase px-2 py-0.5 rounded border shrink-0 ${echoStanceBadgeClass(city.stance)}`}
+                            >
+                              {city.stanceLabel}
+                            </span>
+                          </div>
+
+                          {/* Real Reserves */}
+                          <div className="grid grid-cols-3 gap-1.5 text-[11px] rf-nums">
+                            <div className="rounded-lg bg-[#11191C]/85 border border-white/10 px-2 py-1 text-[#F1EDE2]">
+                              <span className="text-[#AEC0C1]">Meals </span>
+                              <strong>{city.reserves.meals}</strong>
+                            </div>
+                            <div className="rounded-lg bg-[#11191C]/85 border border-white/10 px-2 py-1 text-[#F1EDE2]">
+                              <span className="text-[#AEC0C1]">Steel </span>
+                              <strong>{city.reserves.steel}</strong>
+                            </div>
+                            <div className="rounded-lg bg-[#11191C]/85 border border-white/10 px-2 py-1 text-[#F1EDE2]">
+                              <span className="text-[#AEC0C1]">Silver </span>
+                              <strong>{city.reserves.silver}</strong>
+                            </div>
+                          </div>
+
+                          {/* Latest Autonomous Chronicle Line */}
+                          {city.latestChronicle && (
+                            <p className="text-[11px] text-[#C7D6D7] leading-snug bg-[#11191C]/75 rounded-lg px-2.5 py-1.5 border border-white/5">
+                              {city.latestChronicle}
+                            </p>
+                          )}
+
+                          {/* 1-Tap Treaty & Aid Controls (>= 44px touch targets) */}
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                            <button
+                              type="button"
+                              disabled={!city.actions.tradePact.enabled}
+                              title={city.actions.tradePact.disabledReason ?? 'Sign Mutual Trade Pact'}
+                              onClick={() =>
+                                handleEchoDynastyProposal(city.cityId, 'mutual_trade_pact')
+                              }
+                              className={`min-h-[44px] w-full px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                                city.actions.tradePact.active
+                                  ? 'bg-[#193026] border border-[#71BD88]/55 text-[#9BDFAC]'
+                                  : 'rim-btn-steel disabled:opacity-45'
+                              }`}
+                            >
+                              {city.actions.tradePact.label}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!city.actions.federation.enabled}
+                              title={city.actions.federation.disabledReason ?? 'Ratify Frontier Federation'}
+                              onClick={() =>
+                                handleEchoDynastyProposal(city.cityId, 'federation_charter')
+                              }
+                              className={`min-h-[44px] w-full px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                                city.actions.federation.active
+                                  ? 'bg-[#193026] border border-[#71BD88]/55 text-[#9BDFAC]'
+                                  : 'rim-btn-brass disabled:opacity-45'
+                              }`}
+                            >
+                              {city.actions.federation.label}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!city.actions.emergencyAid.enabled}
+                              title={city.actions.emergencyAid.disabledReason ?? 'Request Emergency Aid from Surplus'}
+                              onClick={() =>
+                                handleEchoDynastyProposal(city.cityId, 'request_emergency_aid')
+                              }
+                              className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl rim-btn-steel text-xs font-bold disabled:opacity-45"
+                            >
+                              {city.actions.emergencyAid.label}
+                            </button>
+                          </div>
+
+                          {/* Truthful Disabled Reasons */}
+                          {disabledNotes.length > 0 && (
+                            <ul className="space-y-0.5 text-[11px] text-[#AEC0C1] leading-snug pt-0.5">
+                              {disabledNotes.map((note, idx) => (
+                                <li key={idx}>• {note}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               {/* 6-Second Colony Growth Time-Lapse Replay */}
               <div className="rim-panel rounded-2xl p-3.5 flex flex-col justify-between gap-3">
                 <div className="space-y-2.5">
@@ -5275,6 +5510,7 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                     </div>
                   )}
                 </div>
+              </div>
               </div>
             </div>
           )}

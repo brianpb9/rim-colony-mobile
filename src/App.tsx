@@ -1476,11 +1476,11 @@ export function App() {
   const planTools = freeHUD && (
     <div className="pointer-events-auto flex gap-1.5 text-[12px] font-bold">
           <button type="button" data-plan-source="plans" onClick={() => openPlans()}
-            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
+            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] px-1.5 whitespace-nowrap flex flex-col justify-center items-center gap-0.5">
             <ClipboardList size={17} className="text-[#E8AD55]" />Plans
           </button>
           <button type="button" onClick={() => enterWatch('director')}
-            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] flex flex-col justify-center items-center gap-0.5">
+            className="rim-panel rounded-xl min-h-[46px] min-w-[54px] px-1.5 whitespace-nowrap flex flex-col justify-center items-center gap-0.5">
             <Eye size={17} className="text-[#E8AD55]" />{delegatedSession ? 'Hands-free' : 'Watch'}
           </button>
     </div>
@@ -1692,15 +1692,15 @@ export function App() {
         <div
           className={`pointer-events-auto flex items-center justify-between rim-panel rounded-xl shadow-lg ${
             shortLandscape ? 'py-0.5' : 'py-1.5'
-          } ${isExtraNarrow ? 'gap-0.5 px-1' : isNarrow ? 'gap-1 px-1.5' : 'gap-2 px-2.5'}`}
+          } ${isExtraNarrow ? 'gap-0.5 px-1' : isNarrow ? 'gap-0.5 px-1' : 'gap-2 px-2.5'}`}
         >
           {/* Colony + Day/Clock + Weather */}
-          <div className={`flex items-center flex-1 min-w-0 ${isExtraNarrow ? 'gap-0.5' : isNarrow ? 'gap-1' : 'gap-2'}`}>
+          <div className={`flex items-center flex-1 min-w-0 ${isExtraNarrow ? 'gap-0.5' : isNarrow ? 'gap-0.5' : 'gap-2'}`}>
             <button
               type="button"
               onClick={() => setResearchTradeTab('overview')}
               className={`flex items-center min-h-[44px] rounded-lg hover:bg-[#26363B] active:scale-[0.98] transition text-left min-w-0 ${
-                isExtraNarrow ? 'gap-1 px-0.5 flex-1' : isNarrow ? 'gap-1 px-1.5' : 'gap-1.5 px-2'
+                isExtraNarrow ? 'gap-1 px-0.5 flex-1' : isNarrow ? 'gap-1 px-1 flex-1 max-w-[168px]' : 'gap-1.5 px-2'
               }`}
               title="Open Colony Overview"
             >
@@ -1708,7 +1708,7 @@ export function App() {
               <div className="min-w-0 flex-1 leading-tight">
                 <div
                   className={`rim-display rf-colony-name font-bold truncate whitespace-nowrap text-[#F1EDE2] ${
-                    isExtraNarrow ? 'text-[12px] tracking-normal' : isNarrow ? 'text-[13px] tracking-wide' : 'text-sm tracking-wide'
+                    isExtraNarrow ? 'text-[12px] tracking-normal' : isNarrow ? 'text-[13px] tracking-normal' : 'text-sm tracking-wide'
                   }`}
                 >
                   {state.colonyName}

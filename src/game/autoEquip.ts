@@ -43,18 +43,36 @@ function affinity(p:Pawn,k:KitKind){
   }
 }
 
+const WEAPON_TIER: Record<WeaponType, number> = {
+  fists: 0,
+  club: 1,
+  knife: 2,
+  bow: 3,
+  pistol: 4,
+  smg: 5,
+  rifle: 6,
+  charge_rifle: 7,
+};
+
 function options(s:GameState,p:Pawn,air:number) {
   const choices:Pickup[]=[];
   const unarmed=p.weapon==='fists';
   const meleeHeld=!unarmed && !!WEAPONS[p.weapon]?.melee;
-  if(!p.gearLocked && !p.storedWeapon && (unarmed || meleeHeld) && (p.age??18)>=18) {
+  const curRank=WEAPON_TIER[p.weapon]??0;
+  const starterRanged=!unarmed && !meleeHeld && (p.weapon==='pistol' || p.weapon==='bow');
+  const upgradeableRifle=p.weapon==='rifle';
+  if(!p.gearLocked && !p.storedWeapon && (unarmed || meleeHeld || starterRanged || upgradeableRifle) && (p.age??18)>=18) {
     for(const id of Object.keys(WEAPONS) as WeaponType[]){
       const count=s.weaponStash?.[id]??0;
       if(id==='fists'||!Number.isSafeInteger(count)||count<1)continue;
       const w=WEAPONS[id];
-      if(meleeHeld && (w.melee || (w.requiresTech && !s.research.unlocked[w.requiresTech])))continue;
+      const nextRank=WEAPON_TIER[id]??0;
+      if(!unarmed){
+        if(w.melee || (w.requiresTech && !s.research.unlocked[w.requiresTech]))continue;
+        if(!meleeHeld && nextRank<=curRank)continue;
+      }
       const fitPts=fitsFor(s,id).find(f=>f.holder===undefined)?.points??0;
-      const base=unarmed?65:40;
+      const base=unarmed?72:meleeHeld?44:starterRanged?28:24;
       choices.push({kind:'weapon',id,name:w.name,
         score:base+(w.melee?p.skills.melee:p.skills.shooting)+w.range+w.damage/5+fitPts});
     }
@@ -101,11 +119,14 @@ export function releasePickups(s:GameState){
 function collect(s:GameState,p:Pawn,o:Trip) {
   // No stock leaves the shelf before the worker arrives. Revalidate the
   // named item and its slot, including any intervening manual assignment.
+  const wasUnarmed=p.weapon==='fists';
   const choice=options(s,p,getAmbientTemperature(s)).find(a=>same(a,o));
   leave(p);
   if(!choice)return;
   if(o.kind==='weapon'){
     if(!equipColonistWeapon(s,p.id,o.id as WeaponType,true))return;
+    // Allow the next unarmed colonist to dispatch promptly without racing for the same item.
+    if(wasUnarmed)reviews.delete(s);
   }else if(o.kind==='tool'){
     if(!changeWorkGear(s,p,o.id))return;
   }else{
@@ -118,6 +139,19 @@ function collect(s:GameState,p:Pawn,o:Trip) {
   }
   emitLiving(s,{kind:'effect',actor:p.id,plan:o.plan,decision:o.decision,action:'equip',
     before:'Available',after:'Equipped',target:o.id,text:p.name+' equipped '+choice.name+'.',x:p.x,y:p.y});
+}
+
+function canPauseForPickup(p:Pawn,o:Pickup):boolean {
+  const jt=p.job.type;
+  const rangedUpgrade=o.kind==='weapon' && p.weapon!=='fists' && !WEAPONS[p.weapon]?.melee;
+  if(rangedUpgrade)return jt==='idle' || jt==='play_pet';
+  if(jt==='idle'||jt==='hearth'||jt==='recreation'||jt==='play_pet'||(jt==='socialize'&&!p.job.lesson))return true;
+  // Let unarmed adults briefly pause at the start of routine haul/chore transitions to grab an available weapon.
+  if(o.kind==='weapon' && p.weapon==='fists' && !p.carrying && (p.job.progress??0)<=0.05 &&
+     (jt==='haul'||jt==='chop'||jt==='harvest'||jt==='sow'||jt==='clean')){
+    return true;
+  }
+  return false;
 }
 
 export function stepAutoEquip(s:GameState,unsafe:(s:GameState)=>unknown){
@@ -139,8 +173,9 @@ export function stepAutoEquip(s:GameState,unsafe:(s:GameState)=>unknown){
   if((reviews.get(s)??0)>s.gameTime)return;
   reviews.set(s,s.gameTime+.7);
   if(unsafe(s))return;
-  const air=getAmbientTemperature(s),candidates=s.pawns.filter(p=>(p.job.type==='idle'||p.job.type==='hearth'||p.job.type==='recreation'||p.job.type==='play_pet'||(p.job.type==='socialize'&&!p.job.lesson))&&free(s,p))
-    .flatMap(p=>options(s,p,air).map(o=>({p,o}))).sort((a,b)=>b.o.score-a.o.score);
+  const air=getAmbientTemperature(s),candidates=s.pawns.filter(p=>free(s,p))
+    .flatMap(p=>options(s,p,air).filter(o=>canPauseForPickup(p,o)).map(o=>({p,o})))
+    .sort((a,b)=>b.o.score-a.o.score);
   if(!candidates.length)return;
   const zones=storageTiles(s);
   const local=!zones.length && !s.stockDelivery?.hasZone && !s.tiles.some(row=>row.some(t=>t.zone==='stockpile'));
@@ -154,7 +189,7 @@ export function stepAutoEquip(s:GameState,unsafe:(s:GameState)=>unknown){
     const plan='collect-'+s.living!.serial;
     const decision=emitLiving(s,{kind:'decision',actor:p.id,plan,choice:o.name,x:t?.x,y:t?.y,
       text:'I’ll collect '+o.name+' from '+(local?'local storage.':'the stockpile.'),
-      why:o.kind==='weapon'?(p.weapon==='fists'?'I have no weapon.':'An idle ranged weapon is available.'):o.kind==='coat'?'I need a layer for this weather.':'This matches my work.'});
+      why:o.kind==='weapon'?(p.weapon==='fists'?'I have no weapon.':WEAPONS[p.weapon]?.melee?'An idle ranged weapon is available.':'A stronger firearm is ready in the armory.'):o.kind==='coat'?'I need a layer for this weather.':'This matches my work.'});
     const pickup={...o,decision,plan,session:s.living!.sessions};
     if(!t||at(p,t))return collect(s,p,pickup);
     p.job={type:'move',label:'Collecting '+o.name,targetX:t.x,targetY:t.y,pickup};

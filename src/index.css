@@ -341,6 +341,15 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
 }
 @media(max-width:419px) {
   .rf-compact-map { padding-inline: max(8px,var(--sal)) max(8px,var(--sar)); }
+  .rf-play-hud {
+    padding-left: max(6px, var(--sal));
+    padding-right: max(6px, var(--sar));
+  }
+  .rf-play-hud > :first-child button[title="Open Colony Overview"] {
+    flex: 1 1 auto;
+    min-width: 112px;
+  }
+  .rf-colony-name { letter-spacing: 0.01em; }
   .rf-play-hud > :first-child button[aria-label^="Set speed"] {
     padding-inline:0;
     width:44px;
@@ -386,6 +395,16 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
   background:#283b41;border:1px solid #44565a;font-weight:bold;
 }
 .rf-auto-sheet button[aria-pressed=true]{background:#efb45b;color:#152329}
+@media(max-width:419px) {
+  .rf-auto-button {
+    width: 80px;
+    padding-inline: 4px;
+    font-size: 11px;
+    line-height: 1.15;
+  }
+  .rf-auto-button strong { gap: 3px; white-space: nowrap; }
+  .rf-auto-button span { font-size: 9.5px; letter-spacing: -0.01em; white-space: nowrap; }
+}
 @media(max-width:360px) {
   .rf-play-hud,
   .rf-play-hud.rf-compact-map {
@@ -424,6 +443,30 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
 .rf-battle-person > :first-child {max-height:min(44dvh,calc(100dvh - 300px - var(--sat) - var(--sab)));overflow-y:auto}
 .rf-play-hud:has(.rf-auto-sheet) { z-index:42; }
 .rf-play-hud > :first-child .rf-auto-sheet button[aria-label^="Set speed"] { flex:1; width:auto; max-width:none; font-size:15px; }
+
+/* Short landscape safe center lane for LiveDramaRibbon & WatchBar HUD (e.g. 844x390):
+   keep clear of left Plans/Hands-free rail and right Zoom/Center rail with zero occlusion. */
+@media (max-height: 460px) and (orientation: landscape) {
+  .rf-live-drama-ribbon {
+    width: min(344px, calc(100vw - 296px - var(--sal) - max(var(--sar), var(--rf-feedback))));
+    max-width: min(344px, calc(100% - 260px));
+    max-height: 48px;
+    margin-inline: auto;
+  }
+  .rf-live-drama-drawer {
+    left: auto;
+    right: calc(max(10px, var(--sar), var(--rf-feedback)) + 54px);
+    top: calc(max(6px, var(--sat)) + 54px);
+    bottom: calc(max(6px, var(--sab)) + 68px);
+    width: min(344px, calc(100vw - 234px - var(--sal) - max(var(--sar), var(--rf-feedback))));
+    max-height: calc(100dvh - var(--sat) - var(--sab) - 130px);
+  }
+  .rw-watch [data-testid="watch-scene-spotlight"],
+  .rw-watch [data-testid="watch-district-pulse"] {
+    align-self: flex-start;
+    max-width: min(440px, calc(100% - 340px));
+  }
+}
 
 [data-testid="phone-ai"] select {
   -webkit-appearance: none;

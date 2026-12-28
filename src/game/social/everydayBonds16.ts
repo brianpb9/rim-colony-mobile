@@ -1,6 +1,8 @@
 import { isAtCamp } from '../character/journey';
-import { isTileIndoors } from '../colonyIndex';
+import { getColonyIndex, isTileIndoors } from '../colonyIndex';
+import { WEAPONS } from '../constants';
 import { getColonyPower } from '../engine';
+import { createColonist, createInitialLifeStats } from '../mapGen';
 import { findPath, isTileWalkable } from '../pathfinding';
 import { announce } from '../world/campNews';
 import type {
@@ -549,6 +551,133 @@ export interface SpaceQualityAssessment {
   occupantCount: number;
 }
 
+// Wave 15: Multi-Generation Family Legacy, Mentorship & Heirloom Naming
+export type FamilyLifeStage = 'child' | 'youth' | 'adult' | 'elder';
+
+export type FamilyLineageRole = 'parent' | 'mentor' | 'ward' | 'heir' | 'spouse' | 'child';
+
+export type PawnWithFamilyMeta = Pawn & {
+  generation?: number;
+  lifeStage?: FamilyLifeStage;
+  parentIds?: string[];
+  heirloomWeaponName?: string;
+};
+
+export interface FamilyLineageMilestone {
+  id: string;
+  day: number;
+  kind: 'kinship_oath' | 'hearth_mentorship' | 'heirloom_named' | 'frontier_birth';
+  role: FamilyLineageRole;
+  actorId: string;
+  actorName: string;
+  relatedIds: string[];
+  relatedNames: string[];
+  generation: number;
+  summary: string;
+}
+
+export interface NamedFamilyHeirloom {
+  id: string;
+  day: number;
+  houseName: string;
+  itemName: string;
+  baseItem: string;
+  ownerId: string;
+  ownerName: string;
+  partnerId: string;
+  partnerName: string;
+  affinityAtNaming: number;
+}
+
+export interface FamilyLineageMemberRecord {
+  pawnId: string;
+  name: string;
+  generation: number;
+  lifeStage: FamilyLifeStage;
+  parentIds: string[];
+  mentorId?: string;
+  wardIds: string[];
+  heirId?: string;
+  houseName: string;
+  joinedDay: number;
+}
+
+export interface MentorshipPairRecord {
+  mentorId: string;
+  mentorName: string;
+  learnerId: string;
+  learnerName: string;
+  skill: SkillKey;
+  sessions: number;
+  totalXpShared: number;
+  lastSessionDay: number;
+}
+
+export interface FamilyLegacyStore {
+  lastStepDay: number;
+  lastMentorshipDay: number;
+  lastBirthDay: number;
+  familyGrowthOptIn?: boolean;
+  members: Record<string, FamilyLineageMemberRecord>;
+  mentorshipPairs: MentorshipPairRecord[];
+  heirlooms: NamedFamilyHeirloom[];
+  familyLineage: FamilyLineageMilestone[];
+}
+
+export interface FamilyLegacyStepOptions {
+  allowFamilyGrowth?: boolean;
+}
+
+export interface FamilyTreeGroupSummary {
+  id: string;
+  houseName: string;
+  spouseIds: string[];
+  spouseNames: string[];
+  childIds: string[];
+  childNames: string[];
+  heirId?: string;
+  heirName?: string;
+  heirloomNames: string[];
+  highestGeneration: number;
+}
+
+export interface FamilyTreeGenerationBucket {
+  generation: number;
+  count: number;
+  livingCount: number;
+  members: Array<{
+    pawnId: string;
+    name: string;
+    lifeStage: FamilyLifeStage;
+    parentIds: string[];
+    alive: boolean;
+  }>;
+}
+
+export interface FamilyTreeSummary {
+  totalFamilies: number;
+  highestGeneration: number;
+  generationCounts: Record<number, number>;
+  lifeStageCounts: Record<FamilyLifeStage, number>;
+  families: FamilyTreeGroupSummary[];
+  generations: FamilyTreeGenerationBucket[];
+  mentorshipPairs: MentorshipPairRecord[];
+  heirlooms: NamedFamilyHeirloom[];
+  recentMilestones: FamilyLineageMilestone[];
+  headline: string;
+}
+
+export interface FamilyLegacyStepResult {
+  day: number;
+  kinshipOathsRecorded: number;
+  mentorshipSessions: number;
+  heirloomsNamed: number;
+  childBornId?: string;
+  childBornName?: string;
+  birthBlockedReason?: string;
+  summary: FamilyTreeSummary;
+}
+
 // Master store
 export interface EverydayBonds16State {
   version: 1;
@@ -570,6 +699,7 @@ export interface EverydayBonds16State {
   titles: CivicTitleRecord[];
   culturalTensions: CulturalTensionRecord[];
   spaceAssessments: SpaceQualityAssessment[];
+  familyLegacy?: FamilyLegacyStore;
 }
 
 type GameStateWithEverydayBonds16 = GameState & {
@@ -579,6 +709,18 @@ type GameStateWithEverydayBonds16 = GameState & {
 // ----------------------------------------------------------------------------
 // State Factory & Helpers
 // ----------------------------------------------------------------------------
+
+export function createFamilyLegacyStore(): FamilyLegacyStore {
+  return {
+    lastStepDay: 0,
+    lastMentorshipDay: 0,
+    lastBirthDay: 0,
+    members: {},
+    mentorshipPairs: [],
+    heirlooms: [],
+    familyLineage: [],
+  };
+}
 
 export function createEverydayBonds16State(): EverydayBonds16State {
   return {
@@ -601,6 +743,7 @@ export function createEverydayBonds16State(): EverydayBonds16State {
     titles: [],
     culturalTensions: [],
     spaceAssessments: [],
+    familyLegacy: createFamilyLegacyStore(),
   };
 }
 
@@ -3642,11 +3785,1239 @@ export function cleanSpaceTiles(
 }
 
 // ============================================================================
+// 13B. Wave 15: Multi-Generation Family Legacy, Mentorship & Heirloom Naming
+// ============================================================================
+
+export const FAMILY_BIRTH_COOLDOWN_DAYS = 10;
+export const FAMILY_MAX_COLONY_POP = 20;
+export const HEIRLOOM_MIN_AFFINITY = 70;
+export const HEARTH_MENTORSHIP_RADIUS = 5.5;
+
+const FAMILY_SKILL_KEYS: readonly SkillKey[] = [
+  'construction',
+  'cooking',
+  'growing',
+  'medical',
+  'mining',
+  'intellectual',
+  'shooting',
+  'melee',
+] as const;
+
+const HEARTH_STRUCTURE_TYPES: StructureType[] = [
+  'campfire',
+  'stove',
+  'table',
+  'tavern_bar',
+  'hearth_cafe',
+];
+
+const FRONTIER_CHILD_NAMES: readonly string[] = [
+  'Pip',
+  'Wren',
+  'Rowan',
+  'Lark',
+  'Clover',
+  'Finch',
+  'Tansy',
+  'Alder',
+  'Juniper',
+  'Reed',
+  'Hazel',
+  'Bramble',
+  'Maple',
+  'Kestrel',
+  'Robin',
+  'Briar',
+] as const;
+
+const CHILD_SHIRT_COLORS: readonly string[] = [
+  '#d97706',
+  '#2f855a',
+  '#b45309',
+  '#2b6cb0',
+  '#9b2c2c',
+  '#4c7c59',
+] as const;
+
+function stableFamilyHash(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function capitalizeWord(raw: string): string {
+  if (!raw) return '';
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+export function resolveFamilyLifeStage(pawn: Pawn): FamilyLifeStage {
+  const explicit = (pawn as PawnWithFamilyMeta).lifeStage;
+  if (explicit === 'child' || explicit === 'youth' || explicit === 'adult' || explicit === 'elder') {
+    return explicit;
+  }
+  const age = Number.isFinite(pawn.age) ? pawn.age! : pawn.isYouth ? 14 : 26;
+  if (age < 12) return 'child';
+  if (age < 18 || pawn.isYouth) return 'youth';
+  if (age >= 58) return 'elder';
+  return 'adult';
+}
+
+function resolvePawnGenerationReadOnly(
+  state: GameState,
+  pawn: Pawn,
+  legacy?: FamilyLegacyStore
+): number {
+  const metaGen = (pawn as PawnWithFamilyMeta).generation;
+  if (typeof metaGen === 'number' && Number.isFinite(metaGen) && metaGen >= 1) {
+    return Math.floor(metaGen);
+  }
+  const stored = legacy?.members?.[pawn.id]?.generation;
+  if (typeof stored === 'number' && Number.isFinite(stored) && stored >= 1) {
+    return Math.floor(stored);
+  }
+  const civicChild = state.civicLife?.children?.find((c) => c.id === pawn.id);
+  if (civicChild && Number.isFinite(civicChild.generation) && civicChild.generation >= 1) {
+    return Math.floor(civicChild.generation);
+  }
+  return 1;
+}
+
+function resolvePawnParentIdsReadOnly(
+  state: GameState,
+  pawn: Pawn,
+  legacy?: FamilyLegacyStore
+): string[] {
+  const metaParents = (pawn as PawnWithFamilyMeta).parentIds;
+  if (Array.isArray(metaParents) && metaParents.length > 0) {
+    return metaParents.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(0, 2);
+  }
+  const stored = legacy?.members?.[pawn.id]?.parentIds;
+  if (Array.isArray(stored) && stored.length > 0) {
+    return stored.filter((id): id is string => typeof id === 'string' && id.length > 0).slice(0, 2);
+  }
+  const civicChild = state.civicLife?.children?.find((c) => c.id === pawn.id);
+  if (civicChild?.parent) {
+    return [civicChild.parent];
+  }
+  return [];
+}
+
+function ensureFamilyLegacyStore(state: GameState): FamilyLegacyStore {
+  const store = getEverydayBonds16State(state);
+  if (!store.familyLegacy || !isPlainObject(store.familyLegacy)) {
+    store.familyLegacy = createFamilyLegacyStore();
+  }
+  const fl = store.familyLegacy;
+  if (!isPlainObject(fl.members)) fl.members = {};
+  if (!Array.isArray(fl.mentorshipPairs)) fl.mentorshipPairs = [];
+  if (!Array.isArray(fl.heirlooms)) fl.heirlooms = [];
+  if (!Array.isArray(fl.familyLineage)) fl.familyLineage = [];
+  return fl;
+}
+
+export function setFamilyGrowthOptIn(state: GameState, enabled: boolean): boolean {
+  const fl = ensureFamilyLegacyStore(state);
+  fl.familyGrowthOptIn = Boolean(enabled);
+  return fl.familyGrowthOptIn;
+}
+
+function isFamilyGrowthAllowed(
+  state: GameState,
+  fl: FamilyLegacyStore,
+  options?: FamilyLegacyStepOptions
+): boolean {
+  if (state.autopilot?.invite === true) return true;
+  if (options?.allowFamilyGrowth === true) return true;
+  if (fl.familyGrowthOptIn === true) return true;
+  return false;
+}
+
+function findSpousePairs(state: GameState, colonists: Pawn[]): Array<[Pawn, Pawn]> {
+  const sorted = colonists.slice().sort((a, b) => a.id.localeCompare(b.id));
+  const pairs: Array<[Pawn, Pawn]> = [];
+  const paired = new Set<string>();
+  for (let i = 0; i < sorted.length; i++) {
+    const a = sorted[i];
+    if (paired.has(a.id)) continue;
+    for (let j = i + 1; j < sorted.length; j++) {
+      const b = sorted[j];
+      if (paired.has(b.id)) continue;
+      const ab = state.relationships?.[a.id]?.[b.id];
+      const ba = state.relationships?.[b.id]?.[a.id];
+      if (ab?.status === 'spouse' && ba?.status === 'spouse') {
+        pairs.push([a, b]);
+        paired.add(a.id);
+        paired.add(b.id);
+        break;
+      }
+    }
+  }
+  return pairs;
+}
+
+function deriveHouseName(state: GameState, a: Pawn, b?: Pawn): string {
+  const eb = (state as GameStateWithEverydayBonds16).everydayBonds16;
+  if (eb && Array.isArray(eb.households)) {
+    const existing = eb.households.find(
+      (h) => h.memberIds.includes(a.id) && (!b || h.memberIds.includes(b.id))
+    );
+    if (existing?.name) return existing.name;
+  }
+  return b ? `House of ${a.name} & ${b.name}` : `House of ${a.name}`;
+}
+
+function resolveCherishedItem(
+  state: GameState,
+  store: EverydayBonds16State,
+  a: Pawn,
+  b: Pawn
+): { owner: Pawn; partner: Pawn; baseItem: string; label: string } | null {
+  const candidates: Array<{ owner: Pawn; partner: Pawn }> = [
+    { owner: a, partner: b },
+    { owner: b, partner: a },
+  ];
+  for (const { owner, partner } of candidates) {
+    if (owner.weapon && owner.weapon !== 'fists') {
+      const weaponDef = WEAPONS[owner.weapon];
+      const label = weaponDef?.name ?? capitalizeWord(owner.weapon);
+      return { owner, partner, baseItem: owner.weapon, label };
+    }
+  }
+  for (const { owner, partner } of candidates) {
+    const arc = store.openingArcs.find(
+      (o) => o.protagonistId === owner.id && typeof o.personalTool === 'string' && o.personalTool.length > 0
+    );
+    if (arc?.personalTool) {
+      const label = arc.personalTool
+        .split(/\s+/)
+        .map(capitalizeWord)
+        .join(' ');
+      return { owner, partner, baseItem: arc.personalTool, label };
+    }
+    if (owner.workGear?.kind) {
+      const label = `Frontier ${capitalizeWord(owner.workGear.kind)}`;
+      return { owner, partner, baseItem: owner.workGear.kind, label };
+    }
+  }
+  return null;
+}
+
+function hasActiveColonyEmergency(state: GameState, campCrew: Pawn[]): boolean {
+  if (state.gameOver || state.victory) return true;
+  if (state.pawns.some((p) => p.faction === 'raider' && !p.dead)) return true;
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      if ((row[x]?.fire ?? 0) > 0) return true;
+    }
+  }
+  for (const p of campCrew) {
+    if (
+      p.downed ||
+      p.bleeding > 0 ||
+      p.food < 25 ||
+      p.mentalBreakUntil > state.gameTime ||
+      (p.illness && p.illness.severity >= 0.45)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findShelteredBedTiles(state: GameState): Tile[] {
+  const idx = getColonyIndex(state);
+  const beds = idx.structureTiles.bed ?? [];
+  const sheltered: Tile[] = [];
+  for (let i = 0; i < beds.length; i++) {
+    const tile = beds[i];
+    if (!tile.structure || tile.structure.hp <= 0 || tile.designation === 'deconstruct') continue;
+    if (isTileIndoors(state, tile.x, tile.y)) {
+      sheltered.push(tile);
+    }
+  }
+  return sheltered;
+}
+
+function pushLineageMilestone(
+  fl: FamilyLegacyStore,
+  milestone: FamilyLineageMilestone
+): void {
+  fl.familyLineage.push(milestone);
+  if (fl.familyLineage.length > 16) {
+    fl.familyLineage.splice(0, fl.familyLineage.length - 16);
+  }
+}
+
+function pruneFamilyMembers(state: GameState, fl: FamilyLegacyStore): void {
+  const livingIds = new Set(
+    state.pawns.filter((p) => p.faction === 'colony' && !p.dead).map((p) => p.id)
+  );
+  const keys = Object.keys(fl.members);
+  if (keys.length <= 28) return;
+  const historical = keys
+    .filter((id) => !livingIds.has(id))
+    .sort((a, b) => (fl.members[a]?.joinedDay ?? 0) - (fl.members[b]?.joinedDay ?? 0));
+  while (Object.keys(fl.members).length > 28 && historical.length > 0) {
+    const dropId = historical.shift()!;
+    delete fl.members[dropId];
+  }
+}
+
+function isNearHearthOrIndoorsTogether(
+  state: GameState,
+  hearthTiles: Tile[],
+  a: Pawn,
+  b: Pawn
+): boolean {
+  if (Math.hypot(a.x - b.x, a.y - b.y) > 4.5) return false;
+  for (let i = 0; i < hearthTiles.length; i++) {
+    const h = hearthTiles[i];
+    const hx = h.x + 0.5;
+    const hy = h.y + 0.5;
+    if (
+      Math.hypot(a.x - hx, a.y - hy) <= HEARTH_MENTORSHIP_RADIUS ||
+      Math.hypot(b.x - hx, b.y - hy) <= HEARTH_MENTORSHIP_RADIUS
+    ) {
+      return true;
+    }
+  }
+  return (
+    isTileIndoors(state, Math.floor(a.x), Math.floor(a.y)) &&
+    isTileIndoors(state, Math.floor(b.x), Math.floor(b.y))
+  );
+}
+
+function pickTeachableSkill(mentor: Pawn, learner: Pawn): SkillKey | null {
+  let bestSkill: SkillKey | null = null;
+  let bestGap = 0;
+  let bestMentorLevel = 0;
+
+  for (const skill of FAMILY_SKILL_KEYS) {
+    const mLvl = mentor.skills[skill] ?? 0;
+    const lLvl = learner.skills[skill] ?? 0;
+    if (mLvl < 4 || lLvl >= 16 || mLvl <= lLvl) continue;
+    const gap = mLvl - lLvl;
+    if (
+      bestSkill === null ||
+      gap > bestGap ||
+      (gap === bestGap && mLvl > bestMentorLevel) ||
+      (gap === bestGap && mLvl === bestMentorLevel && skill < bestSkill)
+    ) {
+      bestSkill = skill;
+      bestGap = gap;
+      bestMentorLevel = mLvl;
+    }
+  }
+
+  return bestSkill;
+}
+
+/**
+ * Pure read-only family tree & mentorship summary (100% English, bounded, save-safe).
+ * Never mutates GameState.
+ */
+export function getFamilyTreeSummary(state: GameState): FamilyTreeSummary {
+  const eb = (state as GameStateWithEverydayBonds16).everydayBonds16;
+  const fl = eb?.familyLegacy;
+  const colonyPawns = state.pawns.filter((p) => p.faction === 'colony');
+  const livingColonists = colonyPawns.filter((p) => !p.dead);
+  const pawnById = new Map<string, Pawn>(colonyPawns.map((p) => [p.id, p]));
+
+  const lifeStageCounts: Record<FamilyLifeStage, number> = {
+    child: 0,
+    youth: 0,
+    adult: 0,
+    elder: 0,
+  };
+  const generationCounts: Record<number, number> = {};
+  const genBucketsMap = new Map<number, FamilyTreeGenerationBucket>();
+
+  for (const pawn of colonyPawns) {
+    const gen = resolvePawnGenerationReadOnly(state, pawn, fl);
+    const stage = resolveFamilyLifeStage(pawn);
+    const parentIds = resolvePawnParentIdsReadOnly(state, pawn, fl);
+    if (!pawn.dead) {
+      lifeStageCounts[stage] += 1;
+      generationCounts[gen] = (generationCounts[gen] ?? 0) + 1;
+    }
+    let bucket = genBucketsMap.get(gen);
+    if (!bucket) {
+      bucket = { generation: gen, count: 0, livingCount: 0, members: [] };
+      genBucketsMap.set(gen, bucket);
+    }
+    bucket.count += 1;
+    if (!pawn.dead) bucket.livingCount += 1;
+    if (bucket.members.length < 24) {
+      bucket.members.push({
+        pawnId: pawn.id,
+        name: pawn.name,
+        lifeStage: stage,
+        parentIds,
+        alive: !pawn.dead,
+      });
+    }
+  }
+
+  const generations = Array.from(genBucketsMap.values()).sort(
+    (a, b) => a.generation - b.generation
+  );
+  const highestGeneration =
+    generations.length > 0 ? generations[generations.length - 1].generation : 1;
+
+  // Build compact family groups from bonded spouse pairs + parent-child links
+  const spousePairs = findSpousePairs(state, livingColonists);
+  const families: FamilyTreeGroupSummary[] = [];
+  const usedInFamily = new Set<string>();
+
+  for (const [a, b] of spousePairs) {
+    const houseName = deriveHouseName(state, a, b);
+    const children = colonyPawns
+      .filter((p) => {
+        const pids = resolvePawnParentIdsReadOnly(state, p, fl);
+        return pids.includes(a.id) || pids.includes(b.id);
+      })
+      .sort((x, y) => x.id.localeCompare(y.id));
+
+    const livingChild = children.find((c) => !c.dead);
+    const storedHeirId = fl?.members?.[a.id]?.heirId ?? fl?.members?.[b.id]?.heirId;
+    const heirId = livingChild?.id ?? storedHeirId ?? b.id;
+    const heirName = pawnById.get(heirId)?.name ?? fl?.members?.[heirId]?.name;
+    const heirloomNames = (fl?.heirlooms ?? [])
+      .filter(
+        (h) =>
+          (h.ownerId === a.id && h.partnerId === b.id) ||
+          (h.ownerId === b.id && h.partnerId === a.id)
+      )
+      .map((h) => h.itemName)
+      .slice(0, 4);
+
+    let maxGen = Math.max(
+      resolvePawnGenerationReadOnly(state, a, fl),
+      resolvePawnGenerationReadOnly(state, b, fl)
+    );
+    for (const c of children) {
+      maxGen = Math.max(maxGen, resolvePawnGenerationReadOnly(state, c, fl));
+    }
+
+    families.push({
+      id: `fam_${a.id}_${b.id}`,
+      houseName,
+      spouseIds: [a.id, b.id],
+      spouseNames: [a.name, b.name],
+      childIds: children.map((c) => c.id),
+      childNames: children.map((c) => c.name),
+      heirId,
+      heirName,
+      heirloomNames,
+      highestGeneration: maxGen,
+    });
+    usedInFamily.add(a.id);
+    usedInFamily.add(b.id);
+    for (const c of children) usedInFamily.add(c.id);
+  }
+
+  // Include single-parent households if a parent has a child without a living spouse
+  for (const pawn of livingColonists) {
+    if (usedInFamily.has(pawn.id)) continue;
+    const children = colonyPawns
+      .filter((c) => resolvePawnParentIdsReadOnly(state, c, fl).includes(pawn.id))
+      .sort((x, y) => x.id.localeCompare(y.id));
+    if (children.length === 0) continue;
+    let maxGen = resolvePawnGenerationReadOnly(state, pawn, fl);
+    for (const c of children) {
+      maxGen = Math.max(maxGen, resolvePawnGenerationReadOnly(state, c, fl));
+    }
+    const livingChild = children.find((c) => !c.dead);
+    families.push({
+      id: `fam_${pawn.id}`,
+      houseName: deriveHouseName(state, pawn),
+      spouseIds: [pawn.id],
+      spouseNames: [pawn.name],
+      childIds: children.map((c) => c.id),
+      childNames: children.map((c) => c.name),
+      heirId: livingChild?.id,
+      heirName: livingChild?.name,
+      heirloomNames: (fl?.heirlooms ?? [])
+        .filter((h) => h.ownerId === pawn.id)
+        .map((h) => h.itemName)
+        .slice(0, 4),
+      highestGeneration: maxGen,
+    });
+  }
+
+  const boundedFamilies = families.slice(0, 12);
+  const mentorshipPairs = (fl?.mentorshipPairs ?? []).slice(-12).map((m) => ({ ...m }));
+  const heirlooms = (fl?.heirlooms ?? []).slice(-12).map((h) => ({ ...h }));
+  const recentMilestones = (fl?.familyLineage ?? []).slice(-8).map((m) => ({
+    ...m,
+    relatedIds: [...m.relatedIds],
+    relatedNames: [...m.relatedNames],
+  }));
+
+  const headline =
+    boundedFamilies.length > 0
+      ? `${boundedFamilies.length} family ${boundedFamilies.length === 1 ? 'house' : 'houses'} · ${highestGeneration} ${highestGeneration === 1 ? 'generation' : 'generations'} · ${mentorshipPairs.length} mentorship ${mentorshipPairs.length === 1 ? 'tie' : 'ties'}`
+      : `No bonded families yet · ${livingColonists.length} Generation-${highestGeneration} ${livingColonists.length === 1 ? 'settler' : 'settlers'}`;
+
+  return {
+    totalFamilies: boundedFamilies.length,
+    highestGeneration,
+    generationCounts,
+    lifeStageCounts,
+    families: boundedFamilies,
+    generations,
+    mentorshipPairs,
+    heirlooms,
+    recentMilestones,
+    headline,
+  };
+}
+
+/**
+ * Wave 15: Multi-Generation Family Legacy, Hearth Mentorship, Heirloom Naming &
+ * Safe Open-Gate Frontier Birth / Ward Arrival.
+ *
+ * - Kinship Oaths, Hearth Mentorship & Heirloom Naming work in ALL colonies
+ *   (including 3-colonist closed-gate camps).
+ * - Multi-Generation Frontier Birth ONLY occurs when `gatesOpen` (`state.autopilot?.invite === true`)
+ *   or explicit family growth opt-in is enabled, with an enclosed shelter, spare sheltered bed,
+ *   surplus meals (`>= pop * 3 + 4`), zero active emergencies, pop cap, and >= 10-day cooldown.
+ *   Zero free resources are ever granted.
+ */
+export function stepFamilyLegacyAndMentorship(
+  state: GameState,
+  options?: FamilyLegacyStepOptions
+): FamilyLegacyStepResult {
+  const store = getEverydayBonds16State(state);
+  const fl = ensureFamilyLegacyStore(state);
+  fl.lastStepDay = state.day;
+
+  const livingColonists = state.pawns
+    .filter((p) => p.faction === 'colony' && !p.dead)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const campCrew = livingColonists.filter(
+    (p) =>
+      isAtCamp(p) &&
+      !p.downed &&
+      !p.drafted &&
+      p.job.type !== 'sleep' &&
+      p.mentalBreakUntil <= state.gameTime
+  );
+
+  // 1. Sync compact member lineage records for all living colonists
+  for (const pawn of livingColonists) {
+    const gen = resolvePawnGenerationReadOnly(state, pawn, fl);
+    const stage = resolveFamilyLifeStage(pawn);
+    const parentIds = resolvePawnParentIdsReadOnly(state, pawn, fl);
+    const existing = fl.members[pawn.id];
+    const houseName = existing?.houseName || deriveHouseName(state, pawn);
+    fl.members[pawn.id] = {
+      pawnId: pawn.id,
+      name: pawn.name,
+      generation: gen,
+      lifeStage: stage,
+      parentIds,
+      mentorId: pawn.mentorId ?? pawn.origin?.mentorId ?? existing?.mentorId,
+      wardIds: existing ? [...existing.wardIds] : [],
+      heirId: existing?.heirId,
+      houseName,
+      joinedDay: existing?.joinedDay ?? pawn.lifeStats?.joinedDay ?? state.day,
+    };
+  }
+
+  let kinshipOathsRecorded = 0;
+  let mentorshipSessions = 0;
+  let heirloomsNamed = 0;
+
+  // 2. Kinship Oaths & Heirloom Naming (works in ALL colonies, even 3-colonist closed-gate camps!)
+  const spousePairs = findSpousePairs(state, livingColonists);
+  for (const [a, b] of spousePairs) {
+    const houseName = deriveHouseName(state, a, b);
+    const recA = fl.members[a.id];
+    const recB = fl.members[b.id];
+    if (recA) {
+      recA.houseName = houseName;
+      if (!recA.heirId) recA.heirId = b.id;
+    }
+    if (recB) {
+      recB.houseName = houseName;
+      if (!recB.heirId) recB.heirId = a.id;
+    }
+
+    const oathExists = fl.familyLineage.some(
+      (m) =>
+        m.kind === 'kinship_oath' &&
+        ((m.actorId === a.id && m.relatedIds.includes(b.id)) ||
+          (m.actorId === b.id && m.relatedIds.includes(a.id)))
+    );
+    if (!oathExists) {
+      const gen = Math.max(recA?.generation ?? 1, recB?.generation ?? 1);
+      pushLineageMilestone(fl, {
+        id: nextId(store, 'lin_oath'),
+        day: state.day,
+        kind: 'kinship_oath',
+        role: 'heir',
+        actorId: a.id,
+        actorName: a.name,
+        relatedIds: [b.id],
+        relatedNames: [b.name],
+        generation: gen,
+        summary: `${a.name} and ${b.name} pledged a frontier kinship oath for ${houseName}, naming each other hearth-heir.`,
+      });
+      kinshipOathsRecorded += 1;
+    }
+
+    // Heirloom naming when mutual affinity >= 70
+    const relAB = getRelation(state, a.id, b.id);
+    const relBA = getRelation(state, b.id, a.id);
+    const minAffinity = Math.min(relAB.opinion, relBA.opinion);
+    const alreadyNamed = fl.heirlooms.some(
+      (h) =>
+        (h.ownerId === a.id && h.partnerId === b.id) ||
+        (h.ownerId === b.id && h.partnerId === a.id)
+    );
+    if (minAffinity >= HEIRLOOM_MIN_AFFINITY && !alreadyNamed) {
+      const cherished = resolveCherishedItem(state, store, a, b);
+      if (cherished) {
+        const itemName = `${cherished.partner.name}'s Oath ${cherished.label}`;
+        const heirloom: NamedFamilyHeirloom = {
+          id: nextId(store, 'heirloom'),
+          day: state.day,
+          houseName,
+          itemName,
+          baseItem: cherished.baseItem,
+          ownerId: cherished.owner.id,
+          ownerName: cherished.owner.name,
+          partnerId: cherished.partner.id,
+          partnerName: cherished.partner.name,
+          affinityAtNaming: Math.round(minAffinity),
+        };
+        fl.heirlooms.push(heirloom);
+        if (fl.heirlooms.length > 12) {
+          fl.heirlooms.splice(0, fl.heirlooms.length - 12);
+        }
+        (cherished.owner as PawnWithFamilyMeta).heirloomWeaponName = itemName;
+
+        addPawnMemory(state, cherished.owner, {
+          kind: 'masterwork',
+          eventId: `family_heirloom_${heirloom.id}`,
+          otherId: cherished.partner.id,
+          otherName: cherished.partner.name,
+          moodDelta: 3,
+          opinionDelta: 2,
+          durationSec: 720,
+          summary: `Named my ${cherished.label} "${itemName}" in honor of ${cherished.partner.name} and ${houseName}.`,
+        });
+        addPawnMemory(state, cherished.partner, {
+          kind: 'masterwork',
+          eventId: `family_heirloom_${heirloom.id}`,
+          otherId: cherished.owner.id,
+          otherName: cherished.owner.name,
+          moodDelta: 3,
+          opinionDelta: 2,
+          durationSec: 720,
+          summary: `${cherished.owner.name} inscribed "${itemName}" as an heirloom of ${houseName}.`,
+        });
+        pushLineageMilestone(fl, {
+          id: nextId(store, 'lin_heirloom'),
+          day: state.day,
+          kind: 'heirloom_named',
+          role: 'spouse',
+          actorId: cherished.owner.id,
+          actorName: cherished.owner.name,
+          relatedIds: [cherished.partner.id],
+          relatedNames: [cherished.partner.name],
+          generation: resolvePawnGenerationReadOnly(state, cherished.owner, fl),
+          summary: `${cherished.owner.name} named their ${cherished.label} "${itemName}" for ${houseName}.`,
+        });
+        heirloomsNamed += 1;
+      }
+    }
+  }
+
+  // 3. Hearth Mentorship (bonded spouses, parent->child/youth, and mentors->wards around hearth/shelter)
+  const hearthTiles = findStructuresOfType(state, HEARTH_STRUCTURE_TYPES);
+  const mentoredLearnerToday = new Set<string>();
+  const candidatePairs: Array<{ mentor: Pawn; learner: Pawn; priority: number }> = [];
+
+  for (let i = 0; i < campCrew.length; i++) {
+    for (let j = i + 1; j < campCrew.length; j++) {
+      const p1 = campCrew[i];
+      const p2 = campCrew[j];
+      if (!isNearHearthOrIndoorsTogether(state, hearthTiles, p1, p2)) continue;
+
+      const p1Parents = resolvePawnParentIdsReadOnly(state, p1, fl);
+      const p2Parents = resolvePawnParentIdsReadOnly(state, p2, fl);
+      const p1Stage = resolveFamilyLifeStage(p1);
+      const p2Stage = resolveFamilyLifeStage(p2);
+      const rel12 = getRelation(state, p1.id, p2.id);
+      const rel21 = getRelation(state, p2.id, p1.id);
+      const areSpouses = rel12.status === 'spouse' && rel21.status === 'spouse';
+      const minOp = Math.min(rel12.opinion, rel21.opinion);
+
+      if (p2Parents.includes(p1.id) || (p1.familyIds?.includes(p2.id) && (p2Stage === 'child' || p2Stage === 'youth'))) {
+        candidatePairs.push({ mentor: p1, learner: p2, priority: 4 });
+      } else if (p1Parents.includes(p2.id) || (p2.familyIds?.includes(p1.id) && (p1Stage === 'child' || p1Stage === 'youth'))) {
+        candidatePairs.push({ mentor: p2, learner: p1, priority: 4 });
+      } else if (p2.mentorId === p1.id || p2.origin?.mentorId === p1.id) {
+        candidatePairs.push({ mentor: p1, learner: p2, priority: 3 });
+      } else if (p1.mentorId === p2.id || p1.origin?.mentorId === p2.id) {
+        candidatePairs.push({ mentor: p2, learner: p1, priority: 3 });
+      } else if (areSpouses) {
+        candidatePairs.push({ mentor: p1, learner: p2, priority: 2 });
+        candidatePairs.push({ mentor: p2, learner: p1, priority: 2 });
+      } else if (minOp >= 45) {
+        candidatePairs.push({ mentor: p1, learner: p2, priority: 1 });
+        candidatePairs.push({ mentor: p2, learner: p1, priority: 1 });
+      }
+    }
+  }
+
+  candidatePairs.sort(
+    (x, y) =>
+      y.priority - x.priority ||
+      x.mentor.id.localeCompare(y.mentor.id) ||
+      x.learner.id.localeCompare(y.learner.id)
+  );
+
+  for (const cand of candidatePairs) {
+    const { mentor, learner } = cand;
+    if (mentoredLearnerToday.has(learner.id)) continue;
+    const mentorStage = resolveFamilyLifeStage(mentor);
+    if (mentorStage === 'child') continue;
+
+    const existingPair = fl.mentorshipPairs.find(
+      (mp) => mp.mentorId === mentor.id && mp.learnerId === learner.id
+    );
+    if (existingPair && existingPair.lastSessionDay >= state.day) continue;
+
+    const skill = pickTeachableSkill(mentor, learner);
+    if (!skill) continue;
+
+    const practice = (learner.practice ??= { skills: {}, mentorUntil: {} });
+    const skillRec = (practice.skills[skill] ??= { day: state.day, attempts: 0 });
+    const prevDay = skillRec.day;
+    if (prevDay !== state.day) {
+      skillRec.day = state.day;
+      skillRec.attempts = 0;
+    }
+    skillRec.attempts += 1;
+    practice.mentorUntil[mentor.id] = state.gameTime + 480;
+
+    // Modest real XP + capped +1 skill level per day when below mentor
+    const passionBonus = (learner.passions?.[skill] ?? 0) > 0 ? 4 : 0;
+    const xpGain = Math.min(30, (mentorStage === 'elder' ? 26 : 20) + passionBonus);
+    const canGainLevelToday =
+      learner.skills[skill] < mentor.skills[skill] &&
+      learner.skills[skill] < 16 &&
+      (skillRec.lastGain == null || prevDay !== state.day);
+
+    if (canGainLevelToday) {
+      learner.skills[skill] += 1;
+      skillRec.lastGain = state.gameTime;
+    }
+
+    if (existingPair) {
+      existingPair.skill = skill;
+      existingPair.sessions += 1;
+      existingPair.totalXpShared += xpGain;
+      existingPair.lastSessionDay = state.day;
+      existingPair.mentorName = mentor.name;
+      existingPair.learnerName = learner.name;
+    } else {
+      fl.mentorshipPairs.push({
+        mentorId: mentor.id,
+        mentorName: mentor.name,
+        learnerId: learner.id,
+        learnerName: learner.name,
+        skill,
+        sessions: 1,
+        totalXpShared: xpGain,
+        lastSessionDay: state.day,
+      });
+      if (fl.mentorshipPairs.length > 16) {
+        fl.mentorshipPairs.sort((x, y) => x.lastSessionDay - y.lastSessionDay);
+        fl.mentorshipPairs.splice(0, fl.mentorshipPairs.length - 16);
+      }
+    }
+
+    if (!learner.mentorId) learner.mentorId = mentor.id;
+    const mentorRec = fl.members[mentor.id];
+    const learnerRec = fl.members[learner.id];
+    if (mentorRec && !mentorRec.wardIds.includes(learner.id)) {
+      mentorRec.wardIds.push(learner.id);
+      if (mentorRec.wardIds.length > 8) mentorRec.wardIds.shift();
+    }
+    if (learnerRec && !learnerRec.mentorId) {
+      learnerRec.mentorId = mentor.id;
+    }
+
+    const skillLabel = capitalizeWord(skill);
+    addPawnMemory(state, learner, {
+      kind: 'mentored',
+      eventId: `family_mentor_${state.day}_${mentor.id}_${learner.id}_${skill}`,
+      otherId: mentor.id,
+      otherName: mentor.name,
+      moodDelta: 3,
+      opinionDelta: 4,
+      durationSec: 600,
+      summary: `${mentor.name} mentored me in ${skillLabel} (Lv.${learner.skills[skill]}).`,
+    });
+    addPawnMemory(state, mentor, {
+      kind: 'mentored',
+      eventId: `family_mentor_${state.day}_${mentor.id}_${learner.id}_${skill}`,
+      otherId: learner.id,
+      otherName: learner.name,
+      moodDelta: 2,
+      opinionDelta: 3,
+      durationSec: 600,
+      summary: `Shared ${skillLabel} craft around the hearth with ${learner.name}.`,
+    });
+    setSpeechBubble(mentor, '🔥', state.gameTime, 3.6, `Keep steady with ${skillLabel.toLowerCase()}.`);
+
+    pushLineageMilestone(fl, {
+      id: nextId(store, 'lin_mentor'),
+      day: state.day,
+      kind: 'hearth_mentorship',
+      role: 'mentor',
+      actorId: mentor.id,
+      actorName: mentor.name,
+      relatedIds: [learner.id],
+      relatedNames: [learner.name],
+      generation: learnerRec?.generation ?? 1,
+      summary: `${mentor.name} mentored ${learner.name} in ${skillLabel} (+${xpGain} XP) around the hearth.`,
+    });
+
+    fl.lastMentorshipDay = state.day;
+    mentoredLearnerToday.add(learner.id);
+    mentorshipSessions += 1;
+    if (mentorshipSessions >= 3) break; // Bounded per step
+  }
+
+  // 4. Safe Multi-Generation Frontier Birth / Ward Arrival (STRICTLY gated!)
+  let childBornId: string | undefined;
+  let childBornName: string | undefined;
+  let birthBlockedReason: string | undefined;
+
+  const livingPop = livingColonists.length;
+  const requiredMeals = livingPop * 3 + 4;
+  const currentMeals = wholeNonNeg(state.resources.meal);
+
+  if (!isFamilyGrowthAllowed(state, fl, options)) {
+    birthBlockedReason = 'gates_closed';
+  } else if (livingPop >= FAMILY_MAX_COLONY_POP) {
+    birthBlockedReason = 'pop_cap_reached';
+  } else if (fl.lastBirthDay > 0 && state.day - fl.lastBirthDay < FAMILY_BIRTH_COOLDOWN_DAYS) {
+    birthBlockedReason = 'birth_cooldown';
+  } else if (hasActiveColonyEmergency(state, livingColonists.filter(isAtCamp))) {
+    birthBlockedReason = 'active_emergency';
+  } else if (currentMeals < requiredMeals) {
+    birthBlockedReason = 'insufficient_meals';
+  } else {
+    const shelteredBeds = findShelteredBedTiles(state);
+    if (shelteredBeds.length < livingPop + 1) {
+      birthBlockedReason = 'no_spare_sheltered_bed';
+    } else {
+      // Find an eligible bonded spouse pair living in/near an enclosed shelter
+      let chosenParents: [Pawn, Pawn] | null = null;
+      let chosenBed: Tile | null = null;
+
+      for (const [a, b] of spousePairs) {
+        const stageA = resolveFamilyLifeStage(a);
+        const stageB = resolveFamilyLifeStage(b);
+        if (stageA === 'child' || stageA === 'youth' || stageB === 'child' || stageB === 'youth') {
+          continue;
+        }
+        if (!isAtCamp(a) || !isAtCamp(b)) continue;
+        if (a.hp < a.maxHp * 0.75 || b.hp < b.maxHp * 0.75) continue;
+        if (a.food < 40 || b.food < 40 || a.mood < 45 || b.mood < 45) continue;
+        const minAffinity = Math.min(
+          getRelation(state, a.id, b.id).opinion,
+          getRelation(state, b.id, a.id).opinion
+        );
+        if (minAffinity < 60) continue;
+
+        // Pick closest sheltered bed within 14 tiles of either spouse (in enclosed shelter)
+        const nearBed = shelteredBeds
+          .slice()
+          .sort(
+            (t1, t2) =>
+              Math.min(
+                Math.hypot(a.x - (t1.x + 0.5), a.y - (t1.y + 0.5)),
+                Math.hypot(b.x - (t1.x + 0.5), b.y - (t1.y + 0.5))
+              ) -
+              Math.min(
+                Math.hypot(a.x - (t2.x + 0.5), a.y - (t2.y + 0.5)),
+                Math.hypot(b.x - (t2.x + 0.5), b.y - (t2.y + 0.5))
+              )
+          )
+          .find(
+            (t) =>
+              Math.hypot(a.x - (t.x + 0.5), a.y - (t.y + 0.5)) <= 14 ||
+              Math.hypot(b.x - (t.x + 0.5), b.y - (t.y + 0.5)) <= 14
+          );
+
+        if (nearBed) {
+          chosenParents = [a, b];
+          chosenBed = nearBed;
+          break;
+        }
+      }
+
+      if (!chosenParents || !chosenBed) {
+        birthBlockedReason = 'no_eligible_spouse_pair';
+      } else {
+        const [parentA, parentB] = chosenParents;
+        const usedNames = new Set(state.pawns.map((p) => p.name.toLowerCase()));
+        const hash = stableFamilyHash(
+          `${parentA.id}:${parentB.id}:${state.day}:${store.serial}`
+        );
+        const availableNames = FRONTIER_CHILD_NAMES.filter(
+          (n) => !usedNames.has(n.toLowerCase())
+        );
+        const childName =
+          availableNames.length > 0
+            ? availableNames[hash % availableNames.length]
+            : `Pip ${store.serial + 1}`;
+
+        const childGen =
+          Math.max(
+            resolvePawnGenerationReadOnly(state, parentA, fl),
+            resolvePawnGenerationReadOnly(state, parentB, fl)
+          ) + 1;
+        const houseName = deriveHouseName(state, parentA, parentB);
+
+        // Create child colonist with real needs and ZERO free gear or resources
+        const child = createColonist(
+          chosenBed.x + 0.5,
+          chosenBed.y + 0.5,
+          state.pawns.length,
+          'fists',
+          new Set(state.pawns.map((p) => p.name))
+        );
+        child.id = nextId(store, 'gen_child');
+        child.name = childName;
+        child.age = 7;
+        child.isYouth = true;
+        child.growthProgress = 0;
+        child.weapon = 'fists';
+        child.hasArmor = false;
+        child.hasBionic = false;
+        child.maxHp = 75;
+        child.hp = 75;
+        child.food = 74;
+        child.rest = 80;
+        child.joy = 82;
+        child.social = 84;
+        child.comfort = 78;
+        child.mood = 80;
+        child.targetMood = 80;
+        child.lifeStats = createInitialLifeStats(state.day);
+        child.skinColor = hash % 2 === 0 ? parentA.skinColor : parentB.skinColor;
+        child.hairColor = hash % 2 === 0 ? parentB.hairColor : parentA.hairColor;
+        child.shirtColor = CHILD_SHIRT_COLORS[hash % CHILD_SHIRT_COLORS.length];
+        child.hatColor = undefined;
+
+        // Inherited trait blend from both parents
+        child.trait = hash % 2 === 0 ? parentA.trait : parentB.trait;
+        child.traitDesc =
+          parentA.trait === parentB.trait
+            ? `Inherited ${parentA.trait} resilience from ${parentA.name} and ${parentB.name}.`
+            : `Blended ${parentA.trait} (${parentA.name}) and ${parentB.trait} (${parentB.name}) frontier heritage.`;
+        child.backstory = `Generation-${childGen} frontier child of ${parentA.name} & ${parentB.name} (${houseName})`;
+        child.mentorId = parentA.id;
+
+        // Modest child-appropriate starting skills & inherited passions
+        const topSkillA = FAMILY_SKILL_KEYS.slice().sort(
+          (x, y) => (parentA.skills[y] ?? 0) - (parentA.skills[x] ?? 0)
+        )[0];
+        const topSkillB = FAMILY_SKILL_KEYS.slice().sort(
+          (x, y) => (parentB.skills[y] ?? 0) - (parentB.skills[x] ?? 0)
+        )[0];
+        for (const sk of FAMILY_SKILL_KEYS) {
+          const parentAvg = Math.floor(((parentA.skills[sk] ?? 2) + (parentB.skills[sk] ?? 2)) / 6);
+          child.skills[sk] = clamp(1 + parentAvg, 1, 3);
+          if (child.passions) {
+            child.passions[sk] = sk === topSkillA ? 2 : sk === topSkillB ? 1 : 0;
+          }
+        }
+        // Child-safe light chore roles only (no heavy labor or combat)
+        child.roles = {
+          builder: false,
+          miner: false,
+          grower: true,
+          cook: false,
+          doctor: false,
+          hauler: true,
+          researcher: false,
+        };
+        child.priorities = {
+          doctor: 0,
+          cook: 0,
+          builder: 0,
+          grower: 2,
+          miner: 0,
+          researcher: 0,
+          hauler: 2,
+        };
+        child.thoughts = [
+          {
+            id: 'warm_frontier_home',
+            label: `Safe in ${houseName}`,
+            moodDelta: 8,
+            expiresAt: state.gameTime + 600,
+          },
+        ];
+
+        // Attach explicit Generation-2 lineage metadata
+        const childMeta = child as PawnWithFamilyMeta;
+        childMeta.generation = childGen;
+        childMeta.lifeStage = 'child';
+        childMeta.parentIds = [parentA.id, parentB.id];
+
+        // Marriage-safe familyIds: child knows both parents & existing siblings,
+        // while ONLY parentA registers child.id reciprocally so canPair(parentA, parentB)
+        // never annuls the parents' marriage on normalizeBonds().
+        const existingSiblings = state.pawns.filter((p) => {
+          const pids = resolvePawnParentIdsReadOnly(state, p, fl);
+          return pids.includes(parentA.id) || pids.includes(parentB.id);
+        });
+        child.familyIds = [
+          parentA.id,
+          parentB.id,
+          ...existingSiblings.map((sib) => sib.id),
+        ];
+        if (!Array.isArray(parentA.familyIds)) parentA.familyIds = [];
+        if (!parentA.familyIds.includes(child.id)) {
+          parentA.familyIds.push(child.id);
+        }
+        for (const sib of existingSiblings) {
+          if (!Array.isArray(sib.familyIds)) sib.familyIds = [];
+          if (!sib.familyIds.includes(child.id)) sib.familyIds.push(child.id);
+        }
+
+        state.pawns.push(child);
+
+        // Warm parent-child relations & memories
+        adjustRelation(state, child.id, parentA.id, 55, true);
+        adjustRelation(state, child.id, parentB.id, 55, true);
+        addPawnMemory(state, parentA, {
+          kind: 'feast',
+          eventId: `frontier_birth_${child.id}`,
+          otherId: child.id,
+          otherName: child.name,
+          moodDelta: 8,
+          opinionDelta: 12,
+          durationSec: 960,
+          summary: `Welcomed our Generation-${childGen} child ${child.name} into the shelter.`,
+        });
+        addPawnMemory(state, parentB, {
+          kind: 'feast',
+          eventId: `frontier_birth_${child.id}`,
+          otherId: child.id,
+          otherName: child.name,
+          moodDelta: 8,
+          opinionDelta: 12,
+          durationSec: 960,
+          summary: `Welcomed our Generation-${childGen} child ${child.name} into the shelter.`,
+        });
+
+        fl.lastBirthDay = state.day;
+        fl.members[child.id] = {
+          pawnId: child.id,
+          name: child.name,
+          generation: childGen,
+          lifeStage: 'child',
+          parentIds: [parentA.id, parentB.id],
+          mentorId: parentA.id,
+          wardIds: [],
+          houseName,
+          joinedDay: state.day,
+        };
+        if (fl.members[parentA.id]) {
+          fl.members[parentA.id].heirId = child.id;
+          if (!fl.members[parentA.id].wardIds.includes(child.id)) {
+            fl.members[parentA.id].wardIds.push(child.id);
+          }
+        }
+        if (fl.members[parentB.id]) {
+          fl.members[parentB.id].heirId = child.id;
+          if (!fl.members[parentB.id].wardIds.includes(child.id)) {
+            fl.members[parentB.id].wardIds.push(child.id);
+          }
+        }
+
+        pushLineageMilestone(fl, {
+          id: nextId(store, 'lin_birth'),
+          day: state.day,
+          kind: 'frontier_birth',
+          role: 'parent',
+          actorId: child.id,
+          actorName: child.name,
+          relatedIds: [parentA.id, parentB.id],
+          relatedNames: [parentA.name, parentB.name],
+          generation: childGen,
+          summary: `${parentA.name} and ${parentB.name} welcomed Generation-${childGen} frontier child ${child.name} in ${houseName}.`,
+        });
+
+        announce(state, {
+          category: 'house',
+          actor: parentA,
+          title: `Generation-${childGen} Frontier Child: ${child.name}`,
+          text: `${parentA.name} and ${parentB.name} welcomed ${child.name} into their enclosed shelter (${houseName}).`,
+          plan: `frontier_birth_${child.id}`,
+        });
+
+        childBornId = child.id;
+        childBornName = child.name;
+      }
+    }
+  }
+
+  pruneFamilyMembers(state, fl);
+
+  return {
+    day: state.day,
+    kinshipOathsRecorded,
+    mentorshipSessions,
+    heirloomsNamed,
+    ...(childBornId ? { childBornId, childBornName } : {}),
+    ...(birthBlockedReason ? { birthBlockedReason } : {}),
+    summary: getFamilyTreeSummary(state),
+  };
+}
+
+// ============================================================================
 // 14. Compact Save / Reload Serialization (Corrupt-Payload Safe)
 // ============================================================================
 
 export function serializeEverydayBonds16(state: GameState): string {
   return JSON.stringify(getEverydayBonds16State(state));
+}
+
+function deserializeFamilyLegacyStore(raw: unknown): FamilyLegacyStore {
+  const out = createFamilyLegacyStore();
+  if (!isPlainObject(raw)) return out;
+  const obj = raw as Partial<FamilyLegacyStore>;
+  out.lastStepDay = wholeNonNeg(obj.lastStepDay);
+  out.lastMentorshipDay = wholeNonNeg(obj.lastMentorshipDay);
+  out.lastBirthDay = wholeNonNeg(obj.lastBirthDay);
+  if (typeof obj.familyGrowthOptIn === 'boolean') {
+    out.familyGrowthOptIn = obj.familyGrowthOptIn;
+  }
+
+  const validStages = new Set<FamilyLifeStage>(['child', 'youth', 'adult', 'elder']);
+  if (isPlainObject(obj.members)) {
+    let count = 0;
+    for (const [pid, rec] of Object.entries(obj.members)) {
+      if (count >= 28) break;
+      if (!isPlainObject(rec) || typeof rec.pawnId !== 'string' || typeof rec.name !== 'string') {
+        continue;
+      }
+      const r = rec as Partial<FamilyLineageMemberRecord>;
+      out.members[pid] = {
+        pawnId: r.pawnId!,
+        name: r.name!,
+        generation: Math.max(1, wholeNonNeg(r.generation || 1)),
+        lifeStage: validStages.has(r.lifeStage as FamilyLifeStage)
+          ? (r.lifeStage as FamilyLifeStage)
+          : 'adult',
+        parentIds: Array.isArray(r.parentIds)
+          ? r.parentIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 2)
+          : [],
+        ...(typeof r.mentorId === 'string' && r.mentorId ? { mentorId: r.mentorId } : {}),
+        wardIds: Array.isArray(r.wardIds)
+          ? r.wardIds.filter((x): x is string => typeof x === 'string' && x.length > 0).slice(0, 8)
+          : [],
+        ...(typeof r.heirId === 'string' && r.heirId ? { heirId: r.heirId } : {}),
+        houseName: typeof r.houseName === 'string' && r.houseName ? r.houseName.slice(0, 64) : `House of ${r.name}`,
+        joinedDay: Math.max(1, wholeNonNeg(r.joinedDay || 1)),
+      };
+      count += 1;
+    }
+  }
+
+  if (Array.isArray(obj.mentorshipPairs)) {
+    out.mentorshipPairs = obj.mentorshipPairs
+      .filter(
+        (m): m is MentorshipPairRecord =>
+          isPlainObject(m) &&
+          typeof m.mentorId === 'string' &&
+          typeof m.learnerId === 'string' &&
+          typeof m.skill === 'string'
+      )
+      .slice(-16)
+      .map((m) => ({
+        mentorId: m.mentorId,
+        mentorName: typeof m.mentorName === 'string' ? m.mentorName : m.mentorId,
+        learnerId: m.learnerId,
+        learnerName: typeof m.learnerName === 'string' ? m.learnerName : m.learnerId,
+        skill: m.skill,
+        sessions: Math.max(1, wholeNonNeg(m.sessions || 1)),
+        totalXpShared: wholeNonNeg(m.totalXpShared),
+        lastSessionDay: wholeNonNeg(m.lastSessionDay),
+      }));
+  }
+
+  if (Array.isArray(obj.heirlooms)) {
+    out.heirlooms = obj.heirlooms
+      .filter(
+        (h): h is NamedFamilyHeirloom =>
+          isPlainObject(h) &&
+          typeof h.id === 'string' &&
+          typeof h.itemName === 'string' &&
+          typeof h.ownerId === 'string'
+      )
+      .slice(-12)
+      .map((h) => ({
+        id: h.id,
+        day: Math.max(1, wholeNonNeg(h.day || 1)),
+        houseName: typeof h.houseName === 'string' ? h.houseName.slice(0, 64) : 'Frontier House',
+        itemName: h.itemName.slice(0, 72),
+        baseItem: typeof h.baseItem === 'string' ? h.baseItem : 'tool',
+        ownerId: h.ownerId,
+        ownerName: typeof h.ownerName === 'string' ? h.ownerName : h.ownerId,
+        partnerId: typeof h.partnerId === 'string' ? h.partnerId : '',
+        partnerName: typeof h.partnerName === 'string' ? h.partnerName : '',
+        affinityAtNaming: clamp(Number(h.affinityAtNaming ?? 70), 0, 100),
+      }));
+  }
+
+  if (Array.isArray(obj.familyLineage)) {
+    out.familyLineage = obj.familyLineage
+      .filter(
+        (m): m is FamilyLineageMilestone =>
+          isPlainObject(m) &&
+          typeof m.id === 'string' &&
+          typeof m.actorId === 'string' &&
+          typeof m.summary === 'string'
+      )
+      .slice(-16)
+      .map((m) => ({
+        id: m.id,
+        day: Math.max(1, wholeNonNeg(m.day || 1)),
+        kind: m.kind,
+        role: m.role,
+        actorId: m.actorId,
+        actorName: typeof m.actorName === 'string' ? m.actorName : m.actorId,
+        relatedIds: Array.isArray(m.relatedIds)
+          ? m.relatedIds.filter((x): x is string => typeof x === 'string').slice(0, 4)
+          : [],
+        relatedNames: Array.isArray(m.relatedNames)
+          ? m.relatedNames.filter((x): x is string => typeof x === 'string').slice(0, 4)
+          : [],
+        generation: Math.max(1, wholeNonNeg(m.generation || 1)),
+        summary: m.summary.slice(0, 160),
+      }));
+  }
+
+  return out;
 }
 
 export function deserializeEverydayBonds16(raw: unknown): EverydayBonds16State {
@@ -3923,6 +5294,8 @@ export function deserializeEverydayBonds16(raw: unknown): EverydayBonds16State {
       .slice(-40)
       .map((sa) => ({ ...sa }));
   }
+
+  out.familyLegacy = deserializeFamilyLegacyStore(obj.familyLegacy);
 
   return out;
 }

@@ -182,8 +182,34 @@ function standDown(s: GameState, d: Defense) {
       p.idleWaitUntil = 0;
     }
   }
+  const shouldTriage = handsFreeActive(s) || d.order === 'delegate' || d.order === 'player';
+  const excluded = [...d.excluded];
   d.controlled.length = 0;
   d.reserve = undefined;
+  // Prompt post-raid triage: immediately dispatch free healthy medics to any downed or bleeding colonists
+  // instead of waiting for the normal AI evaluation cycle while casualties bleed out.
+  if (shouldTriage && !s.pawns.some(threat)) {
+    const patients = s.pawns.filter(
+      p => resident(p) && !excluded.includes(p.id) && !activeMedic(s, p) && (p.downed || p.bleeding > 0.08)
+    );
+    if (patients.length) {
+      const medics = s.pawns.filter(
+        p => resident(p) && !p.downed && !p.drafted && !p.carrying && !isMedical(p) &&
+          p.roles.doctor && p.priorities?.doctor !== 0 && p.hp > p.maxHp * 0.25 && p.bleeding < 1.5 &&
+          p.mentalBreakUntil <= s.gameTime
+      );
+      const claimedMedics = new Set<string>();
+      const ordered = rankCare(s, patients, medics, true)
+        .slice()
+        .sort((a, b) => Number(b.patient.downed) - Number(a.patient.downed));
+      for (const { patient, candidate, reason } of ordered) {
+        if (!candidate || claimedMedics.has(candidate.medic.id)) continue;
+        if (dispatch(s, patient, false, candidate.medic, true, reason)) {
+          claimedMedics.add(candidate.medic.id);
+        }
+      }
+    }
+  }
 }
 
 // Releasing a temporary mandate must not undo the player's orders or
@@ -273,6 +299,9 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
   const hf = handsFreeActive(s);
   const hostiles = hf ? s.pawns.filter(threat) : [];
   const allies = hf ? s.pawns.filter(a => a !== p && resident(a) && a.drafted && !a.downed && d.controlled.includes(a.id)) : [];
+  const woundedAllies = hf
+    ? s.pawns.filter(a => a !== p && resident(a) && (a.downed || a.hp < a.maxHp * 0.40 || a.bleeding >= 1.2))
+    : [];
   const turretTargets = new Set<string>();
   if (hf && hostiles.length) {
     const { turrets, range: tRange } = poweredTurrets(s);
@@ -312,10 +341,11 @@ export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
       const closeThreat = w.melee
         ? (range <= 3.8 ? (4.8 - range) * 2.6 : range > 5 ? -2.2 : 0)
         : (range < 2.5 ? 4.5 : 0);
+      const coverWoundedBonus = woundedAllies.some(wa => distance(h, wa) <= 5.2) ? 2.2 : 0;
       const sniperBonus = h.raiderRole === 'sniper' && !w.melee ? 2.4 : 0;
       const armorBias = h.hasArmor ? -1.4 : 0.7;
       score = finishBonus + (1 - h.hp / h.maxHp) * 5.5 + spot + Math.min(3, allyFocus) * 2.8 +
-        dpsThreat + rapidPressure + turretFocus + closeThreat + sniperBonus + armorBias -
+        dpsThreat + rapidPressure + turretFocus + closeThreat + coverWoundedBonus + sniperBonus + armorBias -
         targetCover * 4.5 - (blocked ? 8.5 : 0) - range * 0.08;
     } else {
       score = (h.hp <= weapon.damage ? 6 : 0) + (1-h.hp/h.maxHp)*4 +
@@ -333,6 +363,37 @@ function openExits(s: GameState, x: number, y: number): number {
     if (t && !t.fire && t.terrain !== 'water' && isTileWalkable(t)) n++;
   }
   return n;
+}
+
+function findWoundedRefuge(s: GameState, p: Pawn, enemies: Pawn[]): Point | null {
+  const idx = getColonyIndex(s);
+  const pools = [
+    idx.structureTiles.med_bed ?? [],
+    idx.structureTiles.bed ?? [],
+  ];
+  const enemyCenter = enemies.length ? {
+    x: enemies.reduce((sum, h) => sum + h.x, 0) / enemies.length,
+    y: enemies.reduce((sum, h) => sum + h.y, 0) / enemies.length,
+  } : null;
+  const pEnemyDist = enemyCenter ? distance(p, enemyCenter) : 0;
+  for (const tiles of pools) {
+    let best: Point | null = null;
+    let bestScore = -Infinity;
+    for (const t of tiles) {
+      if (!t.structure || t.structure.hp <= 0 || t.fire || !isTileWalkable(t)) continue;
+      const pt = { x: t.x + 0.5, y: t.y + 0.5 };
+      const eDist = enemyCenter ? distance(pt, enemyCenter) : 0;
+      if (enemyCenter && eDist + 1.0 < pEnemyDist) continue;
+      const d = distance(p, pt);
+      const score = (eDist - pEnemyDist) * 0.8 - d * 0.5 + (t.structure.type === 'med_bed' ? 4 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = pt;
+      }
+    }
+    if (best) return best;
+  }
+  return null;
 }
 
 // A short walk to cover is useful only if the approach is safe and the
@@ -451,17 +512,21 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   });
   const closeMelee = hf && !weapon.melee && enemies.some(h =>
     WEAPONS[h.weapon].melee && distance(p, h) < 4.5 && hasLineOfSight(s, p.x, p.y, h.x, h.y));
-  const woundedDisengage = hf && !evacuate && !weapon.melee &&
-    (p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55)) &&
-    origin.exposed > .4 && hasHealthyAlly;
+  const woundedDisengage = hf && !evacuate &&
+    (p.hp < p.maxHp * .40 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55)) &&
+    (origin.exposed > .15 || origin.near < 4.5 || p.bleeding >= 0.8) && hasHealthyAlly;
+  const refuge = woundedDisengage ? findWoundedRefuge(s, p, enemies) : null;
+  const refugeOriginDist = refuge ? distance(p, refuge) : 0;
   const inTurretArc = turretBonus(p) >= 3.0;
   const holdShortRangeCover = origin.cover >= 0.55 && (!outrangeable && weapon.range < 11 || inTurretArc) && origin.near >= 5.2;
   // A disciplined watch yields ground during reload when outranging shorter enemy guns
   // (e.g. Rifle/Carbine vs SMG), lacking cover, rushed by melee, or critically wounded;
   // short-range defenders or turret-supported guards hold strong stone/sandbag cover.
-  const falling = hf && !evacuate && !weapon.melee && weapon.range >= 8 &&
-    (woundedDisengage || closeMelee || (!holdShortRangeCover && p.attackCooldown > .12 &&
-      origin.exposed > .45 && (origin.near < 7.5 || origin.cover < .35 || outrangeable)));
+  const falling = hf && !evacuate && (
+    woundedDisengage ||
+    (!weapon.melee && weapon.range >= 8 && (closeMelee || (!holdShortRangeCover && p.attackCooldown > .12 &&
+      origin.exposed > .45 && (origin.near < 7.5 || origin.cover < .35 || outrangeable))))
+  );
   const escapeTrap = falling && (origin.near < 5.5 || woundedDisengage || closeMelee);
   const maxExposure = evacuate ? Infinity :
     support ? (hf ? Math.max(2.4, enemies.length * 0.92, origin.exposed) : Math.max(2.4, origin.exposed)) :
@@ -470,10 +535,16 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   const sweetSpot = (r: typeof origin) =>
     hf && weapon.range >= 11 && enemies.length >= 2 && r.shot && r.near >= 8.8 && r.exposed <= 1.2 ? 3.5 : 0;
   const coverWeight = hf ? 2.6 : 2.2;
-  const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + trapPenalty(r, pos) +
+  const refugePull = (pos: Point) => {
+    if (!refuge) return 0;
+    const delta = refugeOriginDist - distance(pos, refuge);
+    return Math.max(-2, Math.min(6, delta * 0.85));
+  };
+  const score = (r: typeof origin, length: number, pos:Point) => spacing(pos) + (woundedDisengage ? 0 : trapPenalty(r, pos)) +
     turretBonus(pos) + edgePenalty(pos) +
     (woundedDisengage ?
-      (r.exposed <= 0.01 ? 14 : 0) + Math.min(14, r.near) * 1.4 + r.cover * 3.4 - r.exposed * 6.5 - length * .18 :
+      (r.exposed <= 0.01 ? 15 : 0) + Math.min(14, r.near) * 1.45 + r.cover * 3.6 + refugePull(pos) -
+        r.exposed * 6.8 - length * .16 :
     rally ?
       r.approachCover * 5.2 + (r.approachLos ? 3.0 : -3.5) + (r.approachCover >= 0.50 && r.approachLos ? 2.5 : 0) -
         r.exposed * 5 - length * .45 :
@@ -488,7 +559,7 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   let path: Point[] = [];
   const visited = new Set<number>([tileId(p)]);
   const queue: {at: Point; steps: Point[]}[] = [{at:p, steps:[]}];
-  const maxSteps = woundedDisengage ? 5 :
+  const maxSteps = woundedDisengage ? 6 :
     falling ? Math.min(3, Math.max(1, Math.ceil(2.6 * p.attackCooldown))) :
     rally ? 5 : support ? 7 : engage ? 6 : 4;
   for (let i = 0; i < queue.length; i++) {
@@ -503,7 +574,7 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
       const r = risk(next);
       // Allow support defenders to step briefly around a wall corner during BFS transit,
       // and allow trapped close-range / wounded defenders to break out of poor cover away from enemies.
-      const transitLimit = escapeTrap && r.near >= origin.near - 0.5
+      const transitLimit = escapeTrap && (r.near >= origin.near - 0.5 || (woundedDisengage && r.exposed <= origin.exposed + 0.25))
         ? Math.max(maxExposure + 1.8, enemies.length)
         : (support && (!r.shot || r.cover <= 0) ? Math.max(2.0, hf ? enemies.length * 0.92 : 2.0, origin.exposed) : maxExposure);
       if (r.exposed > transitLimit + .01 || !evacuate && r.near < 2 && r.near < origin.near) continue;
@@ -710,11 +781,12 @@ export function stepDefense(s: GameState) {
       const activeTeam = s.pawns.filter(p => p.drafted && resident(p) && d.controlled.includes(p.id) && !p.downed);
       for (const p of activeTeam) {
         if (burning(p)) continue;
+        if (p.job.label === 'Falling back to recover' && p.path.length) continue;
         if (reserved && evadeFire(s, p, reserved)) continue;
         if (p.path.length && p.job.type === 'move' && p.attackCooldown <= 0 &&
             p.job.label !== sidestep && p.job.label !== 'Falling back to recover' &&
             !WEAPONS[p.weapon].melee && !p.draftAttackId) {
-          const critWounded = p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55);
+          const critWounded = p.hp < p.maxHp * .40 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55);
           const hasHealthy = activeTeam.some(a => a !== p && a.hp >= a.maxHp * .45);
           if (!(critWounded && hasHealthy) && defenseTarget(s, p)) {
             p.path = [];
@@ -795,9 +867,10 @@ export function stepDefense(s: GameState) {
       const t = s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)];
       return !t || t.fire || !isTileWalkable(t);
     });
-    if (!blocked && !burning(p) && handsFreeActive(s) && evadeFire(s,p,claimed)) continue;
+    const recoveringPath = !blocked && p.job.label === 'Falling back to recover' && p.path.length > 0;
+    if (!recoveringPath && !blocked && !burning(p) && handsFreeActive(s) && evadeFire(s,p,claimed)) continue;
     const armed = handsFreeActive(s) && !WEAPONS[p.weapon].melee;
-    const criticalWounded = armed && (p.hp < p.maxHp * .38 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55));
+    const criticalWounded = handsFreeActive(s) && (p.hp < p.maxHp * .40 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55));
     const hasHealthyAlly = defenders.some(a => a !== p && a.hp >= a.maxHp * .45);
     // Stutter-step fire discipline: never march past a clear shot with a loaded weapon
     // unless critically wounded and disengaging or actively sidestepping an incoming round.
@@ -812,7 +885,7 @@ export function stepDefense(s: GameState) {
     }
     if (blocked) p.path = [];
     if (!blocked && (p.path.length || !burning(p) && !fresh.includes(p) && d.reconsider[p.id] > s.gameTime)) continue;
-    d.reconsider[p.id] = s.gameTime + (armed ? .15 : 2.6);
+    d.reconsider[p.id] = s.gameTime + (armed ? .15 : (criticalWounded && hasHealthyAlly ? .25 : 2.6));
     if (armed && !fresh.includes(p) && !burning(p) && p.attackCooldown<=0 && !(criticalWounded && hasHealthyAlly) && defenseTarget(s,p)) continue;
     const prevKey = defenderTiles.get(p.id);
     const sharedByOther = prevKey !== undefined && (

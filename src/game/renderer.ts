@@ -4905,6 +4905,14 @@ function drawPawnBody(
   } else {
     // 2.5D Stylized Frontier Pawn synced with resolveAppearance(pawn) + equipped apparel layers
     const app = getPawnAppearance(pawn);
+    const visualLifeStage =
+      pawn.faction === 'colony' ? resolvePawnVisualLifeStage(pawn) : 'adult';
+    const lifeScale = getLifeStageBodyScale(visualLifeStage);
+    if (lifeScale !== 1) {
+      ctx.save();
+      ctx.translate(0, (1 - lifeScale) * 11);
+      ctx.scale(lifeScale, lifeScale);
+    }
 
     if (app.pants && !sleepingBedType) {
       ctx.fillStyle = app.pants;
@@ -5028,6 +5036,45 @@ function drawPawnBody(
       ctx.lineTo(1, bob + 5);
       ctx.closePath();
       ctx.fill();
+    }
+
+    // Wave 15: Unmistakable 2.5D life-stage torso accents (child/youth warm neckerchief; elder vest trim)
+    if (!sleepingBedType && !pawn.dead) {
+      if (visualLifeStage === 'child' || visualLifeStage === 'youth') {
+        // Warm frontier neckerchief tucked at the collar
+        ctx.fillStyle = visualLifeStage === 'child' ? '#ea580c' : '#d97706';
+        ctx.strokeStyle = '#431407';
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(-6.4, -1.6 + bob);
+        ctx.lineTo(6.4, -1.6 + bob);
+        ctx.lineTo(0.8, 4.6 + bob);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        // Warm cream kerchief knot & stitch highlight
+        ctx.fillStyle = '#fde68a';
+        ctx.beginPath();
+        ctx.arc(0.4, 0.4 + bob, 1.35, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (visualLifeStage === 'elder') {
+        // Distinguished quilted slate-wool elder vest trim & brass buttons
+        ctx.fillStyle = 'rgba(51, 65, 85, 0.78)';
+        ctx.fillRect(-6.8, 0.4 + bob, 4.4, 9.6);
+        ctx.fillRect(2.4, 0.4 + bob, 4.4, 9.6);
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(-2.4, 0.5 + bob);
+        ctx.lineTo(-2.4, 10.0 + bob);
+        ctx.moveTo(2.4, 0.5 + bob);
+        ctx.lineTo(2.4, 10.0 + bob);
+        ctx.stroke();
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(-0.7, 2.2 + bob, 1.4, 1.4);
+        ctx.fillRect(-0.7, 5.4 + bob, 1.4, 1.4);
+        ctx.fillRect(-0.7, 8.2 + bob, 1.4, 1.4);
+      }
     }
 
     // Flak / Composite Vest Torso Plate overlay (shoulder straps, sternum plate & rivets)
@@ -5326,6 +5373,47 @@ function drawPawnBody(
     // Hair / Hat synced with portrait
     drawHairStyle(ctx, app, bob);
 
+    // Wave 15: Life-stage head accents (elder silver-white hair crown; child/youth frontier cap)
+    if (!pawn.dead) {
+      if (visualLifeStage === 'elder') {
+        // Distinguished silver-white crown & temple wisps
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.arc(0, -10.8 + bob, 7.2, Math.PI * 1.06, Math.PI * 1.94);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = '#f8fafc';
+        ctx.lineWidth = 1.35;
+        ctx.beginPath();
+        ctx.arc(0, -10.6 + bob, 6.2, Math.PI * 1.18, Math.PI * 1.82);
+        ctx.stroke();
+        // Silver side-temple accents
+        ctx.fillStyle = '#cbd5e1';
+        ctx.fillRect(-7.7, -10.5 + bob, 1.9, 3.6);
+        ctx.fillRect(5.8, -10.5 + bob, 1.9, 3.6);
+      } else if ((visualLifeStage === 'child' || visualLifeStage === 'youth') && !app.hatColor) {
+        // Warm frontier peaked cap accent
+        ctx.fillStyle = visualLifeStage === 'child' ? '#d97706' : '#b45309';
+        ctx.strokeStyle = '#451a03';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.arc(0, -11.4 + bob, 7.4, Math.PI, Math.PI * 2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        // Visor brim
+        ctx.fillStyle = '#78350f';
+        ctx.beginPath();
+        ctx.roundRect(-5.6, -12.2 + bob, 12.6, 2.3, 1.1);
+        ctx.fill();
+        // Warm cream cap crown button
+        ctx.fillStyle = '#fef3c7';
+        ctx.beginPath();
+        ctx.arc(0, -18.5 + bob, 1.15, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
     // Forehead bandage gauze strip for severely injured or bleeding colonists
     if (visual.hasBandageAccent && (visual.isBleeding || pawn.hp < pawn.maxHp * 0.6)) {
       ctx.fillStyle = '#f8fafc';
@@ -5377,6 +5465,36 @@ function drawPawnBody(
       drawHeldWeapon(ctx, pawn, bob, weaponAngle);
     }
 
+    // Wave 15: Subtle carved timber walking staff for elders when idle/walking
+    if (
+      visualLifeStage === 'elder' &&
+      !sleepingBedType &&
+      !pawn.downed &&
+      !pawn.dead &&
+      !isWorking &&
+      !pawn.drafted &&
+      !pawn.carrying
+    ) {
+      const staffSway = reducedMotion ? 0 : Math.sin(pawn.bobPhase) * 0.6;
+      const sx = 9.4 + staffSway;
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 2.0;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(sx, -5.8 + bob);
+      ctx.lineTo(sx - 0.6, 13.4 + bob);
+      ctx.stroke();
+      // Carved bone/brass crook handle
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1.45;
+      ctx.beginPath();
+      ctx.arc(sx + 1.2, -5.8 + bob, 1.8, Math.PI, Math.PI * 1.95);
+      ctx.stroke();
+      // Subtle iron tip ferrule
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(sx - 1.4, 12.2 + bob, 1.7, 1.8);
+    }
+
     // First Light Beat 1: Subtle pocket-pat motion arcs on the wrench owner searching pockets
     if (
       fl &&
@@ -5399,6 +5517,10 @@ function drawPawnBody(
       ctx.beginPath();
       ctx.arc(10.8 + patOffset, 5.2 + bob, 4.6, -0.5, 0.6);
       ctx.stroke();
+    }
+
+    if (lifeScale !== 1) {
+      ctx.restore();
     }
   }
 
@@ -8858,6 +8980,9 @@ export function renderGame(
     }
   }
 
+  // Wave 15: Subtle warm amber heart / lantern ember sparks between bonded spouses/family near a hearth, table, or Tavern/Cafe
+  drawBondedFamilyHearthSparks(ctx, state, animTime, camera.zoom, reducedMotion, lowPerf);
+
   // A sealed parcel waits on the floor, then follows its actual hauler.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
     ctx.save();
@@ -10160,6 +10285,242 @@ export function findActiveVenuePatronEffect(
   // Colonists merely eating outside a cafe should not emit musical tavern notes
   if (!isInnGuest && jobType === 'eat' && venue !== 'cafe') return null;
   return venue;
+}
+
+// ============================================================================
+// Wave 15: 2.5D Life-Stage Visuals & Bonded Family Hearth Ember Sparks
+// ============================================================================
+
+export type PawnVisualLifeStage = 'child' | 'youth' | 'adult' | 'elder';
+
+export interface BondedFamilyHearthPair {
+  aId: string;
+  bId: string;
+  relation: 'spouse' | 'family';
+  midX: number;
+  midY: number;
+  hearthType: StructureType;
+  distance: number;
+}
+
+const FAMILY_HEARTH_SPARK_STRUCTURES: readonly StructureType[] = [
+  'campfire',
+  'stove',
+  'table',
+  'tavern_bar',
+  'hearth_cafe',
+] as const;
+
+export const MAX_FAMILY_HEARTH_PAIR_DIST = 2.2;
+const MAX_FAMILY_HEARTH_ANCHOR_RADIUS = 3.2;
+
+/**
+ * Pure deterministic life-stage resolver for 2.5D map visuals.
+ * Matches civicPolitics16 age bands (<12 child, <18 youth, >=58 elder).
+ */
+export function resolvePawnVisualLifeStage(pawn: Pawn): PawnVisualLifeStage {
+  const explicit = (pawn as Pawn & { lifeStage?: string }).lifeStage;
+  if (explicit === 'child' || explicit === 'youth' || explicit === 'adult' || explicit === 'elder') {
+    return explicit;
+  }
+  const age = Number.isFinite(pawn.age) ? pawn.age! : pawn.isYouth ? 14 : 26;
+  if (age < 12) return 'child';
+  if (age < 18 || pawn.isYouth) return 'youth';
+  if (age >= 58) return 'elder';
+  return 'adult';
+}
+
+/**
+ * Deterministic proportional body scale for 2.5D life-stage silhouettes.
+ */
+export function getLifeStageBodyScale(stage: PawnVisualLifeStage): number {
+  if (stage === 'child') return 0.78;
+  if (stage === 'youth') return 0.88;
+  if (stage === 'elder') return 0.97;
+  return 1.0;
+}
+
+/**
+ * Pure read-only detector for bonded spouses or family members seated/standing
+ * together (distance <= 2.2 tiles) near a hearth, dining table, or Tavern/Cafe.
+ */
+export function findBondedFamilyHearthPairs(state: GameState): BondedFamilyHearthPair[] {
+  const idx = getColonyIndex(state);
+  const anchors: Array<{ x: number; y: number; type: StructureType }> = [];
+  for (let i = 0; i < FAMILY_HEARTH_SPARK_STRUCTURES.length; i++) {
+    const kind = FAMILY_HEARTH_SPARK_STRUCTURES[i];
+    const tiles = idx.structureTiles[kind];
+    if (!tiles || tiles.length === 0) continue;
+    for (let j = 0; j < tiles.length; j++) {
+      const t = tiles[j];
+      if (!t.structure || t.structure.hp <= 0 || t.designation === 'deconstruct') continue;
+      anchors.push({ x: t.x + 0.5, y: t.y + 0.5, type: kind });
+    }
+  }
+  if (anchors.length === 0) return [];
+
+  const nearHearthColonists: Array<{ pawn: Pawn; hearthType: StructureType }> = [];
+  for (let i = 0; i < state.pawns.length; i++) {
+    const p = state.pawns[i];
+    if (
+      p.faction !== 'colony' ||
+      p.dead ||
+      p.downed ||
+      p.drafted ||
+      !isAtCamp(p) ||
+      isResting(p)
+    ) {
+      continue;
+    }
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    let matchedType: StructureType | null = null;
+    for (let k = 0; k < anchors.length; k++) {
+      const a = anchors[k];
+      if (Math.hypot(p.x - a.x, p.y - a.y) <= MAX_FAMILY_HEARTH_ANCHOR_RADIUS) {
+        matchedType = a.type;
+        break;
+      }
+    }
+    if (matchedType) {
+      nearHearthColonists.push({ pawn: p, hearthType: matchedType });
+    }
+  }
+  if (nearHearthColonists.length < 2) return [];
+
+  const pairs: BondedFamilyHearthPair[] = [];
+  for (let i = 0; i < nearHearthColonists.length; i++) {
+    const entryA = nearHearthColonists[i];
+    const a = entryA.pawn;
+    const aMeta = a as Pawn & { parentIds?: string[] };
+    for (let j = i + 1; j < nearHearthColonists.length; j++) {
+      const entryB = nearHearthColonists[j];
+      const b = entryB.pawn;
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      if (!Number.isFinite(dist) || dist > MAX_FAMILY_HEARTH_PAIR_DIST) continue;
+
+      const relAB = state.relationships?.[a.id]?.[b.id];
+      const relBA = state.relationships?.[b.id]?.[a.id];
+      const isSpouse = relAB?.status === 'spouse' && relBA?.status === 'spouse';
+      const bMeta = b as Pawn & { parentIds?: string[] };
+      const isFamily =
+        Boolean(a.familyIds?.includes(b.id)) ||
+        Boolean(b.familyIds?.includes(a.id)) ||
+        Boolean(aMeta.parentIds?.includes(b.id)) ||
+        Boolean(bMeta.parentIds?.includes(a.id));
+
+      if (!isSpouse && !isFamily) continue;
+      const orderedA = a.id < b.id ? a : b;
+      const orderedB = a.id < b.id ? b : a;
+      pairs.push({
+        aId: orderedA.id,
+        bId: orderedB.id,
+        relation: isSpouse ? 'spouse' : 'family',
+        midX: (a.x + b.x) * 0.5,
+        midY: (a.y + b.y) * 0.5,
+        hearthType: entryA.hearthType,
+        distance: Number(dist.toFixed(3)),
+      });
+      if (pairs.length >= 16) return pairs;
+    }
+  }
+
+  return pairs;
+}
+
+function drawBondedFamilyHearthSparks(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  animTime: number,
+  zoom: number,
+  reducedMotion: boolean,
+  lowPerf: boolean
+): void {
+  if (zoom < MIN_ZOOM_IN_LIFE_ZOOM || lowPerf) return;
+  const pairs = findBondedFamilyHearthPairs(state);
+  if (pairs.length === 0) return;
+
+  ctx.save();
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    const baseX = pair.midX * TILE_SIZE;
+    const baseY = pair.midY * TILE_SIZE;
+    if (!Number.isFinite(baseX) || !Number.isFinite(baseY)) continue;
+
+    const seed = pawnIdHash(`${pair.aId}:${pair.bId}`);
+    const cycle = reducedMotion ? 0.36 : (animTime * 0.46 + seed * 3.7) % 1;
+    const fade = Math.sin(cycle * Math.PI);
+    if (fade <= 0.08) continue;
+
+    const mx = baseX + (reducedMotion ? 0 : Math.sin(cycle * Math.PI * 2 + seed * 5.1) * 1.5);
+    const my = baseY - 15.5 - cycle * 9.5;
+    if (!Number.isFinite(mx) || !Number.isFinite(my)) continue;
+
+    // Subtle warm lantern-ember radial halo
+    const glowR = 8.5;
+    const halo = ctx.createRadialGradient(mx, my, 0.8, mx, my, glowR);
+    halo.addColorStop(0, `rgba(251, 191, 36, ${(fade * 0.38).toFixed(3)})`);
+    halo.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(mx, my, glowR, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = Math.max(0.15, Math.min(0.95, fade * 0.92));
+    if (pair.relation === 'spouse') {
+      // Crisp warm floating amber-rose vector heart between bonded spouses
+      const hs = 3.2;
+      ctx.fillStyle = '#f59e0b';
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(mx, my + hs * 0.95);
+      ctx.quadraticCurveTo(mx - hs * 1.45, my - hs * 0.15, mx - hs * 0.65, my - hs * 0.85);
+      ctx.quadraticCurveTo(mx, my - hs * 1.15, mx, my - hs * 0.35);
+      ctx.quadraticCurveTo(mx, my - hs * 1.15, mx + hs * 0.65, my - hs * 0.85);
+      ctx.quadraticCurveTo(mx + hs * 1.45, my - hs * 0.15, mx, my + hs * 0.95);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Warm golden inner glint
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(mx - hs * 0.35, my - hs * 0.32, 0.85, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Warm golden lantern ember diamond spark for family / parent-child hearth companionship
+      const sr = 3.0 * (0.75 + fade * 0.25);
+      ctx.fillStyle = '#fbbf24';
+      ctx.strokeStyle = '#78350f';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - sr);
+      ctx.lineTo(mx + sr * 0.55, my - sr * 0.2);
+      ctx.lineTo(mx + sr * 0.9, my);
+      ctx.lineTo(mx + sr * 0.55, my + sr * 0.2);
+      ctx.lineTo(mx, my + sr);
+      ctx.lineTo(mx - sr * 0.55, my + sr * 0.2);
+      ctx.lineTo(mx - sr * 0.9, my);
+      ctx.lineTo(mx - sr * 0.55, my - sr * 0.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Trailing tiny rising amber ember mote
+    const emberCycle = reducedMotion ? 0.62 : (cycle + 0.42) % 1;
+    const emberFade = Math.sin(emberCycle * Math.PI);
+    if (emberFade > 0.12) {
+      const ex = baseX + Math.cos(emberCycle * Math.PI * 2 + seed * 4.3) * 4.2;
+      const ey = baseY - 12.0 - emberCycle * 10.5;
+      ctx.globalAlpha = emberFade * 0.78;
+      ctx.fillStyle = '#fde68a';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
 }
 
 function drawSignboardEmblem(

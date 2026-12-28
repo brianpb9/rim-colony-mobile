@@ -2,6 +2,7 @@ import { availableForAssignment } from '../character/journey';
 import { encodeStateChallengeCode } from '../challengeCode';
 import type {
   BiomeType,
+  EchoColonyRecord,
   EdictId,
   FactionId,
   FactionState,
@@ -596,6 +597,22 @@ export interface CityOfficial {
   tenureDays: number;
 }
 
+export type EchoCityStance = 'ally' | 'trade_partner' | 'rival' | 'estranged';
+
+export type EchoCityTreatyId = 'mutual_trade_pact' | 'federation_charter';
+
+export type EchoCityProposalKind =
+  | 'mutual_trade_pact'
+  | 'federation_charter'
+  | 'request_emergency_aid';
+
+export interface AutonomousCityReserves {
+  meals: number;
+  steel: number;
+  silver: number;
+  wood: number;
+}
+
 export interface AutonomousCityState {
   cityId: string;
   cityName: string;
@@ -611,6 +628,90 @@ export interface AutonomousCityState {
     replacedWorldDay: number;
     reason: string;
   }>;
+  // Wave 15 Track 3: Living Autonomous Echo Cities & Multi-Colony Dynasty Treaties
+  isEchoOrigin?: boolean;
+  echoColonyId?: string;
+  biome?: BiomeType;
+  population?: number; // 0 = Empty Outpost / Ghost Settlement
+  reserves?: AutonomousCityReserves;
+  stance?: EchoCityStance;
+  treaties?: EchoCityTreatyId[];
+  chronicle?: string[]; // strictly bounded <= 6 entries for < 120 KB save budget
+  lastAidWorldDay?: number;
+  tradeDiscountPct?: number;
+  convoyChancePct?: number;
+  federatedWorldDay?: number;
+}
+
+export type AutonomousCityRecord = AutonomousCityState;
+
+export interface EchoCityTreatyResult {
+  ok: boolean;
+  cityId: string;
+  cityName: string;
+  proposal: EchoCityProposalKind;
+  reason?: string;
+  message: string;
+  stance: EchoCityStance;
+  treaties: EchoCityTreatyId[];
+  transferred?: {
+    meals: number;
+    steel: number;
+    silver: number;
+    wood: number;
+  };
+  colonySilverCost?: number;
+  tradeDiscountPct?: number;
+  convoyChancePct?: number;
+}
+
+export interface EchoDynastyActionAvailability {
+  enabled: boolean;
+  active: boolean;
+  label: string;
+  disabledReason: string | null;
+}
+
+export interface EchoDynastyCityView {
+  cityId: string;
+  cityName: string;
+  factionId: FactionId;
+  isEchoOrigin: boolean;
+  isUninhabited: boolean;
+  population: number;
+  populationLabel: string;
+  leaderName: string | null;
+  leaderTitle: string | null;
+  policy: CityPolicyId;
+  policyLabel: string;
+  stance: EchoCityStance;
+  stanceLabel: 'Ally' | 'Partner' | 'Rival' | 'Estranged';
+  relationScore: number;
+  prosperity: number;
+  unrest: number;
+  reserves: AutonomousCityReserves;
+  treaties: EchoCityTreatyId[];
+  tradeDiscountPct: number;
+  convoyChancePct: number;
+  latestChronicle: string | null;
+  chronicle: string[];
+  actions: {
+    tradePact: EchoDynastyActionAvailability;
+    federation: EchoDynastyActionAvailability;
+    emergencyAid: EchoDynastyActionAvailability;
+  };
+}
+
+export interface EchoDynastySummary {
+  totalCities: number;
+  livingCities: number;
+  uninhabitedOutposts: number;
+  alliedCities: number;
+  federatedCities: number;
+  activeTradePacts: number;
+  cities: EchoDynastyCityView[];
+  emptyStateHeadline: string;
+  emptyStateBody: string;
 }
 
 export interface InterOfficialDecision {
@@ -1115,6 +1216,67 @@ function sanitizeNumberRecord(raw: unknown): Record<string, number> {
   return out;
 }
 
+const VALID_ECHO_STANCES = new Set<EchoCityStance>([
+  'ally',
+  'trade_partner',
+  'rival',
+  'estranged',
+]);
+
+const VALID_ECHO_TREATIES = new Set<EchoCityTreatyId>([
+  'mutual_trade_pact',
+  'federation_charter',
+]);
+
+function sanitizeDeserializedAutonomousCities(raw: unknown): AutonomousCityState[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AutonomousCityState[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) continue;
+    if (typeof item.cityId !== 'string' || typeof item.cityName !== 'string') continue;
+    const city = { ...(item as unknown as AutonomousCityState) };
+    if (typeof city.population === 'number' && Number.isFinite(city.population)) {
+      city.population = clamp(Math.floor(city.population), 0, 30);
+    }
+    if (isPlainObject(item.reserves)) {
+      const r = item.reserves;
+      city.reserves = {
+        meals: clamp(Math.round(typeof r.meals === 'number' ? r.meals : 0), 0, 200),
+        steel: clamp(Math.round(typeof r.steel === 'number' ? r.steel : 0), 0, 600),
+        silver: clamp(Math.round(typeof r.silver === 'number' ? r.silver : 0), 0, 2500),
+        wood: clamp(Math.round(typeof r.wood === 'number' ? r.wood : 0), 0, 600),
+      };
+    }
+    if (typeof city.stance === 'string' && !VALID_ECHO_STANCES.has(city.stance)) {
+      delete city.stance;
+    }
+    if (Array.isArray(item.treaties)) {
+      const deduped: EchoCityTreatyId[] = [];
+      for (const t of item.treaties) {
+        if (
+          typeof t === 'string' &&
+          VALID_ECHO_TREATIES.has(t as EchoCityTreatyId) &&
+          !deduped.includes(t as EchoCityTreatyId)
+        ) {
+          deduped.push(t as EchoCityTreatyId);
+        }
+      }
+      city.treaties = deduped;
+    }
+    if (Array.isArray(item.chronicle)) {
+      city.chronicle = item.chronicle
+        .filter((line): line is string => typeof line === 'string' && line.trim().length > 0)
+        .map((line) => line.trim().slice(0, 150))
+        .slice(-6);
+    }
+    if (Array.isArray(city.leadershipHistory) && city.leadershipHistory.length > 6) {
+      city.leadershipHistory = city.leadershipHistory.slice(-6);
+    }
+    out.push(city);
+  }
+  return out;
+}
+
 export function deserializeGeopoliticsLegacy17State(
   raw: string
 ): GeopoliticsLegacy17State | null {
@@ -1192,9 +1354,7 @@ export function deserializeGeopoliticsLegacy17State(
       unlockedLateTechKeys: Array.isArray(parsed.unlockedLateTechKeys)
         ? (parsed.unlockedLateTechKeys.filter((x): x is string => typeof x === 'string'))
         : [],
-      autonomousCities: Array.isArray(parsed.autonomousCities)
-        ? (parsed.autonomousCities as AutonomousCityState[])
-        : [],
+      autonomousCities: sanitizeDeserializedAutonomousCities(parsed.autonomousCities),
       eyewitnessIntel: Array.isArray(parsed.eyewitnessIntel)
         ? (parsed.eyewitnessIntel as EyewitnessIntel[])
         : [],
@@ -2835,8 +2995,497 @@ export function stepPostOrbitMissions(state: GameState): LateGameMissionRecord[]
 }
 
 // ============================================================================
-// 11. RF-257: Autonomous Distant-City Leadership & Policy Evolution
+// 11. RF-257 & Wave 15 Track 3: Autonomous Echo Cities & Dynasty Treaties
 // ============================================================================
+
+const ECHO_CHRONICLE_MAX = 6;
+const ECHO_LEADERSHIP_HISTORY_MAX = 6;
+const ECHO_AID_COOLDOWN_WORLD_DAYS = 3;
+const ECHO_TRADE_PACT_SILVER_COST = 25;
+const ECHO_TRADE_PACT_RIVAL_SILVER_COST = 40;
+const ECHO_FEDERATION_SILVER_COST = 50;
+const ECHO_FEDERATION_MIN_TRUST = 60;
+const ECHO_FEDERATION_MIN_POP = 2;
+
+const ECHO_RESERVE_CAPS: AutonomousCityReserves = {
+  meals: 200,
+  steel: 600,
+  silver: 2500,
+  wood: 600,
+};
+
+const ECHO_STANCE_LABELS: Record<EchoCityStance, 'Ally' | 'Partner' | 'Rival' | 'Estranged'> = {
+  ally: 'Ally',
+  trade_partner: 'Partner',
+  rival: 'Rival',
+  estranged: 'Estranged',
+};
+
+const ECHO_POLICY_LABELS: Record<CityPolicyId, string> = {
+  open_trade: 'Open Trade',
+  protectionist_tariffs: 'Protectionist Tariffs',
+  martial_conscription: 'Martial Conscription',
+  humanitarian_relief: 'Humanitarian Relief',
+  isolationist_quarantine: 'Isolationist Quarantine',
+};
+
+function peekWorldDay(state: GameState): number {
+  const wc = (state as (GameState & { worldCalendar?: { worldDay?: number } }) | undefined)?.worldCalendar;
+  if (wc && typeof wc.worldDay === 'number' && Number.isFinite(wc.worldDay) && wc.worldDay >= 1) {
+    return Math.floor(wc.worldDay);
+  }
+  return Math.max(1, Math.floor(state?.day ?? 1));
+}
+
+function sanitizeCityReserves(raw?: Partial<AutonomousCityReserves>): AutonomousCityReserves {
+  return {
+    meals: clamp(Math.round(raw?.meals ?? 0), 0, ECHO_RESERVE_CAPS.meals),
+    steel: clamp(Math.round(raw?.steel ?? 0), 0, ECHO_RESERVE_CAPS.steel),
+    silver: clamp(Math.round(raw?.silver ?? 0), 0, ECHO_RESERVE_CAPS.silver),
+    wood: clamp(Math.round(raw?.wood ?? 0), 0, ECHO_RESERVE_CAPS.wood),
+  };
+}
+
+function resolveCityPopulation(city: AutonomousCityState): number {
+  if (typeof city.population === 'number' && Number.isFinite(city.population)) {
+    return clamp(Math.floor(city.population), 0, 30);
+  }
+  return clamp(Math.round((city.prosperity ?? 50) / 10), 1, 12);
+}
+
+function resolveCityReserves(
+  city: AutonomousCityState,
+  population: number
+): AutonomousCityReserves {
+  if (city.reserves) {
+    return sanitizeCityReserves(city.reserves);
+  }
+  if (population <= 0) {
+    return { meals: 0, steel: 0, silver: 0, wood: 0 };
+  }
+  const prosperity = clamp(Math.round(city.prosperity ?? 50), 0, 100);
+  return {
+    meals: clamp(population * 3, 6, 40),
+    steel: clamp(Math.round(prosperity * 0.45), 10, 60),
+    silver: clamp(Math.round(prosperity * 1.5), 25, 180),
+    wood: clamp(population * 6, 12, 80),
+  };
+}
+
+function resolveCityTreaties(
+  city: AutonomousCityState,
+  population: number
+): EchoCityTreatyId[] {
+  if (population <= 0 || !Array.isArray(city.treaties)) return [];
+  const deduped: EchoCityTreatyId[] = [];
+  for (const t of city.treaties) {
+    if (VALID_ECHO_TREATIES.has(t) && !deduped.includes(t)) {
+      deduped.push(t);
+    }
+  }
+  if (deduped.includes('federation_charter') && !deduped.includes('mutual_trade_pact')) {
+    deduped.unshift('mutual_trade_pact');
+  }
+  return deduped;
+}
+
+function getPlayerColonyRelationScore(
+  state: GameState,
+  city: AutonomousCityState
+): number {
+  const rels = city.officialRelations ?? {};
+  const colId = state?.colonyId;
+  if (colId && typeof rels[colId] === 'number' && Number.isFinite(rels[colId])) {
+    return clamp(Math.round(rels[colId]), -100, 100);
+  }
+  if (typeof rels.colony_home === 'number' && Number.isFinite(rels.colony_home)) {
+    return clamp(Math.round(rels.colony_home), -100, 100);
+  }
+  if (typeof rels.player_colony === 'number' && Number.isFinite(rels.player_colony)) {
+    return clamp(Math.round(rels.player_colony), -100, 100);
+  }
+  if (city.echoColonyId && Array.isArray(state?.echoColonies)) {
+    const linked = state.echoColonies.find((e) => e.id === city.echoColonyId);
+    if (linked && typeof linked.goodwill === 'number' && Number.isFinite(linked.goodwill)) {
+      return clamp(Math.round(linked.goodwill), -100, 100);
+    }
+  }
+  const faction = Array.isArray(state?.factions)
+    ? state.factions.find((f) => f.id === city.factionId)
+    : undefined;
+  if (faction && typeof faction.goodwill === 'number' && Number.isFinite(faction.goodwill)) {
+    return clamp(Math.round(faction.goodwill), -100, 100);
+  }
+  return 0;
+}
+
+function setPlayerColonyRelationScore(
+  state: GameState,
+  city: AutonomousCityState,
+  nextScore: number
+): number {
+  const clamped = clamp(Math.round(nextScore), -100, 100);
+  if (!isPlainObject(city.officialRelations)) {
+    city.officialRelations = {};
+  }
+  city.officialRelations.colony_home = clamped;
+  if (state.colonyId) {
+    city.officialRelations[state.colonyId] = clamped;
+  }
+  return clamped;
+}
+
+function deriveEchoCityStance(
+  relation: number,
+  population: number,
+  treaties: readonly EchoCityTreatyId[]
+): EchoCityStance {
+  if (population <= 0) return 'estranged';
+  if (treaties.includes('federation_charter') || relation >= 55) return 'ally';
+  if (relation >= 15 || (treaties.includes('mutual_trade_pact') && relation >= -10)) {
+    return 'trade_partner';
+  }
+  if (relation >= -40) return 'rival';
+  return 'estranged';
+}
+
+function resolveCityStance(
+  state: GameState,
+  city: AutonomousCityState,
+  population: number,
+  treaties: readonly EchoCityTreatyId[]
+): EchoCityStance {
+  if (population <= 0) return 'estranged';
+  if (city.stance && VALID_ECHO_STANCES.has(city.stance)) {
+    return city.stance;
+  }
+  return deriveEchoCityStance(
+    getPlayerColonyRelationScore(state, city),
+    population,
+    treaties
+  );
+}
+
+function pushCityChronicle(city: AutonomousCityState, line: string): void {
+  const trimmed = line.trim().slice(0, 150);
+  if (!trimmed) return;
+  if (!Array.isArray(city.chronicle)) city.chronicle = [];
+  if (city.chronicle[city.chronicle.length - 1] === trimmed) return;
+  city.chronicle.push(trimmed);
+  if (city.chronicle.length > ECHO_CHRONICLE_MAX) {
+    city.chronicle = city.chronicle.slice(-ECHO_CHRONICLE_MAX);
+  }
+}
+
+function computeEchoCityEmergencyAid(
+  reserves: AutonomousCityReserves,
+  population: number,
+  stance: EchoCityStance,
+  treaties: readonly EchoCityTreatyId[]
+): {
+  mealFloor: number;
+  steelFloor: number;
+  surplusMeals: number;
+  surplusSteel: number;
+  sendMeals: number;
+  sendSteel: number;
+} {
+  if (population <= 0) {
+    return {
+      mealFloor: 0,
+      steelFloor: 0,
+      surplusMeals: 0,
+      surplusSteel: 0,
+      sendMeals: 0,
+      sendSteel: 0,
+    };
+  }
+  const mealFloor = Math.max(4, population * 2);
+  const steelFloor = Math.max(10, population * 3);
+  const surplusMeals = Math.max(0, reserves.meals - mealFloor);
+  const surplusSteel = Math.max(0, reserves.steel - steelFloor);
+  const maxMealsShare = treaties.includes('federation_charter')
+    ? 12
+    : stance === 'ally'
+      ? 8
+      : 5;
+  const maxSteelShare = treaties.includes('federation_charter')
+    ? 30
+    : stance === 'ally'
+      ? 20
+      : 12;
+  return {
+    mealFloor,
+    steelFloor,
+    surplusMeals,
+    surplusSteel,
+    sendMeals: Math.min(surplusMeals, maxMealsShare),
+    sendSteel: Math.min(surplusSteel, maxSteelShare),
+  };
+}
+
+function buildReadOnlyCityFromEchoRecord(
+  echo: EchoColonyRecord
+): AutonomousCityState {
+  const isAbandoned = echo.status === 'abandoned' || (echo.population ?? 0) <= 0;
+  const pop = isAbandoned ? 0 : clamp(Math.floor(echo.population ?? 0), 0, 30);
+  const sp = echo.stockpile;
+  const reserves: AutonomousCityReserves = sp
+    ? sanitizeCityReserves({
+        meals: sp.meal,
+        steel: sp.steel,
+        silver: sp.silver,
+        wood: sp.wood,
+      })
+    : { meals: 0, steel: 0, silver: 0, wood: 0 };
+  const relation = isAbandoned ? -60 : clamp(Math.round(echo.goodwill ?? 0), -100, 100);
+  const stance = deriveEchoCityStance(relation, pop, []);
+  const policy: CityPolicyId = (echo.edicts ?? []).includes('martial_law')
+    ? 'martial_conscription'
+    : 'open_trade';
+  const chronicle = Array.isArray(echo.chronicle)
+    ? echo.chronicle
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => x.trim().slice(0, 150))
+        .slice(-ECHO_CHRONICLE_MAX)
+    : [];
+  const lastAidWorldDay = (
+    echo as EchoColonyRecord & { lastAidWorldDay?: number }
+  ).lastAidWorldDay;
+
+  return {
+    cityId: echo.id,
+    cityName: echo.name,
+    factionId: (`echo_${echo.id}` as FactionId),
+    leader: isAbandoned
+      ? {
+          id: 'vacant',
+          name: 'Uninhabited Outpost',
+          title: 'mayor',
+          trait: 'pragmatic',
+          approval: 0,
+          tenureDays: 0,
+        }
+      : {
+          id: `leader_${echo.id}`,
+          name: echo.leaderName || 'Settler Council',
+          title: 'mayor',
+          trait: 'pragmatic',
+          approval: echo.status === 'struggling' ? 48 : 72,
+          tenureDays: Math.max(1, (echo.dayArchived ?? 1) - (echo.dayFounded ?? 1) + 1),
+        },
+    council: [],
+    policy,
+    prosperity: isAbandoned ? 0 : echo.status === 'struggling' ? 42 : 70,
+    unrest: isAbandoned ? 0 : echo.status === 'struggling' ? 38 : 14,
+    officialRelations: { colony_home: relation },
+    leadershipHistory: [],
+    isEchoOrigin: true,
+    echoColonyId: echo.id,
+    biome: echo.biome,
+    population: pop,
+    reserves,
+    stance,
+    treaties: [],
+    chronicle:
+      chronicle.length > 0
+        ? chronicle
+        : [
+            isAbandoned
+              ? `Day ${echo.dayArchived ?? 1}: Left uninhabited (0 pop) — silent outpost awaits frontier resettlement.`
+              : `Day ${echo.dayArchived ?? 1}: Archived as an autonomous Echo settlement (${pop} residents).`,
+          ],
+    ...(typeof lastAidWorldDay === 'number' && Number.isFinite(lastAidWorldDay)
+      ? { lastAidWorldDay: Math.floor(lastAidWorldDay) }
+      : {}),
+    tradeDiscountPct: 0,
+    convoyChancePct: 0,
+  };
+}
+
+function syncAutonomousCityBackToEchoRecord(
+  state: GameState,
+  city: AutonomousCityState
+): void {
+  if (!city.echoColonyId || !Array.isArray(state.echoColonies)) return;
+  const echo = state.echoColonies.find((e) => e.id === city.echoColonyId);
+  if (!echo) return;
+
+  const pop = resolveCityPopulation(city);
+  const reserves = resolveCityReserves(city, pop);
+  echo.population = pop;
+  echo.status = pop <= 0 ? 'abandoned' : city.prosperity < 40 ? 'struggling' : 'thriving';
+  echo.leaderName = pop <= 0 ? null : city.leader.name;
+  echo.goodwill = pop <= 0 ? 0 : getPlayerColonyRelationScore(state, city);
+  if (!echo.stockpile) {
+    echo.stockpile = { wood: 0, steel: 0, stone: 0, meal: 0, medicine: 0, silver: 0 };
+  }
+  echo.stockpile.meal = reserves.meals;
+  echo.stockpile.steel = reserves.steel;
+  echo.stockpile.silver = reserves.silver;
+  echo.stockpile.wood = reserves.wood;
+  if (typeof city.lastAidWorldDay === 'number') {
+    (echo as EchoColonyRecord & { lastAidWorldDay?: number }).lastAidWorldDay =
+      city.lastAidWorldDay;
+    echo.lastAidDay = state.day;
+  }
+  if (Array.isArray(city.chronicle) && city.chronicle.length > 0) {
+    echo.chronicle = city.chronicle.slice(-ECHO_CHRONICLE_MAX);
+  }
+}
+
+function buildEchoCityActions(
+  state: GameState,
+  city: AutonomousCityState,
+  population: number,
+  reserves: AutonomousCityReserves,
+  stance: EchoCityStance,
+  relation: number,
+  treaties: readonly EchoCityTreatyId[],
+  worldDay: number
+): EchoDynastyCityView['actions'] {
+  const colonySilver = Math.max(0, Math.floor(state?.resources?.silver ?? 0));
+  const isUninhabited = population <= 0;
+  const stanceLabel = ECHO_STANCE_LABELS[stance];
+
+  // 1. Mutual Trade Pact
+  const hasTradePact = treaties.includes('mutual_trade_pact');
+  const tradePactCost =
+    stance === 'rival' ? ECHO_TRADE_PACT_RIVAL_SILVER_COST : ECHO_TRADE_PACT_SILVER_COST;
+  let tradePact: EchoDynastyActionAvailability;
+  if (hasTradePact) {
+    tradePact = {
+      enabled: false,
+      active: true,
+      label: 'Trade Pact Active',
+      disabledReason: 'Mutual Trade Pact is already active.',
+    };
+  } else if (isUninhabited) {
+    tradePact = {
+      enabled: false,
+      active: false,
+      label: 'Trade Pact',
+      disabledReason: 'Uninhabited outpost (0 pop) — requires resettlement first.',
+    };
+  } else if (stance === 'estranged') {
+    tradePact = {
+      enabled: false,
+      active: false,
+      label: 'Trade Pact',
+      disabledReason: 'Estranged stance — rebuild trust before proposing trade.',
+    };
+  } else if (colonySilver < tradePactCost) {
+    tradePact = {
+      enabled: false,
+      active: false,
+      label: 'Trade Pact',
+      disabledReason: `Needs ${tradePactCost} Silver charter deposit (have ${colonySilver}).`,
+    };
+  } else {
+    tradePact = {
+      enabled: true,
+      active: false,
+      label: 'Trade Pact',
+      disabledReason: null,
+    };
+  }
+
+  // 2. Federation Charter
+  const hasFederation = treaties.includes('federation_charter');
+  let federation: EchoDynastyActionAvailability;
+  if (hasFederation) {
+    federation = {
+      enabled: false,
+      active: true,
+      label: 'Federated',
+      disabledReason: 'Frontier Federation Charter is already ratified.',
+    };
+  } else if (isUninhabited) {
+    federation = {
+      enabled: false,
+      active: false,
+      label: 'Federation',
+      disabledReason: 'Uninhabited outpost (0 pop) — cannot join a federation.',
+    };
+  } else if (population < ECHO_FEDERATION_MIN_POP) {
+    federation = {
+      enabled: false,
+      active: false,
+      label: 'Federation',
+      disabledReason: `Needs at least ${ECHO_FEDERATION_MIN_POP} residents (has ${population}).`,
+    };
+  } else if (stance !== 'ally' || relation < ECHO_FEDERATION_MIN_TRUST) {
+    federation = {
+      enabled: false,
+      active: false,
+      label: 'Federation',
+      disabledReason: `Requires Ally stance & ${ECHO_FEDERATION_MIN_TRUST}+ trust (currently ${stanceLabel}, ${relation}).`,
+    };
+  } else if (colonySilver < ECHO_FEDERATION_SILVER_COST) {
+    federation = {
+      enabled: false,
+      active: false,
+      label: 'Federation',
+      disabledReason: `Needs ${ECHO_FEDERATION_SILVER_COST} Silver treasury deposit (have ${colonySilver}).`,
+    };
+  } else {
+    federation = {
+      enabled: true,
+      active: false,
+      label: 'Federation',
+      disabledReason: null,
+    };
+  }
+
+  // 3. Request Emergency Aid (strict truth-in-reserves)
+  const aidOffer = computeEchoCityEmergencyAid(reserves, population, stance, treaties);
+  const lastAid =
+    typeof city.lastAidWorldDay === 'number' && Number.isFinite(city.lastAidWorldDay)
+      ? Math.floor(city.lastAidWorldDay)
+      : undefined;
+  const aidCooldownRemaining =
+    lastAid !== undefined ? Math.max(0, ECHO_AID_COOLDOWN_WORLD_DAYS - (worldDay - lastAid)) : 0;
+
+  let emergencyAid: EchoDynastyActionAvailability;
+  if (isUninhabited) {
+    emergencyAid = {
+      enabled: false,
+      active: false,
+      label: 'Request Aid',
+      disabledReason: 'Uninhabited outpost (0 pop) — no living council to dispatch aid.',
+    };
+  } else if (stance === 'rival' || stance === 'estranged') {
+    emergencyAid = {
+      enabled: false,
+      active: false,
+      label: 'Request Aid',
+      disabledReason: `${stanceLabel} stance — emergency aid refused until relations warm.`,
+    };
+  } else if (aidCooldownRemaining > 0) {
+    emergencyAid = {
+      enabled: false,
+      active: false,
+      label: 'Request Aid',
+      disabledReason: `Storerooms recovering (${aidCooldownRemaining}d cooldown).`,
+    };
+  } else if (aidOffer.sendMeals <= 0 && aidOffer.sendSteel <= 0) {
+    emergencyAid = {
+      enabled: false,
+      active: false,
+      label: 'Request Aid',
+      disabledReason: `No surplus reserves (${reserves.meals} Meals, ${reserves.steel} Steel needed for ${population} residents).`,
+    };
+  } else {
+    emergencyAid = {
+      enabled: true,
+      active: false,
+      label: 'Request Aid',
+      disabledReason: null,
+    };
+  }
+
+  return { tradePact, federation, emergencyAid };
+}
 
 export function registerAutonomousCity(
   state: GameState,
@@ -2850,23 +3499,129 @@ export function registerAutonomousCity(
     prosperity?: number;
     unrest?: number;
     officialRelations?: Record<string, number>;
+    isEchoOrigin?: boolean;
+    echoColonyId?: string;
+    biome?: BiomeType;
+    population?: number;
+    reserves?: Partial<AutonomousCityReserves>;
+    stance?: EchoCityStance;
+    treaties?: EchoCityTreatyId[];
+    chronicle?: string[];
   }
 ): AutonomousCityState | null {
   const mod = ensureGeopoliticsLegacy17(state);
   if (!input.cityId.trim() || !input.cityName.trim()) return null;
   if (mod.autonomousCities.some((c) => c.cityId === input.cityId)) return null;
 
+  const baseProsperity = clamp(Math.round(input.prosperity ?? 60), 0, 100);
+  const hasExplicitPop =
+    typeof input.population === 'number' && Number.isFinite(input.population);
+  const population = hasExplicitPop
+    ? clamp(Math.floor(input.population!), 0, 30)
+    : clamp(Math.round(baseProsperity / 10), 2, 12);
+  const isUninhabited = population <= 0;
+
+  const reserves: AutonomousCityReserves =
+    input.reserves !== undefined
+      ? sanitizeCityReserves(input.reserves)
+      : isUninhabited
+        ? { meals: 0, steel: 0, silver: 0, wood: 0 }
+        : {
+            meals: clamp(population * 3, 6, 40),
+            steel: clamp(Math.round(baseProsperity * 0.45), 10, 60),
+            silver: clamp(Math.round(baseProsperity * 1.5), 25, 180),
+            wood: clamp(population * 6, 12, 80),
+          };
+
+  const officialRelations: Record<string, number> = { ...(input.officialRelations ?? {}) };
+  if (
+    !isUninhabited &&
+    input.stance &&
+    officialRelations.colony_home === undefined &&
+    (!state.colonyId || officialRelations[state.colonyId] === undefined)
+  ) {
+    const anchor =
+      input.stance === 'ally'
+        ? 65
+        : input.stance === 'trade_partner'
+          ? 30
+          : input.stance === 'rival'
+            ? -20
+            : -65;
+    officialRelations.colony_home = anchor;
+  }
+
+  const treaties: EchoCityTreatyId[] = [];
+  if (!isUninhabited && Array.isArray(input.treaties)) {
+    for (const t of input.treaties) {
+      if (VALID_ECHO_TREATIES.has(t) && !treaties.includes(t)) {
+        treaties.push(t);
+      }
+    }
+    if (treaties.includes('federation_charter') && !treaties.includes('mutual_trade_pact')) {
+      treaties.unshift('mutual_trade_pact');
+    }
+  }
+
+  const today = getWorldDay(state);
+  const cleanName = input.cityName.trim();
+  const initialChronicle = (input.chronicle ?? [])
+    .filter((line): line is string => typeof line === 'string' && line.trim().length > 0)
+    .map((line) => line.trim().slice(0, 150))
+    .slice(-ECHO_CHRONICLE_MAX);
+  if (initialChronicle.length === 0) {
+    initialChronicle.push(
+      isUninhabited
+        ? `Day ${today}: Left uninhabited (0 pop) — silent outpost awaits frontier resettlement.`
+        : `Day ${today}: ${cleanName} charted under ${input.leader.name} (${population} residents).`
+    );
+  }
+
   const city: AutonomousCityState = {
     cityId: input.cityId.trim(),
-    cityName: input.cityName.trim(),
+    cityName: cleanName,
     factionId: input.factionId,
-    leader: { ...input.leader },
-    council: input.council.map((c) => ({ ...c })),
+    leader: isUninhabited
+      ? {
+          id: 'vacant',
+          name: 'Uninhabited Outpost',
+          title: 'mayor',
+          trait: 'pragmatic',
+          approval: 0,
+          tenureDays: 0,
+        }
+      : { ...input.leader },
+    council: isUninhabited ? [] : input.council.map((c) => ({ ...c })),
     policy: input.policy,
-    prosperity: clamp(Math.round(input.prosperity ?? 60), 0, 100),
-    unrest: clamp(Math.round(input.unrest ?? 20), 0, 100),
-    officialRelations: { ...(input.officialRelations ?? {}) },
+    prosperity: isUninhabited ? 0 : baseProsperity,
+    unrest: isUninhabited ? 0 : clamp(Math.round(input.unrest ?? 20), 0, 100),
+    officialRelations,
     leadershipHistory: [],
+    isEchoOrigin: Boolean(input.isEchoOrigin || input.echoColonyId),
+    ...(input.echoColonyId ? { echoColonyId: input.echoColonyId } : {}),
+    ...(input.biome ? { biome: input.biome } : {}),
+    population,
+    reserves,
+    stance: isUninhabited
+      ? 'estranged'
+      : input.stance ??
+        deriveEchoCityStance(
+          officialRelations[state.colonyId ?? ''] ?? officialRelations.colony_home ?? 0,
+          population,
+          treaties
+        ),
+    treaties,
+    chronicle: initialChronicle,
+    tradeDiscountPct: treaties.includes('federation_charter')
+      ? 20
+      : treaties.includes('mutual_trade_pact')
+        ? 12
+        : 0,
+    convoyChancePct: treaties.includes('federation_charter')
+      ? 50
+      : treaties.includes('mutual_trade_pact')
+        ? 30
+        : 0,
   };
   mod.autonomousCities.push(city);
   return city;
@@ -2883,6 +3638,19 @@ export function adjustOfficialRelation(
   if (!city) return null;
   const next = clamp(Math.round((city.officialRelations[counterpartId] ?? 0) + delta), -100, 100);
   city.officialRelations[counterpartId] = next;
+  if (
+    counterpartId === 'colony_home' ||
+    counterpartId === 'player_colony' ||
+    (state.colonyId && counterpartId === state.colonyId)
+  ) {
+    city.officialRelations.colony_home = next;
+    if (state.colonyId) {
+      city.officialRelations[state.colonyId] = next;
+    }
+    const pop = resolveCityPopulation(city);
+    const treaties = resolveCityTreaties(city, pop);
+    city.stance = deriveEchoCityStance(next, pop, treaties);
+  }
   return next;
 }
 
@@ -2890,7 +3658,12 @@ export function stepAutonomousCityPolitics(
   state: GameState,
   cityId: string,
   daysElapsed: number,
-  pressure?: { raidPressure?: number; faminePressure?: number; tradeBoom?: number }
+  pressure?: {
+    raidPressure?: number;
+    faminePressure?: number;
+    tradeBoom?: number;
+    migrantResettlement?: number;
+  }
 ): {
   city: AutonomousCityState | null;
   policyChanged: boolean;
@@ -2900,6 +3673,68 @@ export function stepAutonomousCityPolitics(
   const city = mod.autonomousCities.find((c) => c.cityId === cityId);
   if (!city || daysElapsed <= 0) {
     return { city: null, policyChanged: false, leaderReplaced: false };
+  }
+
+  const today = getWorldDay(state);
+  const pop = resolveCityPopulation(city);
+  city.population = pop;
+  city.reserves = resolveCityReserves(city, pop);
+  city.treaties = resolveCityTreaties(city, pop);
+  if (!Array.isArray(city.chronicle)) city.chronicle = [];
+
+  // Strict truth-in-reserves: 0-pop abandoned Echo City is an Empty Outpost / Ghost Settlement.
+  // Never invent a welcoming mayor or conjure steel/meals out of thin air until frontier migrants resettle it!
+  if (pop <= 0) {
+    const incomingMigrants =
+      typeof pressure?.migrantResettlement === 'number' && Number.isFinite(pressure.migrantResettlement)
+        ? Math.floor(pressure.migrantResettlement)
+        : 0;
+    if (incomingMigrants >= 1) {
+      const settlers = clamp(incomingMigrants, 1, 4);
+      city.population = settlers;
+      city.leader = {
+        id: nextId(mod, 'off'),
+        name: 'Steward Rowan',
+        title: 'mayor',
+        trait: 'pragmatic',
+        approval: 60,
+        tenureDays: 1,
+      };
+      city.prosperity = 30;
+      city.unrest = 15;
+      city.stance = deriveEchoCityStance(
+        getPlayerColonyRelationScore(state, city),
+        settlers,
+        city.treaties
+      );
+      pushCityChronicle(
+        city,
+        `Day ${today}: ${settlers} frontier migrant${settlers === 1 ? '' : 's'} resettled ${city.cityName} under ${city.leader.name}.`
+      );
+      syncAutonomousCityBackToEchoRecord(state, city);
+      return { city, policyChanged: false, leaderReplaced: true };
+    }
+
+    city.population = 0;
+    city.prosperity = 0;
+    city.unrest = 0;
+    city.treaties = [];
+    city.stance = 'estranged';
+    city.council = [];
+    city.leader = {
+      id: 'vacant',
+      name: 'Uninhabited Outpost',
+      title: 'mayor',
+      trait: 'pragmatic',
+      approval: 0,
+      tenureDays: 0,
+    };
+    // Honest mild spoilage on leftover meals only — zero conjured steel/wood/silver/meals
+    if (city.reserves.meals > 0 && daysElapsed >= 3) {
+      city.reserves.meals = Math.max(0, city.reserves.meals - 1);
+    }
+    syncAutonomousCityBackToEchoRecord(state, city);
+    return { city, policyChanged: false, leaderReplaced: false };
   }
 
   const raid = clamp(pressure?.raidPressure ?? 0, 0, 100);
@@ -2932,15 +3767,22 @@ export function stepAutonomousCityPolitics(
     successor.approval = clamp(Math.max(55, successor.approval), 55, 90);
     city.leadershipHistory.push({
       leaderName: oldLeader.name,
-      replacedWorldDay: getWorldDay(state),
+      replacedWorldDay: today,
       reason: city.unrest >= 75 ? 'civic_unrest_ousting' : 'council_no_confidence',
     });
+    if (city.leadershipHistory.length > ECHO_LEADERSHIP_HISTORY_MAX) {
+      city.leadershipHistory = city.leadershipHistory.slice(-ECHO_LEADERSHIP_HISTORY_MAX);
+    }
     city.leader = successor;
     city.unrest = clamp(city.unrest - 22, 10, 100);
     leaderReplaced = true;
     pushWorldNews(
       state,
       `[City] ${city.cityName} replaced ${oldLeader.name} with ${successor.name}.`
+    );
+    pushCityChronicle(
+      city,
+      `Day ${today}: ${successor.name} replaced ${oldLeader.name} amid civic turnover.`
     );
   }
 
@@ -2957,10 +3799,65 @@ export function stepAutonomousCityPolitics(
   } else if (boom >= 40 || city.leader.trait === 'mercantile') {
     city.policy = 'open_trade';
   }
+  const policyChanged = city.policy !== prevPolicy;
+
+  // Bounded real economic evolution grounded in living population & seasonal pressures
+  const d = clamp(Math.round(daysElapsed), 1, 30);
+  const mealNet = Math.round(
+    pop * d * (famine >= 55 ? -0.6 : boom >= 40 ? 0.55 : 0.25)
+  );
+  const steelDelta = Math.round(pop * d * (raid >= 60 ? -0.3 : 0.45));
+  const woodDelta = Math.round(pop * d * (raid >= 60 ? 0.2 : 0.75));
+  const treatySilverBonus =
+    (city.treaties.includes('federation_charter')
+      ? 3
+      : city.treaties.includes('mutual_trade_pact')
+        ? 2
+        : 0) * d;
+  const silverDelta = Math.round(
+    pop * d * (city.policy === 'open_trade' ? 1.8 : 0.9) +
+      boom * 0.15 * d +
+      treatySilverBonus -
+      raid * 0.15 * d
+  );
+
+  city.reserves = sanitizeCityReserves({
+    meals: city.reserves.meals + mealNet,
+    steel: city.reserves.steel + steelDelta,
+    wood: city.reserves.wood + woodDelta,
+    silver: city.reserves.silver + silverDelta,
+  });
+
+  city.stance = deriveEchoCityStance(
+    getPlayerColonyRelationScore(state, city),
+    pop,
+    city.treaties
+  );
+
+  if (!leaderReplaced) {
+    if (policyChanged) {
+      pushCityChronicle(
+        city,
+        `Day ${today}: ${city.leader.name} pivoted policy to ${ECHO_POLICY_LABELS[city.policy]}.`
+      );
+    } else if (famine >= 55) {
+      pushCityChronicle(
+        city,
+        `Day ${today}: Harvest strain left storerooms at ${city.reserves.meals} Meals.`
+      );
+    } else if (boom >= 45) {
+      pushCityChronicle(
+        city,
+        `Day ${today}: Caravan boom lifted treasury to ${city.reserves.silver} Silver.`
+      );
+    }
+  }
+
+  syncAutonomousCityBackToEchoRecord(state, city);
 
   return {
     city,
-    policyChanged: city.policy !== prevPolicy,
+    policyChanged,
     leaderReplaced,
   };
 }
@@ -2976,6 +3873,20 @@ export function evaluateInterOfficialRequest(
   if (!city) return null;
 
   const relation = city.officialRelations[counterpartId] ?? 0;
+  const pop = resolveCityPopulation(city);
+  if (pop <= 0) {
+    return {
+      cityId: city.cityId,
+      counterpartId,
+      requestKind,
+      approved: false,
+      relationScore: relation,
+      activePolicy: city.policy,
+      termsNote: `${city.cityName} is an uninhabited outpost (0 pop) with no living council.`,
+      tariffModifier: 0,
+    };
+  }
+
   let approved = false;
   let tariffModifier = 0;
   let termsNote = '';
@@ -3032,6 +3943,456 @@ export function evaluateInterOfficialRequest(
     activePolicy: city.policy,
     termsNote,
     tariffModifier,
+  };
+}
+
+/**
+ * Negotiates a treaty or emergency aid convoy with a living Autonomous Echo City.
+ * Strictly enforces truth-in-reserves and resource conservation across settlements:
+ * - 0-pop abandoned outposts NEVER conjure aid or ratify treaties until resettled.
+ * - `request_emergency_aid` strictly transfers real surplus Meals/Steel out of the
+ *   sister city's own reserves into the player's colony (zero-sum conservation).
+ */
+export function negotiateEchoCityTreaty(
+  state: GameState,
+  cityId: string,
+  proposal: EchoCityProposalKind
+): EchoCityTreatyResult {
+  const mod = ensureGeopoliticsLegacy17(state);
+  let city = mod.autonomousCities.find(
+    (c) => c.cityId === cityId || c.echoColonyId === cityId
+  );
+
+  // Transparently materialize a migrated EchoColonyRecord on first diplomatic contact
+  if (!city && Array.isArray(state.echoColonies)) {
+    const echo = state.echoColonies.find(
+      (e) => e.id === cityId || `echo_${e.id}` === cityId
+    );
+    if (echo) {
+      city = buildReadOnlyCityFromEchoRecord(echo);
+      mod.autonomousCities.push(city);
+    }
+  }
+
+  if (!city) {
+    return {
+      ok: false,
+      cityId,
+      cityName: 'Unknown Settlement',
+      proposal,
+      reason: 'city_not_found',
+      message: 'Echo city could not be located in frontier records.',
+      stance: 'estranged',
+      treaties: [],
+    };
+  }
+
+  const today = getWorldDay(state);
+  const pop = resolveCityPopulation(city);
+  city.population = pop;
+  city.reserves = resolveCityReserves(city, pop);
+  city.treaties = resolveCityTreaties(city, pop);
+  const relation = getPlayerColonyRelationScore(state, city);
+  const stance = resolveCityStance(state, city, pop, city.treaties);
+  city.stance = stance;
+
+  // Hard guard: 0-pop Empty Outpost / Ghost Settlement
+  if (pop <= 0) {
+    return {
+      ok: false,
+      cityId: city.cityId,
+      cityName: city.cityName,
+      proposal,
+      reason: 'uninhabited_outpost',
+      message: `${city.cityName} is an uninhabited outpost (0 pop) — no council remains to sign treaties or dispatch aid until frontier migrants resettle it.`,
+      stance: 'estranged',
+      treaties: [],
+    };
+  }
+
+  const colonyName = state.colonyName || 'your colony';
+  const colonySilver = Math.max(0, Math.floor(state.resources?.silver ?? 0));
+
+  if (proposal === 'mutual_trade_pact') {
+    if (city.treaties.includes('mutual_trade_pact')) {
+      return {
+        ok: false,
+        cityId: city.cityId,
+        cityName: city.cityName,
+        proposal,
+        reason: 'already_active',
+        message: `${city.cityName} already honors an active Mutual Trade Pact with ${colonyName}.`,
+        stance,
+        treaties: [...city.treaties],
+      };
+    }
+    if (stance === 'estranged') {
+      return {
+        ok: false,
+        cityId: city.cityId,
+        cityName: city.cityName,
+        proposal,
+        reason: 'estranged_stance',
+        message: `${city.leader.name} of ${city.cityName} refused trade talks while relations remain estranged (trust ${relation}).`,
+        stance,
+        treaties: [...city.treaties],
+      };
+    }
+    const silverCost =
+      stance === 'rival' ? ECHO_TRADE_PACT_RIVAL_SILVER_COST : ECHO_TRADE_PACT_SILVER_COST;
+    if (colonySilver < silverCost) {
+      return {
+        ok: false,
+        cityId: city.cityId,
+        cityName: city.cityName,
+        proposal,
+        reason: 'insufficient_silver',
+        message: `Mutual Trade Pact requires ${silverCost} Silver charter deposit (currently ${colonySilver} Silver).`,
+        stance,
+        treaties: [...city.treaties],
+      };
+    }
+
+    // Real silver transfers from player colony to sister city treasury (conserved!)
+    debitResources(state, { silver: silverCost });
+    city.reserves.silver = clamp(
+      city.reserves.silver + silverCost,
+      0,
+      ECHO_RESERVE_CAPS.silver
+    );
+    city.treaties.push('mutual_trade_pact');
+    const nextRel = setPlayerColonyRelationScore(state, city, relation + 14);
+    adjustFactionGoodwill(state, city.factionId, 8);
+    city.stance = deriveEchoCityStance(nextRel, pop, city.treaties);
+    city.tradeDiscountPct = Math.max(city.tradeDiscountPct ?? 0, 12);
+    city.convoyChancePct = Math.max(city.convoyChancePct ?? 0, 30);
+    mod.treatyModifiers[city.cityId] = -0.12;
+    mod.treatyModifiers[city.factionId] = round2(
+      clamp((mod.treatyModifiers[city.factionId] ?? 0) - 0.08, -0.35, 0.45)
+    );
+
+    const msg = `${city.cityName} signed a Mutual Trade Pact (${silverCost} Silver deposit; 12% trade discount, 30% convoy chance).`;
+    pushCityChronicle(city, `Day ${today}: ${msg}`);
+    pushWorldNews(state, `[Echo Dynasty] ${msg}`);
+    syncAutonomousCityBackToEchoRecord(state, city);
+
+    return {
+      ok: true,
+      cityId: city.cityId,
+      cityName: city.cityName,
+      proposal,
+      message: msg,
+      stance: city.stance,
+      treaties: [...city.treaties],
+      colonySilverCost: silverCost,
+      tradeDiscountPct: city.tradeDiscountPct,
+      convoyChancePct: city.convoyChancePct,
+    };
+  }
+
+  if (proposal === 'federation_charter') {
+    if (city.treaties.includes('federation_charter')) {
+      return {
+        ok: false,
+        cityId: city.cityId,
+        cityName: city.cityName,
+        proposal,
+        reason: 'already_active',
+        message: `${city.cityName} is already united with ${colonyName} under a Frontier Federation Charter.`,
+        stance,
+        treaties: [...city.treaties],
+      };
+    }
+    if (pop < ECHO_FEDERATION_MIN_POP) {
+      return {
+        ok: false,
+        cityId: city.cityId,
+        cityName: city.cityName,
+        proposal,
+        reason: 'insufficient_population',
+        message: `${city.cityName} requires at least ${ECHO_FEDERATION_MIN_POP} residents (currently ${pop}) to ratify a Frontier Federation.`,
+        stance,
+        treaties: [...city.treaties],
+      };
+    }
+    if (stance !== 'ally' || relation < ECHO_FEDERATION_MIN_TRUST) {
+      return {
+        ok: false,
+        cityId: city.cityId,
+        cityName: city.cityName,
+        proposal,
+        reason: 'requires_ally_trust',
+        message: `Federation Charter requires Ally stance and ${ECHO_FEDERATION_MIN_TRUST}+ trust (currently ${ECHO_STANCE_LABELS[stance]}, trust ${relation}).`,
+        stance,
+        treaties: [...city.treaties],
+      };
+    }
+    if (colonySilver < ECHO_FEDERATION_SILVER_COST) {
+      return {
+        ok: false,
+        cityId: city.cityId,
+        cityName: city.cityName,
+        proposal,
+        reason: 'insufficient_silver',
+        message: `Federation Charter requires ${ECHO_FEDERATION_SILVER_COST} Silver shared treasury deposit (currently ${colonySilver} Silver).`,
+        stance,
+        treaties: [...city.treaties],
+      };
+    }
+
+    debitResources(state, { silver: ECHO_FEDERATION_SILVER_COST });
+    city.reserves.silver = clamp(
+      city.reserves.silver + ECHO_FEDERATION_SILVER_COST,
+      0,
+      ECHO_RESERVE_CAPS.silver
+    );
+    if (!city.treaties.includes('mutual_trade_pact')) {
+      city.treaties.push('mutual_trade_pact');
+    }
+    city.treaties.push('federation_charter');
+    city.federatedWorldDay = today;
+    const nextRel = setPlayerColonyRelationScore(state, city, relation + 12);
+    adjustFactionGoodwill(state, city.factionId, 12);
+    city.stance = deriveEchoCityStance(nextRel, pop, city.treaties);
+    city.tradeDiscountPct = 20;
+    city.convoyChancePct = 50;
+    mod.treatyModifiers[city.cityId] = -0.2;
+    mod.treatyModifiers[city.factionId] = round2(
+      clamp((mod.treatyModifiers[city.factionId] ?? 0) - 0.12, -0.35, 0.45)
+    );
+
+    const msg = `${city.cityName} and ${colonyName} ratified a Frontier Federation Charter — united in trade (20% discount) and mutual aid.`;
+    pushCityChronicle(city, `Day ${today}: Ratified Frontier Federation Charter with ${colonyName}.`);
+    pushWorldNews(state, `[Echo Federation] ${msg}`);
+    syncAutonomousCityBackToEchoRecord(state, city);
+
+    return {
+      ok: true,
+      cityId: city.cityId,
+      cityName: city.cityName,
+      proposal,
+      message: msg,
+      stance: city.stance,
+      treaties: [...city.treaties],
+      colonySilverCost: ECHO_FEDERATION_SILVER_COST,
+      tradeDiscountPct: city.tradeDiscountPct,
+      convoyChancePct: city.convoyChancePct,
+    };
+  }
+
+  // proposal === 'request_emergency_aid'
+  if (stance === 'rival' || stance === 'estranged') {
+    return {
+      ok: false,
+      cityId: city.cityId,
+      cityName: city.cityName,
+      proposal,
+      reason: 'hostile_or_estranged_stance',
+      message: `${city.leader.name} of ${city.cityName} refused emergency aid while relations remain ${stance} (trust ${relation}).`,
+      stance,
+      treaties: [...city.treaties],
+    };
+  }
+
+  if (
+    typeof city.lastAidWorldDay === 'number' &&
+    today - city.lastAidWorldDay < ECHO_AID_COOLDOWN_WORLD_DAYS
+  ) {
+    const remaining = ECHO_AID_COOLDOWN_WORLD_DAYS - (today - city.lastAidWorldDay);
+    return {
+      ok: false,
+      cityId: city.cityId,
+      cityName: city.cityName,
+      proposal,
+      reason: 'aid_cooldown',
+      message: `${city.leader.name} declined: storerooms need ${remaining} more world day${remaining === 1 ? '' : 's'} to replenish after the last convoy.`,
+      stance,
+      treaties: [...city.treaties],
+    };
+  }
+
+  const offer = computeEchoCityEmergencyAid(city.reserves, pop, stance, city.treaties);
+  if (offer.sendMeals <= 0 && offer.sendSteel <= 0) {
+    return {
+      ok: false,
+      cityId: city.cityId,
+      cityName: city.cityName,
+      proposal,
+      reason: 'insufficient_reserves',
+      message: `${city.leader.name} of ${city.cityName} honestly refused: storerooms hold only ${city.reserves.meals} Meals and ${city.reserves.steel} Steel (must retain ${offer.mealFloor} Meals and ${offer.steelFloor} Steel for ${pop} residents).`,
+      stance,
+      treaties: [...city.treaties],
+    };
+  }
+
+  // Strict zero-sum resource conservation across cities:
+  // every unit delivered is strictly deducted from the sister city's real reserves!
+  city.reserves.meals -= offer.sendMeals;
+  city.reserves.steel -= offer.sendSteel;
+  applyResourceDelta(state, {
+    meal: offer.sendMeals,
+    steel: offer.sendSteel,
+  });
+  city.lastAidWorldDay = today;
+
+  // Modest diplomatic favor cost unless united in a Federation
+  if (!city.treaties.includes('federation_charter')) {
+    const nextRel = setPlayerColonyRelationScore(state, city, relation - 4);
+    city.stance = deriveEchoCityStance(nextRel, pop, city.treaties);
+  }
+
+  const bundleParts: string[] = [];
+  if (offer.sendMeals > 0) bundleParts.push(`${offer.sendMeals} Meals`);
+  if (offer.sendSteel > 0) bundleParts.push(`${offer.sendSteel} Steel`);
+  const msg = `${city.leader.name} of ${city.cityName} dispatched ${bundleParts.join(' and ')} from surplus reserves.`;
+  pushCityChronicle(city, `Day ${today}: Sent emergency aid (${bundleParts.join(', ')}) to ${colonyName}.`);
+  pushWorldNews(state, `[Echo Aid] ${msg}`);
+  syncAutonomousCityBackToEchoRecord(state, city);
+
+  return {
+    ok: true,
+    cityId: city.cityId,
+    cityName: city.cityName,
+    proposal,
+    message: msg,
+    stance: city.stance,
+    treaties: [...city.treaties],
+    transferred: {
+      meals: offer.sendMeals,
+      steel: offer.sendSteel,
+      silver: 0,
+      wood: 0,
+    },
+  };
+}
+
+/**
+ * Pure read-only view-model builder for the Echo Dynasty & Sister Cities panel.
+ * Never mutates `state` (safe for fresh, legacy, and sparse saves).
+ */
+export function buildEchoDynastySummary(state: GameState): EchoDynastySummary {
+  const s = state as GameStateWithGeopoliticsLegacy17;
+  const worldDay = peekWorldDay(s);
+  const geo = s?.geopoliticsLegacy17?.version === 1 ? s.geopoliticsLegacy17 : undefined;
+  const registered = Array.isArray(geo?.autonomousCities) ? geo.autonomousCities : [];
+  const rawEchos = Array.isArray(s?.echoColonies) ? s.echoColonies : [];
+
+  const merged: AutonomousCityState[] = [];
+  const seenIds = new Set<string>();
+  const seenEchoIds = new Set<string>();
+
+  for (const city of registered) {
+    if (!city || typeof city.cityId !== 'string') continue;
+    merged.push(city);
+    seenIds.add(city.cityId);
+    if (city.echoColonyId) seenEchoIds.add(city.echoColonyId);
+  }
+
+  for (const echo of rawEchos) {
+    if (!echo || typeof echo.id !== 'string') continue;
+    if (seenEchoIds.has(echo.id) || seenIds.has(echo.id) || seenIds.has(`echo_${echo.id}`)) {
+      continue;
+    }
+    merged.push(buildReadOnlyCityFromEchoRecord(echo));
+    seenIds.add(echo.id);
+    seenEchoIds.add(echo.id);
+  }
+
+  // Sort Echo-origin sister cities first, then remaining autonomous cities
+  const ordered = merged
+    .slice()
+    .sort((a, b) => Number(Boolean(b.isEchoOrigin)) - Number(Boolean(a.isEchoOrigin)))
+    .slice(0, 8);
+
+  const cities: EchoDynastyCityView[] = ordered.map((city) => {
+    const population = resolveCityPopulation(city);
+    const isUninhabited = population <= 0;
+    const reserves = resolveCityReserves(city, population);
+    const treaties = resolveCityTreaties(city, population);
+    const relationScore = isUninhabited
+      ? 0
+      : getPlayerColonyRelationScore(s, city);
+    const stance = resolveCityStance(s, city, population, treaties);
+    const chronicle = Array.isArray(city.chronicle)
+      ? city.chronicle
+          .filter((line): line is string => typeof line === 'string' && line.trim().length > 0)
+          .slice(-ECHO_CHRONICLE_MAX)
+      : [];
+    const latestChronicle =
+      chronicle.length > 0
+        ? chronicle[chronicle.length - 1]
+        : isUninhabited
+          ? 'Silent outpost — awaits frontier migrants before trade or aid can resume.'
+          : `${city.leader?.name ?? 'Council'} administers ${city.cityName} under ${ECHO_POLICY_LABELS[city.policy] ?? city.policy}.`;
+
+    const tradeDiscountPct = isUninhabited
+      ? 0
+      : typeof city.tradeDiscountPct === 'number' && Number.isFinite(city.tradeDiscountPct)
+        ? Math.max(0, Math.round(city.tradeDiscountPct))
+        : treaties.includes('federation_charter')
+          ? 20
+          : treaties.includes('mutual_trade_pact')
+            ? 12
+            : 0;
+    const convoyChancePct = isUninhabited
+      ? 0
+      : typeof city.convoyChancePct === 'number' && Number.isFinite(city.convoyChancePct)
+        ? Math.max(0, Math.round(city.convoyChancePct))
+        : treaties.includes('federation_charter')
+          ? 50
+          : treaties.includes('mutual_trade_pact')
+            ? 30
+            : 0;
+
+    return {
+      cityId: city.cityId,
+      cityName: city.cityName,
+      factionId: city.factionId,
+      isEchoOrigin: Boolean(city.isEchoOrigin || city.echoColonyId),
+      isUninhabited,
+      population,
+      populationLabel: isUninhabited
+        ? 'Uninhabited Outpost'
+        : `${population} ${population === 1 ? 'resident' : 'residents'}`,
+      leaderName: isUninhabited ? null : city.leader?.name ?? 'Settler Council',
+      leaderTitle: isUninhabited ? null : city.leader?.title ?? 'mayor',
+      policy: city.policy,
+      policyLabel: ECHO_POLICY_LABELS[city.policy] ?? city.policy,
+      stance,
+      stanceLabel: ECHO_STANCE_LABELS[stance],
+      relationScore,
+      prosperity: isUninhabited ? 0 : clamp(Math.round(city.prosperity ?? 50), 0, 100),
+      unrest: isUninhabited ? 0 : clamp(Math.round(city.unrest ?? 15), 0, 100),
+      reserves,
+      treaties,
+      tradeDiscountPct,
+      convoyChancePct,
+      latestChronicle,
+      chronicle,
+      actions: buildEchoCityActions(
+        s,
+        city,
+        population,
+        reserves,
+        stance,
+        relationScore,
+        treaties,
+        worldDay
+      ),
+    };
+  });
+
+  return {
+    totalCities: cities.length,
+    livingCities: cities.filter((c) => !c.isUninhabited).length,
+    uninhabitedOutposts: cities.filter((c) => c.isUninhabited).length,
+    alliedCities: cities.filter((c) => !c.isUninhabited && c.stance === 'ally').length,
+    federatedCities: cities.filter((c) => c.treaties.includes('federation_charter')).length,
+    activeTradePacts: cities.filter((c) => c.treaties.includes('mutual_trade_pact')).length,
+    cities,
+    emptyStateHeadline: 'No Sister Echo Cities Founded Yet',
+    emptyStateBody:
+      'Migrate veterans via the Echo Network Wizard to leave your current settlement running autonomously on Drift-7. Sister cities manage real storerooms, form trade pacts, unite in a Frontier Federation, or drift into rivalry based on your history.',
   };
 }
 

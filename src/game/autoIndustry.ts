@@ -351,7 +351,7 @@ function countColonyWeaponCoverage(s:GameState):{
   upgradeNeeded:number;
 } {
   const adults=s.pawns.filter(p=>local(p) && (p.age??18)>=18);
-  const armed=adults.filter(p=>p.weapon!=='fists' || p.storedWeapon).length;
+  const armed=adults.filter(p=>p.weapon!=='fists' || p.storedWeapon || p.gearLocked).length;
   const starterCarriers=adults.filter(
     p=>!p.storedWeapon && !p.gearLocked && STARTER_WEAPON_TYPES.has(p.weapon)
   ).length;
@@ -382,6 +382,12 @@ function countColonyWeaponCoverage(s:GameState):{
     upgradedOrPending,
     upgradeNeeded:starterCarriers>0 ? Math.max(0,adults.length-upgradedOrPending) : 0,
   };
+}
+
+function hasBasicFoodAndShelter(s:GameState):boolean {
+  const idx=getColonyIndex(s);
+  const heads=s.pawns.filter(local).length;
+  return heads>0 && idx.shelteredBeds>=heads && s.resources.meal-mealHeld(s)>=heads;
 }
 
 function countArmorCoverage(s:GameState):{adults:number;armoredOrPending:number} {
@@ -493,7 +499,10 @@ function milestoneStagingPending(s:GameState):boolean {
  * picks, milled flour/bread/biscuits, herbal medicine, fitted heirloom weapons, and
  * physical expert manuals — while strictly respecting reserve floors & manual orders.
  */
-export function ensureAutoSupplyQuotas(s:GameState):{
+export function ensureAutoSupplyQuotas(
+  s:GameState,
+  options?:{weaponsOnly?:boolean}
+):{
   queued:string[];
   skipped:string[];
   manualsAuthored:number;
@@ -505,8 +514,14 @@ export function ensureAutoSupplyQuotas(s:GameState):{
 
   const quotas=getAutoSupplyQuotas(s);
   const hasBoosted=quotas.some(q=>q.boosted && !q.paused);
+  let weaponsOnly=Boolean(options?.weaponsOnly);
   if(milestoneStagingPending(s) && !hasBoosted){
-    return {queued,skipped:['Deferred for milestone staging'],manualsAuthored};
+    const urgentUnarmed=countColonyWeaponCoverage(s).unarmedAdults>0 &&
+      hasBasicFoodAndShelter(s) && !s.autoIndustry?.quotas?.weapons?.paused;
+    if(!urgentUnarmed){
+      return {queued,skipped:['Deferred for milestone staging'],manualsAuthored};
+    }
+    weaponsOnly=true;
   }
 
   // Process boosted (`!`) quotas strictly ahead of standard standing quotas.
@@ -521,6 +536,7 @@ export function ensureAutoSupplyQuotas(s:GameState):{
   let spareSteel=Math.floor(s.resources.steel)-pendingWorkshopSteel-pendingWeaponSteel;
 
   for(const q of ordered){
+    if(weaponsOnly && q.id!=='weapons')continue;
     if(q.paused){skipped.push(q.id+':paused');continue;}
     if(!q.seeking && !q.boosted){
       const ov=s.autoIndustry?.quotas?.[q.id];
@@ -559,35 +575,50 @@ export function ensureAutoSupplyQuotas(s:GameState):{
       continue;
     }
 
-    // 2. Fitted Living Heirloom Weapon quota (built forge or Day 3+/surplus bench, above Combat-Readiness Steel Shield)
+    // 2. Fitted Living Heirloom Weapon quota (built forge or Day 3+/surplus bench, above Combat-Readiness Steel Shield;
+    //    plus proactive real survival arming whenever an unlocked adult colonist is still unarmed after food/shelter baseline)
     if(q.id==='weapons'){
       const wq=weaponQueue(s);
       if(wq.length>=3){skipped.push('weapons:queue_full');continue;}
       if(wq.some(o=>o.autoQuota)){continue;}
       const stations=hasWeaponCraftStation(s);
       if(!stations.any){skipped.push('weapons:no_station');continue;}
-      // On Day 1-2 without a forge, keep starter dining tables & supplies focused on shelter/work kits unless surplus or boosted.
-      if(!stations.hasForge && !q.boosted && s.day<3 && s.resources.steel<90 && s.resources.wood<120){
+      const wCov=countColonyWeaponCoverage(s);
+      const needsStarterUpgrade=wCov.upgradeNeeded>0;
+      const needsUnarmed=wCov.unarmedAdults>0;
+      const urgentUnarmedArming=needsUnarmed && hasBasicFoodAndShelter(s);
+      // On Day 1-2 without a forge, keep starter dining tables & supplies focused on shelter/work kits unless unarmed, surplus, or boosted.
+      if(!stations.hasForge && !q.boosted && !urgentUnarmedArming && s.day<3 && s.resources.steel<90 && s.resources.wood<120){
         skipped.push('weapons:await_forge_or_surplus');continue;
       }
       const shield=computeWeaponForgeSteelShield(s);
       const effectiveSteelFloor=q.boosted
         ? Math.min(25,shield.baseReserve)
         : Math.max(steelFloor,shield.totalFloor);
-      const wCov=countColonyWeaponCoverage(s);
-      const needsStarterUpgrade=wCov.upgradeNeeded>0;
-      const needsUnarmed=wCov.unarmedAdults>0;
       const surplusReserveArmory=
         stations.hasForge &&
         s.resources.steel>=shield.totalFloor+60 &&
         wCov.upgradedOrPending<wCov.adults+1;
       if(!needsStarterUpgrade && !needsUnarmed && !surplusReserveArmory && !q.boosted)continue;
-      const chosen=selectAutoHeirloomWeapon(
+      let chosen=selectAutoHeirloomWeapon(
         s,
         spareWood-woodFloor,
         spareSteel-effectiveSteelFloor,
         { allowStarterFallback: needsUnarmed }
       );
+      // If an adult is still literally unarmed (`fists`) and food/shelter baseline is met,
+      // allow real paid bow/knife/pistol/rifle crafting above a modest survival reserve
+      // so decorative village wood savings or mid-game power shields never leave defenders empty-handed.
+      if(!chosen && urgentUnarmedArming){
+        const survivalWoodFloor=Math.min(woodFloor,Math.max(12,s.autonomy!.policy.reserve));
+        const survivalSteelFloor=Math.min(effectiveSteelFloor,Math.min(20,shield.baseReserve));
+        chosen=selectAutoHeirloomWeapon(
+          s,
+          spareWood-survivalWoodFloor,
+          spareSteel-survivalSteelFloor,
+          { allowStarterFallback: true }
+        );
+      }
       if(!chosen){skipped.push('weapons:reserve_or_cost');continue;}
       if(queueAutoHeirloomWeapon(s,chosen,{boosted:q.boosted})){
         const cost=WEAPONS[chosen].craftCost;
@@ -658,12 +689,16 @@ export function stepAutoIndustry(s:GameState) {
   }
   if(unsafe(s))return;
   // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
-  // (or immediately if any quota was 1-tap `!` boosted by the player).
+  // (or immediately if any quota was 1-tap `!` boosted, or weapons-only when an adult is still unarmed).
   const hasHearth=(index.structureCounts.campfire??0)>0 || (index.structureCounts.stove??0)>0;
   const anyBoosted=Object.values(s.autoIndustry?.quotas ?? {}).some(q=>Boolean(q?.boosted && !q?.paused));
+  const unarmedArmoryReady=hasHearth && countColonyWeaponCoverage(s).unarmedAdults>0 &&
+    hasBasicFoodAndShelter(s) && !s.autoIndustry?.quotas?.weapons?.paused;
   const autoRes=(hasHearth && index.blueprints.length===0) || anyBoosted
     ? ensureAutoSupplyQuotas(s)
-    : {queued:[] as string[],skipped:[] as string[],manualsAuthored:0};
+    : unarmedArmoryReady
+      ? ensureAutoSupplyQuotas(s,{weaponsOnly:true})
+      : {queued:[] as string[],skipped:[] as string[],manualsAuthored:0};
   const task=s.pawns.find(p=>p.job.type==='tailor');
   if(task){r.note=task.name+' · '+task.job.label;return;}
   if(!materials(s)){

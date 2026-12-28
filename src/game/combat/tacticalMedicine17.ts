@@ -627,6 +627,67 @@ export interface CommanderStanceOrder {
   counterCue: string;
 }
 
+export type RaiderCommanderTactic =
+  | 'probe_weak_flank'
+  | 'feint_and_flank'
+  | 'rally_and_recover_wounded'
+  | 'parley_demand';
+
+export interface RaiderCommanderMemoryEntry {
+  day: number;
+  tactic: RaiderCommanderTactic;
+  primaryFlank: CardinalFlank;
+  feintFlank?: CardinalFlank;
+  raidStrength: number;
+  outcomeNote: string;
+}
+
+export interface RaiderCommanderMemory {
+  lastTactic?: RaiderCommanderTactic;
+  lastPrimaryFlank?: CardinalFlank;
+  lastFeintFlank?: CardinalFlank;
+  consecutiveFlankSwitches: number;
+  woundedRecoveredTotal: number;
+  parleysIssued: number;
+  history: RaiderCommanderMemoryEntry[];
+}
+
+export interface RaiderCommanderTacticPlan {
+  tactic: RaiderCommanderTactic;
+  primaryFlank: CardinalFlank;
+  feintFlank?: CardinalFlank;
+  raidStrength: number;
+  colonyFortificationScore: number;
+  isFortifiedEra2Plus: boolean;
+  parleyDemandSilver?: number;
+  tacticalCallout: string;
+  defenderCounterCue: string;
+  rationale: string;
+  flankScores: Record<CardinalFlank, number>;
+}
+
+export interface RaiderBuddyRecoveryOrder {
+  carrierId: string;
+  carrierName: string;
+  woundedId: string;
+  woundedName: string;
+  role: 'carry_wounded' | 'cover_extraction';
+}
+
+export interface RaiderMoraleEvaluation {
+  activeRaiders: number;
+  woundedRaiders: number;
+  downedRaiders: number;
+  deadRaiders: number;
+  moraleScore: number;
+  retreatTriggered: boolean;
+  coveringFireIds: string[];
+  retreatingIds: string[];
+  buddyOrders: RaiderBuddyRecoveryOrder[];
+  callout: string;
+  recordedInMemory: boolean;
+}
+
 // ============================================================================
 // Root Module State & GameState Attachment
 // ============================================================================
@@ -650,6 +711,7 @@ export interface TacticalMedicine17State {
   prostheticStock?: Partial<Record<ProstheticKind, number>>;
   infectionRaces?: WoundInfectionRace[];
   mortalChoices?: MortalChoiceRecord[];
+  raiderCommander?: RaiderCommanderMemory;
 }
 
 export interface GameStateWithTacticalMedicine17 extends GameState {
@@ -4394,6 +4456,537 @@ export function evaluateBattleScales(state: GameState): BattleScalesReadout {
 }
 
 // ============================================================================
+// Wave 15: Tactical Raider Commander AI (Flank Adaptation, Parley & Buddy-Carry)
+// ============================================================================
+
+const FLANK_LABELS: Record<CardinalFlank, string> = {
+  N: 'North',
+  S: 'South',
+  E: 'East',
+  W: 'West',
+};
+
+const MAX_COMMANDER_HISTORY = 8;
+
+function ensureRaiderCommanderMemory(store: TacticalMedicine17State): RaiderCommanderMemory {
+  if (!store.raiderCommander || typeof store.raiderCommander !== 'object') {
+    store.raiderCommander = {
+      consecutiveFlankSwitches: 0,
+      woundedRecoveredTotal: 0,
+      parleysIssued: 0,
+      history: [],
+    };
+  }
+  if (!Array.isArray(store.raiderCommander.history)) {
+    store.raiderCommander.history = [];
+  }
+  return store.raiderCommander;
+}
+
+function recordCommanderHistory(
+  memory: RaiderCommanderMemory,
+  entry: RaiderCommanderMemoryEntry
+): void {
+  memory.history.push({
+    ...entry,
+    outcomeNote: entry.outcomeNote.slice(0, 96),
+  });
+  if (memory.history.length > MAX_COMMANDER_HISTORY) {
+    memory.history = memory.history.slice(-MAX_COMMANDER_HISTORY);
+  }
+}
+
+function measureColonyFortificationForCommander(state: GameState): {
+  score: number;
+  isFortifiedEra2Plus: boolean;
+  turretCount: number;
+  stoneWallCount: number;
+  sandbagCount: number;
+  armedDefenders: number;
+} {
+  let turretCount = 0;
+  let mortarCount = 0;
+  let stoneWallCount = 0;
+  let sandbagCount = 0;
+  for (const row of state.tiles) {
+    for (const t of row) {
+      const st = t.structure;
+      if (!st || st.hp <= 0 || t.fire) continue;
+      if (st.type === 'turret') turretCount += 1;
+      else if (st.type === 'mortar') mortarCount += 1;
+      else if (st.type === 'stone_wall') stoneWallCount += 1;
+      else if (st.type === 'sandbag') sandbagCount += 1;
+    }
+  }
+  const armedDefenders = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && p.weapon !== 'fists'
+  ).length;
+  const rangedDefenders = state.pawns.filter(
+    (p) =>
+      p.faction === 'colony' &&
+      !p.dead &&
+      !p.downed &&
+      isAtCamp(p) &&
+      !WEAPONS[p.weapon]?.melee
+  ).length;
+
+  const store = (state as GameStateWithTacticalMedicine17).tacticalMedicine17;
+  const maxWatchpostCover = store
+    ? Math.max(...FLANKS.map((f) => store.flankMemory[f]?.watchpostCoverBonus ?? 0))
+    : 0;
+
+  const score = clamp(
+    Math.round(
+      Math.min(34, turretCount * 14 + mortarCount * 16) +
+        Math.min(28, stoneWallCount * 2.2) +
+        Math.min(18, sandbagCount * 2.5) +
+        Math.min(16, armedDefenders * 3 + rangedDefenders * 2) +
+        Math.round(maxWatchpostCover * 14)
+    ),
+    0,
+    100
+  );
+
+  const era2TechCount = [
+    state.research.unlocked.electricity,
+    state.research.unlocked.armory,
+    state.research.unlocked.stonecutting,
+    state.research.unlocked.precision_turrets,
+  ].filter(Boolean).length;
+
+  const isFortifiedEra2Plus =
+    (era2TechCount >= 1 || state.day >= 12) &&
+    score >= 55 &&
+    (turretCount >= 1 || mortarCount >= 1 || stoneWallCount >= 8 || sandbagCount >= 6);
+
+  return {
+    score,
+    isFortifiedEra2Plus,
+    turretCount,
+    stoneWallCount,
+    sandbagCount,
+    armedDefenders,
+  };
+}
+
+function computeFlankHardnessScores(
+  state: GameState,
+  factionId: FactionId
+): Record<CardinalFlank, number> {
+  const store = getTacticalMedicine17State(state);
+  const enemyMem = store.enemyMemory[factionId];
+  const scores = { N: 0, S: 0, E: 0, W: 0 } as Record<CardinalFlank, number>;
+
+  for (const flank of FLANKS) {
+    const fm = store.flankMemory[flank];
+    const obs = enemyMem?.observedFlanks[flank];
+    let hardness = 0;
+    if (fm) {
+      hardness += fm.watchpostCoverBonus * 42;
+      hardness += Math.max(0, 72 - fm.currentExposure) * 0.55;
+      hardness += Math.min(24, fm.encounters * 6);
+      if (fm.safePatrolRouteActive) hardness += 8;
+      if (fm.evacuationLaneCleared) hardness += 4;
+      const lastRec = fm.history[fm.history.length - 1];
+      if (lastRec && lastRec.casualtiesOnFlank === 0 && fm.encounters > 0) {
+        hardness += 6;
+      }
+    }
+    if (obs) {
+      hardness += obs.observedTurrets * 14;
+      hardness += obs.observedCoverScore * 18;
+      hardness += Math.min(25, obs.casualtiesSufferedHere * 5);
+      if (
+        obs.observedProfile === 'turret_nest' ||
+        obs.observedProfile === 'stone_wall_ring' ||
+        obs.observedProfile === 'killbox_choke'
+      ) {
+        hardness += 22;
+      } else if (obs.observedProfile === 'sandbag_line') {
+        hardness += 10;
+      } else if (obs.observedProfile === 'open_lane') {
+        hardness = Math.max(0, hardness - 12);
+      }
+    }
+    scores[flank] = round2(clamp(hardness, 0, 100));
+  }
+
+  return scores;
+}
+
+/**
+ * Wave 15 Tactical Raider Commander planner.
+ * Uses existing `flankMemory`, observed enemy intel, and real colony fortification to choose
+ * an intelligent tactic (`probe_weak_flank`, `feint_and_flank`, `rally_and_recover_wounded`,
+ * or `parley_demand` against a well-fortified Era 2+ settlement) without ever nerfing raider stats.
+ */
+export function planRaiderCommanderTactic(
+  state: GameState,
+  raidStrength: number,
+  options: {
+    factionId?: FactionId;
+    recordMemory?: boolean;
+  } = {}
+): RaiderCommanderTacticPlan {
+  const safeStrength = clamp(Number.isFinite(raidStrength) ? raidStrength : 40, 5, 500);
+  const store = getTacticalMedicine17State(state);
+  const activeRaiders = state.pawns.filter(
+    (p) => p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing && isAtCamp(p)
+  );
+  const downedRaiders = state.pawns.filter(
+    (p) => p.faction === 'raider' && !p.dead && p.downed && isAtCamp(p)
+  );
+  const woundedActiveRaiders = activeRaiders.filter(
+    (p) => p.hp < p.maxHp * 0.45 || p.bleeding > 0.4
+  );
+
+  const factionId: FactionId =
+    options.factionId ?? activeRaiders.find((h) => h.factionId)?.factionId ?? 'raiders';
+
+  const flankScores = computeFlankHardnessScores(state, factionId);
+  const rankedFlanks = [...FLANKS].sort((a, b) => {
+    const diff = flankScores[a] - flankScores[b];
+    if (Math.abs(diff) > 0.01) return diff;
+    const expA = store.flankMemory[a]?.currentExposure ?? 72;
+    const expB = store.flankMemory[b]?.currentExposure ?? 72;
+    if (expA !== expB) return expB - expA;
+    return FLANKS.indexOf(a) - FLANKS.indexOf(b);
+  });
+  const weakestFlank = rankedFlanks[0];
+  const strongestFlank = rankedFlanks[rankedFlanks.length - 1];
+  const hardnessGap = round2(flankScores[strongestFlank] - flankScores[weakestFlank]);
+  const fort = measureColonyFortificationForCommander(state);
+
+  const memory = store.raiderCommander;
+  const totalEngagedRaiders = activeRaiders.length + downedRaiders.length;
+  const woundedOrDownedCount = downedRaiders.length + woundedActiveRaiders.length;
+  const woundedRatio = totalEngagedRaiders > 0 ? woundedOrDownedCount / totalEngagedRaiders : 0;
+
+  let tactic: RaiderCommanderTactic = 'probe_weak_flank';
+  let primaryFlank: CardinalFlank = weakestFlank;
+  let feintFlank: CardinalFlank | undefined;
+  let parleyDemandSilver: number | undefined;
+  let tacticalCallout = '';
+  let defenderCounterCue = '';
+  let rationale = '';
+
+  // 1. Active firefight with downed or heavily wounded comrades: rally & extract wounded under cover.
+  if (
+    activeRaiders.length >= 1 &&
+    woundedOrDownedCount >= 1 &&
+    (downedRaiders.length >= 1 || woundedRatio >= 0.4)
+  ) {
+    tactic = 'rally_and_recover_wounded';
+    primaryFlank = weakestFlank;
+    tacticalCallout = `Raider commander signals a covering rally on the ${FLANK_LABELS[primaryFlank]} edge to pull ${woundedOrDownedCount} wounded comrade${woundedOrDownedCount === 1 ? '' : 's'} clear.`;
+    defenderCounterCue = `Hold disciplined cover lanes on the ${FLANK_LABELS[primaryFlank]} approach; do not chase into open ground.`;
+    rationale = `${downedRaiders.length} downed and ${woundedActiveRaiders.length} wounded raiders on field; prioritizing buddy extraction over reckless charges.`;
+  } else if (
+    // 2. Well-fortified Era 2+ settlement: demand parley tribute before committing to a costly assault.
+    fort.isFortifiedEra2Plus &&
+    fort.score >= 58 &&
+    safeStrength <= fort.score * 1.45
+  ) {
+    tactic = 'parley_demand';
+    primaryFlank = weakestFlank;
+    parleyDemandSilver = Math.round(clamp(50 + safeStrength * 1.65 + fort.score * 0.35, 60, 260));
+    tacticalCallout = `Raider commander hails the fortified ${FLANK_LABELS[primaryFlank]} perimeter, demanding ${parleyDemandSilver} silver in parley before ordering an assault.`;
+    defenderCounterCue = `Review the tribute demand or man ${FLANK_LABELS[primaryFlank]} turrets and cover if refusing parley.`;
+    rationale = `Detected fortified Era 2+ perimeter (score ${fort.score}/100, ${fort.turretCount} turrets, ${fort.stoneWallCount} stone walls) against raid strength ${Math.round(safeStrength)}.`;
+  } else if (
+    // 3. Prior flank history shows a hardened flank and a measurably weaker alternative: feint & flank!
+    strongestFlank !== weakestFlank &&
+    (hardnessGap >= 12 || (flankScores[strongestFlank] >= 32 && store.flankMemory[strongestFlank].encounters >= 1))
+  ) {
+    tactic = 'feint_and_flank';
+    feintFlank = strongestFlank;
+    primaryFlank = weakestFlank;
+    tacticalCallout = `Raider commander stages a ${FLANK_LABELS[feintFlank]} flank feint to pin defenders while driving the main strike into the weaker ${FLANK_LABELS[primaryFlank]} approach.`;
+    defenderCounterCue = `Keep a mobile reserve ready to pivot from ${FLANK_LABELS[feintFlank]} to reinforce ${FLANK_LABELS[primaryFlank]} cover.`;
+    rationale = `${FLANK_LABELS[feintFlank]} defenses rated ${flankScores[feintFlank]}/100 vs ${FLANK_LABELS[primaryFlank]} at ${flankScores[primaryFlank]}/100; splitting defenders with a feint.`;
+  } else {
+    // 4. Early/uniform defenses: probe the weakest or least-contested flank deterministically.
+    tactic = 'probe_weak_flank';
+    if (
+      memory?.lastPrimaryFlank === weakestFlank &&
+      rankedFlanks.length > 1 &&
+      flankScores[rankedFlanks[1]] - flankScores[weakestFlank] <= 6
+    ) {
+      primaryFlank = rankedFlanks[1];
+    } else {
+      primaryFlank = weakestFlank;
+    }
+    tacticalCallout = `Raider commander advances to probe the ${FLANK_LABELS[primaryFlank]} flank for open firing lanes and thin cover.`;
+    defenderCounterCue = `Anchor armed defenders behind cover facing the ${FLANK_LABELS[primaryFlank]} approach.`;
+    rationale = `Probing ${FLANK_LABELS[primaryFlank]} flank (hardness ${flankScores[primaryFlank]}/100, exposure ${Math.round(store.flankMemory[primaryFlank]?.currentExposure ?? 72)}).`;
+  }
+
+  if (options.recordMemory !== false) {
+    const cmdMem = ensureRaiderCommanderMemory(store);
+    const switched = Boolean(cmdMem.lastPrimaryFlank && cmdMem.lastPrimaryFlank !== primaryFlank);
+    cmdMem.consecutiveFlankSwitches = switched ? cmdMem.consecutiveFlankSwitches + 1 : 0;
+    cmdMem.lastTactic = tactic;
+    cmdMem.lastPrimaryFlank = primaryFlank;
+    cmdMem.lastFeintFlank = feintFlank;
+    if (tactic === 'parley_demand') {
+      cmdMem.parleysIssued += 1;
+    }
+    recordCommanderHistory(cmdMem, {
+      day: state.day,
+      tactic,
+      primaryFlank,
+      ...(feintFlank ? { feintFlank } : {}),
+      raidStrength: Math.round(safeStrength),
+      outcomeNote: `${tactic}:${primaryFlank}${feintFlank ? `<-${feintFlank}` : ''}`,
+    });
+  }
+
+  return {
+    tactic,
+    primaryFlank,
+    ...(feintFlank ? { feintFlank } : {}),
+    raidStrength: round2(safeStrength),
+    colonyFortificationScore: fort.score,
+    isFortifiedEra2Plus: fort.isFortifiedEra2Plus,
+    ...(parleyDemandSilver !== undefined ? { parleyDemandSilver } : {}),
+    tacticalCallout,
+    defenderCounterCue,
+    rationale,
+    flankScores,
+  };
+}
+
+/**
+ * Wave 15 Raider Morale & Buddy-Carry Retreat Evaluator.
+ * When a raid suffers real attrition or morale collapse, retreating raiders prioritize
+ * carrying or covering wounded comrades out of the killzone instead of suiciding blindly,
+ * recording compact bounded commander memory cleanly.
+ */
+export function evaluateRaiderMoraleAndRetreat(
+  state: GameState,
+  options: {
+    applyOrders?: boolean;
+    recordMemory?: boolean;
+  } = {}
+): RaiderMoraleEvaluation {
+  const raiders = state.pawns.filter((p) => p.faction === 'raider' && isAtCamp(p));
+  const dead = raiders.filter((p) => p.dead);
+  const downed = raiders.filter((p) => !p.dead && p.downed);
+  const livingActive = raiders.filter((p) => !p.dead && !p.downed);
+  const woundedActive = livingActive.filter((p) => p.hp < p.maxHp * 0.45 || p.bleeding > 0.4);
+  const healthyActive = livingActive.filter((p) => p.hp >= p.maxHp * 0.45 && p.bleeding <= 0.4);
+
+  if (raiders.length === 0) {
+    return {
+      activeRaiders: 0,
+      woundedRaiders: 0,
+      downedRaiders: 0,
+      deadRaiders: 0,
+      moraleScore: 0,
+      retreatTriggered: false,
+      coveringFireIds: [],
+      retreatingIds: [],
+      buddyOrders: [],
+      callout: 'No active raiders remain on the field.',
+      recordedInMemory: false,
+    };
+  }
+
+  const scales = evaluateBattleScales(state);
+  const totalCount = raiders.length;
+  const casualtyCount = dead.length + downed.length;
+  const attritionRatio = casualtyCount / totalCount;
+  const avgLivingHp =
+    livingActive.length > 0
+      ? livingActive.reduce((sum, p) => sum + clamp(p.hp / Math.max(1, p.maxHp), 0, 1), 0) / livingActive.length
+      : 0;
+
+  const baseMorale =
+    scales.attacker.count > 0
+      ? scales.attacker.moraleScore
+      : clamp(Math.round(70 - attritionRatio * 60 - (1 - avgLivingHp) * 25), 5, 100);
+  const moraleScore = round2(clamp(baseMorale, 0, 100));
+
+  const alreadyFleeing = livingActive.some((p) => Boolean(p.fleeing));
+  const retreatTriggered =
+    livingActive.length > 0 &&
+    (alreadyFleeing ||
+      ((casualtyCount >= 1 || woundedActive.length >= 1) &&
+        (moraleScore <= 34 ||
+          attritionRatio >= 0.45 ||
+          (healthyActive.length === 0 && woundedActive.length >= 1))));
+
+  const buddyOrders: RaiderBuddyRecoveryOrder[] = [];
+  const coveringFireIds: string[] = [];
+  const retreatingIds: string[] = [];
+
+  if (retreatTriggered) {
+    const needsExtraction = [
+      ...downed,
+      ...woundedActive.filter((p) => p.hp < p.maxHp * 0.35),
+    ].sort((a, b) => Number(b.downed) - Number(a.downed) || a.hp - b.hp || a.id.localeCompare(b.id));
+
+    const availableCarriers = [...healthyActive].sort(
+      (a, b) => b.hp / Math.max(1, b.maxHp) - a.hp / Math.max(1, a.maxHp) || a.id.localeCompare(b.id)
+    );
+    const assignedCarrierIds = new Set<string>();
+
+    // Pair healthy raiders with downed/critically wounded comrades to carry them out.
+    const maxCarriers =
+      availableCarriers.length <= 1
+        ? availableCarriers.length
+        : Math.max(1, Math.min(needsExtraction.length, Math.ceil(availableCarriers.length / 2)));
+
+    for (const casualty of needsExtraction) {
+      if (assignedCarrierIds.size >= maxCarriers) break;
+      const carrier = availableCarriers
+        .filter((c) => !assignedCarrierIds.has(c.id))
+        .sort(
+          (a, b) =>
+            Math.hypot(a.x - casualty.x, a.y - casualty.y) -
+              Math.hypot(b.x - casualty.x, b.y - casualty.y) || a.id.localeCompare(b.id)
+        )[0];
+      if (!carrier) break;
+      assignedCarrierIds.add(carrier.id);
+      buddyOrders.push({
+        carrierId: carrier.id,
+        carrierName: carrier.name,
+        woundedId: casualty.id,
+        woundedName: casualty.name,
+        role: 'carry_wounded',
+      });
+      retreatingIds.push(carrier.id);
+      if (options.applyOrders !== false) {
+        carrier.fleeing = true;
+        carrier.job = {
+          type: 'move',
+          label: `Carrying ${casualty.name} out`,
+          targetX: Math.floor(casualty.x),
+          targetY: Math.floor(casualty.y),
+        };
+      }
+    }
+
+    // Remaining healthy raiders provide covering fire for the withdrawal rather than suiciding forward.
+    const extractionAnchor = needsExtraction[0] ?? woundedActive[0];
+    for (const guard of availableCarriers) {
+      if (assignedCarrierIds.has(guard.id)) continue;
+      coveringFireIds.push(guard.id);
+      retreatingIds.push(guard.id);
+      if (extractionAnchor) {
+        buddyOrders.push({
+          carrierId: guard.id,
+          carrierName: guard.name,
+          woundedId: extractionAnchor.id,
+          woundedName: extractionAnchor.name,
+          role: 'cover_extraction',
+        });
+      }
+      if (options.applyOrders !== false) {
+        guard.fleeing = true;
+        guard.job = {
+          type: 'move',
+          label: 'Covering wounded retreat',
+        };
+      }
+    }
+
+    // Wounded active raiders break off and withdraw.
+    for (const w of woundedActive) {
+      if (!retreatingIds.includes(w.id)) retreatingIds.push(w.id);
+      if (options.applyOrders !== false) {
+        w.fleeing = true;
+        w.job = {
+          type: 'move',
+          label: 'Falling back wounded',
+        };
+      }
+    }
+  }
+
+  let recordedInMemory = false;
+  if (retreatTriggered && options.recordMemory !== false) {
+    const store = getTacticalMedicine17State(state);
+    const cmdMem = ensureRaiderCommanderMemory(store);
+    const carryCount = buddyOrders.filter((o) => o.role === 'carry_wounded').length;
+    cmdMem.woundedRecoveredTotal += carryCount;
+    cmdMem.lastTactic = 'rally_and_recover_wounded';
+    const avgX = livingActive.reduce((s, p) => s + p.x, 0) / Math.max(1, livingActive.length);
+    const avgY = livingActive.reduce((s, p) => s + p.y, 0) / Math.max(1, livingActive.length);
+    const dx = avgX - state.width / 2;
+    const dy = avgY - state.height / 2;
+    const exitFlank: CardinalFlank =
+      Math.abs(dx) >= Math.abs(dy) ? (dx >= 0 ? 'E' : 'W') : dy >= 0 ? 'S' : 'N';
+    recordCommanderHistory(cmdMem, {
+      day: state.day,
+      tactic: 'rally_and_recover_wounded',
+      primaryFlank: exitFlank,
+      raidStrength: Math.round(scales.attacker.combatPower),
+      outcomeNote: `retreat:carry=${carryCount},cover=${coveringFireIds.length},morale=${Math.round(moraleScore)}`,
+    });
+    recordedInMemory = true;
+  }
+
+  const carryOrders = buddyOrders.filter((o) => o.role === 'carry_wounded');
+  const callout = retreatTriggered
+    ? carryOrders.length > 0
+      ? `Raider morale broke (${Math.round(moraleScore)}/100): ${carryOrders.length} raider${carryOrders.length === 1 ? '' : 's'} extracting wounded comrades with ${coveringFireIds.length} covering rear-guard.`
+      : `Raider morale broke (${Math.round(moraleScore)}/100): survivors disengaging in an orderly retreat.`
+    : `Raiders holding formation (morale ${Math.round(moraleScore)}/100, ${livingActive.length} active, ${downed.length} downed).`;
+
+  return {
+    activeRaiders: livingActive.length,
+    woundedRaiders: woundedActive.length,
+    downedRaiders: downed.length,
+    deadRaiders: dead.length,
+    moraleScore,
+    retreatTriggered,
+    coveringFireIds,
+    retreatingIds,
+    buddyOrders,
+    callout,
+    recordedInMemory,
+  };
+}
+
+/** Pure read-only summary of Raider Commander memory for HUD/diagnostics/tests. */
+export function getRaiderCommanderSummary(state: GameState): {
+  lastTactic: RaiderCommanderTactic | null;
+  lastPrimaryFlank: CardinalFlank | null;
+  lastFeintFlank: CardinalFlank | null;
+  consecutiveFlankSwitches: number;
+  woundedRecoveredTotal: number;
+  parleysIssued: number;
+  historyCount: number;
+  recentHistory: RaiderCommanderMemoryEntry[];
+} {
+  const mem = (state as GameStateWithTacticalMedicine17).tacticalMedicine17?.raiderCommander;
+  if (!mem) {
+    return {
+      lastTactic: null,
+      lastPrimaryFlank: null,
+      lastFeintFlank: null,
+      consecutiveFlankSwitches: 0,
+      woundedRecoveredTotal: 0,
+      parleysIssued: 0,
+      historyCount: 0,
+      recentHistory: [],
+    };
+  }
+  const recentHistory = (mem.history ?? []).slice(-MAX_COMMANDER_HISTORY).map((e) => ({ ...e }));
+  return {
+    lastTactic: mem.lastTactic ?? null,
+    lastPrimaryFlank: mem.lastPrimaryFlank ?? null,
+    lastFeintFlank: mem.lastFeintFlank ?? null,
+    consecutiveFlankSwitches: mem.consecutiveFlankSwitches ?? 0,
+    woundedRecoveredTotal: mem.woundedRecoveredTotal ?? 0,
+    parleysIssued: mem.parleysIssued ?? 0,
+    historyCount: recentHistory.length,
+    recentHistory,
+  };
+}
+
+// ============================================================================
 // Compact Save / Reload Serialization (Corrupt-Payload Safe)
 // ============================================================================
 
@@ -4866,6 +5459,45 @@ export function deserializeTacticalMedicine17(raw: unknown): TacticalMedicine17S
         allyMoraleBonusApplied: Number.isFinite(Number(m.allyMoraleBonusApplied)) ? Number(m.allyMoraleBonusApplied) : undefined,
         enemySuppressionApplied: Number.isFinite(Number(m.enemySuppressionApplied)) ? Number(m.enemySuppressionApplied) : undefined,
       }));
+  }
+
+  if (obj.raiderCommander && typeof obj.raiderCommander === 'object' && !Array.isArray(obj.raiderCommander)) {
+    const rc = obj.raiderCommander as Record<string, unknown>;
+    const isTactic = (v: unknown): v is RaiderCommanderTactic =>
+      v === 'probe_weak_flank' ||
+      v === 'feint_and_flank' ||
+      v === 'rally_and_recover_wounded' ||
+      v === 'parley_demand';
+    const history: RaiderCommanderMemoryEntry[] = Array.isArray(rc.history)
+      ? rc.history
+          .filter(
+            (e): e is Record<string, unknown> =>
+              Boolean(
+                e &&
+                  typeof e === 'object' &&
+                  isTactic((e as Record<string, unknown>).tactic) &&
+                  isFlank((e as Record<string, unknown>).primaryFlank)
+              )
+          )
+          .slice(-MAX_COMMANDER_HISTORY)
+          .map((e) => ({
+            day: nonNegInt(e.day),
+            tactic: e.tactic as RaiderCommanderTactic,
+            primaryFlank: e.primaryFlank as CardinalFlank,
+            feintFlank: isFlank(e.feintFlank) ? e.feintFlank : undefined,
+            raidStrength: clamp(Number(e.raidStrength ?? 30), 5, 500),
+            outcomeNote: typeof e.outcomeNote === 'string' ? e.outcomeNote.slice(0, 96) : '',
+          }))
+      : [];
+    out.raiderCommander = {
+      lastTactic: isTactic(rc.lastTactic) ? rc.lastTactic : undefined,
+      lastPrimaryFlank: isFlank(rc.lastPrimaryFlank) ? rc.lastPrimaryFlank : undefined,
+      lastFeintFlank: isFlank(rc.lastFeintFlank) ? rc.lastFeintFlank : undefined,
+      consecutiveFlankSwitches: nonNegInt(rc.consecutiveFlankSwitches),
+      woundedRecoveredTotal: nonNegInt(rc.woundedRecoveredTotal),
+      parleysIssued: nonNegInt(rc.parleysIssued),
+      history,
+    };
   }
 
   return out;

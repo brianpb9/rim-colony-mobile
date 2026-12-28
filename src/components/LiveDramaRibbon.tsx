@@ -1173,8 +1173,12 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
       {shouldRenderPill && !drawerOpen && (
         <div
           data-testid="live-drama-ribbon"
-          className={`pointer-events-auto flex items-center justify-center max-w-full ${
-            compact ? 'w-full max-w-[304px]' : isLandscape ? 'w-full max-w-[344px]' : 'w-full max-w-[384px]'
+          className={`rf-live-drama-ribbon pointer-events-auto flex items-center justify-center ${
+            compact
+              ? 'w-[min(100%,304px)]'
+              : isLandscape
+                ? 'w-[min(344px,calc(100vw-240px))]'
+                : 'w-[min(100%,384px)]'
           }`}
         >
           {collapsed ? (
@@ -1195,7 +1199,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
             </button>
           ) : (
             <div
-              className={`w-full min-h-[44px] rounded-full border shadow-lg flex items-center gap-1 pl-1.5 pr-1 transition ${meta.pillClass}`}
+              className={`w-full min-h-[44px] max-h-[48px] rounded-full border shadow-lg flex items-center gap-1 pl-1.5 pr-1 transition ${meta.pillClass}`}
             >
               <button
                 type="button"
@@ -1236,14 +1240,14 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
           role="region"
           aria-label="Colony Drama and AI Mind Drawer"
           data-testid="live-drama-drawer"
-          className={`pointer-events-auto fixed z-[38] flex flex-col rim-panel rounded-2xl border border-[#65B5CE]/50 shadow-2xl overflow-hidden ${
+          className={`rf-live-drama-drawer pointer-events-auto fixed z-[38] flex flex-col rim-panel rounded-2xl border border-[#65B5CE]/50 shadow-2xl overflow-hidden ${
             isLandscape
-              ? 'right-[max(8px,env(safe-area-inset-right,0px))] top-[max(8px,env(safe-area-inset-top,0px))] bottom-[max(8px,env(safe-area-inset-bottom,0px))] w-[min(348px,calc(100vw-16px))]'
+              ? 'right-[calc(max(10px,env(safe-area-inset-right,0px),var(--rf-feedback))+54px)] top-[calc(max(6px,env(safe-area-inset-top,0px))+54px)] bottom-[calc(max(6px,env(safe-area-inset-bottom,0px))+68px)] w-[min(344px,calc(100vw-234px-env(safe-area-inset-left,0px)-max(env(safe-area-inset-right,0px),var(--rf-feedback))))] max-h-[calc(100dvh-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)-130px)]'
               : 'inset-x-2 bottom-[calc(env(safe-area-inset-bottom,0px)+8px)] mx-auto max-w-[430px] max-h-[62dvh]'
           }`}
         >
           {/* Drawer Header */}
-          <div className="shrink-0 px-3 py-2 bg-[#162329] border-b border-white/10 flex items-center justify-between gap-2">
+          <div className={`shrink-0 px-3 ${isLandscape ? 'py-1' : 'py-2'} bg-[#162329] border-b border-white/10 flex items-center justify-between gap-2`}>
             <div className="min-w-0 flex items-center gap-2">
               <Sparkles size={16} className="text-[#E8AD55] shrink-0" aria-hidden />
               <div className="min-w-0">
@@ -1278,7 +1282,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
           {/* 4 Category Filter Pills */}
           <div
             data-testid="live-drama-filters"
-            className="shrink-0 px-2.5 py-2 bg-[#111B20]/90 border-b border-white/10 flex items-center gap-1.5 overflow-x-auto no-scrollbar"
+            className={`shrink-0 px-2.5 ${isLandscape ? 'py-1' : 'py-2'} bg-[#111B20]/90 border-b border-white/10 flex items-center gap-1.5 overflow-x-auto no-scrollbar`}
           >
             {LIVE_DRAMA_FILTERS.map((tab) => {
               const count = summary.counts[tab.id];
@@ -1380,7 +1384,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
           </div>
 
           {/* One-Tap Quick Jumps: AI Council & Society */}
-          <div className="shrink-0 px-2.5 py-2 bg-[#162329] border-t border-white/10 flex items-center gap-2">
+          <div className={`shrink-0 px-2.5 ${isLandscape ? 'py-1' : 'py-2'} bg-[#162329] border-t border-white/10 flex items-center gap-2`}>
             {onOpenCouncil && (
               <button
                 type="button"
