@@ -40,6 +40,16 @@ import type {
 } from '../types';
 import { listTrackedItems } from './itemLineage';
 import { DYE_PIGMENTS, type DyePigment } from './modularCraft';
+import {
+  getArtisanContractInventoryCount,
+  getCommodityEffectiveQuotes,
+  getOpenArtisanContracts,
+  getRegionalMarketModifiers,
+  REGIONAL_MARKET_COMMODITIES,
+  type ArtisanContractItemKey,
+  type RegionalMarketCommodity,
+  type RegionalMarketModifiersView,
+} from '../world/livingWorld';
 
 // ============================================================================
 // RimFront v1.5.0 Supply, Trade, Food & Logistics Module
@@ -4263,3 +4273,276 @@ export function restoreSupplyLogistics15(
   syncExpertManualsToState(state, restored);
   return restored;
 }
+
+// ============================================================================
+// Wave 17 Track 3: Pure Regional Market & Artisan Guild Opportunity Summary
+// ============================================================================
+
+export type MarketCommoditySignal = 'sell_surplus' | 'craft_inputs' | 'hold' | 'scarce';
+
+export interface CommoditySurplusOpportunity {
+  resource: RegionalMarketCommodity;
+  label: string;
+  stock: number;
+  reserveThreshold: number;
+  surplus: number;
+  multiplier: number;
+  deltaPct: number;
+  effectiveSellUnitPrice: number;
+  effectiveBuyUnitPrice: number;
+  spreadPct: number;
+  estimatedSurplusSilver: number;
+  signal: MarketCommoditySignal;
+  reason: string;
+}
+
+export interface ArtisanContractOpportunity {
+  contractId: string;
+  factionId: string;
+  factionName: string;
+  title: string;
+  itemKey: ArtisanContractItemKey;
+  itemLabel: string;
+  required: number;
+  inStock: number;
+  shortfall: number;
+  readyToFulfill: boolean;
+  canCraftNow: boolean;
+  silverPayout: number;
+  trustGain: number;
+  daysRemaining: number;
+  recommendation: string;
+}
+
+export interface MarketOpportunitySummary {
+  day: number;
+  season: string;
+  marketHeadline: string;
+  marketEventName: string;
+  daysUntilMarketShift: number;
+  regionalModifiers: RegionalMarketModifiersView;
+  commodities: CommoditySurplusOpportunity[];
+  sellableSurpluses: CommoditySurplusOpportunity[];
+  openContracts: ArtisanContractOpportunity[];
+  readyContracts: ArtisanContractOpportunity[];
+  craftableContracts: ArtisanContractOpportunity[];
+  topAction: string;
+  summaryLine: string;
+}
+
+const COMMODITY_DISPLAY_LABELS: Record<RegionalMarketCommodity, string> = {
+  wood: 'Wood',
+  stone: 'Stone',
+  steel: 'Steel',
+  raw_food: 'Raw Food',
+  meal: 'Meals',
+  medicine: 'Medicine',
+};
+
+const COMMODITY_QUOTE_BUNDLES: Record<RegionalMarketCommodity, number> = {
+  wood: 40,
+  stone: 30,
+  steel: 35,
+  raw_food: 10,
+  meal: 5,
+  medicine: 4,
+};
+
+function computeReserveThreshold(
+  resource: RegionalMarketCommodity,
+  mouths: number
+): number {
+  const m = Math.max(1, mouths);
+  switch (resource) {
+    case 'wood':
+      return Math.max(30, m * 12);
+    case 'stone':
+      return Math.max(25, m * 8);
+    case 'steel':
+      return Math.max(20, m * 6);
+    case 'raw_food':
+      return Math.max(12, m * 4);
+    case 'meal':
+      return Math.max(10, m * 4);
+    case 'medicine':
+      return Math.max(4, m * 2);
+  }
+}
+
+function canCraftArtisanShortfall(
+  state: GameState,
+  itemKey: ArtisanContractItemKey,
+  shortfall: number
+): boolean {
+  if (shortfall <= 0) return false;
+  const wood = stockInt(state.resources?.wood ?? 0);
+  const steel = stockInt(state.resources?.steel ?? 0);
+  const rawFood = stockInt(state.resources?.raw_food ?? 0);
+  if (itemKey === 'tools') {
+    // 1 Forge batch (4 steel + 2 wood) produces 10 tools
+    const batches = Math.ceil(shortfall / 10);
+    return steel >= batches * 4 && wood >= batches * 2;
+  }
+  if (itemKey === 'bow') {
+    // 1 Recurve Bow costs 22 wood
+    return wood >= shortfall * 22;
+  }
+  if (itemKey === 'meal') {
+    // Standard meal recipe costs 3 raw food
+    return rawFood >= shortfall * 3;
+  }
+  return false;
+}
+
+/**
+ * Pure, zero-mutation market intelligence helper combining active regional
+ * supply/demand modifiers, colony surplus stock, and open Artisan Guild contracts
+ * so AI directors and UI dashboards can immediately identify profitable sales
+ * or crafting targets (100% English).
+ */
+export function evaluateMarketOpportunitySummary(
+  state: GameState
+): MarketOpportunitySummary {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const regionalModifiers = getRegionalMarketModifiers(state);
+  const mouths = Math.max(1, activeColonistsAtCamp(state).length);
+
+  const commodities: CommoditySurplusOpportunity[] = REGIONAL_MARKET_COMMODITIES.map((resource) => {
+    const label = COMMODITY_DISPLAY_LABELS[resource];
+    const stock = stockInt(state.resources?.[resource] ?? 0);
+    const reserveThreshold = computeReserveThreshold(resource, mouths);
+    const surplus = Math.max(0, stock - reserveThreshold);
+    const quote = getCommodityEffectiveQuotes(
+      state,
+      resource,
+      COMMODITY_QUOTE_BUNDLES[resource],
+      regionalModifiers.effectiveMultipliers
+    );
+    const multiplier = quote.multiplier;
+    const deltaPct = Math.round((multiplier - 1) * 100);
+    const estimatedSurplusSilver =
+      surplus > 0 ? Math.floor(surplus * quote.sellUnitPrice) : 0;
+
+    let signal: MarketCommoditySignal;
+    let reason: string;
+    if (stock < Math.ceil(reserveThreshold * 0.5)) {
+      signal = 'scarce';
+      reason = `${label} is below safe reserve (${stock}/${reserveThreshold}); conserve stock.`;
+    } else if (surplus > 0 && multiplier >= 1.05) {
+      signal = 'sell_surplus';
+      reason = `Strong demand (${deltaPct >= 0 ? '+' : ''}${deltaPct}%) with ${surplus} surplus ${label} (~${estimatedSurplusSilver} Silver).`;
+    } else if (surplus >= Math.max(10, Math.round(reserveThreshold * 0.6))) {
+      signal = 'sell_surplus';
+      reason = `Large ${label} surplus (${surplus} above reserve, ~${estimatedSurplusSilver} Silver at ${quote.sellUnitPrice} Ag/unit).`;
+    } else if (surplus > 0) {
+      signal = 'craft_inputs';
+      reason = `Modest ${label} surplus (${surplus}); refine into crafted goods or hold for stronger prices.`;
+    } else {
+      signal = 'hold';
+      reason = `${label} is near colony reserve (${stock}/${reserveThreshold}); hold stock.`;
+    }
+
+    return {
+      resource,
+      label,
+      stock,
+      reserveThreshold,
+      surplus,
+      multiplier,
+      deltaPct,
+      effectiveSellUnitPrice: quote.sellUnitPrice,
+      effectiveBuyUnitPrice: quote.buyUnitPrice,
+      spreadPct: quote.spreadPct,
+      estimatedSurplusSilver,
+      signal,
+      reason,
+    };
+  });
+
+  const sellableSurpluses = commodities
+    .filter((c) => c.signal === 'sell_surplus' && c.surplus > 0)
+    .sort(
+      (a, b) =>
+        b.multiplier - a.multiplier ||
+        b.estimatedSurplusSilver - a.estimatedSurplusSilver ||
+        a.resource.localeCompare(b.resource)
+    );
+
+  const openRaw = getOpenArtisanContracts(state);
+  const openContracts: ArtisanContractOpportunity[] = openRaw
+    .map((contract) => {
+      const inStock = getArtisanContractInventoryCount(state, contract);
+      const shortfall = Math.max(0, contract.quantityRequired - inStock);
+      const readyToFulfill = shortfall === 0;
+      const canCraftNow = !readyToFulfill && canCraftArtisanShortfall(state, contract.itemKey, shortfall);
+      const daysRemaining = Math.max(0, contract.expiresDay - day);
+
+      const recommendation = readyToFulfill
+        ? `Deliver ${contract.quantityRequired} ${contract.itemLabel} to ${contract.factionName} for ${contract.silverPayout} Silver (+${contract.trustGain} Trust).`
+        : canCraftNow
+          ? `Craft ${shortfall} more ${contract.itemLabel} (${inStock}/${contract.quantityRequired}) to fulfill ${contract.factionName} contract for ${contract.silverPayout} Silver (+${contract.trustGain} Trust).`
+          : `Gather ${shortfall} more ${contract.itemLabel} (${inStock}/${contract.quantityRequired}) for ${contract.factionName} contract (${contract.silverPayout} Silver, +${contract.trustGain} Trust).`;
+
+      return {
+        contractId: contract.id,
+        factionId: contract.factionId,
+        factionName: contract.factionName,
+        title: contract.title,
+        itemKey: contract.itemKey,
+        itemLabel: contract.itemLabel,
+        required: contract.quantityRequired,
+        inStock,
+        shortfall,
+        readyToFulfill,
+        canCraftNow,
+        silverPayout: contract.silverPayout,
+        trustGain: contract.trustGain,
+        daysRemaining,
+        recommendation,
+      };
+    })
+    .sort(
+      (a, b) =>
+        Number(b.readyToFulfill) - Number(a.readyToFulfill) ||
+        Number(b.canCraftNow) - Number(a.canCraftNow) ||
+        b.silverPayout - a.silverPayout ||
+        a.contractId.localeCompare(b.contractId)
+    );
+
+  const readyContracts = openContracts.filter((c) => c.readyToFulfill);
+  const craftableContracts = openContracts.filter((c) => c.canCraftNow);
+
+  let topAction: string;
+  if (readyContracts.length > 0) {
+    topAction = readyContracts[0].recommendation;
+  } else if (sellableSurpluses.length > 0) {
+    const best = sellableSurpluses[0];
+    topAction = `Sell ${best.surplus} surplus ${best.label} during ${regionalModifiers.name} (~${best.estimatedSurplusSilver} Silver).`;
+  } else if (craftableContracts.length > 0) {
+    topAction = craftableContracts[0].recommendation;
+  } else {
+    topAction = 'Hold colony reserves and build surplus before trading.';
+  }
+
+  const summaryLine =
+    `${regionalModifiers.headline} | ` +
+    `${sellableSurpluses.length} sellable surplus(es), ` +
+    `${readyContracts.length}/${openContracts.length} Artisan contract(s) ready.`;
+
+  return {
+    day,
+    season: regionalModifiers.season,
+    marketHeadline: regionalModifiers.headline,
+    marketEventName: regionalModifiers.name,
+    daysUntilMarketShift: regionalModifiers.daysRemaining,
+    regionalModifiers,
+    commodities,
+    sellableSurpluses,
+    openContracts,
+    readyContracts,
+    craftableContracts,
+    topAction,
+    summaryLine,
+  };
+}
+

@@ -91,7 +91,7 @@ export function registerLivingWorldDailyHook(
 }
 
 const MIN_MARKET_MULT = 0.82;
-const MAX_MARKET_MULT = 1.25;
+const MAX_MARKET_MULT = 1.30;
 const EXPEDITION_RETURN_SEC = 16;
 
 export interface PendingExpeditionCargo {
@@ -1012,46 +1012,8 @@ export function stepLivingWorldDay(
   // Advance Owed Life vertical slice arc if bonded
   maybeAdvanceOwedLifeArc(state, pushAlertFn);
 
-  // Dynamic Regional World Events & Supply/Demand Market Shifts (clamped to [0.82, 1.25])
-  const roll = simulationRandom();
-  let headline = '';
-  const market: Partial<Record<ResourceType, number>> = {
-    wood: 1,
-    stone: 1,
-    meal: 1,
-    steel: 1,
-    medicine: 1,
-  };
-
-  if (roll < 0.22) {
-    headline = `Day ${state.day}: Border clash between Outlander Union & Bloodclaw Raiders! Medicine silver rates rise (+25%).`;
-    market.medicine = 1.25;
-    market.steel = 1.15;
-  } else if (roll < 0.44) {
-    headline = `Day ${state.day}: Starfarer Guild opened a timber corridor — Wood & Meals trade higher (+20%)!`;
-    market.wood = 1.2;
-    market.meal = 1.18;
-  } else if (roll < 0.66) {
-    headline = `Day ${state.day}: Mining boom in Drift-7 Sector 9 — Steel silver prices drop (-18%)!`;
-    market.steel = 0.82;
-  } else if (roll < 0.84) {
-    headline = `Day ${state.day}: Lean harvest across southern homesteads — Meal prices rise (+24%)!`;
-    market.meal = 1.24;
-  } else {
-    headline = `Day ${state.day}: Clear skies across Drift-7. Coreworld caravan routes are steady.`;
-  }
-  // Blend active Kenshi world-state price modifiers while strictly respecting [0.82, 1.25] spread bounds
-  const wsMarket = getWorldStateMarketMultipliers(state);
-  for (const k of ['wood', 'stone', 'meal', 'steel', 'medicine'] as const) {
-    const wsMult = wsMarket[k] ?? 1;
-    if (wsMult !== 1) {
-      const blended = (market[k] ?? 1) + (wsMult - 1);
-      market[k] = Number(Math.max(MIN_MARKET_MULT, Math.min(MAX_MARKET_MULT, blended)).toFixed(2));
-    }
-  }
-  state.marketMultipliers = market;
-  state.worldNews.unshift(headline);
-  if (state.worldNews.length > 8) state.worldNews.length = 8;
+  // Wave 17 Track 3: Deterministic Regional Supply/Demand Market Shifts (cycles every 5-7 days)
+  stepRegionalMarketCycle(state);
 
   // Advance autonomous Echo Colonies once per day (idempotent per day)
   tickEchoColonies(state);
@@ -1059,10 +1021,11 @@ export function stepLivingWorldDay(
   // Evolve visited sites after quiet seasons on persistent World Day (RF-038)
   stepWorldSiteEvolution(state);
 
-  // Wave 8 (W8-E) + Wave 11 + Wave 13: Living histfigs, Frontier Inn, commissions, demands, mysteries & safe Autopilot scouting
+  // Wave 8 (W8-E) + Wave 11 + Wave 13 + Wave 17: Living histfigs, Frontier Inn, commissions, artisan guild contracts, demands, mysteries & safe Autopilot scouting
   stepDynamicHistfigsDay(state);
   stepFrontierInnDay(state, pushAlertFn);
   stepFactionCommissionsDay(state);
+  stepArtisanContractsDay(state);
   stepDiplomaticDemandsDay(state);
   stepMysteryChainDiscoveries(state, pushAlertFn);
   stepAutonomousScouting(state, pushAlertFn);
@@ -3002,24 +2965,40 @@ export function getOfferEffectivePrice(
   marketMultipliers?: Partial<Record<ResourceType, number>>,
   state?: GameState
 ): { giveAmount: number; receiveAmount: number; unitPrice: number } {
-  const mult = clampMarketMult(marketMultipliers?.[offer.resource]);
+  const resolvedMults =
+    marketMultipliers ??
+    state?.marketMultipliers ??
+    (state ? getRegionalMarketModifiers(state).effectiveMultipliers : undefined);
+  const mult = clampMarketMult(resolvedMults?.[offer.resource]);
   const baseUnit = BASE_UNIT_PRICES[offer.resource];
   const fairUnit = baseUnit * mult;
+  const blunt = Boolean(state && bluntTrade(state));
 
   if (offer.side === 'sell') {
-    const giveAmount = offer.give.amount; // Item quantity is NEVER scaled
+    const giveAmount = Math.max(1, Math.round(offer.give.amount)); // Item quantity is NEVER scaled
     const scaledSilver = Math.max(1, Math.round(offer.receive.amount * mult));
     const maxAllowedSilver = Math.max(1, Math.floor(giveAmount * fairUnit * 0.88));
-    const receiveAmount = Math.max(1,Math.floor(Math.min(scaledSilver, maxAllowedSilver) * (state && bluntTrade(state) ? .9 : 1)));
+    const receiveAmount = Math.max(
+      1,
+      Math.floor(Math.min(scaledSilver, maxAllowedSilver) * (blunt ? 0.9 : 1))
+    );
     const unitPrice = Number((receiveAmount / Math.max(1, giveAmount)).toFixed(2));
     return { giveAmount, receiveAmount, unitPrice };
   }
 
   // Buy offer: give silver, receive fixed item quantity
-  const receiveAmount = offer.receive.amount; // Item quantity is NEVER scaled
+  const receiveAmount = Math.max(1, Math.round(offer.receive.amount)); // Item quantity is NEVER scaled
   const scaledSilver = Math.max(1, Math.round(offer.give.amount * mult));
   const minAllowedSilver = Math.max(1, Math.ceil(receiveAmount * fairUnit * 1.25));
-  const giveAmount = Math.ceil(Math.max(scaledSilver, minAllowedSilver) * (state && bluntTrade(state) ? 1.1 : 1));
+  // Strict zero-arbitrage invariant across EVERY commodity and EVERY bundle size (Q >= 1):
+  // Guarantee effectiveBuyPrice > effectiveSellPrice with >= 20% spread (buy >= sell * 1.25 and buy >= sell + 1).
+  const maxMirrorSellSilver = Math.max(1, Math.floor(receiveAmount * fairUnit * 0.88));
+  const minSpreadSilver = Math.max(
+    minAllowedSilver,
+    Math.ceil(maxMirrorSellSilver * 1.25),
+    maxMirrorSellSilver + 1
+  );
+  const giveAmount = Math.ceil(Math.max(scaledSilver, minSpreadSilver) * (blunt ? 1.1 : 1));
   const unitPrice = Number((giveAmount / Math.max(1, receiveAmount)).toFixed(2));
   return { giveAmount, receiveAmount, unitPrice };
 }
@@ -4135,6 +4114,887 @@ export function stepAutonomousScouting(
   };
 }
 
+// ============================================================================
+// Wave 17 Track 3: Deterministic Regional Supply/Demand Market Shifts
+// & Artisan Guild Production Contracts
+// ============================================================================
 
+export type RegionalMarketCommodity = Exclude<ResourceType, 'silver'>;
 
+export const REGIONAL_MARKET_COMMODITIES: readonly RegionalMarketCommodity[] = [
+  'wood',
+  'stone',
+  'steel',
+  'raw_food',
+  'meal',
+  'medicine',
+] as const;
 
+export type RegionalMarketEventId =
+  | 'winter_hearth_fuel_crunch'
+  | 'spring_timber_glut'
+  | 'iron_frontier_shortage'
+  | 'bountiful_harvest'
+  | 'outbreak_medicine_surge'
+  | 'summer_masonry_boom'
+  | 'autumn_caravan_rush'
+  | 'frost_ration_tightening';
+
+export interface RegionalMarketEventDef {
+  id: RegionalMarketEventId;
+  name: string;
+  headline: string;
+  seasons: readonly SeasonType[];
+  highlightedCommodity: RegionalMarketCommodity;
+  highlightedDeltaPct: number;
+  modifiers: Record<RegionalMarketCommodity, number>;
+}
+
+export const REGIONAL_MARKET_EVENTS: readonly RegionalMarketEventDef[] = [
+  {
+    id: 'winter_hearth_fuel_crunch',
+    name: 'Winter Hearth Fuel Crunch',
+    headline: 'Regional Market: Winter Hearth Fuel Crunch (Wood +25%)',
+    seasons: ['winter'],
+    highlightedCommodity: 'wood',
+    highlightedDeltaPct: 25,
+    modifiers: {
+      wood: 1.25,
+      stone: 1.0,
+      steel: 1.05,
+      raw_food: 1.1,
+      meal: 1.15,
+      medicine: 1.05,
+    },
+  },
+  {
+    id: 'spring_timber_glut',
+    name: 'Spring Timber Glut',
+    headline: 'Regional Market: Spring Timber Glut (Wood -15%)',
+    seasons: ['spring'],
+    highlightedCommodity: 'wood',
+    highlightedDeltaPct: -15,
+    modifiers: {
+      wood: 0.85,
+      stone: 1.0,
+      steel: 1.05,
+      raw_food: 0.95,
+      meal: 0.95,
+      medicine: 1.0,
+    },
+  },
+  {
+    id: 'iron_frontier_shortage',
+    name: 'Iron Frontier Shortage',
+    headline: 'Regional Market: Iron Frontier Shortage (Steel +30%)',
+    seasons: ['spring', 'summer', 'autumn', 'winter'],
+    highlightedCommodity: 'steel',
+    highlightedDeltaPct: 30,
+    modifiers: {
+      wood: 1.0,
+      stone: 1.08,
+      steel: 1.3,
+      raw_food: 1.0,
+      meal: 1.0,
+      medicine: 1.05,
+    },
+  },
+  {
+    id: 'bountiful_harvest',
+    name: 'Bountiful Harvest',
+    headline: 'Regional Market: Bountiful Harvest (Meals/Raw Food -15%)',
+    seasons: ['summer', 'autumn'],
+    highlightedCommodity: 'meal',
+    highlightedDeltaPct: -15,
+    modifiers: {
+      wood: 1.0,
+      stone: 1.0,
+      steel: 1.0,
+      raw_food: 0.85,
+      meal: 0.85,
+      medicine: 0.95,
+    },
+  },
+  {
+    id: 'outbreak_medicine_surge',
+    name: 'Outbreak Medicine Surge',
+    headline: 'Regional Market: Outbreak Medicine Surge (Medicine +25%)',
+    seasons: ['spring', 'summer', 'autumn', 'winter'],
+    highlightedCommodity: 'medicine',
+    highlightedDeltaPct: 25,
+    modifiers: {
+      wood: 1.0,
+      stone: 0.95,
+      steel: 1.0,
+      raw_food: 1.05,
+      meal: 1.08,
+      medicine: 1.25,
+    },
+  },
+  {
+    id: 'summer_masonry_boom',
+    name: 'Summer Masonry Boom',
+    headline: 'Regional Market: Summer Masonry Boom (Stone +22%)',
+    seasons: ['summer'],
+    highlightedCommodity: 'stone',
+    highlightedDeltaPct: 22,
+    modifiers: {
+      wood: 1.05,
+      stone: 1.22,
+      steel: 1.12,
+      raw_food: 0.92,
+      meal: 0.94,
+      medicine: 1.0,
+    },
+  },
+  {
+    id: 'autumn_caravan_rush',
+    name: 'Autumn Caravan Rush',
+    headline: 'Regional Market: Autumn Caravan Rush (Steel +15%)',
+    seasons: ['autumn'],
+    highlightedCommodity: 'steel',
+    highlightedDeltaPct: 15,
+    modifiers: {
+      wood: 1.12,
+      stone: 1.08,
+      steel: 1.15,
+      raw_food: 0.88,
+      meal: 0.9,
+      medicine: 1.1,
+    },
+  },
+  {
+    id: 'frost_ration_tightening',
+    name: 'Frost Ration Tightening',
+    headline: 'Regional Market: Frost Ration Tightening (Meals +22%)',
+    seasons: ['winter'],
+    highlightedCommodity: 'meal',
+    highlightedDeltaPct: 22,
+    modifiers: {
+      wood: 1.18,
+      stone: 0.92,
+      steel: 1.0,
+      raw_food: 1.2,
+      meal: 1.22,
+      medicine: 1.15,
+    },
+  },
+] as const;
+
+export interface RegionalMarketCycleState {
+  eventId: RegionalMarketEventId;
+  name: string;
+  headline: string;
+  season: SeasonType;
+  startedDay: number;
+  expiresDay: number;
+  cycleIndex: number;
+  modifiers: Record<RegionalMarketCommodity, number>;
+}
+
+export interface RegionalMarketModifiersView {
+  eventId: RegionalMarketEventId;
+  name: string;
+  headline: string;
+  season: SeasonType;
+  startedDay: number;
+  expiresDay: number;
+  daysRemaining: number;
+  cycleIndex: number;
+  modifiers: Record<RegionalMarketCommodity, number>;
+  effectiveMultipliers: Record<RegionalMarketCommodity, number>;
+  highlightedCommodity: RegionalMarketCommodity;
+  highlightedDeltaPct: number;
+}
+
+export interface CommodityEffectiveQuote {
+  resource: RegionalMarketCommodity;
+  bundleSize: number;
+  multiplier: number;
+  effectiveBuyPrice: number;
+  effectiveSellPrice: number;
+  buyUnitPrice: number;
+  sellUnitPrice: number;
+  spreadPct: number;
+}
+
+export type ArtisanContractInventoryKind = 'resource' | 'workshop' | 'weapon';
+export type ArtisanContractItemKey = 'meal' | 'tools' | 'bow' | 'wood' | 'steel' | 'medicine';
+export type ArtisanContractStatus = 'open' | 'completed' | 'expired';
+
+export interface ArtisanGuildContract {
+  id: string;
+  factionId: FactionId;
+  factionName: string;
+  title: string;
+  inventoryKind: ArtisanContractInventoryKind;
+  itemKey: ArtisanContractItemKey;
+  itemLabel: string;
+  quantityRequired: number;
+  silverPayout: number;
+  trustGain: number;
+  issuedDay: number;
+  expiresDay: number;
+  status: ArtisanContractStatus;
+  completedDay?: number;
+}
+
+export interface ArtisanContractFulfillmentResult {
+  ok: boolean;
+  reason?:
+    | 'contract_not_found'
+    | 'already_completed'
+    | 'contract_expired'
+    | 'insufficient_inventory';
+  contractId: string;
+  itemKey?: ArtisanContractItemKey;
+  quantityDeducted: number;
+  silverPaid: number;
+  trustGain: number;
+  factionId?: FactionId;
+  availableQuantity?: number;
+  requiredQuantity?: number;
+}
+
+declare module '../types' {
+  interface GameState {
+    regionalMarket?: RegionalMarketCycleState;
+    artisanContracts?: ArtisanGuildContract[];
+  }
+}
+
+const MAX_STORED_ARTISAN_CONTRACTS = 4;
+
+export interface ArtisanContractTemplate {
+  itemKey: ArtisanContractItemKey;
+  inventoryKind: ArtisanContractInventoryKind;
+  itemLabel: string;
+  quantityRequired: number;
+  silverPayout: number;
+  trustGain: number;
+  title: string;
+}
+
+/**
+ * Fair zero-arbitrage Artisan Guild contracts:
+ * - Resource payouts sit strictly above normal caravan sell rates and strictly
+ *   below the lowest possible (0.82x) trader buy rate -> 0 buy-to-fulfill loops!
+ * - Crafted-item contracts deduct real workshop (`productionQueue.tools`) or
+ *   weapon (`weaponStash.bow`) stock atomically.
+ */
+export const ARTISAN_CONTRACT_TEMPLATES: readonly ArtisanContractTemplate[] = [
+  {
+    itemKey: 'meal',
+    inventoryKind: 'resource',
+    itemLabel: 'Meals',
+    quantityRequired: 6,
+    silverPayout: 64,
+    trustGain: 7,
+    title: 'Trail Ration Supply Crate',
+  },
+  {
+    itemKey: 'tools',
+    inventoryKind: 'workshop',
+    itemLabel: 'Tools',
+    quantityRequired: 4,
+    silverPayout: 16,
+    trustGain: 8,
+    title: 'Forged Carpenter Toolkits',
+  },
+  {
+    itemKey: 'bow',
+    inventoryKind: 'weapon',
+    itemLabel: 'Bows',
+    quantityRequired: 2,
+    silverPayout: 50,
+    trustGain: 9,
+    title: 'Frontier Hunter Recurve Bows',
+  },
+  {
+    itemKey: 'wood',
+    inventoryKind: 'resource',
+    itemLabel: 'Wood',
+    quantityRequired: 12,
+    silverPayout: 13,
+    trustGain: 6,
+    title: 'Seasoned Wagon Timber',
+  },
+  {
+    itemKey: 'steel',
+    inventoryKind: 'resource',
+    itemLabel: 'Steel',
+    quantityRequired: 8,
+    silverPayout: 15,
+    trustGain: 8,
+    title: 'Refined Forging Steel',
+  },
+  {
+    itemKey: 'medicine',
+    inventoryKind: 'resource',
+    itemLabel: 'Medicine',
+    quantityRequired: 3,
+    silverPayout: 54,
+    trustGain: 10,
+    title: 'Outpost Field Medicine Kit',
+  },
+] as const;
+
+function deterministicMarketHash(seed: number, salt: number): number {
+  let h = ((seed | 0) ^ Math.imul(salt | 0, 0x9e3779b1)) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x85ebca6b) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function getRegionalEventById(id: RegionalMarketEventId): RegionalMarketEventDef {
+  return REGIONAL_MARKET_EVENTS.find((e) => e.id === id) ?? REGIONAL_MARKET_EVENTS[0];
+}
+
+function readWorldStateMarketMultipliersPure(
+  state: GameState
+): Partial<Record<RegionalMarketCommodity, number>> {
+  const rawFlags = (
+    state as {
+      geopoliticsLegacy17?: {
+        worldStateFlags?: Record<
+          string,
+          { active?: boolean; priceModifiers?: Partial<Record<ResourceType, number>> }
+        >;
+      };
+    }
+  ).geopoliticsLegacy17?.worldStateFlags;
+  const accum: Partial<Record<RegionalMarketCommodity, number>> = {};
+  if (!rawFlags || typeof rawFlags !== 'object') return accum;
+  for (const flag of Object.values(rawFlags)) {
+    if (!flag || !flag.active || !flag.priceModifiers) continue;
+    for (const k of REGIONAL_MARKET_COMMODITIES) {
+      const delta = flag.priceModifiers[k];
+      if (typeof delta === 'number' && Number.isFinite(delta)) {
+        const next = (accum[k] ?? 1) + delta;
+        accum[k] = Number(Math.max(0.82, Math.min(1.25, next)).toFixed(2));
+      }
+    }
+  }
+  return accum;
+}
+
+function buildDeterministicRegionalCycle(
+  state: GameState,
+  cycleIndex: number,
+  previousEventId?: RegionalMarketEventId,
+  forcedEventId?: RegionalMarketEventId
+): RegionalMarketCycleState {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const season: SeasonType = state.season ?? getSeasonForDay(day).season;
+  const seed = Math.max(1, Math.floor(state.mapSeed ?? 17001));
+  const hash = deterministicMarketHash(seed, cycleIndex * 131 + day * 17 + season.charCodeAt(0));
+
+  let picked: RegionalMarketEventDef;
+  if (forcedEventId) {
+    picked = getRegionalEventById(forcedEventId);
+  } else {
+    const seasonalPool = REGIONAL_MARKET_EVENTS.filter((e) => e.seasons.includes(season));
+    const nonRepeatPool =
+      previousEventId && seasonalPool.length > 1
+        ? seasonalPool.filter((e) => e.id !== previousEventId)
+        : seasonalPool;
+    const pool = nonRepeatPool.length > 0 ? nonRepeatPool : REGIONAL_MARKET_EVENTS;
+    picked = pool[hash % pool.length] ?? REGIONAL_MARKET_EVENTS[0];
+  }
+
+  // Deterministic 5..7 day cycle cadence
+  const durationDays = 5 + ((hash >>> 4) % 3);
+  const modifiers = {} as Record<RegionalMarketCommodity, number>;
+  for (const k of REGIONAL_MARKET_COMMODITIES) {
+    modifiers[k] = Number(clampMarketMult(picked.modifiers[k]).toFixed(2));
+  }
+
+  return {
+    eventId: picked.id,
+    name: picked.name,
+    headline: picked.headline,
+    season,
+    startedDay: day,
+    expiresDay: day + durationDays,
+    cycleIndex,
+    modifiers,
+  };
+}
+
+function blendRegionalAndWorldMultipliers(
+  baseModifiers: Record<RegionalMarketCommodity, number>,
+  wsMarket: Partial<Record<ResourceType, number>>
+): Record<RegionalMarketCommodity, number> {
+  const effective = {} as Record<RegionalMarketCommodity, number>;
+  for (const k of REGIONAL_MARKET_COMMODITIES) {
+    const baseMult = clampMarketMult(baseModifiers[k]);
+    const wsMult = typeof wsMarket[k] === 'number' && Number.isFinite(wsMarket[k]) ? wsMarket[k]! : 1;
+    const blended = wsMult === 1 ? baseMult : baseMult + (wsMult - 1);
+    effective[k] = Number(clampMarketMult(blended).toFixed(2));
+  }
+  return effective;
+}
+
+/**
+ * Pure read-only accessor for the active Regional Supply/Demand Market modifiers.
+ * Performs ZERO mutations on `state` (safe for AI planning and UI selectors).
+ */
+export function getRegionalMarketModifiers(state: GameState): RegionalMarketModifiersView {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const stored = state.regionalMarket;
+  const active: RegionalMarketCycleState =
+    stored && typeof stored.eventId === 'string' && stored.modifiers
+      ? stored
+      : buildDeterministicRegionalCycle(state, 0);
+  const def = getRegionalEventById(active.eventId);
+  const wsMarket = readWorldStateMarketMultipliersPure(state);
+  const modifiers = {} as Record<RegionalMarketCommodity, number>;
+  for (const k of REGIONAL_MARKET_COMMODITIES) {
+    modifiers[k] = Number(clampMarketMult(active.modifiers[k] ?? def.modifiers[k]).toFixed(2));
+  }
+  const effectiveMultipliers = blendRegionalAndWorldMultipliers(modifiers, wsMarket);
+
+  return {
+    eventId: active.eventId,
+    name: active.name || def.name,
+    headline: active.headline || def.headline,
+    season: active.season,
+    startedDay: active.startedDay,
+    expiresDay: active.expiresDay,
+    daysRemaining: Math.max(0, active.expiresDay - day),
+    cycleIndex: active.cycleIndex,
+    modifiers,
+    effectiveMultipliers,
+    highlightedCommodity: def.highlightedCommodity,
+    highlightedDeltaPct: def.highlightedDeltaPct,
+  };
+}
+
+/**
+ * Advances or initializes the deterministic 5-7 day Regional Supply/Demand Market Cycle,
+ * blends active world-state shifts within strict zero-arbitrage bounds [0.82, 1.30],
+ * updates `state.marketMultipliers`, and posts a crisp English headline into `state.worldNews`.
+ * Idempotent when called multiple times on the same day.
+ */
+export function stepRegionalMarketCycle(
+  state: GameState,
+  options?: { forceRotate?: boolean; eventId?: RegionalMarketEventId }
+): { rotated: boolean; market: RegionalMarketModifiersView } {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const prev = state.regionalMarket;
+  const shouldRotate =
+    Boolean(options?.forceRotate) ||
+    Boolean(options?.eventId) ||
+    !prev ||
+    day >= prev.expiresDay;
+
+  if (shouldRotate) {
+    const nextIndex = prev ? prev.cycleIndex + 1 : 1;
+    state.regionalMarket = buildDeterministicRegionalCycle(
+      state,
+      nextIndex,
+      prev?.eventId,
+      options?.eventId
+    );
+  }
+
+  const active = state.regionalMarket!;
+  const wsMarket = getWorldStateMarketMultipliers(state);
+  const effectiveMultipliers = blendRegionalAndWorldMultipliers(active.modifiers, wsMarket);
+
+  if (!state.marketMultipliers) state.marketMultipliers = {};
+  for (const k of REGIONAL_MARKET_COMMODITIES) {
+    state.marketMultipliers[k] = effectiveMultipliers[k];
+  }
+
+  if (shouldRotate) {
+    if (!Array.isArray(state.worldNews)) state.worldNews = [];
+    const newsEntry = `Day ${day}: ${active.headline}`;
+    if (state.worldNews[0] !== newsEntry) {
+      state.worldNews.unshift(newsEntry);
+      if (state.worldNews.length > 8) state.worldNews.length = 8;
+    }
+  }
+
+  return {
+    rotated: shouldRotate,
+    market: getRegionalMarketModifiers(state),
+  };
+}
+
+/**
+ * Pure quote evaluator returning effective anti-arbitrage buy/sell prices and spread %
+ * for any commodity and any bundle size (Q >= 1).
+ */
+export function getCommodityEffectiveQuotes(
+  state: GameState,
+  resource: RegionalMarketCommodity,
+  bundleSize = 1,
+  overrideMultipliers?: Partial<Record<ResourceType, number>>
+): CommodityEffectiveQuote {
+  const qty = Math.max(1, Math.floor(bundleSize));
+  const mults =
+    overrideMultipliers ??
+    (state.marketMultipliers && typeof state.marketMultipliers[resource] === 'number'
+      ? state.marketMultipliers
+      : getRegionalMarketModifiers(state).effectiveMultipliers);
+  const mult = clampMarketMult(mults?.[resource]);
+  const baseUnit = BASE_UNIT_PRICES[resource];
+
+  const buyOffer: TradeOffer = {
+    id: `quote_buy_${resource}_${qty}`,
+    label: `Buy ${qty} ${resource}`,
+    side: 'buy',
+    resource,
+    quantity: qty,
+    give: { type: 'silver', amount: Math.max(1, Math.ceil(qty * baseUnit * 1.35)) },
+    receive: { type: resource, amount: qty },
+  };
+  const sellOffer: TradeOffer = {
+    id: `quote_sell_${resource}_${qty}`,
+    label: `Sell ${qty} ${resource}`,
+    side: 'sell',
+    resource,
+    quantity: qty,
+    give: { type: resource, amount: qty },
+    receive: { type: 'silver', amount: Math.max(1, Math.floor(qty * baseUnit * 0.72)) },
+  };
+
+  const buyEff = getOfferEffectivePrice(buyOffer, mults, state);
+  const sellEff = getOfferEffectivePrice(sellOffer, mults, state);
+  const spreadPct = Number(
+    (((buyEff.giveAmount - sellEff.receiveAmount) / Math.max(1, buyEff.giveAmount)) * 100).toFixed(2)
+  );
+
+  return {
+    resource,
+    bundleSize: qty,
+    multiplier: Number(mult.toFixed(2)),
+    effectiveBuyPrice: buyEff.giveAmount,
+    effectiveSellPrice: sellEff.receiveAmount,
+    buyUnitPrice: buyEff.unitPrice,
+    sellUnitPrice: sellEff.unitPrice,
+    spreadPct,
+  };
+}
+
+/**
+ * Pure read-only lookup of the real colony inventory available for an Artisan Guild contract.
+ */
+export function getArtisanContractInventoryCount(
+  state: GameState,
+  spec: Pick<ArtisanGuildContract, 'inventoryKind' | 'itemKey'>
+): number {
+  if (spec.inventoryKind === 'resource') {
+    return Math.max(0, Math.floor(state.resources?.[spec.itemKey as ResourceType] ?? 0));
+  }
+  if (spec.inventoryKind === 'workshop') {
+    return Math.max(0, Math.floor(state.productionQueue?.[spec.itemKey as 'tools'] ?? 0));
+  }
+  return Math.max(0, Math.floor(state.weaponStash?.[spec.itemKey as WeaponType] ?? 0));
+}
+
+/**
+ * Pure read-only list of currently open, unexpired Artisan Guild contracts.
+ */
+export function getOpenArtisanContracts(state: GameState): ArtisanGuildContract[] {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  return (state.artisanContracts ?? []).filter(
+    (c) => c && c.status === 'open' && day <= c.expiresDay
+  );
+}
+
+function pruneArtisanContracts(state: GameState, protectId?: string): void {
+  const list = state.artisanContracts;
+  if (!Array.isArray(list)) return;
+  if (list.length <= MAX_STORED_ARTISAN_CONTRACTS) return;
+
+  const open = list.filter((c) => c.status === 'open');
+  const completed = list.filter((c) => c.status === 'completed');
+  const expired = list.filter((c) => c.status === 'expired');
+
+  const kept: ArtisanGuildContract[] = [];
+  const addUnique = (c: ArtisanGuildContract | undefined) => {
+    if (!c || kept.some((k) => k.id === c.id)) return;
+    if (kept.length < MAX_STORED_ARTISAN_CONTRACTS) {
+      kept.push(c);
+    }
+  };
+
+  if (protectId) {
+    addUnique(list.find((c) => c.id === protectId));
+  }
+  // Prefer newest open contracts first, then newest completed, then newest expired
+  for (let i = open.length - 1; i >= 0; i--) addUnique(open[i]);
+  for (let i = completed.length - 1; i >= 0; i--) addUnique(completed[i]);
+  for (let i = expired.length - 1; i >= 0; i--) addUnique(expired[i]);
+
+  // Preserve chronological insertion order
+  const keptIds = new Set(kept.map((c) => c.id));
+  state.artisanContracts = list.filter((c) => keptIds.has(c.id)).slice(-MAX_STORED_ARTISAN_CONTRACTS);
+}
+
+function nextArtisanContractId(
+  state: GameState,
+  factionId: FactionId,
+  itemKey: ArtisanContractItemKey
+): string {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const list = state.artisanContracts ?? [];
+  let maxSeq = 0;
+  for (const c of list) {
+    const match = /_(\d+)$/.exec(c.id);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+    }
+  }
+  return `artisan_d${day}_${factionId}_${itemKey}_${maxSeq + 1}`;
+}
+
+/**
+ * Generates a deterministic Artisan Guild Production Contract posted by a neighboring
+ * friendly/neutral faction. Stored contracts are strictly capped to <= 4 total.
+ */
+export function generateArtisanContract(
+  state: GameState,
+  options?: {
+    factionId?: FactionId;
+    itemKey?: ArtisanContractItemKey;
+    force?: boolean;
+  }
+): ArtisanGuildContract | null {
+  if (!state.factions || state.factions.length === 0) {
+    state.factions = createInitialFactions(state.echoColonies);
+  }
+  if (!Array.isArray(state.artisanContracts)) {
+    state.artisanContracts = [];
+  }
+
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  for (const c of state.artisanContracts) {
+    if (c.status === 'open' && day > c.expiresDay) {
+      c.status = 'expired';
+    }
+  }
+
+  const openContracts = state.artisanContracts.filter((c) => c.status === 'open');
+  if (openContracts.length >= MAX_STORED_ARTISAN_CONTRACTS && !options?.force) {
+    pruneArtisanContracts(state);
+    return null;
+  }
+
+  const eligibleFactions = state.factions.filter(
+    (f) =>
+      f.kind !== 'pirate' &&
+      f.kind !== 'mech' &&
+      f.goodwill >= -20 &&
+      (!f.isEchoColony || f.strength > 0)
+  );
+  if (eligibleFactions.length === 0) return null;
+
+  const seed = Math.max(1, Math.floor(state.mapSeed ?? 17001));
+  const salt = day * 37 + state.artisanContracts.length * 19 + openContracts.length * 7;
+  const hash = deterministicMarketHash(seed, salt);
+
+  const chosenFaction =
+    (options?.factionId
+      ? eligibleFactions.find((f) => f.id === options.factionId)
+      : undefined) ?? eligibleFactions[hash % eligibleFactions.length];
+  if (!chosenFaction) return null;
+
+  const openKeys = new Set(openContracts.map((c) => c.itemKey));
+  let template: ArtisanContractTemplate | undefined;
+  if (options?.itemKey) {
+    template = ARTISAN_CONTRACT_TEMPLATES.find((t) => t.itemKey === options.itemKey);
+  } else {
+    const varied = ARTISAN_CONTRACT_TEMPLATES.filter((t) => !openKeys.has(t.itemKey));
+    const pool = varied.length > 0 ? varied : ARTISAN_CONTRACT_TEMPLATES;
+    template = pool[(hash >>> 3) % pool.length];
+  }
+  if (!template) return null;
+
+  const contract: ArtisanGuildContract = {
+    id: nextArtisanContractId(state, chosenFaction.id, template.itemKey),
+    factionId: chosenFaction.id,
+    factionName: chosenFaction.name,
+    title: template.title,
+    inventoryKind: template.inventoryKind,
+    itemKey: template.itemKey,
+    itemLabel: template.itemLabel,
+    quantityRequired: template.quantityRequired,
+    silverPayout: template.silverPayout,
+    trustGain: template.trustGain,
+    issuedDay: day,
+    expiresDay: day + 7,
+    status: 'open',
+  };
+
+  state.artisanContracts.push(contract);
+  pruneArtisanContracts(state, contract.id);
+  return contract;
+}
+
+/**
+ * Atomically fulfills an open Artisan Guild contract:
+ * - Verifies contract is open and unexpired
+ * - Verifies colony holds the real required resources/tools/weapons
+ * - Atomically deducts exact inventory, pays fair Silver, grants +6..+10 faction trust,
+ *   and marks the contract permanently `completed` (zero double-claims possible).
+ */
+export function fulfillArtisanContract(
+  state: GameState,
+  contractId: string
+): ArtisanContractFulfillmentResult {
+  const list = state.artisanContracts ?? [];
+  const contract = list.find((c) => c.id === contractId);
+  if (!contract) {
+    return {
+      ok: false,
+      reason: 'contract_not_found',
+      contractId,
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+    };
+  }
+
+  if (contract.status === 'completed') {
+    return {
+      ok: false,
+      reason: 'already_completed',
+      contractId,
+      itemKey: contract.itemKey,
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+      factionId: contract.factionId,
+    };
+  }
+
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  if (contract.status === 'expired' || day > contract.expiresDay) {
+    contract.status = 'expired';
+    return {
+      ok: false,
+      reason: 'contract_expired',
+      contractId,
+      itemKey: contract.itemKey,
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+      factionId: contract.factionId,
+    };
+  }
+
+  const available = getArtisanContractInventoryCount(state, contract);
+  if (available < contract.quantityRequired) {
+    return {
+      ok: false,
+      reason: 'insufficient_inventory',
+      contractId,
+      itemKey: contract.itemKey,
+      quantityDeducted: 0,
+      silverPaid: 0,
+      trustGain: 0,
+      factionId: contract.factionId,
+      availableQuantity: available,
+      requiredQuantity: contract.quantityRequired,
+    };
+  }
+
+  // Atomic deduction from the exact real inventory container
+  if (contract.inventoryKind === 'resource') {
+    const key = contract.itemKey as ResourceType;
+    state.resources[key] = Math.max(0, available - contract.quantityRequired);
+  } else if (contract.inventoryKind === 'workshop') {
+    const key = contract.itemKey as 'tools';
+    if (!state.productionQueue) {
+      return {
+        ok: false,
+        reason: 'insufficient_inventory',
+        contractId,
+        itemKey: contract.itemKey,
+        quantityDeducted: 0,
+        silverPaid: 0,
+        trustGain: 0,
+        factionId: contract.factionId,
+        availableQuantity: 0,
+        requiredQuantity: contract.quantityRequired,
+      };
+    }
+    state.productionQueue[key] = Math.max(0, available - contract.quantityRequired);
+  } else {
+    const key = contract.itemKey as WeaponType;
+    if (!state.weaponStash) {
+      return {
+        ok: false,
+        reason: 'insufficient_inventory',
+        contractId,
+        itemKey: contract.itemKey,
+        quantityDeducted: 0,
+        silverPaid: 0,
+        trustGain: 0,
+        factionId: contract.factionId,
+        availableQuantity: 0,
+        requiredQuantity: contract.quantityRequired,
+      };
+    }
+    state.weaponStash[key] = Math.max(0, available - contract.quantityRequired);
+  }
+
+  // Credit fair Silver payout & faction trust gain (+6..+10)
+  state.resources.silver = (state.resources.silver ?? 0) + contract.silverPayout;
+  const targetFaction = state.factions?.find((f) => f.id === contract.factionId);
+  const goodwillBefore = targetFaction?.goodwill ?? 0;
+  const updatedFaction = adjustFactionGoodwill(state, contract.factionId, contract.trustGain);
+  const actualTrustDelta = updatedFaction
+    ? Math.max(0, updatedFaction.goodwill - goodwillBefore)
+    : contract.trustGain;
+
+  contract.status = 'completed';
+  contract.completedDay = day;
+  pruneArtisanContracts(state, contract.id);
+
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  const headline = `Day ${day}: Artisan Guild contract fulfilled for ${contract.factionName} (${contract.quantityRequired} ${contract.itemLabel} -> +${contract.silverPayout} Silver, +${actualTrustDelta} Trust).`;
+  if (state.worldNews[0] !== headline) {
+    state.worldNews.unshift(headline);
+    if (state.worldNews.length > 8) state.worldNews.length = 8;
+  }
+
+  return {
+    ok: true,
+    contractId: contract.id,
+    itemKey: contract.itemKey,
+    quantityDeducted: contract.quantityRequired,
+    silverPaid: contract.silverPayout,
+    trustGain: actualTrustDelta,
+    factionId: contract.factionId,
+  };
+}
+
+/**
+ * Organically posts bounded Artisan Guild contracts on Day 3+ every ~5 days
+ * while open contracts < 2, always keeping stored contracts <= 4.
+ */
+export function stepArtisanContractsDay(state: GameState): ArtisanGuildContract | null {
+  if (state.gameOver || state.victory) return null;
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  if (!Array.isArray(state.artisanContracts)) state.artisanContracts = [];
+  for (const c of state.artisanContracts) {
+    if (c.status === 'open' && day > c.expiresDay) {
+      c.status = 'expired';
+    }
+  }
+  pruneArtisanContracts(state);
+
+  if (day < 3) return null;
+  const open = state.artisanContracts.filter((c) => c.status === 'open');
+  if (open.length >= 2) return null;
+
+  const lastIssued = state.artisanContracts.reduce((m, c) => Math.max(m, c.issuedDay ?? 0), 0);
+  if (lastIssued > 0 && day - lastIssued < 5) return null;
+
+  return generateArtisanContract(state);
+}

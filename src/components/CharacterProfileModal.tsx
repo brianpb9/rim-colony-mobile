@@ -1959,18 +1959,37 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
               )}
             </div>
 
-            <div className="text-xs text-[#AEC0C1] mt-0.5 flex items-center gap-1.5 flex-wrap">
-              <span className="rf-nums font-medium">Age {pawn.age ?? 28}</span>
-              <span>&middot;</span>
-              <span>{pawn.backstory || 'Frontier Settler'}</span>
-              <span>&middot;</span>
-              <span className="rf-nums">{arrived ? 'Joined Day ' + lifeStats.joinedDay : isColony ? 'On the way' : 'Visitor'}</span>
+            <div
+              data-testid="profile-header-subtitle"
+              className="mt-1 flex items-center gap-1.5 flex-wrap text-[11px] text-[#BEC9CD]"
+            >
+              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#11191C]/80 border border-white/10 rf-nums font-semibold text-[#F1EDE2] whitespace-nowrap">
+                Age {pawn.age ?? 28}
+              </span>
+              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#11191C]/80 border border-white/10 font-medium text-[#AEC0C1] whitespace-nowrap max-w-full truncate">
+                {pawn.backstory || 'Frontier Settler'}
+              </span>
+              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#11191C]/80 border border-white/10 rf-nums font-medium text-[#AEC0C1] whitespace-nowrap">
+                {arrived ? 'Joined Day ' + lifeStats.joinedDay : isColony ? 'On the way' : 'Visitor'}
+              </span>
             </div>
-            {pawn.origin && <div className="mt-1 text-xs text-[#BEC9CD]">
-              Profession · {professionOf(pawn).name}
-              {mentor && <> · Mentor · {mentor.name}</>}
-              {pawn.origin.limitation !== 'none' && <div>Limitation · {limitationOf(pawn).name}</div>}
-            </div>}
+            {pawn.origin && (
+              <div className="mt-1 flex items-center gap-1.5 flex-wrap text-[11px] text-[#BEC9CD]">
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#162226] border border-white/10 whitespace-nowrap max-w-full truncate">
+                  Profession: {professionOf(pawn).name}
+                </span>
+                {mentor && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#162226] border border-white/10 whitespace-nowrap max-w-full truncate">
+                    Mentor: {mentor.name}
+                  </span>
+                )}
+                {pawn.origin.limitation !== 'none' && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-[#261F17] border border-[#F1A543]/35 text-[#F1A543] whitespace-nowrap max-w-full truncate">
+                    Limitation: {limitationOf(pawn).name}
+                  </span>
+                )}
+              </div>
+            )}
 
             {/* Trait, Status & Loadout Pills */}
             <div className="flex items-center gap-1.5 flex-wrap mt-2">

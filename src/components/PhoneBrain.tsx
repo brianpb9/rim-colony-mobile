@@ -617,6 +617,7 @@ function CouncilFeedLog({s,update}:{s:GameState;update:()=>void}){
               </div>
               <p className="text-[#c9e6df] break-words"><strong>{entry.proposal}</strong> · {entry.model} · ~{entry.estTokens} tok</p>
               <p className="text-[#bfcdcd] break-words">{entry.reason}</p>
+              {entry.speech&&<p className="text-[#f7d996] break-words">{entry.role==='leader'?'👑':'💬'} &ldquo;{entry.speech}&rdquo;</p>}
               {entry.directiveSummary&&<p className="text-[#f6c987] break-words font-semibold">Directives · {entry.directiveSummary}</p>}
               {entry.strategicNote&&<p className="text-[#b6e9d6] break-words italic">Council note · {entry.strategicNote}</p>}
             </li>)}
@@ -679,6 +680,158 @@ export function maskSavedApiKey(raw:string):string{
   if(!trimmed)return '';
   if(trimmed.length<=8)return '••••••••';
   return `${trimmed.slice(0,4)}••••••${trimmed.slice(-4)}`;
+}
+export interface PhoneBrainKeyStatusViewModel{
+  hasSavedKey:boolean;
+  statusBadge:'API Key Saved · Ready'|'No API Key Saved';
+  statusHint:string;
+  maskedPreview:string;
+  showInputByDefault:boolean;
+  primaryActionLabel:'Change Key'|'Enter API Key';
+  secondaryActionLabel:'Remove'|null;
+}
+export function buildPhoneBrainKeyStatusViewModel(rawKey:string):PhoneBrainKeyStatusViewModel{
+  const trimmed=typeof rawKey==='string'?rawKey.trim():'';
+  if(!trimmed){
+    return {
+      hasSavedKey:false,
+      statusBadge:'No API Key Saved',
+      statusHint:'Enter your provider API key below to enable the Hybrid Council.',
+      maskedPreview:'',
+      showInputByDefault:true,
+      primaryActionLabel:'Enter API Key',
+      secondaryActionLabel:null,
+    };
+  }
+  const maskedPreview=trimmed.length>=8?`••••${trimmed.slice(-4)}`:'••••';
+  return {
+    hasSavedKey:true,
+    statusBadge:'API Key Saved · Ready',
+    statusHint:'Saved on this device and ready to use. Tap Change Key only if you want to switch keys.',
+    maskedPreview,
+    showInputByDefault:false,
+    primaryActionLabel:'Change Key',
+    secondaryActionLabel:'Remove',
+  };
+}
+export interface CouncilVoiceItem{
+  id:string;
+  role:'leader'|'crew';
+  icon:'👑'|'💬';
+  speaker:string;
+  text:string;
+  at:number;
+}
+const VOICE_RAW_ID_RE=/\b(?:col|pawn|practice|proj|project|plan|life|story|storylet|st|hl|off|echo|cf|ord|order|task|job|item|adviser|priority|mandate|council|w\d+)[-_][a-zA-Z0-9._-]+\b/gi;
+function cleanVoiceUtterance(raw:string,secrets?:string[]):string{
+  return sanitizeCouncilText(raw,120,secrets).replace(VOICE_RAW_ID_RE,'').replace(/\s+/g,' ').trim();
+}
+export function collectRecentCouncilVoices(s:GameState,maxEntries=3):CouncilVoiceItem[]{
+  const link=phoneLink(s);
+  const secrets=link?.key?[link.key]:undefined;
+  const pawnNameById=new Map<string,string>();
+  for(const p of s.pawns){
+    if(p?.id&&p?.name)pawnNameById.set(p.id,p.name);
+  }
+  const collected:Array<CouncilVoiceItem & {order:number}>=[];
+  const seen=new Set<string>();
+  let order=0;
+
+  const pushUnique=(item:CouncilVoiceItem)=>{
+    const cleanText=cleanVoiceUtterance(item.text,secrets);
+    if(cleanText.length<2)return;
+    const norm=cleanText.toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+    const dedupeKey=`${item.role}:${norm}`;
+    if(!norm||seen.has(dedupeKey))return;
+    seen.add(dedupeKey);
+    collected.push({...item,text:cleanText,order:++order});
+  };
+
+  const livingEvents=s.living?.events??[];
+  for(const ev of livingEvents){
+    if(!ev)continue;
+    if(ev.action==='council_speech'||ev.action==='crew_speech'){
+      const role:CouncilVoiceItem['role']=ev.action==='council_speech'?'leader':'crew';
+      const speaker=pawnNameById.get(ev.actor)||(role==='leader'?'Leader':'Crew');
+      const quotedMatch=ev.text.match(/"([^"]{2,120})"/);
+      const rawLine=quotedMatch?quotedMatch[1]:ev.text;
+      pushUnique({
+        id:`living-${ev.id}`,
+        role,
+        icon:role==='leader'?'👑':'💬',
+        speaker,
+        text:rawLine,
+        at:Number.isFinite(ev.sim)?ev.sim:0,
+      });
+    }
+  }
+
+  const feed=getCouncilFeed(s);
+  for(const entry of feed){
+    const rawVoice=entry.speech||(entry.role==='leader'&&entry.status==='applied'?entry.strategicNote:undefined);
+    if(!rawVoice)continue;
+    const arrowParts=entry.proposal.split('->');
+    const actorHint=arrowParts.length>1?arrowParts[arrowParts.length-1].trim():'';
+    const speaker=entry.role==='crew'
+      ? (actorHint||'Crew')
+      : 'Leader';
+    pushUnique({
+      id:`feed-${entry.id}`,
+      role:entry.role,
+      icon:entry.role==='leader'?'👑':'💬',
+      speaker,
+      text:rawVoice,
+      at:Number.isFinite(entry.at)?entry.at:0,
+    });
+  }
+
+  const activeDir=getCivDirectives(s);
+  if(activeDir?.lastLeaderSpeech){
+    pushUnique({
+      id:'active-leader-speech',
+      role:'leader',
+      icon:'👑',
+      speaker:'Leader',
+      text:activeDir.lastLeaderSpeech,
+      at:s.gameTime,
+    });
+  }
+
+  collected.sort((a,b)=>b.at-a.at||b.order-a.order);
+  return collected.slice(0,Math.max(1,maxEntries)).map(({order:_order,...rest})=>rest);
+}
+function LiveCouncilVoicesCard({s}:{s:GameState}){
+  const voices=collectRecentCouncilVoices(s,3);
+  return <section data-testid="phone-brain-council-voices" className={box+' overflow-hidden'}>
+    <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+      <strong className="text-[#f7c36e] text-xs uppercase tracking-wide">Live Council Voices</strong>
+      <span className="text-[11px] text-[#b6e9d6]">{voices.length} / 3 recent</span>
+    </div>
+    {!voices.length?(
+      <p className="text-xs text-[#bfcdcd] break-words">
+        No Leader or Crew voices yet. Enable Autopilot and your AI Council to hear them plan shifts and debate colony life.
+      </p>
+    ):(
+      <ul className="space-y-1.5 min-w-0">
+        {voices.map(v=>(
+          <li key={v.id} className="rounded-lg bg-[#101c20] border border-white/10 px-2.5 py-2 text-xs space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className={'inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[11px] font-bold '+(
+                v.role==='leader'
+                  ?'bg-amber-950/80 text-[#f7c36e] border-amber-500/40'
+                  :'bg-cyan-950/80 text-[#b6e9d6] border-cyan-500/40'
+              )}>
+                <span aria-hidden="true">{v.icon}</span>
+                <span>{v.role==='leader'?'Leader':'Crew'}</span>
+              </span>
+              <span className="font-semibold text-[#e5f3f2] truncate">{v.speaker}</span>
+            </div>
+            <p className="text-[#d6e7e5] break-words leading-snug">&ldquo;{v.text}&rdquo;</p>
+          </li>
+        ))}
+      </ul>
+    )}
+  </section>;
 }
 function IntervalSelect({value,onChange,disabled=false,testId}:{
   value:number;onChange:(next:number)=>void;disabled?:boolean;testId?:string;
@@ -1031,6 +1184,26 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       ? `${link.used} / Unlimited`
       : `${link.used} / ${link.callLimit}`
     : '';
+  const connectedKeyVm=buildPhoneBrainKeyStatusViewModel(link?.kind==='API'?link.key:'');
+  const setupKeyVm=buildPhoneBrainKeyStatusViewModel(kind==='API'?key:'');
+  const savedProfileKeyVm=buildPhoneBrainKeyStatusViewModel(savedProfile?.key??'');
+  const formKeyVm=buildPhoneBrainKeyStatusViewModel(savedProfile&&savedProfile.provider===provider?savedProfile.key:'');
+  function startReplaceConnectedKey(){
+    if(!link||link.kind!=='API')return;
+    const prevProvider=link.provider;
+    const prevEndpoint=link.endpoint;
+    disconnectPhone(s,false);
+    const saved=loadStickyPhoneProfile();
+    setSavedProfile(saved);
+    setProvider(saved?.provider??prevProvider);
+    setEndpoint(saved?.endpoint??prevEndpoint);
+    setKey('');
+    setEditingKey(true);
+    options([]);
+    setCrewList([]);
+    setShow(true);
+    update();
+  }
   const rememberToggle=(
     <label data-testid="remember-key-toggle" className="flex items-start gap-2 rounded-lg bg-[#101c20] border border-white/10 p-2 min-h-11 cursor-pointer">
       <input type="checkbox" className="mt-1 h-5 w-5 shrink-0 accent-[#f7c36e]" checked={rememberOnDevice}
@@ -1055,9 +1228,21 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           {stickyStateText}
         </span>}
       </div>
-      {link.kind==='API'&&link.key&&<div data-testid="saved-key-mask" className="flex items-center justify-between gap-2 rounded-lg bg-emerald-950/40 border border-emerald-500/35 px-2.5 py-2 text-xs text-emerald-100">
-        <span><strong>API Key Filled:</strong> <code className="font-mono text-emerald-200">{maskSavedApiKey(link.key)}</code></span>
-        <span className="text-[11px] text-emerald-300 font-semibold">Saved</span>
+      {link.kind==='API'&&connectedKeyVm.hasSavedKey&&<div data-testid="saved-key-mask" className="rounded-lg bg-emerald-950/45 border border-emerald-500/40 p-2.5 space-y-2 text-xs text-emerald-100">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-900/70 border border-emerald-400/40 px-2 py-0.5 font-bold text-emerald-200">
+            {connectedKeyVm.statusBadge}
+          </span>
+          <code className="font-mono text-emerald-200 font-semibold">{connectedKeyVm.maskedPreview}</code>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button type="button" data-testid="change-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-2.5 py-2 text-xs font-semibold text-[#f6c987]" onClick={startReplaceConnectedKey}>
+            {connectedKeyVm.primaryActionLabel}
+          </button>
+          <button type="button" data-testid="remove-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-2.5 py-2 text-xs font-semibold text-amber-200" onClick={forgetSavedKey}>
+            {connectedKeyVm.secondaryActionLabel}
+          </button>
+        </div>
       </div>}
       {enabled&&Number.isFinite(link.next)&&!limitReached&&!link.pending&&<button
         type="button"
@@ -1106,9 +1291,21 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       {link.kind==='API'&&savedProfile&&<button type="button" data-testid="forget-saved-key" className={btn+'rim-btn-steel text-xs text-amber-200'} onClick={forgetSavedKey}>Forget saved key</button>}
     </div>:list.length&&(kind==='ChatGPT'||provider==='openai')?<div className={box}>
       {account&&<p>ChatGPT · {account.label} · {PHONE_SESSION_LIMIT-account.used} requests left</p>}
-      {kind==='API'&&key.trim()&&<div data-testid="api-key-filled-banner" className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-emerald-950/40 border border-emerald-500/35 px-2.5 py-2 text-xs text-emerald-100">
-        <span><strong>API Key Filled:</strong> <code className="font-mono text-emerald-200">{maskSavedApiKey(key)}</code> · Saved on this device</span>
-        <button type="button" className="min-h-11 rounded-lg bg-[#152429] border border-white/15 px-3 py-1.5 text-xs font-semibold text-[#f6c987]" onClick={()=>{options([]);setCrewList([]);setEditingKey(true);setShow(true);}}>Change key</button>
+      {kind==='API'&&setupKeyVm.hasSavedKey&&<div data-testid="api-key-filled-banner" className="rounded-lg bg-emerald-950/45 border border-emerald-500/40 p-2.5 space-y-2 text-xs text-emerald-100">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1 rounded-md bg-emerald-900/70 border border-emerald-400/40 px-2 py-0.5 font-bold text-emerald-200">
+            {setupKeyVm.statusBadge}
+          </span>
+          <code className="font-mono text-emerald-200 font-semibold">{setupKeyVm.maskedPreview}</code>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button type="button" data-testid="change-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-2.5 py-2 text-xs font-semibold text-[#f6c987]" onClick={()=>{options([]);setCrewList([]);setKey('');setEditingKey(true);setShow(true);}}>
+            {setupKeyVm.primaryActionLabel}
+          </button>
+          <button type="button" data-testid="remove-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-2.5 py-2 text-xs font-semibold text-amber-200" onClick={forgetSavedKey}>
+            {setupKeyVm.secondaryActionLabel}
+          </button>
+        </div>
       </div>}
       <ModelControls kind={kind} leaderModels={list} crewModels={crewList.length?crewList:list}
         leader={leader} crew={crew} chooseLeader={pick} chooseCrew={pickCrew}/>
@@ -1151,9 +1348,22 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
           <p data-testid="sticky-status-badge" className="text-[#b6e9d6] font-semibold">
             {stickyStateText}
           </p>
-          {savedProfile.key&&<p data-testid="saved-key-mask" className="text-emerald-200 font-semibold">
-            API Key Filled: <code className="font-mono">{maskSavedApiKey(savedProfile.key)}</code> (already saved on this device)
-          </p>}
+          {savedProfileKeyVm.hasSavedKey&&<div data-testid="saved-key-mask" className="rounded-lg bg-emerald-950/45 border border-emerald-500/40 p-2 space-y-2 text-emerald-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1 rounded-md bg-emerald-900/70 border border-emerald-400/40 px-2 py-0.5 font-bold text-emerald-200">
+                {savedProfileKeyVm.statusBadge}
+              </span>
+              <code className="font-mono text-emerald-200 font-semibold">{savedProfileKeyVm.maskedPreview}</code>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button type="button" data-testid="change-saved-key" disabled={busy} className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-2.5 py-2 text-xs font-semibold text-[#f6c987]" onClick={()=>{openSetupForm();setKey('');setEditingKey(true);}}>
+                {savedProfileKeyVm.primaryActionLabel}
+              </button>
+              <button type="button" data-testid="remove-saved-key" disabled={busy} className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-2.5 py-2 text-xs font-semibold text-amber-200" onClick={forgetSavedKey}>
+                {savedProfileKeyVm.secondaryActionLabel}
+              </button>
+            </div>
+          </div>}
           <p className="text-[#f6c987]">
             {PROVIDER_PRESETS[savedProfile.provider].label} · Leader: {savedProfile.leader} · Budget: {savedProfile.callLimit==='unlimited'?'0 / Unlimited':'0 / '+savedProfile.callLimit}
           </p>
@@ -1182,24 +1392,33 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
             <input className={field} type="url" aria-label="Bridge endpoint URL" value={endpoint} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" maxLength={256} disabled={busy} onChange={e=>setEndpoint(e.target.value)}/>
             {!endpointCheck.ok&&<span role="alert" className="block text-xs text-amber-200 mt-1">{endpointCheck.error}</span>}
           </label>}
-          {savedProfile&&savedProfile.provider===provider&&savedProfile.key&&!editingKey?(
-            <div data-testid="api-key-filled-banner" className="rounded-lg bg-emerald-950/45 border border-emerald-500/40 p-2.5 space-y-2 text-xs">
+          {formKeyVm.hasSavedKey&&!editingKey?(
+            <div data-testid="api-key-filled-banner" className="rounded-lg bg-emerald-950/50 border border-emerald-500/45 p-2.5 space-y-2 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-emerald-200 font-semibold">
-                  {preset.label} API Key: Filled &amp; Saved (<code className="font-mono">{maskSavedApiKey(savedProfile.key)}</code>)
+                <span className="inline-flex items-center gap-1 rounded-md bg-emerald-900/75 border border-emerald-400/45 px-2 py-0.5 font-bold text-emerald-200">
+                  {formKeyVm.statusBadge}
                 </span>
+                <code className="font-mono text-emerald-200 font-semibold">{formKeyVm.maskedPreview}</code>
               </div>
-              <p className="text-[#c5dfd9]">Already entered and saved on this device. No need to re-enter unless you want to switch keys.</p>
-              <button type="button" data-testid="change-saved-key" className="min-h-11 rounded-lg bg-[#152429] border border-white/15 px-3 py-2 text-xs font-semibold text-[#f6c987]" disabled={busy} onClick={()=>{setKey('');setEditingKey(true);}}>
-                Replace API key
-              </button>
+              <p className="text-emerald-200 font-semibold">
+                {preset.label} API Key: Filled &amp; Saved
+              </p>
+              <p className="text-[#c5dfd9]">{formKeyVm.statusHint}</p>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button type="button" data-testid="change-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-3 py-2 text-xs font-semibold text-[#f6c987]" disabled={busy} onClick={()=>{setKey('');setEditingKey(true);}}>
+                  {formKeyVm.primaryActionLabel}
+                </button>
+                <button type="button" data-testid="remove-saved-key" className="min-h-[44px] rounded-lg bg-[#152429] border border-amber-500/30 px-3 py-2 text-xs font-semibold text-amber-200" disabled={busy} onClick={forgetSavedKey}>
+                  {formKeyVm.secondaryActionLabel}
+                </button>
+              </div>
             </div>
           ):(
             <label className="block">{preset.label} {preset.requiresKey?'API key':'token (optional)'}
               <input className={field} type="password" aria-label={preset.label+' API key'} placeholder={preset.keyPlaceholder} value={key} autoCapitalize="none" spellCheck={false} autoComplete="off" autoCorrect="off" inputMode="text" maxLength={500} disabled={busy} onChange={e=>setKey(e.target.value)}/>
-              {savedProfile&&savedProfile.provider===provider&&savedProfile.key&&editingKey&&(
-                <button type="button" className="mt-1.5 min-h-11 rounded-lg bg-[#152429] border border-white/15 px-3 py-1.5 text-xs font-semibold text-emerald-200" disabled={busy} onClick={()=>{setKey(savedProfile.key);setEditingKey(false);}}>
-                  Keep saved key ({maskSavedApiKey(savedProfile.key)})
+              {formKeyVm.hasSavedKey&&editingKey&&savedProfile&&(
+                <button type="button" className="mt-1.5 min-h-[44px] rounded-lg bg-[#152429] border border-white/15 px-3 py-1.5 text-xs font-semibold text-emerald-200" disabled={busy} onClick={()=>{setKey(savedProfile.key);setEditingKey(false);}}>
+                  Keep Saved Key ({formKeyVm.maskedPreview})
                 </button>
               )}
             </label>
@@ -1228,6 +1447,7 @@ export function PhoneBrain({s,reset,update,startPilot}:{s:GameState;reset:()=>vo
       </section>
       {(busy||show)&&<button type="button" className={btn+'rim-btn-steel'} onClick={busy&&!show?stop:cancel}>Cancel connection</button>}
     </>}
+    <LiveCouncilVoicesCard s={s}/>
     <CouncilFeedLog s={s} update={update}/>
     <p data-testid="phone-status" className="text-[#abdfca] break-words" role="status">{status}</p>
   </div>

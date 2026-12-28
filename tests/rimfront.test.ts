@@ -130,6 +130,10 @@ import { runWave16LiveFamilyRaiderTests } from './wave16LiveFamilyRaider.test';
 import { runWave16FamilyDynastyUiTests } from './wave16FamilyDynastyUi.test';
 import { runWave16LlmDynastyDiplomatTests } from './wave16LlmDynastyDiplomat.test';
 import { runWave16AtmosphereAudioTests } from './wave16AtmosphereAudio.test';
+import { runWave17MobileDramaPolishTests } from './wave17MobileDramaPolish.test';
+import { runWave17SelfTendMedicalTests } from './wave17SelfTendMedical.test';
+import { runWave17DynamicEconomyTests } from './wave17DynamicEconomy.test';
+import { runWave17CrewVoicesTests } from './wave17CrewVoices.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5840,6 +5844,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 178 (Wave 16 Frontier Family Tree UI, Family Growth Toggle & Profile Lineage Badges — Gen-2/Heirloom Cards, >=44px & 390px Fit)',fn:async()=>{const r=await runWave16FamilyDynastyUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 179 (Wave 16 Leader LLM Echo Diplomacy & Tactical Intel — Compact Context, Strict echo_treaty Parser, 1-for-1 Conservation & Zero Leaks)',fn:async()=>{const r=await runWave16LlmDynastyDiplomatTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 180 (Wave 16 Living Frontier Soundscape, Festival Garlands, Seasonal Motes & Raider Banners — Mobile WebAudio Recovery & 2.5D Parity)',fn:async()=>{const r=await runWave16AtmosphereAudioTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 181 (Wave 17 Live Mobile QA Polish — Clean Drama Copy, 844x390 Filter/Alert Clearance, Sticky Quick Inspector & Accessible Echo Buttons)',fn:async()=>{const r=await runWave17MobileDramaPolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 182 (Wave 17 Emergency Field Self-Tend & Fleeing-Raid Triage — Medicine/Cloth Staunching, Immediate Rescue & Zero Raider Nerfs)',fn:async()=>{const r=await runWave17SelfTendMedicalTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 183 (Wave 17 Dynamic Regional Supply/Demand Markets & Artisan Guild Contracts — 1,920-Point Zero-Arbitrage Sweep & Atomic Contracts)',fn:async()=>{const r=await runWave17DynamicEconomyTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 184 (Wave 17 Expressive Crew Voices & Sticky Saved API Key Confidence UI — Grounded Character Speech, Saved-Key Mask & Council Feed)',fn:async()=>{const r=await runWave17CrewVoicesTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

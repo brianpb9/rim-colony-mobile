@@ -9,6 +9,13 @@ import type { GameState, Pawn } from '../types';
 import type {} from '../autoEquip';
 import { activeMedic, bloodSeconds, rankCare, dispatch, isMedical, recovering, urgentPatient } from './rescue';
 import {
+  cancelEmergencySelfTend,
+  canEmergencySelfTend,
+  hasActiveSelfTend,
+  hasImmediateHostileWithin,
+  startEmergencySelfTend,
+} from './utility';
+import {
   evaluateBattleScales,
   evaluateCommanderStance,
   recordEnemyScoutObservation,
@@ -160,26 +167,132 @@ function returnPistol(s: GameState, d: Defense) {
   delete d.loan;
 }
 
+/**
+ * Returns true when at least one living non-downed hostile remains at camp
+ * and EVERY remaining hostile is already fleeing / withdrawing from the raid.
+ */
+export function areAllHostilesFleeing(s: GameState): boolean {
+  let fleeingCount = 0;
+  for (const p of s.pawns) {
+    if ((p.faction !== 'raider' && p.faction !== 'animal') || p.dead || p.downed || !isAtCamp(p)) continue;
+    if (!p.fleeing) return false;
+    fleeingCount++;
+  }
+  return fleeingCount > 0;
+}
+
+function releaseFleeingCombatLocks(s: GameState): void {
+  if (s.pawns.some(threat)) return;
+  for (const p of s.pawns) {
+    if (!resident(p) || p.downed || p.drafted || p.carrying || isMedical(p)) continue;
+    if (p.job.type === 'attack' && p.job.label === 'Self-defense!') {
+      const target = s.pawns.find(h => h.id === p.job.targetId);
+      if (!target || target.dead || target.downed || target.fleeing) {
+        p.path = [];
+        p.job = { type: 'idle', label: 'Triage ready' };
+        p.lastAiEval = 0;
+        p.idleWaitUntil = 0;
+      }
+    }
+  }
+}
+
+function dispatchPostRaidTriage(s: GameState, excluded: string[] = []): number {
+  if (s.pawns.some(threat)) return 0;
+  releaseFleeingCombatLocks(s);
+
+  let dispatched = 0;
+  const claimedMedics = new Set<string>();
+  let remainingPatients = s.pawns.filter(
+    p => resident(p) && !excluded.includes(p.id) && !activeMedic(s, p) && (p.downed || p.bleeding > 0.08)
+  );
+
+  // Iteratively pair every available medic with downed/bleeding comrades so multiple
+  // rescuers dispatch immediately instead of leaving casualties waiting while raiders flee.
+  while (remainingPatients.length) {
+    const primaryMedics = s.pawns.filter(
+      p => resident(p) && !p.downed && !p.drafted && !p.carrying && !isMedical(p) &&
+        !claimedMedics.has(p.id) && p.roles.doctor && p.priorities?.doctor !== 0 &&
+        p.hp > p.maxHp * 0.25 && p.bleeding < 1.5 && p.mentalBreakUntil <= s.gameTime
+    );
+    const orderedPrimary = rankCare(s, remainingPatients, primaryMedics, true)
+      .slice()
+      .sort((a, b) => Number(b.patient.downed) - Number(a.patient.downed));
+    const pick = orderedPrimary.find(r => r.candidate && !claimedMedics.has(r.candidate.medic.id));
+    if (pick?.candidate && dispatch(s, pick.patient, false, pick.candidate.medic, true, pick.reason)) {
+      claimedMedics.add(pick.candidate.medic.id);
+      dispatched++;
+      remainingPatients = remainingPatients.filter(p => p.id !== pick.patient.id);
+      continue;
+    }
+
+    // Fallback for life-threatening downed/bleeding patients when no doctor-role responder is free:
+    // any healthy walking colonist steps in for emergency rescue/triage.
+    const criticalRemaining = remainingPatients.filter(p => p.downed || p.bleeding >= 0.35);
+    if (!criticalRemaining.length) break;
+    const backupResponders = s.pawns.filter(
+      p => resident(p) && !p.downed && !p.drafted && !p.carrying && !isMedical(p) &&
+        !claimedMedics.has(p.id) && p.hp > p.maxHp * 0.25 && p.bleeding < 1.5 &&
+        p.mentalBreakUntil <= s.gameTime
+    );
+    const orderedBackup = rankCare(s, criticalRemaining, backupResponders, true)
+      .slice()
+      .sort((a, b) => Number(b.patient.downed) - Number(a.patient.downed));
+    const fallbackPick = orderedBackup.find(r => r.candidate && !claimedMedics.has(r.candidate.medic.id));
+    if (fallbackPick?.candidate && dispatch(s, fallbackPick.patient, false, fallbackPick.candidate.medic, true, fallbackPick.reason)) {
+      claimedMedics.add(fallbackPick.candidate.medic.id);
+      dispatched++;
+      remainingPatients = remainingPatients.filter(p => p.id !== fallbackPick.patient.id);
+      continue;
+    }
+    break;
+  }
+
+  // Any remaining standing bleeding survivor with no medic coming starts Emergency Field Self-Tend immediately.
+  for (const p of remainingPatients) {
+    if (!p.downed && !p.drafted && !isMedical(p) && p.bleeding > 0.2 && !activeMedic(s, p)) {
+      if (canEmergencySelfTend(s, p) && startEmergencySelfTend(s, p)) {
+        dispatched++;
+      }
+    }
+  }
+  return dispatched;
+}
+
 function standDown(s: GameState, d: Defense) {
   returnPistol(s,d);
   returnRifles(s,d);
   const reserveId = s.rescueWatch?.reserveId;
   const anyUrgent = s.pawns.some(urgentPatient);
+  const noActiveThreats = !s.pawns.some(threat);
   for (const p of s.pawns) {
     if (reserveId && p.id === reserveId && d.controlled.includes(p.id) && !anyUrgent && !isMedical(p)) {
       delete s.rescueWatch!.reserveId;
     }
-    if (!d.controlled.includes(p.id) || !p.drafted || p.draftAttackId) continue;
+    if (!d.controlled.includes(p.id) || !p.drafted) continue;
+    if (p.draftAttackId) {
+      // Release stale attack lock if the target is already dead, downed, or fleeing.
+      const lockedTarget = s.pawns.find(h => h.id === p.draftAttackId);
+      if (!noActiveThreats && lockedTarget && !lockedTarget.dead && !lockedTarget.downed && !lockedTarget.fleeing) {
+        continue;
+      }
+      p.draftAttackId = undefined;
+    }
     p.drafted = false;
     p.assault = p.approachAt = undefined;
     p.draftTargetX = p.draftTargetY = undefined;
     p.path = [];
     if (resident(p) && !p.downed) {
-      // The normal scheduler revalidates the interrupted blueprint, designation,
-      // meal, etc. Replaying an obsolete target could pay twice or destroy work.
-      p.job = {type:'idle', label:'Returning to work'};
-      p.lastAiEval = 0;
-      p.idleWaitUntil = 0;
+      if (hasActiveSelfTend(s, p) && p.bleeding > 0.2) {
+        startEmergencySelfTend(s, p);
+      } else {
+        cancelEmergencySelfTend(s, p);
+        // The normal scheduler revalidates the interrupted blueprint, designation,
+        // meal, etc. Replaying an obsolete target could pay twice or destroy work.
+        p.job = {type:'idle', label:'Returning to work'};
+        p.lastAiEval = 0;
+        p.idleWaitUntil = 0;
+      }
     }
   }
   const shouldTriage = handsFreeActive(s) || d.order === 'delegate' || d.order === 'player';
@@ -187,28 +300,9 @@ function standDown(s: GameState, d: Defense) {
   d.controlled.length = 0;
   d.reserve = undefined;
   // Prompt post-raid triage: immediately dispatch free healthy medics to any downed or bleeding colonists
-  // instead of waiting for the normal AI evaluation cycle while casualties bleed out.
-  if (shouldTriage && !s.pawns.some(threat)) {
-    const patients = s.pawns.filter(
-      p => resident(p) && !excluded.includes(p.id) && !activeMedic(s, p) && (p.downed || p.bleeding > 0.08)
-    );
-    if (patients.length) {
-      const medics = s.pawns.filter(
-        p => resident(p) && !p.downed && !p.drafted && !p.carrying && !isMedical(p) &&
-          p.roles.doctor && p.priorities?.doctor !== 0 && p.hp > p.maxHp * 0.25 && p.bleeding < 1.5 &&
-          p.mentalBreakUntil <= s.gameTime
-      );
-      const claimedMedics = new Set<string>();
-      const ordered = rankCare(s, patients, medics, true)
-        .slice()
-        .sort((a, b) => Number(b.patient.downed) - Number(a.patient.downed));
-      for (const { patient, candidate, reason } of ordered) {
-        if (!candidate || claimedMedics.has(candidate.medic.id)) continue;
-        if (dispatch(s, patient, false, candidate.medic, true, reason)) {
-          claimedMedics.add(candidate.medic.id);
-        }
-      }
-    }
+  // instead of waiting for the normal AI evaluation cycle while casualties bleed out or raiders flee.
+  if (shouldTriage && noActiveThreats) {
+    dispatchPostRaidTriage(s, excluded);
   }
 }
 
@@ -293,6 +387,7 @@ function poweredTurrets(s: GameState) {
 export function defenseTarget(s:GameState, p:Pawn): Pawn | null | undefined {
   const d = s.defense;
   if (!d || !active(d) || !d.controlled.includes(p.id)) return undefined;
+  if (hasActiveSelfTend(s, p)) return null;
   let best:Pawn|null=null;
   let priority = -Infinity;
   const weapon = WEAPONS[p.weapon];
@@ -513,8 +608,8 @@ function position(s: GameState, p: Pawn, enemies: Pawn[], claimed: Set<number>, 
   const closeMelee = hf && !weapon.melee && enemies.some(h =>
     WEAPONS[h.weapon].melee && distance(p, h) < 4.5 && hasLineOfSight(s, p.x, p.y, h.x, h.y));
   const woundedDisengage = hf && !evacuate &&
-    (p.hp < p.maxHp * .40 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55)) &&
-    (origin.exposed > .15 || origin.near < 4.5 || p.bleeding >= 0.8) && hasHealthyAlly;
+    (p.hp < p.maxHp * .40 || (p.bleeding > 0.35 && p.hp < p.maxHp * .70) || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55)) &&
+    (origin.exposed > .15 || origin.near < 4.5 || p.bleeding > 0.35) && hasHealthyAlly;
   const refuge = woundedDisengage ? findWoundedRefuge(s, p, enemies) : null;
   const refugeOriginDist = refuge ? distance(p, refuge) : 0;
   const inTurretArc = turretBonus(p) >= 3.0;
@@ -737,6 +832,63 @@ function aid(s: GameState, d: Defense, team: Pawn[], threatCount = 1) {
   }
 }
 
+function isSafeCoverForSelfStaunch(s: GameState, p: Pawn, enemies: Pawn[]): boolean {
+  if (hasImmediateHostileWithin(s, p, 4)) return false;
+  let exposed = 0;
+  let cover = 0;
+  let near = Infinity;
+  for (const h of enemies) {
+    const r = distance(p, h);
+    near = Math.min(near, r);
+    const w = WEAPONS[h.weapon];
+    const enemyRange = w.melee ? 2.5 : w.range + (h.raiderRole === 'sniper' ? 1.5 : 0);
+    if (!hasLineOfSight(s, p.x, p.y, h.x, h.y)) continue;
+    const shield = w.melee ? 0 : computeCoverBonus(s, p, h.x, h.y);
+    if (r <= enemyRange) exposed += 1 - shield;
+    if (r <= enemyRange + 2) cover = Math.max(cover, shield);
+  }
+  if (near <= 4) return false;
+  if (exposed <= 0.01) return true;
+  if (cover >= 0.45 && near >= 5) return true;
+  const idx = getColonyIndex(s);
+  const atRefuge = [...(idx.structureTiles.med_bed ?? []), ...(idx.structureTiles.bed ?? [])].some(
+    t => t.structure && t.structure.hp > 0 && distance(p, { x: t.x + 0.5, y: t.y + 0.5 }) <= 1.6
+  );
+  return atRefuge && near >= 4.5 && exposed <= 0.5;
+}
+
+function hasFreeHealthyMedic(s: GameState, patient: Pawn): boolean {
+  if (activeMedic(s, patient)) return true;
+  return s.pawns.some(
+    m => m !== patient && resident(m) && !m.downed && !m.drafted && !m.carrying && !isMedical(m) &&
+      m.roles.doctor && m.priorities?.doctor !== 0 && m.hp > m.maxHp * 0.45 && m.bleeding <= 0.1 &&
+      m.mentalBreakUntil <= s.gameTime
+  );
+}
+
+function tryDefenderCoverSelfStaunch(s: GameState, d: Defense, p: Pawn, enemies: Pawn[], burning: (pt: Point) => boolean): boolean {
+  const needsStaunch = (p.hp < p.maxHp * 0.4 || p.bleeding > 0.35) && p.bleeding > 0.2;
+  if (!needsStaunch || burning(p) || p.draftAttackId || p.path.length > 0 || hasFreeHealthyMedic(s, p)) {
+    if (hasActiveSelfTend(s, p) && (!needsStaunch || burning(p) || hasFreeHealthyMedic(s, p) || hasImmediateHostileWithin(s, p, 4))) {
+      cancelEmergencySelfTend(s, p);
+    }
+    return false;
+  }
+  if (!isSafeCoverForSelfStaunch(s, p, enemies)) {
+    if (hasActiveSelfTend(s, p)) cancelEmergencySelfTend(s, p);
+    return false;
+  }
+  if (hasActiveSelfTend(s, p)) return true;
+  // Let an immediately authorized field kit in aid() take precedence if one is ready right now.
+  const kitReadyNow =
+    d.nextKit <= s.gameTime &&
+    s.resources.medicine >= 2 &&
+    d.spent < d.limit &&
+    (p.hp <= p.maxHp * 0.38 || bloodSeconds(p) <= 22);
+  if (kitReadyNow) return false;
+  return startEmergencySelfTend(s, p, { fromCover: true });
+}
+
 export function stepDefense(s: GameState) {
   if (decisionBlocks(s) || s.gameOver || s.victory) return;
   let d = s.defense;
@@ -751,6 +903,18 @@ export function stepDefense(s: GameState) {
       standDown(s, d);
       if (d.spent) addAlert(s, 'Emergency orders ended', d.spent + ' medicine used. Routine work can resume.', 'info');
       delete s.defense;
+    }
+    // When all remaining hostiles are already fleeing to the map edge, release any
+    // lingering non-critical combat locks and immediately dispatch triage/self-tend
+    // so downed or bleeding comrades never wait 20+ seconds while raiders walk off-map.
+    if (areAllHostilesFleeing(s)) {
+      const hasUnhandledCasualty = s.pawns.some(
+        p => resident(p) && !activeMedic(s, p) &&
+          (p.downed || (p.bleeding > 0.08 && !hasActiveSelfTend(s, p)))
+      );
+      if (hasUnhandledCasualty) {
+        dispatchPostRaidTriage(s);
+      }
     }
     return;
   }
@@ -781,12 +945,13 @@ export function stepDefense(s: GameState) {
       const activeTeam = s.pawns.filter(p => p.drafted && resident(p) && d.controlled.includes(p.id) && !p.downed);
       for (const p of activeTeam) {
         if (burning(p)) continue;
+        if (hasActiveSelfTend(s, p) && !hasImmediateHostileWithin(s, p, 4)) continue;
         if (p.job.label === 'Falling back to recover' && p.path.length) continue;
         if (reserved && evadeFire(s, p, reserved)) continue;
         if (p.path.length && p.job.type === 'move' && p.attackCooldown <= 0 &&
             p.job.label !== sidestep && p.job.label !== 'Falling back to recover' &&
             !WEAPONS[p.weapon].melee && !p.draftAttackId) {
-          const critWounded = p.hp < p.maxHp * .40 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55);
+          const critWounded = p.hp < p.maxHp * .40 || (p.bleeding > 0.35 && p.hp < p.maxHp * .70) || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55);
           const hasHealthy = activeTeam.some(a => a !== p && a.hp >= a.maxHp * .45);
           if (!(critWounded && hasHealthy) && defenseTarget(s, p)) {
             p.path = [];
@@ -867,10 +1032,11 @@ export function stepDefense(s: GameState) {
       const t = s.tiles[Math.floor(pt.y)]?.[Math.floor(pt.x)];
       return !t || t.fire || !isTileWalkable(t);
     });
+    if (tryDefenderCoverSelfStaunch(s, d, p, enemies, burning)) continue;
     const recoveringPath = !blocked && p.job.label === 'Falling back to recover' && p.path.length > 0;
     if (!recoveringPath && !blocked && !burning(p) && handsFreeActive(s) && evadeFire(s,p,claimed)) continue;
     const armed = handsFreeActive(s) && !WEAPONS[p.weapon].melee;
-    const criticalWounded = handsFreeActive(s) && (p.hp < p.maxHp * .40 || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55));
+    const criticalWounded = handsFreeActive(s) && (p.hp < p.maxHp * .40 || (p.bleeding > 0.35 && p.hp < p.maxHp * .70) || (p.bleeding >= 1.2 && p.hp < p.maxHp * .55));
     const hasHealthyAlly = defenders.some(a => a !== p && a.hp >= a.maxHp * .45);
     // Stutter-step fire discipline: never march past a clear shot with a loaded weapon
     // unless critically wounded and disengaging or actively sidestepping an incoming round.

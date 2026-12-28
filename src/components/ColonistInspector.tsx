@@ -1053,14 +1053,20 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
   return (
     <div
-      className={`rp-inspector ${
+      className={`rp-inspector flex flex-col overflow-hidden ${
         isLandscape
-          ? 'w-[272px] p-2 max-h-[calc(100dvh-118px)]'
-          : 'w-full max-w-[420px] p-3 max-h-[calc(100dvh-140px)]'
-      } overflow-y-auto no-scrollbar rim-panel rounded-2xl text-[#F1EDE2] pointer-events-auto`}
+          ? 'w-[272px] max-h-[calc(100dvh-118px)]'
+          : 'w-full max-w-[420px] max-h-[min(60dvh,calc(100dvh-220px))]'
+      } rim-panel rounded-2xl text-[#F1EDE2] pointer-events-auto`}
       role="region"
       aria-label={`Quick inspector for ${pawn.name}`}
     >
+      <div
+        data-testid="inspector-scroll-body"
+        className={`flex-1 min-h-0 overflow-y-auto overscroll-contain no-scrollbar ${
+          isLandscape ? 'p-2 pb-1.5' : 'p-3 pb-2'
+        }`}
+      >
       {/* Top Row: Portrait, Identity, Pin & Close */}
       <div className="flex items-start gap-2">
         {isColony ? (
@@ -1772,9 +1778,18 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
         </div>
       )}
 
+      </div>
+
+      {/* Sticky Footer Action Row (pinned outside scroll body so Full Profile / Hold Here / Locate never clip at 390x844) */}
+      <div
+        data-testid="inspector-sticky-actions"
+        className={`sticky bottom-0 z-10 shrink-0 border-t border-white/10 bg-[#1B272C]/98 ${
+          isLandscape ? 'px-2 py-1.5' : 'px-3 py-2'
+        }`}
+      >
       {/* Colony Pawn Actions (>=44px touch targets; Locate ONLY shown when pawn is on the map) */}
       {isColony && !pawn.dead && (
-        <div className="mt-2 space-y-1.5">
+        <div className="space-y-1.5">
           {isAway ? (
             <div className={`grid ${journey && !journey.isScout && onOpenWorld ? 'grid-cols-2' : 'grid-cols-1'} gap-1.5`}>
               <button
@@ -1833,7 +1848,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenFullProfile(pawn.id)}
-                className="flex-1 min-h-[52px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition"
+                className="flex-1 min-h-[44px] px-2.5 rounded-xl rim-btn-brass rim-display text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-1 transition"
               >
                 Full Profile
               </button>
@@ -1841,7 +1856,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 type="button"
                 onClick={handleToggleDraft}
                 disabled={pawn.downed}
-                className={`min-w-[44px] min-h-[44px] px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
+                className={`min-w-[44px] min-h-[44px] px-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1 transition disabled:opacity-40 ${
                   pawn.drafted
                     ? 'bg-[#65B5CE] text-[#11191C] border border-[#9CD5E8]'
                     : 'rim-btn-steel'
@@ -1854,7 +1869,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
                 type="button"
                 onClick={() => onLocate(pawn.x, pawn.y)}
                 aria-label={`Locate ${pawn.name}`}
-                className="min-w-[44px] min-h-[44px] px-2 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
+                className="min-w-[44px] min-h-[44px] px-2.5 rounded-xl rim-btn-steel text-xs font-semibold flex items-center justify-center gap-1 transition"
               >
                 <MapPin className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
                 <span>Locate</span>
@@ -1904,7 +1919,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
       {/* Fallen Colony Pawn Action */}
       {isColony && pawn.dead && (
-        <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
             onClick={() => onOpenFullProfile(pawn.id)}
@@ -1925,7 +1940,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
       {/* Downed Raider (Prisoner) Actions */}
       {isRaiderPrisoner && (
-        <div className="mt-2.5 space-y-1.5">
+        <div className="space-y-1.5">
           <div className="grid grid-cols-2 gap-1.5">
             <button
               type="button"
@@ -1962,7 +1977,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
       {/* Visitor / Trader Actions */}
       {isVisitorOrTrader && (
-        <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+        <div className="grid grid-cols-3 gap-1.5">
           <button
             type="button"
             onClick={handleOpenVisitor}
@@ -1984,7 +1999,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
 
       {/* Wildlife / Pet / Active Hostile fallback */}
       {!isColony && !isRaiderPrisoner && !isVisitorOrTrader && (
-        <div className="mt-2.5">
+        <div>
           <button
             type="button"
             onClick={() => onLocate(pawn.x, pawn.y)}
@@ -1995,6 +2010,7 @@ export const ColonistInspector: React.FC<ColonistInspectorProps> = ({
           </button>
         </div>
       )}
+      </div>
     </div>
   );
 };

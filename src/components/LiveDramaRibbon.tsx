@@ -25,7 +25,7 @@ import { handsFreeActive, type LivingEvent } from '../game/ai/living';
 import { analyzeAllRooms } from '../game/ai/roomDynamics';
 import { isAtCamp } from '../game/character/journey';
 import { getColonyIndex } from '../game/colonyIndex';
-import { SECONDS_PER_DAY } from '../game/constants';
+import { COLONIST_FIRST_NAMES, SECONDS_PER_DAY } from '../game/constants';
 import type { MortalChoiceRecord } from '../game/combat/tacticalMedicine17';
 import { listTrackedItems, type TrackedItem } from '../game/production/itemLineage';
 import { peekPawnPsychology } from '../game/social/social';
@@ -183,18 +183,150 @@ const TONE_RANK: Record<LiveDramaTone, number> = {
   info: 1,
 };
 
-/** Scrub control characters, API keys, auth tokens, emails, and phone numbers from display strings. */
-export function sanitizeLiveDramaText(raw: string | undefined | null, maxLen = 140): string {
+const EXTRA_COLONIST_NAMES = [
+  'Mara',
+  'Torin',
+  'Halen',
+  'Taro',
+  'Wren',
+  'Sari',
+  'Maren',
+  'Lyra',
+  'Dane',
+  'Sol',
+] as const;
+
+const KNOWN_COLONIST_NAME_MAP: ReadonlyMap<string, string> = new Map(
+  [...COLONIST_FIRST_NAMES, ...EXTRA_COLONIST_NAMES].map((name) => [name.toLowerCase(), name])
+);
+
+const NON_PROPER_NOUN_AFTER_PREP = new Set<string>([
+  'a', 'an', 'the', 'their', 'his', 'her', 'its', 'our', 'my', 'your', 'this', 'that',
+  'these', 'those', 'some', 'any', 'no', 'all', 'both', 'each', 'more', 'most', 'other',
+  'another', 'new', 'old', 'low', 'high', 'active', 'lasting', 'quiet', 'warm', 'cold',
+  'strict', 'shared', 'heavy', 'light', 'fresh', 'local', 'good', 'bad', 'big', 'small',
+  'better', 'worse', 'camp', 'colony', 'crew', 'bed', 'beds', 'work', 'sleep', 'rest',
+  'eat', 'cook', 'cooking', 'build', 'building', 'haul', 'hauling', 'mine', 'mining',
+  'grow', 'growing', 'craft', 'crafting', 'tend', 'tending', 'heal', 'healing', 'hunt',
+  'hunting', 'fight', 'fighting', 'guard', 'guarding', 'patrol', 'patrolling', 'trade',
+  'trading', 'shelter', 'safety', 'cover', 'hearth', 'tavern', 'cafe', 'workshop', 'hall',
+  'pantry', 'storeroom', 'infirmary', 'clinic', 'field', 'fields', 'river', 'forest',
+  'ridge', 'corridor', 'winter', 'frost', 'storm', 'rain', 'fire', 'food', 'meals', 'meal',
+  'wood', 'steel', 'stone', 'silver', 'medicine', 'supplies', 'rations', 'goods', 'wounds',
+  'injury', 'stress', 'grief', 'fear', 'anger', 'hunger', 'exhaustion', 'fatigue', 'illness',
+  'bleeding', 'friends', 'friend', 'rivals', 'rival', 'allies', 'ally', 'teammates',
+  'teammate', 'neighbors', 'neighbor', 'settlers', 'settler', 'colonists', 'colonist',
+  'guests', 'guest', 'visitors', 'visitor', 'raiders', 'raider', 'hostiles', 'enemies',
+  'wildlife', 'home', 'town', 'village', 'outpost', 'frontier', 'day', 'night', 'dawn',
+  'dusk', 'morning', 'evening', 'keep', 'make', 'get', 'go', 'stay', 'help', 'save', 'find',
+  'seek', 'join', 'leave', 'return', 'reach', 'finish', 'start', 'stop', 'hold', 'wait',
+  'watch', 'check', 'defend', 'protect', 'repair', 'clean', 'plant', 'harvest', 'forage',
+  'gather', 'carry', 'deliver', 'escort', 'rescue', 'recover', 'unwind', 'relax', 'chat',
+  'talk', 'speak', 'share', 'plan', 'focus', 'boost', 'raise', 'lower', 'split', 'set',
+  'run', 'move', 'walk', 'head', 'heading', 'going', 'coming', 'working', 'sleeping',
+  'eating', 'resting', 'chatting', 'talking', 'helping', 'wandering', 'exploring',
+  'scouting', 'meditating', 'praying', 'sparring', 'journaling', 'drinking', 'feasting',
+  'celebrating', 'mourning', 'grieving', 'recovering', 'warming', 'standing', 'sitting',
+  'lying', 'dying', 'living', 'surviving', 'prospering', 'everyone', 'someone', 'anyone',
+  'nobody', 'yourself', 'themselves', 'himself', 'herself', 'itself', 'redacted', 'unknown',
+]);
+
+function capitalizeFirstAlpha(segment: string): string {
+  if (!segment) return segment;
+  if (/^[a-z]/.test(segment)) {
+    // Preserve technical model IDs like gpt-4o-mini or units like 12s/day
+    const firstToken = segment.split(/\s+/, 1)[0] ?? '';
+    if (/\d/.test(firstToken) || firstToken.includes('/')) return segment;
+    return segment.charAt(0).toUpperCase() + segment.slice(1);
+  }
+  return segment;
+}
+
+/**
+ * Pure display sanitizer for Live Drama Ribbon headlines, badges, and details:
+ * - Redacts control chars, API keys, auth tokens, emails, and phone numbers
+ * - Strips raw internal/plan/colony/pawn/event IDs (e.g. practice-2-col_my6utxic_29-2, life-96, col_*, pawn_*)
+ * - Collapses stray middle-dot separators (`· ·`, leading/trailing `·`)
+ * - Capitalizes sentence/clause starts, known colonist names, and proper nouns after with/to/from
+ */
+export function sanitizeDramaDisplayText(raw: string): string {
   if (typeof raw !== 'string' || !raw) return '';
-  let text = sanitizeCouncilText(raw, Math.max(maxLen * 2, 220));
+  let text = sanitizeCouncilText(raw, Math.max(raw.length + 64, 400));
   text = text
     .replace(/\b(?:ghp|gho|ghu|ghs|ghr|github_pat|xoxb|xoxp|xoxa|glpat|ya29)[_-][A-Za-z0-9._-]{8,}\b/gi, '[redacted-key]')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{4,})?\b/g, '[redacted-token]')
     .replace(/([?&](?:api[_-]?key|apikey|key|token|access_token|secret)=)[^&\s]+/gi, '$1[redacted]')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[redacted-email]')
     .replace(/(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3,4}[\s.-])\d{3,4}[\s.-]\d{3,4}\b/g, '[redacted-phone]')
+    // Strip raw internal plan/living/colony/pawn/event IDs
+    .replace(/\bpractice-\d+-[a-z0-9_-]+\b/gi, '')
+    .replace(
+      /\b(?:life|priority|ambition|favor16|favor|family|kin|house|ring|camp-drama|frontier_birth|edict_enact|edict_repeal|behavior|rf\d+)[-_](?:[a-z0-9]+[-_])*\d+[a-z0-9_-]*\b/gi,
+      ''
+    )
+    .replace(
+      /\b(?:col|pawn|inn|raider|visitor|trader|pet|npc|actor|entity|plan|proj|project|task|job|event|ev|mem|sec|hook|claim|triad|conv|cue|news|speech|guest|histfig|corridor|city|echo)_[a-z0-9_-]+\b/gi,
+      ''
+    )
+    .replace(/\b(?:gathering|sari_tavern|rel|owed|mentor|mark|scar|limb):[a-z0-9_-]*[\d_][a-z0-9_-]*\b/gi, '')
+    // Remove empty parentheses or brackets left after ID stripping
+    .replace(/\(\s*\)|\[\s*\]/g, '')
+    // Clean empty colon before a middot separator and collapse duplicate middots
+    .replace(/:\s*(?=·)/g, ' ')
+    .replace(/(?:\s*·\s*){2,}/g, ' · ')
+    .replace(/\s*·\s*/g, ' · ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  // Strip leading/trailing stray separators repeatedly until clean
+  let prev = '';
+  while (text !== prev) {
+    prev = text;
+    text = text
+      .replace(/^\s*(?:·|•|\||[:;–—])\s*/, '')
+      .replace(/\s*(?:·|•|\||[:;–—]|\s-)\s*$/, '')
+      .trim();
+  }
+  if (!text) return '';
+
+  // Capitalize known colonist names appearing in lowercase
+  text = text.replace(/\b([a-z][a-z'-]{1,})\b/g, (word) => {
+    const known = KNOWN_COLONIST_NAME_MAP.get(word);
+    return known ?? word;
+  });
+
+  // Capitalize proper nouns following "with " / "to " / "from " (e.g. "chatting with raya" -> "Chatting with Raya")
+  text = text.replace(/\b(with|to|from)\s+([a-z][a-z'-]{1,})\b/gi, (match, prep: string, word: string) => {
+    const lower = word.toLowerCase();
+    if (KNOWN_COLONIST_NAME_MAP.has(lower)) {
+      return `${prep} ${KNOWN_COLONIST_NAME_MAP.get(lower)!}`;
+    }
+    if (NON_PROPER_NOUN_AFTER_PREP.has(lower)) return match;
+    return `${prep} ${word.charAt(0).toUpperCase() + word.slice(1)}`;
+  });
+
+  // Capitalize sentence start and clause starts after · or :
+  text = text
+    .split(' · ')
+    .map((part) => {
+      const trimmed = part.trim();
+      if (!trimmed) return '';
+      const withColonCap = trimmed.replace(/(:\s+)([a-z][a-z'-]*)/g, (_m, sep: string, word: string) => {
+        if (/\d/.test(word) || word.includes('/')) return `${sep}${word}`;
+        return `${sep}${word.charAt(0).toUpperCase() + word.slice(1)}`;
+      });
+      return capitalizeFirstAlpha(withColonCap);
+    })
+    .filter(Boolean)
+    .join(' · ');
+
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** Scrub control characters, API keys, auth tokens, emails, phone numbers, and raw internal IDs from display strings. */
+export function sanitizeLiveDramaText(raw: string | undefined | null, maxLen = 140): string {
+  if (typeof raw !== 'string' || !raw) return '';
+  const text = sanitizeDramaDisplayText(raw);
   if (text.length <= maxLen) return text;
   return text.slice(0, Math.max(1, maxLen - 1)).trimEnd() + '…';
 }
@@ -1164,16 +1296,29 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
 
   const pillCategory: LiveDramaCategory = latest?.category ?? 'ai';
   const meta = categoryMeta(pillCategory);
-  const pillHeadline = latest
-    ? latest.headline
-    : 'Autopilot Mind · Observing colony priorities';
+  const pillHeadline = sanitizeDramaDisplayText(
+    latest ? latest.headline : 'Autopilot Mind · Observing colony priorities'
+  );
+
+  const landscapeRibbonStyle: React.CSSProperties | undefined = isLandscape
+    ? {
+        alignSelf: 'flex-end',
+        marginLeft: 'auto',
+        marginRight: 'calc(max(2px, var(--rf-feedback, 0px)) + 54px)',
+        maxWidth: 'min(328px, calc(100vw - 320px))',
+      }
+    : undefined;
 
   return (
     <>
       {shouldRenderPill && !drawerOpen && (
         <div
           data-testid="live-drama-ribbon"
-          className={`rf-live-drama-ribbon pointer-events-auto flex items-center justify-center ${
+          data-landscape-clearance={isLandscape ? 'right-lane' : undefined}
+          style={landscapeRibbonStyle}
+          className={`rf-live-drama-ribbon pointer-events-auto flex items-center ${
+            isLandscape ? 'justify-end' : 'justify-center'
+          } ${
             compact
               ? 'w-[min(100%,304px)]'
               : isLandscape
@@ -1279,10 +1424,10 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
             </button>
           </div>
 
-          {/* 4 Category Filter Pills */}
+          {/* 4 Category Filter Pills (compact px-2 / text-[11px] / gap-1 so all 4 fit inside 344px drawer) */}
           <div
             data-testid="live-drama-filters"
-            className={`shrink-0 px-2.5 ${isLandscape ? 'py-1' : 'py-2'} bg-[#111B20]/90 border-b border-white/10 flex items-center gap-1.5 overflow-x-auto no-scrollbar`}
+            className={`shrink-0 px-2 ${isLandscape ? 'py-1' : 'py-2'} bg-[#111B20]/90 border-b border-white/10 flex items-center gap-1 overflow-x-auto no-scrollbar`}
           >
             {LIVE_DRAMA_FILTERS.map((tab) => {
               const count = summary.counts[tab.id];
@@ -1296,14 +1441,14 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                   aria-label={`${tab.label} (${count})`}
                   title={tab.label}
                   onClick={() => setFilter(tab.id)}
-                  className={`shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full border text-xs font-bold flex items-center gap-1 transition ${
+                  className={`shrink-0 whitespace-nowrap min-h-[44px] px-2 rounded-full border text-[11px] font-bold flex items-center gap-1 transition ${
                     active
                       ? 'bg-[#E8AD55]/20 border-[#E8AD55] text-[#FFD28A]'
                       : 'bg-[#1B2A31] border-white/10 text-[#AEC0C1] hover:text-[#F1EDE2]'
                   }`}
                 >
                   <span>{tab.shortLabel}</span>
-                  <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-black/25 text-[10px] rf-nums">
+                  <span className="shrink-0 px-1 py-0.5 rounded-full bg-black/25 text-[10px] leading-none rf-nums">
                     {count}
                   </span>
                 </button>
@@ -1324,6 +1469,9 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
               filteredEntries.map((entry) => {
                 const entryMeta = categoryMeta(entry.category);
                 const canFocus = Boolean(onFocusEntry && (entry.followTarget || entry.focusX !== undefined));
+                const displayBadge = sanitizeDramaDisplayText(entry.badge) || entryMeta.shortLabel;
+                const displayHeadline = sanitizeDramaDisplayText(entry.headline);
+                const displayDetail = sanitizeDramaDisplayText(entry.detail);
                 const cardBody = (
                   <>
                     <div className="flex items-center justify-between gap-2 mb-0.5">
@@ -1331,7 +1479,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                         className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${entryMeta.badgeClass}`}
                       >
                         <CategoryIcon category={entry.category} size={10} />
-                        <span>{entry.badge}</span>
+                        <span>{displayBadge}</span>
                       </span>
                       <span className="inline-flex items-center gap-1 text-[10px] text-[#AEC0C1] rf-nums shrink-0">
                         <span>Day {entry.day}</span>
@@ -1339,11 +1487,13 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                       </span>
                     </div>
                     <div className="text-xs font-bold text-[#F1EDE2] leading-snug">
-                      {entry.headline}
+                      {displayHeadline}
                     </div>
-                    <div className="text-[11px] text-[#B7C7C9] leading-snug line-clamp-2 mt-0.5">
-                      {entry.detail}
-                    </div>
+                    {displayDetail && (
+                      <div className="text-[11px] text-[#B7C7C9] leading-snug line-clamp-2 mt-0.5">
+                        {displayDetail}
+                      </div>
+                    )}
                   </>
                 );
 

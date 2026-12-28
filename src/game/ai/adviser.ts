@@ -312,21 +312,44 @@ export function adoptFocusResult(s:GameState,brief:Brief,choice:number,reason:st
   sessions.delete(s);
   focuses.set(s,{job:o.job,worker:p,until:s.gameTime+3*SECONDS_PER_DAY,grant:f.grant,decision,reason:why,plan,changes:0});
   const dirOut=meta?.directives?applyCivDirectives(s,meta.directives,meta):undefined;
-  if(meta?.crewSpeech&&!meta.crewFallback&&(!p.speechBubble||p.speechBubble.icon!=='👑'||p.speechBubble.until<=s.gameTime)){
-    applyCrewSpeechBubble(s,p,meta.crewSpeech,meta.secrets);
+  const hasCrewModel=Boolean(meta?.crewModel&&meta.crewModel!=='local');
+  const rawCrewVoice=meta?.crewSpeech&&!meta.crewFallback
+    ? meta.crewSpeech
+    : hasCrewModel
+      ? buildCharacterfulCrewSpeech(s,p,o.job,meta?.secrets)
+      : undefined;
+  let spokenCrew:string|undefined;
+  if(rawCrewVoice){
+    const canBubble=!p.speechBubble||p.speechBubble.icon!=='👑'||p.speechBubble.until<=s.gameTime;
+    spokenCrew=canBubble
+      ? applyCrewSpeechBubble(s,p,rawCrewVoice,meta?.secrets)
+      : sanitizeSpeechBubbleText(stripInternalIds(rawCrewVoice,s),95,meta?.secrets)||undefined;
+    if(spokenCrew){
+      emitLiving(s,{
+        kind:'fact',
+        actor:p.id,
+        action:'crew_speech',
+        plan:`crew-speech-${f.grant}-${s.living!.serial}`,
+        text:`${p.name} said: "${spokenCrew}"`,
+        x:Math.floor(p.x),
+        y:Math.floor(p.y),
+      });
+    }
   }
   recordCouncilFeed(s,{
     role:'leader',provider,model:leaderModel,proposal:'priority:'+o.job+' -> '+p.name,
     status:'applied',reason:why||'Standing priority approved.',estTokens:leaderTokens,
     ...(dirOut?.strategicNote?{strategicNote:dirOut.strategicNote}:{}),
     ...(dirOut?.summary?{directiveSummary:dirOut.summary}:{}),
+    ...(dirOut?.leaderSpeech?{speech:dirOut.leaderSpeech}:{}),
   },meta?.secrets);
-  if(meta?.crewModel&&meta.crewModel!=='local'){
+  if(hasCrewModel){
     recordCouncilFeed(s,{
-      role:'crew',provider,model:meta.crewModel,proposal:'priority:'+o.job+' -> '+p.name,
-      status:meta.crewFallback?'fallback':'applied',
-      reason:meta.crewReason||(meta.crewFallback?'Crew model unavailable or capped. Local AI selected worker.':'Selected lead resident.'),
-      estTokens:meta.crewTokens??(meta.crewFallback?0:estimateSingleCallTokens('crew',2)),
+      role:'crew',provider,model:meta!.crewModel!,proposal:'priority:'+o.job+' -> '+p.name,
+      status:meta?.crewFallback?'fallback':'applied',
+      reason:meta?.crewReason||(meta?.crewFallback?'Crew model unavailable or capped. Local AI selected worker.':'Selected lead resident.'),
+      estTokens:meta?.crewTokens??(meta?.crewFallback?0:estimateSingleCallTokens('crew',2)),
+      ...(spokenCrew?{speech:spokenCrew}:{}),
     },meta?.secrets);
   }
   return {ok:true,actor:p.name,actorId:p.id,job:o.job,plan};
@@ -454,21 +477,44 @@ function acceptOutcome(s:GameState,brief:Brief,choice:number,reason:string,live:
   sessions.set(s,{grant:proposal.session.grant,advice:{job:option.job,note,plan,
     ...candidate,until:s.gameTime+SECONDS_PER_DAY}});
   const dirOut=meta?.directives?applyCivDirectives(s,meta.directives,meta):undefined;
-  if(meta?.crewSpeech&&!meta.crewFallback&&(!candidate.worker.speechBubble||candidate.worker.speechBubble.icon!=='👑'||candidate.worker.speechBubble.until<=s.gameTime)){
-    applyCrewSpeechBubble(s,candidate.worker,meta.crewSpeech,meta.secrets);
+  const hasCrewModel=Boolean(meta?.crewModel&&meta.crewModel!=='local');
+  const rawCrewVoice=meta?.crewSpeech&&!meta.crewFallback
+    ? meta.crewSpeech
+    : hasCrewModel&&meta?.crewFallback
+      ? buildCharacterfulCrewSpeech(s,candidate.worker,option.job,meta?.secrets)
+      : undefined;
+  let spokenCrew:string|undefined;
+  if(rawCrewVoice){
+    const canBubble=!candidate.worker.speechBubble||candidate.worker.speechBubble.icon!=='👑'||candidate.worker.speechBubble.until<=s.gameTime;
+    spokenCrew=canBubble
+      ? applyCrewSpeechBubble(s,candidate.worker,rawCrewVoice,meta?.secrets)
+      : sanitizeSpeechBubbleText(stripInternalIds(rawCrewVoice,s),95,meta?.secrets)||undefined;
+    if(spokenCrew){
+      emitLiving(s,{
+        kind:'fact',
+        actor:candidate.worker.id,
+        action:'crew_speech',
+        plan:`crew-speech-${proposal.session.grant}-${s.living?.serial??0}`,
+        text:`${candidate.worker.name} said: "${spokenCrew}"`,
+        x:Math.floor(candidate.worker.x),
+        y:Math.floor(candidate.worker.y),
+      });
+    }
   }
   recordCouncilFeed(s,{
     role:'leader',provider,model:leaderModel,proposal:option.job+' -> '+candidate.worker.name,
     status:'applied',reason:note,estTokens:leaderTokens,
     ...(dirOut?.strategicNote?{strategicNote:dirOut.strategicNote}:{}),
     ...(dirOut?.summary?{directiveSummary:dirOut.summary}:{}),
+    ...(dirOut?.leaderSpeech?{speech:dirOut.leaderSpeech}:{}),
   },meta?.secrets);
-  if(meta?.crewModel&&meta.crewModel!=='local'){
+  if(hasCrewModel){
     recordCouncilFeed(s,{
-      role:'crew',provider,model:meta.crewModel,proposal:option.job+' -> '+candidate.worker.name,
-      status:meta.crewFallback?'fallback':'applied',
-      reason:meta.crewReason||(meta.crewFallback?'Crew model unavailable or capped. Local AI selected worker.':'Selected qualified resident.'),
-      estTokens:meta.crewTokens??(meta.crewFallback?0:estimateSingleCallTokens('crew',2)),
+      role:'crew',provider,model:meta!.crewModel!,proposal:option.job+' -> '+candidate.worker.name,
+      status:meta?.crewFallback?'fallback':'applied',
+      reason:meta?.crewReason||(meta?.crewFallback?'Crew model unavailable or capped. Local AI selected worker.':'Selected qualified resident.'),
+      estTokens:meta?.crewTokens??(meta?.crewFallback?0:estimateSingleCallTokens('crew',2)),
+      ...(spokenCrew?{speech:spokenCrew}:{}),
     },meta?.secrets);
   }
   return {ok:true,actor:candidate.worker.name,actorId:candidate.worker.id,job:option.job,plan};
@@ -737,6 +783,7 @@ export interface CouncilFeedEntry {
   estTokens: number;
   strategicNote?: string;
   directiveSummary?: string;
+  speech?: string;
 }
 
 export interface CouncilDecisionMeta {
@@ -778,6 +825,25 @@ export function sanitizeCouncilText(raw: string, maxLen = 140, extraSecrets?: st
   return text.replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
+const RAW_INTERNAL_ID_RE =
+  /\b(?:col|pawn|practice|proj|project|plan|life|story|storylet|st|hl|off|echo|cf|ord|order|task|job|item|adviser|priority|mandate|council|ent|mem|rel|quest|node|exp|w\d+)[-_][a-zA-Z0-9._-]+\b/gi;
+
+const RAW_SLUG_ID_RE =
+  /\b(?:open_hearth_hospitality|double_watch_shifts|guild_craft_standards|festival_charter|harvest_feast|victory_toast|winter_hearth|founding_day|production_hall|hearth_cafe|tavern_bar|game_hall|mutual_trade_pact|federation_charter|request_emergency_aid)\b/gi;
+
+function stripInternalIds(raw: string, s?: GameState): string {
+  if (typeof raw !== 'string') return '';
+  let out = raw.replace(RAW_INTERNAL_ID_RE, '').replace(RAW_SLUG_ID_RE, '');
+  if (s) {
+    for (const p of s.pawns) {
+      if (p.id && p.id.length >= 3 && out.includes(p.id)) {
+        out = out.split(p.id).join('');
+      }
+    }
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
 /** Sanitize on-map speech bubble text: <= 72 chars, zero URLs, zero HTML, zero API keys/secrets. */
 export function sanitizeSpeechBubbleText(raw: string, maxLen = 72, extraSecrets?: string[]): string {
   if (typeof raw !== 'string') return '';
@@ -791,6 +857,297 @@ export function sanitizeSpeechBubbleText(raw: string, maxLen = 72, extraSecrets?
     .replace(/\s+/g, ' ')
     .trim();
   return cleaned.slice(0, maxLen).trim();
+}
+
+function trimSentenceToLimit(raw: string, maxLen: number): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen).trim();
+  const lastSpace = sliced.lastIndexOf(' ');
+  const base = lastSpace >= Math.floor(maxLen * 0.55) ? sliced.slice(0, lastSpace) : sliced;
+  return base.replace(/[\s,;:\-—]+$/, '').trim();
+}
+
+function cleanHumanSpeechFragment(raw: string | undefined, maxLen: number, s: GameState, extraSecrets?: string[]): string {
+  if (!raw) return '';
+  const noIds = stripInternalIds(raw, s);
+  const safe = sanitizeSpeechBubbleText(noIds, maxLen, extraSecrets);
+  return safe.replace(/["`]/g, '').trim();
+}
+
+const FESTIVAL_TITLES: Record<ColonyFestivalKind, string> = {
+  harvest_feast: 'Harvest Feast',
+  victory_toast: 'Victory Toast',
+  winter_hearth: 'Winter Hearth',
+  founding_day: 'Founding Day',
+};
+
+const CREW_JOB_ROLES: Record<Job, { title: string; verb: string }> = {
+  build: { title: 'Builder', verb: 'raising fresh timber' },
+  cook: { title: 'Hearth Cook', verb: 'keeping the kettle hot' },
+  harvest: { title: 'Harvester', verb: 'bringing in the crops' },
+  mine: { title: 'Prospector', verb: 'hauling fresh ore' },
+  research: { title: 'Scholar', verb: 'charting our next breakthrough' },
+  chop: { title: 'Woodcutter', verb: 'stacking dry logs' },
+};
+
+function resolveCrewRole(pawn: Pawn, topicLower: string, s: GameState, extraSecrets?: string[]): { title: string; verb: string } {
+  for (const jobKey of Object.keys(CREW_JOB_ROLES) as Job[]) {
+    if (topicLower === jobKey || topicLower.includes(jobKey)) {
+      return CREW_JOB_ROLES[jobKey];
+    }
+  }
+  if (pawn.job?.type && Object.hasOwn(CREW_JOB_ROLES, pawn.job.type)) {
+    return CREW_JOB_ROLES[pawn.job.type as Job];
+  }
+  const prof = cleanHumanSpeechFragment(pawn.origin?.profession, 20, s, extraSecrets);
+  if (prof && /^[a-zA-Z][a-zA-Z\s'-]{1,19}$/.test(prof)) {
+    const title = prof.charAt(0).toUpperCase() + prof.slice(1);
+    return { title, verb: 'holding my shift steady' };
+  }
+  if (pawn.roles?.builder && pawn.priorities?.builder !== 0) return CREW_JOB_ROLES.build;
+  if (pawn.roles?.cook && pawn.priorities?.cook !== 0) return CREW_JOB_ROLES.cook;
+  if (pawn.roles?.grower && pawn.priorities?.grower !== 0) return CREW_JOB_ROLES.harvest;
+  if (pawn.roles?.miner && pawn.priorities?.miner !== 0) return CREW_JOB_ROLES.mine;
+  if (pawn.roles?.researcher && pawn.priorities?.researcher !== 0) return CREW_JOB_ROLES.research;
+  if (pawn.roles?.doctor && pawn.priorities?.doctor !== 0) return { title: 'Medic', verb: 'checking our bandages' };
+  return { title: 'Frontier Hand', verb: 'keeping the camp moving' };
+}
+
+function resolveCrewVenue(s: GameState, topicLower: string): string | undefined {
+  if (topicLower.includes('tavern')) return 'Frontier Tavern';
+  if (topicLower.includes('cafe') || topicLower.includes('hearth_cafe')) return 'Hearth Cafe';
+  if (topicLower.includes('entertainment') || topicLower.includes('game')) return 'Entertainment Hall';
+  if (topicLower.includes('workshop') || topicLower.includes('forge') || topicLower.includes('production')) return 'Workshop';
+  const dir = activeCivDirector(s);
+  if (dir?.moralePlan?.venue === 'tavern') return 'Frontier Tavern';
+  if (dir?.moralePlan?.venue === 'hearth_cafe') return 'Hearth Cafe';
+  if (dir?.moralePlan?.venue === 'entertainment') return 'Entertainment Hall';
+  if (dir?.districtFocus === 'production_hall') return 'Workshop';
+  if (dir?.districtFocus === 'tavern') return 'Frontier Tavern';
+  if (dir?.districtFocus === 'hearth_cafe') return 'Hearth Cafe';
+  if (dir?.districtFocus === 'entertainment') return 'Entertainment Hall';
+  const counts = getColonyIndex(s).structureCounts;
+  if ((counts.tavern_bar ?? 0) > 0) return 'Frontier Tavern';
+  if ((counts.hearth_cafe ?? 0) > 0) return 'Hearth Cafe';
+  if ((counts.game_hall ?? 0) > 0) return 'Entertainment Hall';
+  if ((counts.forge ?? 0) + (counts.mill ?? 0) + (counts.loom ?? 0) + (counts.sewing_table ?? 0) + (counts.herb_bench ?? 0) > 0) {
+    return 'Workshop';
+  }
+  return undefined;
+}
+
+function resolveCrewActiveFestival(s: GameState): string | undefined {
+  if (!isColonyFestivalDay(s)) return undefined;
+  const ext = s as GameState & { civicPolitics16?: Partial<CivicPolitics16State> };
+  const history = ext.civicPolitics16?.festivalHistory;
+  if (Array.isArray(history)) {
+    for (let i = history.length - 1; i >= 0; i--) {
+      const entry = history[i];
+      if (entry && entry.day === s.day && (VALID_FESTIVAL_KINDS as readonly string[]).includes(entry.kind)) {
+        return FESTIVAL_TITLES[entry.kind as ColonyFestivalKind];
+      }
+    }
+  }
+  return 'Colony Festival';
+}
+
+function resolveCrewMemoryCue(s: GameState, pawn: Pawn, extraSecrets?: string[]): string | undefined {
+  const memories = pawn.memories;
+  if (!Array.isArray(memories) || memories.length === 0) return undefined;
+  for (let i = memories.length - 1; i >= 0; i--) {
+    const m = memories[i];
+    if (!m) continue;
+    const other = cleanHumanSpeechFragment(m.otherName, 16, s, extraSecrets);
+    switch (m.kind) {
+      case 'wedding':
+        return other ? `still smiling from wedding ${other}` : 'still glowing from our wedding';
+      case 'saved_life':
+      case 'owed_life':
+        return other ? `grateful to stand beside ${other}` : 'never forgetting who pulled me through';
+      case 'raid_survived':
+      case 'fought_together':
+        return 'proud we held the frontier line';
+      case 'masterwork':
+        return 'still proud of our masterwork craft';
+      case 'feast':
+        return 'warm spirits after the colony feast';
+      case 'mentored':
+        return other ? `carrying ${other}'s craft forward` : 'passing our frontier craft along';
+      case 'expedition':
+        return 'carrying stories from the frontier trail';
+      case 'river_light':
+        return 'remembering the lantern-lit river';
+      case 'romance':
+        return other ? `saving a smile for ${other}` : 'warm heart by the hearth';
+      case 'kept_promise':
+      case 'reciprocity':
+        return 'a promise kept builds real trust';
+      default: {
+        const cleanSummary = cleanHumanSpeechFragment(m.summary, 34, s, extraSecrets);
+        if (cleanSummary.length >= 8) return cleanSummary;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Pure, strictly read-only expressive Crew voice generator grounded in live colony state:
+ * frontier role, active venue/hall, spouse/mentor/heirloom pride, recent core memory,
+ * active festival/charter edict, or regional sister-city market opportunity.
+ * Guaranteed 100% English, <= 95 chars, zero raw IDs, zero API key/secret leaks.
+ */
+export function buildCharacterfulCrewSpeech(
+  s: GameState,
+  pawn: Pawn,
+  topic?: string,
+  extraSecrets?: string[],
+): string {
+  const safeTopic = cleanHumanSpeechFragment(topic, 40, s, extraSecrets);
+  const topicLower = typeof topic === 'string' ? topic.trim().toLowerCase().slice(0, 48) : '';
+  const role = resolveCrewRole(pawn, topicLower, s, extraSecrets);
+  const venue = resolveCrewVenue(s, topicLower);
+  const festival = resolveCrewActiveFestival(s);
+
+  const activeEdicts = getActiveColonyEdicts(s);
+  const edictLabel = activeEdicts.length > 0
+    ? cleanHumanSpeechFragment(COLONY_EDICT_CATALOG[activeEdicts[0].id]?.label, 28, s, extraSecrets)
+    : undefined;
+
+  // Spouse / lover bond (human name only, read-only)
+  let spouseName: string | undefined;
+  const pawnRels = s.relationships?.[pawn.id];
+  if (pawnRels) {
+    for (const [otherId, edge] of Object.entries(pawnRels)) {
+      if (edge && (edge.status === 'spouse' || edge.status === 'lover')) {
+        const partner = s.pawns.find(p => p.id === otherId && !p.dead);
+        if (partner) {
+          const cleanPartner = cleanHumanSpeechFragment(partner.name, 16, s, extraSecrets);
+          if (cleanPartner) {
+            spouseName = cleanPartner;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Family heirloom & mentorship bond (strictly read-only peek)
+  const familySummary = getFamilyTreeSummary(s);
+  let mentorName: string | undefined;
+  const directMentorId = pawn.mentorId || pawn.origin?.mentorId;
+  if (directMentorId) {
+    const mentorPawn = s.pawns.find(p => p.id === directMentorId && !p.dead);
+    if (mentorPawn) {
+      mentorName = cleanHumanSpeechFragment(mentorPawn.name, 16, s, extraSecrets) || undefined;
+    }
+  }
+  if (!mentorName) {
+    const pair = familySummary.mentorshipPairs.find(m => m.learnerId === pawn.id || m.mentorId === pawn.id);
+    if (pair) {
+      const otherName = pair.learnerId === pawn.id ? pair.mentorName : pair.learnerName;
+      mentorName = cleanHumanSpeechFragment(otherName, 16, s, extraSecrets) || undefined;
+    }
+  }
+
+  let heirloomName: string | undefined;
+  const ownHeirloom =
+    familySummary.heirlooms.find(h => h.ownerId === pawn.id || h.partnerId === pawn.id) ??
+    familySummary.heirlooms[0];
+  if (ownHeirloom) {
+    heirloomName = cleanHumanSpeechFragment(ownHeirloom.itemName, 24, s, extraSecrets) || undefined;
+  }
+  if (!heirloomName) {
+    const trackedHeirloom = listTrackedItems(s).find(
+      item => item.heirloomTier === 'heirloom' || item.heirloomTier === 'legendary' || item.quality === 'masterwork',
+    );
+    if (trackedHeirloom) {
+      heirloomName = cleanHumanSpeechFragment(trackedHeirloom.name, 24, s, extraSecrets) || undefined;
+    }
+  }
+
+  const memoryCue = resolveCrewMemoryCue(s, pawn, extraSecrets);
+
+  // Regional market / sister city opportunity (read-only peek)
+  let marketAnchor: string | undefined;
+  if (s.trader?.available) {
+    marketAnchor = 'the visiting caravan';
+  } else {
+    const livingSister = buildEchoDynastySummary(s).cities.find(c => c.population > 0);
+    if (livingSister) {
+      const cleanCity = cleanHumanSpeechFragment(livingSister.cityName, 20, s, extraSecrets);
+      if (cleanCity) marketAnchor = `${cleanCity} trade`;
+    } else if (getActiveFactionCommissions(s).length > 0) {
+      marketAnchor = 'the guild commission';
+    }
+  }
+
+  let candidate: string;
+  if (festival && (!safeTopic || topicLower.includes('fest') || topicLower.includes('morale'))) {
+    candidate = venue
+      ? `${role.title} shift done soon — see you at ${venue} for ${festival}!`
+      : `As ${role.title}, ${role.verb} before the ${festival} begins!`;
+  } else if (
+    (topicLower.includes('market') || topicLower.includes('trade') || topicLower.includes('diplom')) &&
+    marketAnchor
+  ) {
+    candidate = `${role.title} ready — our craft will shine in ${marketAnchor}!`;
+  } else if (
+    (topicLower.includes('family') || topicLower.includes('heirloom') || topicLower.includes('spouse') || topicLower.includes('mentor')) &&
+    (heirloomName || spouseName || mentorName)
+  ) {
+    if (heirloomName && spouseName) {
+      candidate = `For ${spouseName} and ${heirloomName} — ${role.title} hands stay true!`;
+    } else if (heirloomName) {
+      candidate = `Carrying ${heirloomName} with pride while ${role.verb}!`;
+    } else if (spouseName) {
+      candidate = `${role.title} on duty — saving a warm seat for ${spouseName} tonight!`;
+    } else {
+      candidate = `Honoring ${mentorName}'s lessons as ${role.title} on this shift!`;
+    }
+  } else if (topicLower.includes('edict') && edictLabel) {
+    candidate = venue
+      ? `Honoring ${edictLabel} — ${role.title} steady at ${venue}!`
+      : `Standing by ${edictLabel} while ${role.verb}!`;
+  } else if (
+    (topicLower.includes('tavern') || topicLower.includes('cafe') || topicLower.includes('workshop') || topicLower.includes('venue')) &&
+    venue
+  ) {
+    candidate = spouseName
+      ? `${role.title} wrapping up — meeting ${spouseName} over at ${venue}!`
+      : `${role.title} checking in — ${venue} keeps the whole camp bright!`;
+  } else if (festival) {
+    candidate = `${role.title} ${role.verb} so ${festival} runs smooth tonight!`;
+  } else if (heirloomName && venue) {
+    candidate = `${role.title} pride: ${heirloomName} and warm lights at ${venue}!`;
+  } else if (spouseName && venue) {
+    candidate = `${role.title} ${role.verb} — meeting ${spouseName} at ${venue} after!`;
+  } else if (heirloomName) {
+    candidate = `As ${role.title}, keeping ${heirloomName}'s legacy strong while ${role.verb}!`;
+  } else if (spouseName) {
+    candidate = `As ${role.title}, ${role.verb} so ${spouseName} sleeps safe tonight!`;
+  } else if (mentorName) {
+    candidate = `${role.title} on the line — ${mentorName} taught me to do it right!`;
+  } else if (edictLabel && venue) {
+    candidate = `${role.title} honoring ${edictLabel} between shifts at ${venue}!`;
+  } else if (edictLabel) {
+    candidate = `${role.title} ${role.verb} under ${edictLabel}!`;
+  } else if (memoryCue) {
+    candidate = `${role.title} ready — ${memoryCue}!`;
+  } else if (venue && marketAnchor) {
+    candidate = `${role.title} at ${venue} — gearing up for ${marketAnchor}!`;
+  } else if (venue) {
+    candidate = `${role.title} ${role.verb} — save me a cup at ${venue}!`;
+  } else if (marketAnchor) {
+    candidate = `${role.title} ${role.verb} ahead of ${marketAnchor}!`;
+  } else {
+    candidate = `${role.title} on shift — ${role.verb} for our frontier home!`;
+  }
+
+  const scrubbed = sanitizeSpeechBubbleText(stripInternalIds(candidate, s), 95, extraSecrets);
+  const trimmed = trimSentenceToLimit(scrubbed, 95);
+  return trimmed.length >= 6 ? trimmed : `${role.title} on shift — keeping our frontier home steady!`.slice(0, 95);
 }
 
 function findColonyLeaderPawn(s: GameState): Pawn | undefined {
@@ -813,7 +1170,7 @@ export function applyCrewSpeechBubble(
   extraSecrets?: string[],
 ): string | undefined {
   if (!worker || worker.dead || !s.pawns.includes(worker)) return undefined;
-  const clean = sanitizeSpeechBubbleText(rawSpeech, 72, extraSecrets);
+  const clean = sanitizeSpeechBubbleText(stripInternalIds(rawSpeech, s), 95, extraSecrets);
   if (clean.length < 2) return undefined;
   worker.speechBubble = {
     from: s.gameTime,
@@ -838,6 +1195,9 @@ export function recordCouncilFeed(
   const safeDirectiveSummary = entry.directiveSummary
     ? sanitizeCouncilText(entry.directiveSummary, 140, extraSecrets)
     : undefined;
+  const safeSpeech = entry.speech
+    ? sanitizeSpeechBubbleText(stripInternalIds(entry.speech, s), 95, extraSecrets)
+    : undefined;
   const record: CouncilFeedEntry = {
     id: `cf-${++councilFeedSeq}`,
     at: typeof entry.at === 'number' && Number.isFinite(entry.at) ? entry.at : Math.round(s.gameTime * 10) / 10,
@@ -850,6 +1210,7 @@ export function recordCouncilFeed(
     estTokens: bounded(entry.estTokens, 100000, 0),
     ...(safeStrategicNote ? { strategicNote: safeStrategicNote } : {}),
     ...(safeDirectiveSummary ? { directiveSummary: safeDirectiveSummary } : {}),
+    ...(safeSpeech ? { speech: safeSpeech } : {}),
   };
   const existing = councilFeeds.get(s) ?? [];
   const next = existing.length >= COUNCIL_FEED_MAX
@@ -2819,7 +3180,11 @@ function parseStrictCouncilVote(
     if (!isSafeCouncilString(parsed.crew_speech, 2, 160, secretToBlock)) {
       throw new CouncilError('Unsafe crew_speech rejected. Local AI continues.', 502);
     }
-    const cleanCrew = sanitizeSpeechBubbleText(parsed.crew_speech, 72, secretToBlock ? [secretToBlock] : undefined);
+    const cleanCrew = sanitizeSpeechBubbleText(
+      stripInternalIds(parsed.crew_speech),
+      95,
+      secretToBlock ? [secretToBlock] : undefined,
+    );
     if (cleanCrew.length < 2) {
       throw new CouncilError('Empty crew_speech rejected. Local AI continues.', 502);
     }
@@ -2960,16 +3325,41 @@ export async function requestCouncilAdvice(
       };
     }
     used = 2;
+    const crewScene: Record<string, unknown> = {};
+    if (safeCiv) {
+      const venues: string[] = [];
+      if (safeCiv.districts.socialVenues.tavern_bar > 0) venues.push('Frontier Tavern');
+      if (safeCiv.districts.socialVenues.hearth_cafe > 0) venues.push('Hearth Cafe');
+      if (safeCiv.districts.socialVenues.game_hall > 0) venues.push('Entertainment Hall');
+      const ps = safeCiv.districts.productionStations;
+      if (ps.forge + ps.mill + ps.loom + ps.sewing_table + ps.herb_bench > 0) venues.push('Workshop');
+      if (venues.length) crewScene.venues = venues;
+      if (safeCiv.festivals.active) crewScene.festival = FESTIVAL_TITLES[safeCiv.festivals.active];
+      if (safeCiv.charter_edicts.active.length) {
+        crewScene.edicts = safeCiv.charter_edicts.active.map(id => COLONY_EDICT_CATALOG[id]?.label || id);
+      }
+      if (safeCiv.family.couples > 0 || safeCiv.family.heirlooms > 0) {
+        crewScene.family = { couples: safeCiv.family.couples, heirlooms: safeCiv.family.heirlooms };
+      }
+      const livingCities = safeCiv.echo_cities.filter(c => c.pop > 0).map(c => c.name);
+      if (livingCities.length) crewScene.sisterCities = livingCities.slice(0, 2);
+    }
     const crewInstructions =
-      'Tactical Crew Advisor: choose one eligible worker for this shift based on skill (0-20), rest and food (0-100, higher is better). Speak in crisp tactical colonist shift voice only; never emit colony-wide district or quota directives.' +
-      ' Return JSON only: {"choice":0,"reason":"short English tactical shift reason","crew_speech":"vivid <=72 char in-character callout shown above the assigned worker"}. crew_speech is optional. Use a zero-based candidates index under 100 chars for reason. No extra fields, links or commands.';
+      'Tactical Crew Advisor: choose one eligible worker for this shift based on skill (0-20), rest and food (0-100, higher is better). ' +
+      'Give the assigned colonist a warm, expressive, 100% English frontier voice grounded in their shift role, active colony venues (Frontier Tavern, Hearth Cafe, Workshop), family/heirloom pride, festival/edict, or sister-city trade. ' +
+      'Never include raw internal IDs or URLs, and never emit colony-wide district or quota directives.' +
+      ' Return JSON only: {"choice":0,"reason":"short English tactical shift reason","crew_speech":"human <=95 char in-character callout shown above the assigned worker"}. crew_speech is optional. Use a zero-based candidates index under 100 chars for reason. No extra fields, links or commands.';
     const crewRaw = await infer(
       {
         provider: config.provider,
         role: 'crew',
         model: config.crewModel!,
         instructions: crewInstructions,
-        prompt: JSON.stringify({ job: safeBrief.options[leaderVote.choice].job, candidates }),
+        prompt: JSON.stringify({
+          job: safeBrief.options[leaderVote.choice].job,
+          candidates,
+          ...(Object.keys(crewScene).length ? { scene: crewScene } : {}),
+        }),
         choiceCount: candidates.length,
       },
       signal,

@@ -4894,7 +4894,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               className={`min-h-[44px] w-full px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                                 city.actions.tradePact.active
                                   ? 'bg-[#193026] border border-[#71BD88]/55 text-[#9BDFAC]'
-                                  : 'rim-btn-steel disabled:opacity-45'
+                                  : !city.actions.tradePact.enabled
+                                    ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 cursor-not-allowed'
+                                    : 'rim-btn-steel'
                               }`}
                             >
                               {city.actions.tradePact.label}
@@ -4909,7 +4911,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               className={`min-h-[44px] w-full px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
                                 city.actions.federation.active
                                   ? 'bg-[#193026] border border-[#71BD88]/55 text-[#9BDFAC]'
-                                  : 'rim-btn-brass disabled:opacity-45'
+                                  : !city.actions.federation.enabled
+                                    ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 cursor-not-allowed'
+                                    : 'rim-btn-brass'
                               }`}
                             >
                               {city.actions.federation.label}
@@ -4921,7 +4925,11 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               onClick={() =>
                                 handleEchoDynastyProposal(city.cityId, 'request_emergency_aid')
                               }
-                              className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl rim-btn-steel text-xs font-bold disabled:opacity-45"
+                              className={`min-h-[44px] w-full px-2.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                                !city.actions.emergencyAid.enabled
+                                  ? 'border bg-slate-800/80 text-slate-300 border-slate-600/70 cursor-not-allowed'
+                                  : 'rim-btn-steel'
+                              }`}
                             >
                               {city.actions.emergencyAid.label}
                             </button>

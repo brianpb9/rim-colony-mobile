@@ -21,7 +21,7 @@ import { shiftBonus } from './deliberation';
 import { simulationRandom } from '../simulation';
 import { diningSpots } from './projectSites';
 import { mealHeld, wallReserved } from '../story/campLife';
-import { dispatch, findBackupMedic, rankCare, recovering, urgentPatient } from './rescue';
+import { activeMedic, dispatch, findBackupMedic, rankCare, recovering, urgentPatient } from './rescue';
 import { projectOnHold } from './projectWork';
 import { hasStorage } from '../zones';
 import { readyToHarvest } from '../harvest';
@@ -316,6 +316,294 @@ function nearestGroundItem(
   return best;
 }
 
+export const SELF_TEND_MEDICINE_LABEL = 'Self-tending wounds';
+export const SELF_TEND_BARE_LABEL = 'Staunching bleeding';
+const SELF_TEND_BLEED_THRESHOLD = 0.2;
+const SELF_TEND_SAFE_RADIUS = 4.0;
+const SELF_TEND_BARE_EFFECTIVENESS = 0.6;
+
+interface SelfTendSession {
+  elapsed: number;
+  duration: number;
+  usesMedicine: boolean;
+  fromCover: boolean;
+  startedAt: number;
+}
+
+const selfTendSessions = new WeakMap<GameState, Map<string, SelfTendSession>>();
+
+function getSelfTendMap(state: GameState, create: boolean): Map<string, SelfTendSession> | undefined {
+  let map = selfTendSessions.get(state);
+  if (!map && create) {
+    map = new Map<string, SelfTendSession>();
+    selfTendSessions.set(state, map);
+  }
+  return map;
+}
+
+export function isSelfTending(pawn: Pawn): boolean {
+  return (
+    (pawn.job.type === 'shelter' || pawn.job.type === 'tend' || pawn.job.type === 'idle') &&
+    pawn.job.targetId === pawn.id &&
+    (pawn.job.label === SELF_TEND_MEDICINE_LABEL || pawn.job.label === SELF_TEND_BARE_LABEL)
+  );
+}
+
+export function hasActiveSelfTend(state: GameState, pawn: Pawn): boolean {
+  return Boolean(getSelfTendMap(state, false)?.has(pawn.id));
+}
+
+export function hasImmediateHostileWithin(
+  state: GameState,
+  pawn: Pawn,
+  radius = SELF_TEND_SAFE_RADIUS
+): boolean {
+  for (const h of state.pawns) {
+    if (
+      (h.faction !== 'raider' && h.faction !== 'animal') ||
+      h.dead ||
+      h.downed ||
+      h.fleeing ||
+      !isAtCamp(h)
+    ) {
+      continue;
+    }
+    if (dist(pawn.x, pawn.y, h.x, h.y) <= radius) return true;
+  }
+  return false;
+}
+
+export function computeSelfTendWorkDuration(
+  state: GameState,
+  pawn: Pawn,
+  hasMedicine: boolean
+): number {
+  const medSkill = Math.max(0, pawn.skills?.medical ?? 0);
+  const medRate =
+    (0.75 + medSkill * 0.055) * (state.research.unlocked.medicine_craft ? 1.35 : 1);
+  // Real medical-skill-scaled duration: medicine field dressing is faster and 100% effective;
+  // bare-hand cloth staunching operates at 60% speed/effectiveness with zero free medicine or HP.
+  const workUnits = hasMedicine ? 2.8 : 2.8 / SELF_TEND_BARE_EFFECTIVENESS;
+  return Number((workUnits / medRate).toFixed(3));
+}
+
+function hasHealthierActiveMedic(state: GameState, pawn: Pawn): boolean {
+  const medic = activeMedic(state, pawn);
+  if (!medic) return false;
+  return medic.hp >= pawn.hp || medic.bleeding < pawn.bleeding;
+}
+
+export function canEmergencySelfTend(
+  state: GameState,
+  pawn: Pawn,
+  options?: { allowDrafted?: boolean; safeRadius?: number }
+): boolean {
+  if (
+    pawn.faction !== 'colony' ||
+    pawn.dead ||
+    pawn.downed ||
+    !isAtCamp(pawn) ||
+    pawn.carrying ||
+    pawn.mentalBreakUntil > state.gameTime
+  ) {
+    return false;
+  }
+  if (!options?.allowDrafted && pawn.drafted) return false;
+  if (!(pawn.bleeding > SELF_TEND_BLEED_THRESHOLD)) return false;
+  if (hasImmediateHostileWithin(state, pawn, options?.safeRadius ?? SELF_TEND_SAFE_RADIUS)) {
+    return false;
+  }
+  if (hasHealthierActiveMedic(state, pawn)) return false;
+  return true;
+}
+
+export function cancelEmergencySelfTend(state: GameState, pawn: Pawn): void {
+  getSelfTendMap(state, false)?.delete(pawn.id);
+  if (isSelfTending(pawn)) {
+    pawn.path = [];
+    pawn.job = { type: 'idle', label: 'Idle' };
+  }
+}
+
+export function startEmergencySelfTend(
+  state: GameState,
+  pawn: Pawn,
+  options?: { fromCover?: boolean }
+): boolean {
+  const fromCover = Boolean(options?.fromCover);
+  if (!canEmergencySelfTend(state, pawn, { allowDrafted: fromCover })) return false;
+  const map = getSelfTendMap(state, true)!;
+  const existing = map.get(pawn.id);
+  if (existing) {
+    const label = existing.usesMedicine ? SELF_TEND_MEDICINE_LABEL : SELF_TEND_BARE_LABEL;
+    if (!fromCover && !isSelfTending(pawn)) {
+      pawn.path = [];
+      pawn.job = {
+        type: 'shelter',
+        targetId: pawn.id,
+        progress: Number(existing.elapsed.toFixed(3)),
+        progressMax: existing.duration,
+        label,
+      };
+    }
+    return true;
+  }
+  // During an active raid (fromCover), keep at least 1 medicine in emergency reserve;
+  // outside combat, a bleeding survivor may use the final medicine in stock.
+  const usesMedicine = fromCover ? state.resources.medicine >= 2 : state.resources.medicine >= 1;
+  const duration = computeSelfTendWorkDuration(state, pawn, usesMedicine);
+  map.set(pawn.id, {
+    elapsed: 0,
+    duration,
+    usesMedicine,
+    fromCover,
+    startedAt: state.gameTime,
+  });
+  pawn.path = [];
+  pawn.job = {
+    type: fromCover ? 'idle' : 'shelter',
+    targetId: pawn.id,
+    progress: 0,
+    progressMax: duration,
+    label: usesMedicine ? SELF_TEND_MEDICINE_LABEL : SELF_TEND_BARE_LABEL,
+  };
+  return true;
+}
+
+function completeEmergencySelfTend(
+  state: GameState,
+  pawn: Pawn,
+  session: SelfTendSession
+): void {
+  const canSpendMed =
+    session.usesMedicine &&
+    (session.fromCover ? state.resources.medicine >= 2 : state.resources.medicine >= 1);
+  if (canSpendMed) {
+    state.resources.medicine -= 1;
+    pawn.bleeding = 0;
+    if (pawn.bodyParts) {
+      for (const part of Object.values(pawn.bodyParts)) {
+        part.bleeding = 0;
+        if (part.status !== 'healthy') {
+          part.treated = true;
+          part.treatedBy = pawn.name;
+        }
+      }
+    }
+    pawn.medicalRecoveryUntil = state.gameTime + 10;
+    pawn.job = { type: 'idle', label: 'Wounds bandaged' };
+  } else {
+    // Bare-hand cloth staunching at 60% effectiveness: realistically reduces bleeding with
+    // ZERO free medicine and ZERO free HP. Clots cleanly once reduced below 0.18/s.
+    const remaining = pawn.bleeding * (1 - SELF_TEND_BARE_EFFECTIVENESS);
+    if (remaining <= 0.18) {
+      pawn.bleeding = 0;
+      if (pawn.bodyParts) {
+        for (const part of Object.values(pawn.bodyParts)) {
+          part.bleeding = 0;
+        }
+      }
+      pawn.medicalRecoveryUntil = state.gameTime + 6;
+    } else {
+      pawn.bleeding = Number(remaining.toFixed(3));
+      if (pawn.bodyParts) {
+        for (const part of Object.values(pawn.bodyParts)) {
+          if (part.bleeding > 0) {
+            part.bleeding = Number((part.bleeding * (1 - SELF_TEND_BARE_EFFECTIVENESS)).toFixed(3));
+          }
+        }
+      }
+    }
+    pawn.job = {
+      type: 'idle',
+      label: pawn.bleeding > 0 ? 'Bleeding slowed' : 'Bleeding staunched',
+    };
+  }
+  pawn.lastAiEval = 0;
+  pawn.idleWaitUntil = 0;
+}
+
+export function stepEmergencySelfTend(state: GameState, dt: number): void {
+  if (!(dt > 0) || state.gameOver || state.victory) return;
+  const map = getSelfTendMap(state, false);
+  if (!map || map.size === 0) return;
+  for (const pawn of state.pawns) {
+    if (pawn.faction !== 'colony' || pawn.dead || !isAtCamp(pawn)) {
+      map.delete(pawn.id);
+      continue;
+    }
+
+    const session = map.get(pawn.id);
+    if (!session) continue;
+
+    if (
+      pawn.downed ||
+      pawn.bleeding <= 0.01 ||
+      pawn.carrying ||
+      pawn.mentalBreakUntil > state.gameTime ||
+      (!session.fromCover && pawn.drafted) ||
+      (session.fromCover && !pawn.drafted && pawn.path.length > 0) ||
+      hasImmediateHostileWithin(state, pawn, SELF_TEND_SAFE_RADIUS) ||
+      hasHealthierActiveMedic(state, pawn)
+    ) {
+      cancelEmergencySelfTend(state, pawn);
+      continue;
+    }
+
+    const isFleeingSelfDefenseFlicker =
+      pawn.job.type === 'attack' &&
+      pawn.job.label === 'Self-defense!' &&
+      (() => {
+        const target = state.pawns.find((h) => h.id === pawn.job.targetId);
+        return !target || target.dead || target.downed || Boolean(target.fleeing);
+      })();
+    const isHandsFreeBinding =
+      pawn.job.type === 'idle' && pawn.job.label === 'Binding own wounds';
+    const isCoverIdle =
+      session.fromCover &&
+      pawn.drafted &&
+      pawn.path.length === 0 &&
+      (pawn.job.type === 'idle' || isSelfTending(pawn));
+
+    if (
+      !isSelfTending(pawn) &&
+      !isCoverIdle &&
+      !isHandsFreeBinding &&
+      !isFleeingSelfDefenseFlicker
+    ) {
+      getSelfTendMap(state, false)?.delete(pawn.id);
+      continue;
+    }
+
+    session.elapsed += dt;
+    if (session.elapsed >= session.duration) {
+      getSelfTendMap(state, false)?.delete(pawn.id);
+      completeEmergencySelfTend(state, pawn, session);
+      continue;
+    }
+
+    const label = session.usesMedicine ? SELF_TEND_MEDICINE_LABEL : SELF_TEND_BARE_LABEL;
+    if (isSelfTending(pawn) || isFleeingSelfDefenseFlicker) {
+      pawn.path = [];
+      pawn.job = {
+        type: session.fromCover ? 'idle' : 'shelter',
+        targetId: pawn.id,
+        progress: Math.max(0, Number((session.elapsed - dt).toFixed(3))),
+        progressMax: session.duration,
+        label,
+      };
+    } else if (isCoverIdle) {
+      pawn.job = {
+        type: 'idle',
+        targetId: pawn.id,
+        progress: Number(session.elapsed.toFixed(3)),
+        progressMax: session.duration,
+        label,
+      };
+    }
+  }
+}
+
 // Picking a job that the next needs check will cancel resets its progress
 // every 0.6 s. Apply the same limits to new and ongoing work.
 function urgentJob(job: PawnJob['type']) {
@@ -323,7 +611,7 @@ function urgentJob(job: PawnJob['type']) {
 }
 
 function needsInterrupt(state: GameState, pawn: Pawn, job: PawnJob['type']) {
-  if (urgentJob(job)) return false;
+  if (urgentJob(job) || isSelfTending(pawn)) return false;
   if (pawn.food <= 14 && (state.resources.meal > mealHeld(state) || state.resources.raw_food > 0)) return true;
   return job !== 'sleep' && (pawn.rest <= 10 ||
     (pawn.rest < 42 && (pawn.mourning?.until ?? 0) > state.gameTime && job !== 'warm_up'));
@@ -333,9 +621,19 @@ export function shouldPreemptJob(state: GameState, pawn: Pawn): boolean {
   if (pawn.drafted || pawn.downed || pawn.dead || pawn.mentalBreakUntil > state.gameTime) {
     return false;
   }
+  if (isSelfTending(pawn) || hasActiveSelfTend(state, pawn)) {
+    return false;
+  }
   const j = pawn.job.type;
   if (j === 'idle' || urgentJob(j)) {
     return false;
+  }
+  // Preempt non-urgent work immediately when life-threatening bleeding can be self-tended.
+  if (
+    (pawn.bleeding >= 0.45 || (pawn.bleeding > SELF_TEND_BLEED_THRESHOLD && pawn.hp < pawn.maxHp * 0.5)) &&
+    canEmergencySelfTend(state, pawn)
+  ) {
+    return true;
   }
   const idx = getColonyIndex(state);
   // Interrupt immediately if an unclaimed fire is within 9.5 tiles!
@@ -514,6 +812,32 @@ export function chooseUtilityJob(
         apply: () => dispatch(state, downedAlly, true, pawn, false, care.reason),
       });
     }
+  }
+
+  // 2b. EMERGENCY FIELD SELF-TEND (RimWorld-style self-bandaging for bleeding survivors)
+  // Triggers ONLY for standing colonists with active bleeding (> 0.20), no immediate hostile
+  // within 4 tiles, and no healthier medic already tending them. Healthy colonists untouched.
+  const selfTendLifeThreatening = pawn.bleeding >= 0.45 || pawn.hp < pawn.maxHp * 0.5;
+  const continuingBareStaunch = pawn.job.label === 'Bleeding slowed';
+  if (
+    canEmergencySelfTend(state, pawn) &&
+    (handsFreeActive(state) || selfTendLifeThreatening || continuingBareStaunch)
+  ) {
+    const usesMed = state.resources.medicine >= 1;
+    const estSec = computeSelfTendWorkDuration(state, pawn, usesMed);
+    const lifeThreatening = selfTendLifeThreatening;
+    const critical = pawn.bleeding >= 0.8 || pawn.hp < pawn.maxHp * 0.35;
+    const selfTendScore = critical ? 105 : lifeThreatening ? 96 : 84;
+    const supplyNote = usesMed
+      ? `using 1 medicine (~${estSec.toFixed(1)}s, medical ${pawn.skills.medical})`
+      : `bare-hand cloth staunching at 60% effectiveness (~${estSec.toFixed(1)}s, medical ${pawn.skills.medical})`;
+    candidates.push({
+      jobType: 'tend',
+      label: 'Emergency Self-Tend',
+      score: selfTendScore,
+      reason: `active bleeding (${pawn.bleeding.toFixed(2)}/s, ${Math.round(pawn.hp)}/${pawn.maxHp} HP) with no medic tending — ${supplyNote}`,
+      apply: () => startEmergencySelfTend(state, pawn),
+    });
   }
 
   // 3. EAT (Urgent hunger OR shared dinner window)
@@ -2686,6 +3010,7 @@ export function resetColonyIdleTelemetry(state: GameState): void {
 
 export function classifyPawnActivity(pawn: Pawn): ActivityBucket {
   const j = pawn.job;
+  if (isSelfTending(pawn)) return 'recovery';
   if (j.type === 'idle' || j.type === 'wander_break') return 'idle';
   if (j.type === 'eat' || j.type === 'sleep' || j.type === 'warm_up' || j.type === 'shelter') {
     return 'recovery';
@@ -3112,6 +3437,7 @@ function recordIdleEvaluation(
  */
 export function sampleColonyActivity(state: GameState, dt: number): void {
   if (!(dt > 0)) return;
+  stepEmergencySelfTend(state, dt);
   const ambientTemp = getAmbientTemperature(state);
   for (const pawn of state.pawns) {
     if (pawn.faction !== 'colony' || pawn.dead || !isAtCamp(pawn)) continue;
