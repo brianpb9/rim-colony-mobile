@@ -6,9 +6,12 @@ import { findSites, safeTrees, withinArea } from './ai/projectSites';
 import { isScheduleSleepHour } from './ai/utility';
 import { availableForAssignment, isAtCamp } from './character/journey';
 import {
-  clothStock, craftCarvedSculpture, craftFrontierManual, fiberShort, isKit, kitPatterns,
-  MAX_CARVED_SCULPTURES, MAX_FRONTIER_MANUALS, pendingSewing, releaseIndoorDepotPickups,
-  sewingSpots, startTailoring, stationIssue, stepIndoorWardrobeAndArmoryPickup,
+  APPAREL_MEND_CLOTH_COST,
+  APPAREL_MEND_WOOD_FALLBACK_COST,
+  clothStock, craftCarvedSculpture, craftFrontierManual, fiberShort, findApparelMendingStation,
+  isKit, kitPatterns, MAX_CARVED_SCULPTURES, MAX_FRONTIER_MANUALS, mendColonistApparel,
+  pendingSewing, releaseIndoorDepotPickups, sewingSpots, startTailoring, stationIssue,
+  stepIndoorWardrobeAndArmoryPickup, TATTERED_COAT_THRESHOLD,
   type KitKind, type Pattern, type Tailoring,
 } from './character/wardrobe';
 import { getColonyIndex } from './colonyIndex';
@@ -25,11 +28,14 @@ import {
 } from './ai/workshop';
 import {
   boostWeaponOrder,
+  findForgeOrWorkbenchStation,
   hasWeaponCraftStation,
   HEIRLOOM_TIER_WEAPONS,
+  HELMET_REFURBISH_COSTS,
   orderBlock,
   queueAutoHeirloomWeapon,
   queueWeapon,
+  refurbishColonistHelmet,
   selectAutoHeirloomWeapon,
   STARTER_WEAPON_TYPES,
   weaponQueue,
@@ -89,6 +95,7 @@ declare module './types' {
 type Proposal={person:Pawn;kind:Tool;score:number;why:string};
 type Review={next:number;note:string;candidate?:Proposal;lastTime?:number};
 const reviews=new WeakMap<GameState,Review>();
+const gearMaintenanceCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -122,6 +129,7 @@ export function releaseIndustry(s:GameState) {
   releasePickups(s);
   releaseIndoorDepotPickups(s);
   reviews.delete(s);
+  gearMaintenanceCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -903,6 +911,123 @@ function assign(s:GameState,r:Review) {
   }
 }
 
+export const AUTO_HELMET_REFURBISH_THRESHOLD = 55;
+export const AUTO_GEAR_MAINT_COOLDOWN_SEC = 18;
+
+export interface AutoGearMaintenanceResult {
+  acted: boolean;
+  kind?: 'apparel' | 'helmet';
+  pawnId?: string;
+  actorId?: string;
+  reason?: string;
+}
+
+/**
+ * Wave 24 Track 2 — Autonomous Workshop Gear Maintenance:
+ * When Autopilot is active in safe camp conditions with an operational sewing bench/loom or forge
+ * and healthy material buffers (strictly honoring `weaponQueue(state).length > 0` steel shield
+ * and player sewing orders), automatically refurbishes battered helmets (`< 55%`) or mends
+ * tattered apparel (`< 50%`) using real material debits and a bounded cooldown.
+ */
+export function stepAutonomousGearMaintenance(s: GameState): AutoGearMaintenanceResult {
+  if (!permitted(s) || unsafe(s)) {
+    return { acted: false, reason: 'not_permitted_or_unsafe' };
+  }
+  const nextAllowed = gearMaintenanceCooldown.get(s) ?? -Infinity;
+  if (s.gameTime < nextAllowed) {
+    return { acted: false, reason: 'cooldown' };
+  }
+
+  const crew = s.pawns.filter(local);
+  const actor = crew
+    .filter(
+      (p) =>
+        !p.downed &&
+        !p.drafted &&
+        !p.bleeding &&
+        p.mentalBreakUntil <= s.gameTime &&
+        !isScheduleSleepHour(p, s.hour) &&
+        p.food >= 28 &&
+        p.rest >= 28
+    )
+    .sort((a, b) => b.skills.construction - a.skills.construction || a.id.localeCompare(b.id))[0];
+  if (!actor) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const wq = weaponQueue(s);
+  const hasQueuedWeapons = wq.length > 0;
+  const pendingWorkshopWood = workshop(s).orders.reduce(
+    (sum, o) => sum + (o.product === 'bread' ? 1 : o.product === 'dressing' || o.product === 'tools' || o.product === 'picks' ? 2 : o.product === 'tincture' ? 1 : 0),
+    0
+  );
+  const pendingWorkshopSteel = workshop(s).orders.reduce(
+    (sum, o) => sum + (o.product === 'tools' ? 4 : o.product === 'picks' ? 5 : 0),
+    0
+  );
+  const pendingWeaponWood = wq.reduce((sum, o) => sum + (WEAPONS[o.weapon].craftCost?.wood ?? 0), 0);
+  const pendingWeaponSteel = wq.reduce((sum, o) => sum + (WEAPONS[o.weapon].craftCost?.steel ?? 0), 0);
+
+  const spareWood = Math.floor(s.resources.wood) - pendingWorkshopWood - pendingWeaponWood;
+  const spareSteel = Math.floor(s.resources.steel) - pendingWorkshopSteel - pendingWeaponSteel;
+  const baseWoodReserve = Math.max(s.autonomy!.policy.reserve, neighborhoodDemand(s), 24);
+  const shield = computeWeaponForgeSteelShield(s);
+  const helmetSteelFloor = Math.max(24, shield.baseReserve);
+  const hasPendingPlayerSewing = pendingSewing(s).length > 0;
+
+  // 1. Battered Helmet Refurbishing (< 55% condition) at an operational forge
+  const forgeStation = findForgeOrWorkbenchStation(s, { forgeOnly: true });
+  if (forgeStation) {
+    const batteredHelmets = crew
+      .filter((p) => Boolean(p.helmet && Number.isFinite(p.helmet.condition) && p.helmet.condition < AUTO_HELMET_REFURBISH_THRESHOLD))
+      .sort((a, b) => a.helmet!.condition - b.helmet!.condition || a.id.localeCompare(b.id));
+    for (const target of batteredHelmets) {
+      const kind = target.helmet!.kind;
+      const cost = HELMET_REFURBISH_COSTS[kind];
+      if (!cost) continue;
+      if (cost.steel > 0) {
+        // Strict Suite 110 steel shield: never spend steel on helmets while any weapon order is queued!
+        if (hasQueuedWeapons) continue;
+        if (spareSteel - cost.steel < helmetSteelFloor) continue;
+      }
+      if (cost.cloth > 0) {
+        if (hasPendingPlayerSewing || clothStock(s).cloth < cost.cloth) continue;
+      }
+      const res = refurbishColonistHelmet(s, target.id, actor.id);
+      if (res.ok) {
+        gearMaintenanceCooldown.set(s, s.gameTime + AUTO_GEAR_MAINT_COOLDOWN_SEC);
+        return { acted: true, kind: 'helmet', pawnId: target.id, actorId: actor.id };
+      }
+    }
+  }
+
+  // 2. Tattered Apparel Mending (< 50% condition) at an operational sewing_table or loom
+  const sewingStation = findApparelMendingStation(s, { dedicatedOnly: true });
+  if (sewingStation && !hasPendingPlayerSewing) {
+    const tatteredWearers = crew
+      .filter(
+        (p) =>
+          !p.sewingRequest &&
+          !p.job.depotPickup &&
+          Boolean(p.worn && Number.isFinite(p.worn.condition) && p.worn.condition < TATTERED_COAT_THRESHOLD)
+      )
+      .sort((a, b) => a.worn!.condition - b.worn!.condition || a.id.localeCompare(b.id));
+    const hasClothBuffer = clothStock(s).cloth >= APPAREL_MEND_CLOTH_COST;
+    const hasWoodBuffer =
+      !hasQueuedWeapons && spareWood - APPAREL_MEND_WOOD_FALLBACK_COST >= baseWoodReserve;
+    if (tatteredWearers.length > 0 && (hasClothBuffer || hasWoodBuffer)) {
+      const target = tatteredWearers[0];
+      const res = mendColonistApparel(s, target.id, actor.id);
+      if (res.ok) {
+        gearMaintenanceCooldown.set(s, s.gameTime + AUTO_GEAR_MAINT_COOLDOWN_SEC);
+        return { acted: true, kind: 'apparel', pawnId: target.id, actorId: actor.id };
+      }
+    }
+  }
+
+  return { acted: false, reason: 'nothing_needed_or_buffered' };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -934,6 +1059,12 @@ export function stepAutoIndustry(s:GameState) {
     }
   }
   if(unsafe(s))return;
+  const gearMaint=stepAutonomousGearMaintenance(s);
+  if(gearMaint.acted){
+    r.note=gearMaint.kind==='helmet'
+      ? 'Refurbished battered combat helmet at the forge.'
+      : 'Mended tattered colonist apparel at the sewing bench.';
+  }
   // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
   // (or immediately if any quota was 1-tap `!` boosted, or weapons-only when an adult is still unarmed).
   const hasHearth=(index.structureCounts.campfire??0)>0 || (index.structureCounts.stove??0)>0;

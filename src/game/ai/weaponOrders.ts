@@ -19,6 +19,7 @@ import {
   salvageGearForBlueprint,
 } from '../production/modularCraft';
 import {
+  archiveTrackedItem,
   equipTrackedItem,
   listTrackedItems,
   recordWeaponKillDeed,
@@ -605,4 +606,294 @@ export function selectAutoHelmetForColony(
     }
   }
   return null;
+}
+
+// ============================================================================
+// Wave 24 Track 2 — Paid Helmet Refurbishing & Surplus Weapon Salvage Loop
+// ============================================================================
+
+export const HELMET_REFURBISH_THRESHOLD = 90;
+
+export const HELMET_REFURBISH_COSTS: Record<HelmetKind, { cloth: number; steel: number }> = {
+  cloth_hood: { cloth: 2, steel: 0 },
+  steel_helmet: { cloth: 0, steel: 4 },
+  flak_helmet: { cloth: 0, steel: 6 },
+};
+
+export interface HelmetRefurbishResult {
+  ok: boolean;
+  reason?: string;
+  pawnId?: string;
+  actorId?: string;
+  helmetId?: string;
+  helmetKind?: HelmetKind;
+  beforeCondition?: number;
+  afterCondition?: number;
+  rescuedDamaged?: boolean;
+  costPaid?: { cloth: number; steel: number };
+  xpGained?: number;
+  station?: string;
+}
+
+export interface WeaponSalvageResult {
+  ok: boolean;
+  reason?: string;
+  weaponId?: WeaponType;
+  weaponName?: string;
+  remainingStash?: number;
+  refunded?: { steel: number; wood: number };
+  station?: string;
+}
+
+function isOperationalForgeOrBenchTile(t: Tile | undefined, forgeOnly = false): boolean {
+  if (!t || !t.structure) return false;
+  if (t.fire || t.blueprint || t.designation === 'deconstruct') return false;
+  if (!(t.structure.hp > 0)) return false;
+  const kind = t.structure.type as string;
+  if (forgeOnly) return kind === 'forge';
+  return kind === 'forge' || kind === 'table' || kind === 'workbench';
+}
+
+/**
+ * Locate an operational `forge` or `table`/`workbench` for helmet refurbishing and weapon salvage.
+ * Prefers `forge` over `table`/`workbench`. When `forgeOnly` is true, requires an operational `forge`.
+ */
+export function findForgeOrWorkbenchStation(
+  state: GameState,
+  options?: { forgeOnly?: boolean }
+): Tile | null {
+  const forgeOnly = Boolean(options?.forgeOnly);
+  const idx = getColonyIndex(state).structureTiles;
+  const indexed: Tile[] = [
+    ...(idx.forge ?? []),
+    ...(forgeOnly ? [] : (idx.table ?? [])),
+  ];
+  for (const t of indexed) {
+    if (isOperationalForgeOrBenchTile(t, forgeOnly)) return t;
+  }
+  if (Array.isArray(state.tiles)) {
+    let fallback: Tile | null = null;
+    for (const row of state.tiles) {
+      if (!Array.isArray(row)) continue;
+      for (const t of row) {
+        if (!isOperationalForgeOrBenchTile(t, forgeOnly)) continue;
+        if (t.structure!.type === 'forge') return t;
+        if (!fallback) fallback = t;
+      }
+    }
+    if (fallback) return fallback;
+  }
+  return null;
+}
+
+/**
+ * Restore a colonist's damaged helmet (`condition < 90`) back to `100` durability.
+ * Strictly requires an operational `forge` or `table`/`workbench` AND tier-accurate real materials:
+ * - `cloth_hood`: 2 cloth
+ * - `steel_helmet`: 4 steel
+ * - `flak_helmet`: 6 steel
+ * ZERO freebies. Awards bounded Crafting XP to the actor.
+ */
+export function refurbishColonistHelmet(
+  state: GameState,
+  pawnId: string,
+  actorId?: string
+): HelmetRefurbishResult {
+  const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead && isAtCamp(p));
+  if (!pawn) {
+    return { ok: false, reason: 'Colonist not found at camp.' };
+  }
+  const helmet = pawn.helmet;
+  if (!helmet || !HELMETS[helmet.kind]) {
+    return { ok: false, reason: 'Colonist is not wearing a helmet.' };
+  }
+  if (!Number.isFinite(helmet.condition) || helmet.condition >= HELMET_REFURBISH_THRESHOLD) {
+    return { ok: false, reason: 'Helmet does not need refurbishing (condition >= 90%).' };
+  }
+
+  let actor: Pawn | undefined;
+  if (actorId !== undefined) {
+    actor = state.pawns.find(
+      (p) => p.id === actorId && p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
+    );
+    if (!actor) {
+      return { ok: false, reason: 'Refurbishing actor is unavailable at camp.' };
+    }
+  } else {
+    actor = !pawn.downed
+      ? pawn
+      : state.pawns.find((p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p));
+    if (!actor) {
+      return { ok: false, reason: 'No able colonist available to refurbish helmet.' };
+    }
+  }
+
+  const station = findForgeOrWorkbenchStation(state);
+  if (!station) {
+    return { ok: false, reason: 'Requires an operational forge or workbench.' };
+  }
+
+  const cost = HELMET_REFURBISH_COSTS[helmet.kind];
+  if (cost.cloth > 0) {
+    const clothAvail = state.wardrobe && Number.isFinite(state.wardrobe.cloth) ? state.wardrobe.cloth : 0;
+    if (clothAvail < cost.cloth) {
+      return { ok: false, reason: `Need ${cost.cloth} cloth to refurbish ${HELMETS[helmet.kind].name}.` };
+    }
+    state.wardrobe!.cloth = Math.max(0, clothAvail - cost.cloth);
+  }
+  if (cost.steel > 0) {
+    const steelAvail = Number.isFinite(state.resources.steel) ? state.resources.steel : 0;
+    if (steelAvail < cost.steel) {
+      return { ok: false, reason: `Need ${cost.steel} steel to refurbish ${HELMETS[helmet.kind].name}.` };
+    }
+    state.resources.steel = Math.max(0, steelAvail - cost.steel);
+  }
+
+  const beforeCondition = Math.max(0, Math.min(100, helmet.condition));
+  const rescuedDamaged = beforeCondition < 50;
+  helmet.condition = 100;
+
+  const skillBefore = actor.skills.construction ?? 0;
+  learnFromWork(state, actor, 'construction', 0.35, 'refurbish-' + helmet.kind);
+  const xpGained = Math.max(0, (actor.skills.construction ?? 0) - skillBefore);
+
+  const def = HELMETS[helmet.kind];
+  const costText = cost.cloth > 0 ? `${cost.cloth} cloth` : `${cost.steel} steel`;
+
+  if (rescuedDamaged) {
+    addThought(pawn, 'refurbished_helmet', 'Wearing refurbished combat helmet', 2, 120, state.gameTime);
+  }
+
+  sound.play('build');
+  addFloatingText(state, pawn.x, pawn.y - 0.5, `Refurbished ${def.name}`, '#93c5fd');
+  emitLiving(state, {
+    kind: 'effect',
+    actor: actor.id,
+    plan: `refurbish-${helmet.id}`,
+    action: 'refurbish',
+    target: pawn.id,
+    before: `${def.name} (${Math.floor(beforeCondition)}%)`,
+    after: `${def.name} (100%)`,
+    text: `${actor.name} refurbished ${pawn.name}'s ${def.name} using ${costText}.`,
+    x: station.x,
+    y: station.y,
+  });
+
+  return {
+    ok: true,
+    pawnId: pawn.id,
+    actorId: actor.id,
+    helmetId: helmet.id,
+    helmetKind: helmet.kind,
+    beforeCondition,
+    afterCondition: 100,
+    rescuedDamaged,
+    costPaid: { ...cost },
+    xpGained,
+    station: station.structure!.type,
+  };
+}
+
+/**
+ * Pure scrap refund calculation for salvaging 1 surplus weapon.
+ * Strictly less than craft cost (< 50% of each base material) so ZERO craft-salvage arbitrage exists.
+ */
+export function computeWeaponSalvageRefund(
+  weaponId: WeaponType
+): { steel: number; wood: number } | null {
+  if (!weaponId || weaponId === 'fists') return null;
+  const def = WEAPONS[weaponId];
+  const cost = def?.craftCost;
+  if (!def || !cost) return null;
+  const baseSteel = Number.isFinite(cost.steel) && (cost.steel ?? 0) > 0 ? cost.steel! : 0;
+  const baseWood = Number.isFinite(cost.wood) && (cost.wood ?? 0) > 0 ? cost.wood! : 0;
+  const steel = baseSteel > 0 ? Math.min(baseSteel - 1, Math.max(1, Math.floor(baseSteel * 0.45))) : 0;
+  const wood = baseWood > 0 ? Math.min(baseWood - 1, Math.max(1, Math.floor(baseWood * 0.4))) : 0;
+  if (steel <= 0 && wood <= 0) return null;
+  return { steel, wood };
+}
+
+/**
+ * Dismantle 1 unequipped surplus weapon from `state.weaponStash[weaponId]` at an operational
+ * `forge` or `table`/`workbench`, refunding partial real scrap strictly below craft cost
+ * (ZERO infinite-resource craft-salvage arbitrage). Refuses `fists` or missing stock.
+ */
+export function salvageSurplusWeapon(
+  state: GameState,
+  weaponId: WeaponType
+): WeaponSalvageResult {
+  if (!weaponId || weaponId === 'fists') {
+    return { ok: false, reason: 'Cannot salvage fists.' };
+  }
+  const refund = computeWeaponSalvageRefund(weaponId);
+  if (!refund) {
+    return { ok: false, reason: 'Weapon cannot be salvaged.' };
+  }
+  const station = findForgeOrWorkbenchStation(state);
+  if (!station) {
+    return { ok: false, reason: 'Requires an operational forge or workbench.' };
+  }
+  const currentCount = state.weaponStash?.[weaponId] ?? 0;
+  if (!Number.isSafeInteger(currentCount) || currentCount < 1) {
+    return { ok: false, reason: `No unequipped ${WEAPONS[weaponId].name} in weapon stash.` };
+  }
+
+  const nextCount = currentCount - 1;
+  state.weaponStash![weaponId] = nextCount;
+  if (refund.steel > 0) {
+    state.resources.steel = (Number.isFinite(state.resources.steel) ? state.resources.steel : 0) + refund.steel;
+  }
+  if (refund.wood > 0) {
+    state.resources.wood = (Number.isFinite(state.resources.wood) ? state.resources.wood : 0) + refund.wood;
+  }
+
+  // Keep unheld Fit marks & stored TrackedItem lineage strictly within remaining stash count.
+  if (Array.isArray(state.weaponOrders?.fits)) {
+    const unheld = state.weaponOrders.fits
+      .filter((f) => f.weapon === weaponId && f.holder === undefined)
+      .sort((a, b) => a.points - b.points || a.id - b.id);
+    if (unheld.length > nextCount) {
+      const drop = unheld[0];
+      const dropIdx = state.weaponOrders.fits.indexOf(drop);
+      if (dropIdx >= 0) state.weaponOrders.fits.splice(dropIdx, 1);
+    }
+  }
+  if (state.itemLineage?.it?.length) {
+    const storedTracked = listTrackedItems(state, { category: 'weapon', location: 'colony_storage' })
+      .filter((i) => i.baseKind === weaponId)
+      .sort((a, b) => a.renownScore - b.renownScore);
+    if (storedTracked.length > nextCount) {
+      archiveTrackedItem(state, storedTracked[0].id, 'salvaged', 'Salvaged surplus weapon for scrap', state.day);
+    }
+  }
+
+  const def = WEAPONS[weaponId];
+  const parts: string[] = [];
+  if (refund.steel > 0) parts.push(`+${refund.steel} steel`);
+  if (refund.wood > 0) parts.push(`+${refund.wood} wood`);
+  const scrapSummary = parts.join(', ');
+
+  sound.play('build');
+  addFloatingText(state, station.x + 0.5, station.y - 0.3, `Salvaged ${def.name} (${scrapSummary})`, '#fbbf24');
+  emitLiving(state, {
+    kind: 'effect',
+    actor: 'colony',
+    plan: `salvage-${weaponId}`,
+    action: 'salvage',
+    target: weaponId,
+    before: `${currentCount} ${def.name}`,
+    after: `${nextCount} ${def.name} (${scrapSummary})`,
+    text: `Salvaged surplus ${def.name} at the ${station.structure!.type === 'forge' ? 'forge' : 'workbench'} for ${scrapSummary}.`,
+    x: station.x,
+    y: station.y,
+  });
+
+  return {
+    ok: true,
+    weaponId,
+    weaponName: def.name,
+    remainingStash: nextCount,
+    refunded: refund,
+    station: station.structure!.type,
+  };
 }

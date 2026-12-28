@@ -84,6 +84,7 @@ import {
 import { BUILD_MENU_ORDER, SECONDS_PER_DAY, ROOM_PREFABS, STRUCTURES, TECH_TREE, TILE_SIZE } from './game/constants';
 import { isTileIndoors } from './game/colonyIndex';
 import {
+  applyToolAtTile,
   canApplyAidNow,
   criticalBloodLoss,
   isWithdrawingUnderTruce,
@@ -233,6 +234,9 @@ const LiveDramaRibbon = lazy(() =>
 );
 const ZoneSheet = lazy(() => import('./components/ZoneSheet').then((m) => ({ default: m.ZoneSheet })));
 const ZoneUndo = lazy(() => import('./components/ZoneSheet').then((m) => ({ default: m.ZoneUndo })));
+const TileContextCard = lazy(() =>
+  import('./components/TileContextCard').then((m) => ({ default: m.TileContextCard }))
+);
 const ColonyBrain = lazy(() =>
   import('./components/ColonyBrain').then((m) => {
     loadedCouncil = { councilTick: m.councilTick, stopCouncil: m.stopCouncil };
@@ -279,6 +283,16 @@ const MOVABLE_STRUCTURE_TYPES: ReadonlySet<Structure['type']> = new Set([
   'heater',
   'cooler',
   'shelf',
+]);
+
+const TILE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set([
+  'shelf',
+  'stockpile',
+  'ship_reactor',
+  'ship_beam',
+  'ship_engine',
+  'ship_ai_core',
+  'ship_casket',
 ]);
 
 interface UiSettings {
@@ -1297,6 +1311,11 @@ export function App() {
     ? state.tiles[inspectedStructureTile.y]?.[inspectedStructureTile.x] ?? null
     : null;
   const inspectedStructure = inspectedTile?.structure ?? null;
+  const isTileContextTarget = Boolean(
+    inspectedTile &&
+      ((inspectedTile.structure && TILE_CONTEXT_STRUCTURES.has(inspectedTile.structure.type)) ||
+        (!inspectedTile.structure && inspectedTile.zone === 'stockpile'))
+  );
   const movingTile = movingStructureFrom
     ? state.tiles[movingStructureFrom.y]?.[movingStructureFrom.x] ?? null
     : null;
@@ -1455,7 +1474,7 @@ export function App() {
         y + (side ? 0 : window.innerHeight*.275/scale));
     },
   };
-  const freeHUD = !anyFullModalOpen && !selectedPawn && !inspectedStructure && !resourcePopover &&
+  const freeHUD = !anyFullModalOpen && !selectedPawn && !inspectedStructure && !isTileContextTarget && !resourcePopover &&
     !movingStructureFrom && !criticalTriage && !critical && !isTacticalMode && !state.victory && !state.gameOver &&
     dockTab === 'select' && activeTool.category === 'select';
   const showCamp = !delegatedSession && freeHUD && !activeStoryPrototypeCard && !pendingReciprocityOffer && !activePostRaidProposal &&
@@ -1562,7 +1581,7 @@ export function App() {
         onZoneNotice={text=>showToast(text,false)}
         onTileTap={(tx, ty) => {
           const tile = stateRef.current.tiles[ty]?.[tx];
-          if (tile?.structure) {
+          if (tile?.structure || tile?.zone === 'stockpile') {
             sound.unlock();
             sound.play('click');
             setInspectedStructureTile({ x: tx, y: ty });
@@ -1978,6 +1997,16 @@ export function App() {
         {!anyFullModalOpen && !state.gameOver && !state.victory && (activeMortalChoice || (activeStorylet && !compactLandscapeBuildOpen)) && (
           <div
             data-testid="hud-storylet-bar"
+            data-landscape-lane={shortLandscape ? 'clear-portraits' : undefined}
+            style={
+              shortLandscape
+                ? {
+                    marginLeft: '216px',
+                    maxWidth: 'min(204px, calc(100vw - 240px))',
+                    marginBottom: '2px',
+                  }
+                : undefined
+            }
             className={`rf-hud-storylet-bar pointer-events-auto flex flex-wrap items-center gap-1.5 ${
               shortLandscape ? 'self-start justify-start ml-[160px] max-w-[248px]' : 'self-center justify-center'
             }`}
@@ -3269,8 +3298,61 @@ export function App() {
           </div>
         )}
 
+        {/* 1-TAP MAP TILE CONTEXT INSPECTOR (Indoor Shelf / Stockpile & Modular Starship Modules) */}
+        {isTileContextTarget &&
+          inspectedStructureTile &&
+          !movingStructureFrom &&
+          !anyFullModalOpen &&
+          dockTab === 'select' && (
+            <Suspense fallback={null}>
+              <TileContextCard
+                state={state}
+                tx={inspectedStructureTile.x}
+                ty={inspectedStructureTile.y}
+                compactLandscape={compactLandscape}
+                onClose={() => setInspectedStructureTile(null)}
+                onOpenDepotLedger={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  setInspectedStructureTile(null);
+                  setResearchTradeTab('overview');
+                }}
+                onDeconstruct={(tx, ty, title) => {
+                  sound.unlock();
+                  const ok = applyToolAtTile(
+                    state,
+                    tx,
+                    ty,
+                    { category: 'orders', action: 'deconstruct', confirmedStructure: true },
+                    false,
+                    true
+                  );
+                  if (ok) {
+                    sound.play('click');
+                    showToast(`Marked ${title} for deconstruction.`, true);
+                  }
+                  forceUiSync();
+                }}
+                onLaunchStarship={() => {
+                  sound.unlock();
+                  if (startShipLaunch(state)) {
+                    void performSave(true);
+                  }
+                  forceUiSync();
+                }}
+                onOpenLaunchStatus={() => {
+                  sound.unlock();
+                  sound.play('click');
+                  setInspectedStructureTile(null);
+                  setLaunchOpen(true);
+                }}
+              />
+            </Suspense>
+          )}
+
         {/* 1-TAP OBJECT HISTORY & STRUCTURE INSPECTOR CARD (Non-blocking, above dock) */}
-        {inspectedStructure &&
+        {!isTileContextTarget &&
+          inspectedStructure &&
           inspectedStructureTile &&
           !movingStructureFrom &&
           !anyFullModalOpen &&
@@ -3990,10 +4072,13 @@ export function App() {
               {showBuildInfo && activeBuildDef && (
                 <div
                   data-testid="build-structure-info"
+                  data-portrait-clearance={!compactLandscape && !isWide ? 'side-rail-safe' : undefined}
                   className={`pointer-events-auto rim-panel-warm rounded-xl border border-[#E8AD55]/75 shadow-2xl text-xs ${
                     compactLandscape
                       ? 'flex-1 min-w-0 px-2.5 py-1.5 space-y-0.5'
-                      : 'w-full px-3 py-2 space-y-1.5'
+                      : !isWide
+                        ? 'self-start w-full max-w-[calc(100vw-68px)] px-3 py-2 space-y-1.5'
+                        : 'w-full px-3 py-2 space-y-1.5'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">

@@ -181,6 +181,7 @@ export interface WatchDistrictChip {
 export interface WatchTradePulseItem {
   kind: 'contract_ready' | 'market_boom';
   label: string;
+  compactLabel: string;
   detail: string;
   readyContractCount: number;
   topContractId: string | null;
@@ -188,6 +189,27 @@ export interface WatchTradePulseItem {
   marketEventName: string;
   boomCommodityLabel: string | null;
   boomDeltaPct: number;
+}
+
+/**
+ * Formats the WatchBar Market Boom / Contract pill cleanly by viewport width:
+ * narrow portrait (< 480px) drops the verbose "Market Boom · " prefix (e.g. "Medicine +25%")
+ * so nothing truncates mid-delta, while landscape/wide (>= 480px) keeps the full label.
+ */
+export function formatWatchTradePulseLabel(
+  tradePulse: Pick<
+    WatchTradePulseItem,
+    'kind' | 'label' | 'compactLabel' | 'boomCommodityLabel' | 'boomDeltaPct'
+  >,
+  viewportWidth?: number
+): string {
+  if (typeof viewportWidth === 'number' && viewportWidth < 480 && tradePulse.kind === 'market_boom') {
+    if (tradePulse.compactLabel) return tradePulse.compactLabel;
+    if (tradePulse.boomCommodityLabel) {
+      return `${tradePulse.boomCommodityLabel} +${tradePulse.boomDeltaPct}%`;
+    }
+  }
+  return tradePulse.label;
 }
 
 export interface WatchBarViewModel {
@@ -719,6 +741,7 @@ export function buildWatchTradePulse(state: GameState): WatchTradePulseItem | nu
     return {
       kind: 'contract_ready',
       label,
+      compactLabel: label,
       detail,
       readyContractCount: readyCount,
       topContractId: top.contractId,
@@ -730,7 +753,8 @@ export function buildWatchTradePulse(state: GameState): WatchTradePulseItem | nu
   }
 
   if (topBoom) {
-    const label = `Market Boom · ${topBoom.label} +${topBoom.deltaPct}%`;
+    const compactLabel = `${topBoom.label} +${topBoom.deltaPct}%`;
+    const label = `Market Boom · ${compactLabel}`;
     const detail =
       adviserModule.sanitizeCouncilText(
         `${summary.marketHeadline} (${summary.daysUntilMarketShift}d left). ${summary.topAction}`,
@@ -739,6 +763,7 @@ export function buildWatchTradePulse(state: GameState): WatchTradePulseItem | nu
     return {
       kind: 'market_boom',
       label,
+      compactLabel,
       detail,
       readyContractCount: 0,
       topContractId: null,
@@ -1341,7 +1366,24 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               }
               aria-hidden
             />
-            <span className="max-w-[175px] truncate sm:max-w-[280px]">{tradePulse.label}</span>
+            {tradePulse.kind === 'market_boom' ? (
+              <>
+                <span
+                  data-testid="watch-market-boom-compact"
+                  className="min-[480px]:hidden max-w-[175px] truncate"
+                >
+                  {tradePulse.compactLabel}
+                </span>
+                <span
+                  data-testid="watch-market-boom-full"
+                  className="hidden min-[480px]:inline max-w-[175px] truncate sm:max-w-[280px]"
+                >
+                  {tradePulse.label}
+                </span>
+              </>
+            ) : (
+              <span className="max-w-[175px] truncate sm:max-w-[280px]">{tradePulse.label}</span>
+            )}
           </button>
         )}
         {districts.map((d) => (

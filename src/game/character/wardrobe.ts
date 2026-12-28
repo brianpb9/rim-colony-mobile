@@ -4,8 +4,9 @@ import type { GameState, Pawn, RoleType, SkillKey, Tile, WeaponType } from '../t
 import { getColonyIndex, isTileEnclosed } from '../colonyIndex';
 import { WEAPONS } from '../constants';
 import { canColonyReach, findPath, isTileWalkable } from '../pathfinding';
-import { addFloatingText, equipColonistWeapon, getAmbientTemperature, movePawnAlongPath } from '../engine';
+import { addFloatingText, addThought, equipColonistWeapon, getAmbientTemperature, movePawnAlongPath } from '../engine';
 import { emitLiving, handsFreeActive } from '../ai/living';
+import { learnFromWork } from '../social/learning';
 import { availableForAssignment, isAtCamp } from './journey';
 import { freezeAppearance, resolveAppearance } from './appearance';
 import { refreshMemoryNames } from '../story/campLife';
@@ -1095,3 +1096,183 @@ export function stepIndoorWardrobeAndArmoryPickup(s: GameState): boolean {
   return acted;
 }
 
+// ============================================================================
+// Wave 24 Track 2 — Real Paid Apparel Mending (Zero Freebies, Bounded XP)
+// ============================================================================
+
+export const APPAREL_MEND_THRESHOLD = 90;
+export const APPAREL_MEND_CLOTH_COST = 2;
+export const APPAREL_MEND_WOOD_FALLBACK_COST = 4;
+
+export interface ApparelMendResult {
+  ok: boolean;
+  reason?: string;
+  pawnId?: string;
+  actorId?: string;
+  coatId?: string;
+  beforeCondition?: number;
+  afterCondition?: number;
+  rescuedTattered?: boolean;
+  costPaid?: { cloth: number; wood: number };
+  xpGained?: number;
+  station?: string;
+}
+
+function isOperationalBenchTile(t: Tile | undefined, allowed: readonly string[]): boolean {
+  if (!t || !t.structure) return false;
+  if (t.fire || t.blueprint || t.designation === 'deconstruct') return false;
+  if (!(t.structure.hp > 0)) return false;
+  return allowed.includes(t.structure.type as string);
+}
+
+/**
+ * Locate an operational apparel mending bench (`sewing_table`, `loom`, or `table`/`workbench`).
+ * When `dedicatedOnly` is true, requires an actual `sewing_table` or `loom`.
+ */
+export function findApparelMendingStation(
+  state: GameState,
+  options?: { dedicatedOnly?: boolean }
+): Tile | null {
+  const allowed = options?.dedicatedOnly
+    ? (['sewing_table', 'loom'] as const)
+    : (['sewing_table', 'loom', 'table', 'workbench'] as const);
+  const idx = getColonyIndex(state).structureTiles;
+  const indexedCandidates: Tile[] = [
+    ...(idx.sewing_table ?? []),
+    ...(idx.loom ?? []),
+    ...(options?.dedicatedOnly ? [] : (idx.table ?? [])),
+  ];
+  for (const t of indexedCandidates) {
+    if (isOperationalBenchTile(t, allowed)) return t;
+  }
+  if (Array.isArray(state.tiles)) {
+    let fallback: Tile | null = null;
+    for (const row of state.tiles) {
+      if (!Array.isArray(row)) continue;
+      for (const t of row) {
+        if (!isOperationalBenchTile(t, allowed)) continue;
+        if (t.structure!.type === 'sewing_table') return t;
+        if (!fallback || (fallback.structure!.type !== 'loom' && t.structure!.type === 'loom')) {
+          fallback = t;
+        }
+      }
+    }
+    if (fallback) return fallback;
+  }
+  return null;
+}
+
+/**
+ * Restore a colonist's worn/tattered coat (`condition < 90`) back to `100` durability.
+ * Strictly requires an operational `sewing_table`, `loom`, or `table`/`workbench` AND
+ * spends real materials (`cloth >= 2` or `wood >= 4` fallback if `cloth < 2` — ZERO freebies).
+ * Awards bounded Crafting XP to the actor, lifts tattered penalty, and adds a subtle
+ * positive thought + chronicle entry when rescuing a tattered coat (`< 50%`).
+ */
+export function mendColonistApparel(
+  state: GameState,
+  pawnId: string,
+  actorId?: string
+): ApparelMendResult {
+  const pawn = state.pawns.find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead && isAtCamp(p));
+  if (!pawn) {
+    return { ok: false, reason: 'Colonist not found at camp.' };
+  }
+  const coat = pawn.worn;
+  if (!coat) {
+    return { ok: false, reason: 'Colonist is not wearing a coat.' };
+  }
+  if (!Number.isFinite(coat.condition) || coat.condition >= APPAREL_MEND_THRESHOLD) {
+    return { ok: false, reason: 'Garment does not need mending (condition >= 90%).' };
+  }
+
+  let actor: Pawn | undefined;
+  if (actorId !== undefined) {
+    actor = state.pawns.find(
+      (p) => p.id === actorId && p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p)
+    );
+    if (!actor) {
+      return { ok: false, reason: 'Mending actor is unavailable at camp.' };
+    }
+  } else {
+    actor = !pawn.downed
+      ? pawn
+      : state.pawns.find((p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p));
+    if (!actor) {
+      return { ok: false, reason: 'No able colonist available to mend apparel.' };
+    }
+  }
+
+  const station = findApparelMendingStation(state);
+  if (!station) {
+    return { ok: false, reason: 'Requires an operational sewing table, loom, or workbench.' };
+  }
+
+  const availableCloth = clothStock(state).cloth;
+  const availableWood = Number.isFinite(state.resources.wood) ? state.resources.wood : 0;
+  let costPaid: { cloth: number; wood: number };
+  if (availableCloth >= APPAREL_MEND_CLOTH_COST) {
+    ledger(state).cloth -= APPAREL_MEND_CLOTH_COST;
+    costPaid = { cloth: APPAREL_MEND_CLOTH_COST, wood: 0 };
+  } else if (availableWood >= APPAREL_MEND_WOOD_FALLBACK_COST) {
+    state.resources.wood = Math.max(0, availableWood - APPAREL_MEND_WOOD_FALLBACK_COST);
+    costPaid = { cloth: 0, wood: APPAREL_MEND_WOOD_FALLBACK_COST };
+  } else {
+    return { ok: false, reason: 'Need 2 cloth or 4 wood to mend apparel.' };
+  }
+
+  const beforeCondition = Math.max(0, Math.min(100, coat.condition));
+  const rescuedTattered = beforeCondition < TATTERED_COAT_THRESHOLD;
+  coat.condition = 100;
+
+  const skillBefore = actor.skills.construction ?? 0;
+  learnFromWork(state, actor, 'construction', 0.35, 'mend-apparel');
+  const xpGained = Math.max(0, (actor.skills.construction ?? 0) - skillBefore);
+
+  const garmentName = titleCaseGarment(layers[coatType(coat)].name);
+  const costText = costPaid.cloth > 0 ? `${costPaid.cloth} cloth` : `${costPaid.wood} wood`;
+
+  if (rescuedTattered) {
+    addThought(pawn, 'mended_apparel', 'Wearing freshly mended clothes', 3, 120, state.gameTime);
+    if (!state.eventHistory) state.eventHistory = [];
+    state.eventHistory.unshift({
+      id: `mend-apparel-${coat.id}-d${state.day}-${Math.floor(state.gameTime)}`,
+      day: state.day,
+      hour: state.hour,
+      severity: 'good',
+      title: 'Tattered garment mended',
+      detail: `${actor.name} mended ${pawn.name}'s tattered ${garmentName} (${Math.floor(beforeCondition)}% -> 100%) using ${costText}.`,
+      actorId: actor.id,
+      focusX: station.x,
+      focusY: station.y,
+    });
+    if (state.eventHistory.length > 60) state.eventHistory.length = 60;
+  }
+
+  addFloatingText(state, pawn.x, pawn.y - 0.5, `Mended ${garmentName}`, '#86efac');
+  emitLiving(state, {
+    kind: 'effect',
+    actor: actor.id,
+    plan: `mend-${coat.id}`,
+    action: 'mend',
+    target: pawn.id,
+    before: `${garmentName} (${Math.floor(beforeCondition)}%)`,
+    after: `${garmentName} (100%)`,
+    text: `${actor.name} mended ${pawn.name}'s ${garmentName} using ${costText}.`,
+    x: station.x,
+    y: station.y,
+  });
+
+  return {
+    ok: true,
+    pawnId: pawn.id,
+    actorId: actor.id,
+    coatId: coat.id,
+    beforeCondition,
+    afterCondition: 100,
+    rescuedTattered,
+    costPaid,
+    xpGained,
+    station: station.structure!.type,
+  };
+}

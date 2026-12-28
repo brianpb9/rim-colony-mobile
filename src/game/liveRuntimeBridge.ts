@@ -96,7 +96,7 @@ import {
   type StoryletDirectorSummary,
 } from './story/storyletDirector18';
 import { mealHeld } from './story/campLife';
-import type { GameState, Pawn, ResourceType, Tile } from './types';
+import type { FactionId, GameState, Pawn, ResourceType, Tile } from './types';
 import { announce, type NewsCategory } from './world/campNews';
 import {
   ensureGeopoliticsLegacy17,
@@ -130,6 +130,13 @@ import {
   stepOrbitalProgram,
   type TransportAndOrbit17State,
 } from './world/transportAndOrbit17';
+import {
+  ALLIED_AID_MIN_GOODWILL,
+  dispatchDiplomaticGift,
+  getActiveRaidAttackers,
+  requestAlliedAid,
+  stepAlliedRangers,
+} from './world/world';
 import { getWorldDay, syncWorldDay } from './world/worldCalendar';
 
 // ============================================================================
@@ -341,13 +348,32 @@ export interface AutopilotLeaderTradeResult {
   summary?: string;
 }
 
+export interface AutopilotDiplomacyResult {
+  action: 'none' | 'allied_aid' | 'diplomatic_gift';
+  reason:
+    | 'allied_aid_dispatched'
+    | 'diplomatic_gift_sent'
+    | 'game_ended'
+    | 'not_autopilot'
+    | 'care_trader_active'
+    | 'cooldown'
+    | 'no_eligible_action';
+  factionId?: FactionId;
+  factionName?: string;
+  silverSpent: number;
+  goodwillDelta: number;
+  spawnedRangerIds: string[];
+}
+
 interface BridgeRuntimeClock {
+  lastTickSim: number;
   lastCoarseSim: number;
   lastDailyBoundaryDay: number;
   lastAutoContractDay: number;
   lastAutoTraditionDay: number;
   lastAutoRelicDay: number;
   lastAutoFairDay: number;
+  lastAutoDiplomacyGiftDay: number;
   tradedCaravanVisitKeys: Set<string>;
   lastObservedWeatherKey: string;
   lastDeerBushGrowth: number;
@@ -398,12 +424,14 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
   }
 
   const clock: BridgeRuntimeClock = {
+    lastTickSim: -1,
     lastCoarseSim: -Infinity,
     lastDailyBoundaryDay: 0,
     lastAutoContractDay: 0,
     lastAutoTraditionDay: 0,
     lastAutoRelicDay: 0,
     lastAutoFairDay: 0,
+    lastAutoDiplomacyGiftDay: 0,
     tradedCaravanVisitKeys: new Set<string>(),
     lastObservedWeatherKey: '',
     lastDeerBushGrowth: 0,
@@ -2313,6 +2341,182 @@ export function stepAutopilotLeaderTrading(s: GameState): AutopilotLeaderTradeRe
 }
 
 // ============================================================================
+// Wave 24 Track 3: Safe, Conservative Autopilot World Diplomacy
+// ============================================================================
+
+const AUTOPILOT_DIPLOMACY_GIFT_SILVER = 25;
+const AUTOPILOT_DIPLOMACY_GIFT_CADENCE_DAYS = 3;
+
+/**
+ * Safe, conservative Autopilot diplomacy driver (Wave 24 Track 3):
+ * - Runs ONLY when hands-free Autopilot is active (`state.autopilot?.enabled === true` &
+ *   `handsFreeActive(state)`) and `s.care?.active?.kind !== 'trader'` (preserving Suite 61 & 64).
+ * - Severe raid defense: when `>= 3` active non-withdrawing raiders threaten camp OR a colonist
+ *   is downed during an active raid, and an allied faction has `goodwill >= 65`, calls
+ *   `requestAlliedAid` (spending real goodwill, zero freebies).
+ * - Peaceful alliance building: when peaceful (`day >= 5`, `silver >= 280`, `meal >= 40`, no raid
+ *   or emergency, and 3-day cadence elapsed), sends a modest `25` Silver diplomatic gift to a
+ *   neutral/friendly neighbor (`goodwill 20..74`).
+ */
+export function stepAutopilotDiplomacy(s: GameState): AutopilotDiplomacyResult {
+  if (!s || s.gameOver || s.victory) {
+    return {
+      action: 'none',
+      reason: 'game_ended',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+  if (!handsFreeActive(s) || s.autopilot?.enabled !== true) {
+    return {
+      action: 'none',
+      reason: 'not_autopilot',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return {
+      action: 'none',
+      reason: 'care_trader_active',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+
+  const factions = s.factions ?? [];
+  if (factions.length === 0) {
+    return {
+      action: 'none',
+      reason: 'no_eligible_action',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+
+  const campCrew = getLivingAtCampColonists(s);
+  const activeRaiders = getActiveRaidAttackers(s);
+
+  // 1. Severe raid military aid call (only on genuine active non-withdrawing raid)
+  if (activeRaiders.length > 0) {
+    const hasDownedColonist = campCrew.some((p) => p.downed);
+    if (activeRaiders.length >= 3 || hasDownedColonist) {
+      const allies = factions
+        .filter(
+          (f) =>
+            f.kind !== 'pirate' &&
+            f.kind !== 'mech' &&
+            !(f.isEchoColony && f.strength <= 0) &&
+            f.goodwill >= ALLIED_AID_MIN_GOODWILL
+        )
+        .sort((a, b) => b.goodwill - a.goodwill || a.id.localeCompare(b.id));
+
+      for (const ally of allies) {
+        const res = requestAlliedAid(s, ally.id);
+        if (res.ok) {
+          return {
+            action: 'allied_aid',
+            reason: 'allied_aid_dispatched',
+            factionId: ally.id,
+            factionName: ally.name,
+            silverSpent: 0,
+            goodwillDelta: -res.goodwillSpent,
+            spawnedRangerIds: res.spawnedIds,
+          };
+        }
+      }
+    }
+    return {
+      action: 'none',
+      reason: 'no_eligible_action',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+
+  // 2. Peaceful surplus cultivation: modest 25 Silver gift to a neighbor (goodwill 20..74)
+  if (hasActiveColonyEmergency(s, campCrew)) {
+    return {
+      action: 'none',
+      reason: 'no_eligible_action',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+
+  const availableMeals = (s.resources.meal ?? 0) - mealHeld(s);
+  if (
+    s.day < 5 ||
+    (s.resources.silver ?? 0) < 280 ||
+    (s.resources.meal ?? 0) < 40 ||
+    availableMeals < 40
+  ) {
+    return {
+      action: 'none',
+      reason: 'no_eligible_action',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+
+  const clock = getOrCreateClock(s);
+  if (
+    clock.lastAutoDiplomacyGiftDay > 0 &&
+    s.day - clock.lastAutoDiplomacyGiftDay < AUTOPILOT_DIPLOMACY_GIFT_CADENCE_DAYS
+  ) {
+    return {
+      action: 'none',
+      reason: 'cooldown',
+      silverSpent: 0,
+      goodwillDelta: 0,
+      spawnedRangerIds: [],
+    };
+  }
+
+  const neighbors = factions
+    .filter(
+      (f) =>
+        f.kind !== 'pirate' &&
+        f.kind !== 'mech' &&
+        !(f.isEchoColony && f.strength <= 0) &&
+        f.goodwill >= 20 &&
+        f.goodwill <= 74
+    )
+    .sort((a, b) => b.goodwill - a.goodwill || a.id.localeCompare(b.id));
+
+  for (const neighbor of neighbors) {
+    const res = dispatchDiplomaticGift(s, neighbor.id, 'silver', AUTOPILOT_DIPLOMACY_GIFT_SILVER);
+    if (res.ok) {
+      clock.lastAutoDiplomacyGiftDay = s.day;
+      return {
+        action: 'diplomatic_gift',
+        reason: 'diplomatic_gift_sent',
+        factionId: neighbor.id,
+        factionName: neighbor.name,
+        silverSpent: res.quantitySent,
+        goodwillDelta: res.goodwillGain,
+        spawnedRangerIds: [],
+      };
+    }
+  }
+
+  return {
+    action: 'none',
+    reason: 'no_eligible_action',
+    silverSpent: 0,
+    goodwillDelta: 0,
+    spawnedRangerIds: [],
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -2321,12 +2525,25 @@ export function stepAutopilotLeaderTrading(s: GameState): AutopilotLeaderTradeRe
  * Never runs while paused or ended, never mutates Math.random() / simulationRandom(),
  * never fabricates resources, and never grants combat buffs.
  */
-export function stepLiveRuntimeBridge(s: GameState): void {
+export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   if (!s || s.speed === 0 || s.gameOver || s.victory || !Number.isFinite(s.gameTime)) {
     return;
   }
 
   const clock = getOrCreateClock(s);
+
+  // Per-tick Allied Frontier Ranger steering, combat engagement & post-victory departure
+  const tickDt =
+    typeof dt === 'number' && Number.isFinite(dt) && dt > 0
+      ? Math.min(1, dt)
+      : clock.lastTickSim >= 0 && s.gameTime > clock.lastTickSim
+        ? Math.min(1, s.gameTime - clock.lastTickSim)
+        : 0;
+  clock.lastTickSim = s.gameTime;
+  if (tickDt > 0) {
+    stepAlliedRangers(s, tickDt, { fromSimulation: dt === undefined });
+  }
+
   if (s.gameTime < clock.lastCoarseSim) {
     clock.lastCoarseSim = s.gameTime - COARSE_INTERVAL_SEC;
   }
@@ -2366,6 +2583,11 @@ export function stepLiveRuntimeBridge(s: GameState): void {
   // 5b. Wave 22 Track 5: Autonomous Leader Caravan Trading during active hands-free visits
   if (handsFreeActive(s) && s.trader?.available) {
     stepAutopilotLeaderTrading(s);
+  }
+
+  // 5c. Wave 24 Track 3: Safe, conservative Autopilot World Diplomacy (allied raid aid & surplus gifts)
+  if (handsFreeActive(s) && s.autopilot?.enabled === true && s.care?.active?.kind !== 'trader') {
+    stepAutopilotDiplomacy(s);
   }
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director

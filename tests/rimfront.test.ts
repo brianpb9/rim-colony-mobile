@@ -160,6 +160,10 @@ import { runWave23ModularStarshipTests } from './wave23ModularStarship.test';
 import { runWave23StarshipHelmetVisualsTests } from './wave23StarshipHelmetVisuals.test';
 import { runWave23DepotArmorShipUiTests } from './wave23DepotArmorShipUi.test';
 import { runWave23ShipAutopilotLlmTests } from './wave23ShipAutopilotLlm.test';
+import { runWave24TileInspectorAndQaPolishTests } from './wave24TileInspectorAndQaPolish.test';
+import { runWave24GearMaintenanceSalvageTests } from './wave24GearMaintenanceSalvage.test';
+import { runWave24DiplomacyCaravanAlliesTests } from './wave24DiplomacyCaravanAllies.test';
+import { runWave24LaunchAlliesVisualsTests } from './wave24LaunchAlliesVisuals.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -5908,6 +5912,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 208 (Wave 23 2.5D Modular Starship Hull/Thrusters/Cryopods & Visible Colonist/Shelf Helmets — Zero Math.random, lowPerf Culling & Parity)',fn:async()=>{const r=await runWave23StarshipHelmetVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 209 (Wave 23 Colonist Combat Armor & Helmet Rack UI + Indoor Wardrobe/Armory Depot Ledger & Modular Ship Readiness Checklist)',fn:async()=>{const r=await runWave23DepotArmorShipUiTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 210 (Wave 23 Late-Game Autopilot Modular Starship Assembly & Leader LLM Ship/Armor/Depot Telemetry — Real Paid Hull & <=1650 Brief)',fn:async()=>{const r=await runWave23ShipAutopilotLlmTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 211 (Wave 24 1-Tap Map Tile Inspector for Indoor Depots & Modular Starship + Wave 23 Mobile QA Polish — Zero Overlap, >=44px & <=285 kB)',fn:async()=>{const r=await runWave24TileInspectorAndQaPolishTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 212 (Wave 24 Paid Apparel Mending, Helmet Refurbishing, Surplus Weapon Salvage & Autonomous Workshop Maintenance — Zero Arbitrage & <120KB)',fn:async()=>{const r=await runWave24GearMaintenanceSalvageTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 213 (Wave 24 RimWorld/Norland World Diplomacy — Paid Diplomatic Gifts, Allied Frontier Rangers & Safe Autopilot Diplomacy)',fn:async()=>{const r=await runWave24DiplomacyCaravanAlliesTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 214 (Wave 24 2.5D Multi-Stage Starship Launch Spectacle, Allied Ranger Badges & Mending/Forge Sparks — Zero Math.random, lowPerf & Parity)',fn:async()=>{const r=await runWave24LaunchAlliesVisualsTests();currentSuiteAssertions+=r.assertions;return r.detail}},
 ];
 
 export async function runAllTests() {

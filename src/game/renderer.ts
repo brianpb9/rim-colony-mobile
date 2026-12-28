@@ -5124,8 +5124,15 @@ function drawPawnBody(
       ctx.stroke();
     }
 
-    // Wave 13: Distinct leather travel pack, brass hip pouch & lantern on Inn guests (visitor) and traders
+    // Wave 24: Allied Frontier Ranger crisp emerald-gold shoulder mantle & golden clasp
     if (
+      isAlliedRangerPawn(pawn) &&
+      !sleepingBedType &&
+      !pawn.dead
+    ) {
+      drawAlliedRangerMantle(ctx, bob);
+    } else if (
+      // Wave 13: Distinct leather travel pack, brass hip pouch & lantern on Inn guests (visitor) and traders
       (pawn.faction === 'visitor' || pawn.faction === 'trader') &&
       !sleepingBedType &&
       !pawn.dead
@@ -5978,6 +5985,7 @@ function drawPawnBody(
 interface ScreenPawnLabel {
   pawn: Pawn;
   isSelected: boolean;
+  isAlliedRanger: boolean;
   priority: number;
   sx: number;
   sy: number;
@@ -6019,14 +6027,16 @@ function drawScreenPawnLabels(
     const sy = (anchor.y * TILE_SIZE - camera.y) * zoom + height / 2 + shakeY;
     if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
 
+    const isAlliedRanger = isAlliedRangerPawn(pawn);
     const showHpBar =
       pawn.hp < pawn.maxHp || pawn.faction === 'raider' || pawn.faction === 'animal' || pawn.downed;
 
-    // Priority: selected > drafted/downed > colonists > traders/visitors/pets > raiders/other
+    // Priority: selected > drafted/downed > colonists > allied rangers > traders/visitors/pets > raiders/other
     let priority = 20;
     if (isSelected) priority = 100;
     else if (pawn.drafted || pawn.downed) priority = 80;
     else if (pawn.faction === 'colony') priority = 60;
+    else if (isAlliedRanger) priority = 52;
     else if (pawn.faction === 'trader' || pawn.faction === 'visitor' || pawn.faction === 'pet') {
       priority = 40;
     }
@@ -6034,9 +6044,11 @@ function drawScreenPawnLabels(
     const labelText =
       pawn.faction === 'trader'
         ? `💰 ${pawn.name}`
-        : pawn.faction === 'visitor'
-          ? `🧭 ${pawn.name}`
-          : pawn.name;
+        : isAlliedRanger
+          ? pawn.name
+          : pawn.faction === 'visitor'
+            ? `🧭 ${pawn.name}`
+            : pawn.name;
 
     let jobText: string | null = null;
     if (
@@ -6050,8 +6062,9 @@ function drawScreenPawnLabels(
       jobText = label.length > 16 ? label.slice(0, 15) + '…' : label;
     }
 
+    const badgeSlot = isAlliedRanger ? 12 : 0;
     ctx.font = '600 10px Inter, sans-serif';
-    const nameW = showNames ? ctx.measureText(labelText).width + 10 : 0;
+    const nameW = showNames ? ctx.measureText(labelText).width + 10 + badgeSlot : 0;
     let jobW = 0;
     if (jobText) {
       ctx.font = '600 8px Inter, sans-serif';
@@ -6064,6 +6077,7 @@ function drawScreenPawnLabels(
     entries.push({
       pawn,
       isSelected,
+      isAlliedRanger,
       priority,
       sx,
       sy,
@@ -6125,7 +6139,15 @@ function drawScreenPawnLabels(
       ctx.fillStyle = 'rgba(12, 23, 38, 0.8)';
       ctx.fillRect(e.sx - barW / 2, barY, barW, 4);
       ctx.fillStyle =
-        p.faction === 'colony' ? (pct > 0.45 ? '#22c55e' : '#ef4444') : '#ef4444';
+        p.faction === 'colony'
+          ? pct > 0.45
+            ? '#22c55e'
+            : '#ef4444'
+          : e.isAlliedRanger
+            ? pct > 0.45
+              ? '#10b981'
+              : '#fbbf24'
+            : '#ef4444';
       ctx.fillRect(e.sx - barW / 2 + 0.5, barY + 0.5, (barW - 1) * pct, 3);
     }
 
@@ -6144,7 +6166,8 @@ function drawScreenPawnLabels(
     // Name pill
     ctx.font = '600 10px Inter, sans-serif';
     ctx.textAlign = 'center';
-    const nameW = ctx.measureText(e.labelText).width + 10;
+    const badgeSlot = e.isAlliedRanger ? 12 : 0;
+    const nameW = ctx.measureText(e.labelText).width + 10 + badgeSlot;
     ctx.fillStyle =
       p.faction === 'colony'
         ? p.drafted
@@ -6154,24 +6177,35 @@ function drawScreenPawnLabels(
             : 'rgba(12, 23, 38, 0.86)'
         : p.faction === 'trader'
           ? 'rgba(180, 83, 9, 0.94)'
-          : p.faction === 'visitor' || p.faction === 'pet'
-            ? 'rgba(15, 118, 110, 0.94)'
-            : p.faction === 'wildlife'
-              ? 'rgba(120, 53, 15, 0.88)'
-              : 'rgba(153, 27, 27, 0.92)';
+          : e.isAlliedRanger
+            ? 'rgba(6, 95, 70, 0.95)'
+            : p.faction === 'visitor' || p.faction === 'pet'
+              ? 'rgba(15, 118, 110, 0.94)'
+              : p.faction === 'wildlife'
+                ? 'rgba(120, 53, 15, 0.88)'
+                : 'rgba(153, 27, 27, 0.92)';
 
+    const pillLeft = e.sx - nameW / 2;
     ctx.beginPath();
-    ctx.roundRect(e.sx - nameW / 2, e.boxY, nameW, 13.5, 4);
+    ctx.roundRect(pillLeft, e.boxY, nameW, 13.5, 4);
     ctx.fill();
 
     if (e.isSelected) {
       ctx.strokeStyle = '#fde047';
       ctx.lineWidth = 1.1;
       ctx.stroke();
+    } else if (e.isAlliedRanger) {
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.15;
+      ctx.stroke();
     }
 
-    ctx.fillStyle = '#f8fafc';
-    ctx.fillText(e.labelText, e.sx, e.boxY + 10);
+    if (e.isAlliedRanger) {
+      drawAlliedRangerShieldBadge(ctx, pillLeft + 7.2, e.boxY + 6.75);
+    }
+
+    ctx.fillStyle = e.isAlliedRanger ? '#fef9c3' : '#f8fafc';
+    ctx.fillText(e.labelText, e.sx + (e.isAlliedRanger ? 5.2 : 0), e.boxY + 10);
 
     // Compact job subtitle at zoomed-in LOD (> 1.05)
     if (e.jobText) {
@@ -6639,13 +6673,18 @@ function collectWorldLights(
       }
     }
   }
+  const launchVisual = getShipLaunchVisualStage(state.shipLaunch);
   pushStructLights(
     'ship_reactor',
-    state.shipLaunch.active ? 8.5 : 7.0,
-    state.shipLaunch.active ? '251, 191, 36' : '56, 189, 248',
-    state.shipLaunch.active ? 0.28 : 0.18,
+    launchVisual.stage === 0 ? 7.0 : 8.2 + launchVisual.normalized * 2.8,
+    launchVisual.stage === 0
+      ? '56, 189, 248'
+      : launchVisual.stage === 3
+        ? '254, 240, 138'
+        : '251, 191, 36',
+    launchVisual.stage === 0 ? 0.18 : 0.25 + launchVisual.normalized * 0.12,
     false,
-    state.shipLaunch.active
+    launchVisual.stage > 0
   );
   const structTilesMap = idx.structureTiles as Record<string, Tile[] | undefined>;
   const pushShipKeyLights = (key: string, r: number, col: string, alpha: number, warm: boolean) => {
@@ -6656,11 +6695,29 @@ function collectWorldLights(
       lights.push({ wx: (t.x + 0.5) * TILE_SIZE, wy: (t.y + 0.5) * TILE_SIZE, r: r * TILE_SIZE, haloColor: col, haloAlpha: alpha, warm });
     }
   };
-  if (state.shipLaunch.active) {
-    pushShipKeyLights('ship_engine', 5.2, '249, 115, 22', 0.26, true);
+  if (launchVisual.stage > 0) {
+    pushShipKeyLights(
+      'ship_engine',
+      4.4 + launchVisual.normalized * 2.4,
+      launchVisual.stage >= 2 ? '56, 189, 248' : '249, 115, 22',
+      0.22 + launchVisual.normalized * 0.12,
+      true
+    );
   }
-  pushShipKeyLights('ship_ai_core', 3.4, '34, 211, 238', 0.16, false);
-  pushShipKeyLights('ship_casket', 2.4, '16, 185, 129', 0.12, false);
+  pushShipKeyLights(
+    'ship_ai_core',
+    launchVisual.stage >= 2 ? 4.2 : 3.4,
+    '34, 211, 238',
+    launchVisual.stage >= 2 ? 0.22 : 0.16,
+    false
+  );
+  pushShipKeyLights(
+    'ship_casket',
+    launchVisual.stage === 3 ? 3.2 : 2.4,
+    launchVisual.stage === 3 ? '52, 211, 153' : '16, 185, 129',
+    launchVisual.stage === 3 ? 0.19 : 0.12,
+    false
+  );
   pushStructLights(
     'research_bench',
     powered ? 3.2 : 2.0,
@@ -12894,6 +12951,9 @@ const FORGE_CRAFT_JOBS = new Set<string>([
   'build',
   'repair',
   'craft',
+  'mend',
+  'refurbish',
+  'weave',
 ]);
 
 const NIGHTLIFE_COLONIST_JOBS = new Set<string>([
@@ -13075,40 +13135,154 @@ export function drawActiveCraftVisuals(
     const cy = py + TILE_SIZE * 0.5;
 
     if (sp.effectKind === 'forge_sparks') {
-      // Crisp tiny golden forge/workshop sparks arcing upward with brief bright streaks
-      const sparkCount = reducedMotion ? 2 : Math.min(4, MAX_CRAFT_PARTICLES_PER_STATION);
-      for (let k = 0; k < sparkCount; k++) {
-        const seed = tileHash(sp.tileX * 7 + k * 13, sp.tileY * 11 + k * 5);
-        const cycle = reducedMotion ? (seed * 0.65 + 0.18) % 1 : positiveMod(safeT * (1.25 + seed * 0.55) + seed * 3.1 + k * 0.24, 1);
-        const fade = Math.sin(cycle * Math.PI);
-        if (fade <= 0.05) continue;
-        const spread = (seed - 0.5) * 2.4;
-        const sx = cx - 2 + spread * cycle * 14;
-        const sy = cy - 4 - cycle * 15 + cycle * cycle * 9.5;
-        const prevC = Math.max(0, cycle - 0.09);
-        const prevX = cx - 2 + spread * prevC * 14;
-        const prevY = cy - 4 - prevC * 15 + prevC * prevC * 9.5;
+      const isTailorStation = sp.structureType === 'sewing_table' || sp.structureType === 'loom';
+      const isForgeStation = sp.structureType === 'forge';
 
-        ctx.strokeStyle = `rgba(251, 191, 36, ${(fade * 0.82).toFixed(3)})`;
-        ctx.lineWidth = 1.1;
+      if (isTailorStation) {
+        // Wave 24: Subtle deterministic golden needle-thread shimmer curve & drifting silk motes at active sewing_table / loom
+        const weaveWave = reducedMotion ? 0.5 : Math.sin(safeT * 4.6 + sp.phase) * 0.5 + 0.5;
+        const threadSwing = (weaveWave - 0.5) * 6.0;
+        ctx.strokeStyle = `rgba(253, 224, 71, ${(0.42 + weaveWave * 0.34).toFixed(3)})`;
+        ctx.lineWidth = 1.05;
+        ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(prevX, prevY);
-        ctx.lineTo(sx, sy);
+        ctx.moveTo(cx - 7.5, cy - 1.5);
+        ctx.quadraticCurveTo(cx + threadSwing * 0.45, cy - 9.5 - weaveWave * 3.0, cx + 7.5, cy - 2.5);
         ctx.stroke();
 
-        ctx.fillStyle = k % 2 === 0 ? '#fde047' : '#f59e0b';
-        ctx.globalAlpha = Math.max(0.15, Math.min(0.96, fade * sp.intensity));
+        // Crisp silver needle-tip glint sweeping deterministically along the golden thread
+        const needleT = reducedMotion ? 0.52 : positiveMod(safeT * 0.85 + sp.phase * 0.25, 1);
+        const nt = needleT;
+        const invT = 1 - nt;
+        const nx =
+          invT * invT * (cx - 7.5) +
+          2 * invT * nt * (cx + threadSwing * 0.45) +
+          nt * nt * (cx + 7.5);
+        const ny =
+          invT * invT * (cy - 1.5) +
+          2 * invT * nt * (cy - 9.5 - weaveWave * 3.0) +
+          nt * nt * (cy - 2.5);
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1.0;
         ctx.beginPath();
-        ctx.arc(sx, sy, Math.max(0.75, 1.55 * (1 - cycle * 0.35)), 0, Math.PI * 2);
+        ctx.moveTo(nx - 2.0, ny + 1.4);
+        ctx.lineTo(nx + 2.2, ny - 1.6);
+        ctx.stroke();
+
+        // Drifting golden needle-thread shimmer motes
+        const moteCount = reducedMotion ? 2 : 3;
+        for (let k = 0; k < moteCount; k++) {
+          const seed = tileHash(sp.tileX * 13 + k * 7, sp.tileY * 5 + k * 19);
+          const cycle = reducedMotion
+            ? (seed * 0.6 + 0.2) % 1
+            : positiveMod(safeT * (0.72 + seed * 0.34) + seed * 2.9 + k * 0.31, 1);
+          const fade = Math.sin(cycle * Math.PI);
+          if (fade <= 0.05) continue;
+          const mx = cx + (seed - 0.5) * 14 + Math.sin(cycle * Math.PI * 2 + sp.phase + k) * 2.2;
+          const my = cy - 3 - cycle * 11.5;
+          const mr = Math.max(0.65, 1.35 * (1 - cycle * 0.35));
+
+          ctx.fillStyle = k % 2 === 0 ? '#fde047' : '#f59e0b';
+          ctx.globalAlpha = Math.max(0.18, Math.min(0.92, fade * 0.88));
+          ctx.beginPath();
+          ctx.moveTo(mx, my - mr * 1.35);
+          ctx.lineTo(mx + mr, my);
+          ctx.lineTo(mx, my + mr * 1.35);
+          ctx.lineTo(mx - mr, my);
+          ctx.closePath();
+          ctx.fill();
+        }
+        // Soft golden thread-eye sheen
+        ctx.globalAlpha = reducedMotion ? 0.6 : 0.4 + 0.42 * weaveWave;
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath();
+        ctx.arc(nx + 1.4, ny - 1.0, 1.2, 0, Math.PI * 2);
         ctx.fill();
+        ctx.globalAlpha = 1;
+      } else {
+        // Crisp tiny golden forge/workshop sparks arcing upward with brief bright streaks
+        const sparkCount = reducedMotion ? 2 : Math.min(4, MAX_CRAFT_PARTICLES_PER_STATION);
+        for (let k = 0; k < sparkCount; k++) {
+          const seed = tileHash(sp.tileX * 7 + k * 13, sp.tileY * 11 + k * 5);
+          const cycle = reducedMotion ? (seed * 0.65 + 0.18) % 1 : positiveMod(safeT * (1.25 + seed * 0.55) + seed * 3.1 + k * 0.24, 1);
+          const fade = Math.sin(cycle * Math.PI);
+          if (fade <= 0.05) continue;
+          const spread = (seed - 0.5) * 2.4;
+          const sx = cx - 2 + spread * cycle * 14;
+          const sy = cy - 4 - cycle * 15 + cycle * cycle * 9.5;
+          const prevC = Math.max(0, cycle - 0.09);
+          const prevX = cx - 2 + spread * prevC * 14;
+          const prevY = cy - 4 - prevC * 15 + prevC * prevC * 9.5;
+
+          ctx.strokeStyle = `rgba(251, 191, 36, ${(fade * 0.82).toFixed(3)})`;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(prevX, prevY);
+          ctx.lineTo(sx, sy);
+          ctx.stroke();
+
+          ctx.fillStyle = k % 2 === 0 ? '#fde047' : '#f59e0b';
+          ctx.globalAlpha = Math.max(0.15, Math.min(0.96, fade * sp.intensity));
+          ctx.beginPath();
+          ctx.arc(sx, sy, Math.max(0.75, 1.55 * (1 - cycle * 0.35)), 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Wave 24: Subtle deterministic silver anvil refurbish sparks + metallic hammer cross-glint on active forge
+        if (isForgeStation) {
+          const silverCount = reducedMotion ? 1 : 2;
+          for (let k = 0; k < silverCount; k++) {
+            const seed = tileHash(sp.tileX * 19 + k * 17, sp.tileY * 23 + k * 11);
+            const cycle = reducedMotion
+              ? (seed * 0.5 + 0.28) % 1
+              : positiveMod(safeT * (1.55 + seed * 0.45) + seed * 4.3 + k * 0.47, 1);
+            const fade = Math.sin(cycle * Math.PI);
+            if (fade <= 0.06) continue;
+            const dir = k === 0 ? 1 : -1;
+            const ax = cx + 2.5 + dir * (3.2 + cycle * 10.5);
+            const ay = cy - 3.5 - cycle * 12.5 + cycle * cycle * 8.2;
+            const prevC = Math.max(0, cycle - 0.11);
+            const prevAx = cx + 2.5 + dir * (3.2 + prevC * 10.5);
+            const prevAy = cy - 3.5 - prevC * 12.5 + prevC * prevC * 8.2;
+
+            ctx.strokeStyle = `rgba(226, 232, 240, ${(fade * 0.88).toFixed(3)})`;
+            ctx.lineWidth = 1.0;
+            ctx.beginPath();
+            ctx.moveTo(prevAx, prevAy);
+            ctx.lineTo(ax, ay);
+            ctx.stroke();
+
+            ctx.fillStyle = k === 0 ? '#f8fafc' : '#cbd5e1';
+            ctx.globalAlpha = Math.max(0.2, Math.min(0.95, fade * 0.92));
+            ctx.beginPath();
+            ctx.arc(ax, ay, Math.max(0.7, 1.3 * (1 - cycle * 0.3)), 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Crisp silver hammer-strike star glint on anvil face
+          const strikeBeat = reducedMotion ? 0.72 : Math.sin(safeT * 6.8 + sp.phase) * 0.5 + 0.5;
+          if (strikeBeat > 0.35) {
+            const glintR = 1.6 + strikeBeat * 1.4;
+            ctx.globalAlpha = Math.min(0.9, strikeBeat * 0.85);
+            ctx.strokeStyle = '#e2e8f0';
+            ctx.lineWidth = 0.95;
+            ctx.beginPath();
+            ctx.moveTo(cx + 2.5 - glintR, cy - 3.0);
+            ctx.lineTo(cx + 2.5 + glintR, cy - 3.0);
+            ctx.moveTo(cx + 2.5, cy - 3.0 - glintR);
+            ctx.lineTo(cx + 2.5, cy - 3.0 + glintR);
+            ctx.stroke();
+          }
+        }
+
+        // Subtle anvil strike glint
+        ctx.globalAlpha = reducedMotion ? 0.55 : 0.35 + 0.45 * (Math.sin(safeT * 7.4 + sp.phase) * 0.5 + 0.5);
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath();
+        ctx.arc(cx - 2, cy - 3, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
       }
-      // Subtle anvil strike glint
-      ctx.globalAlpha = reducedMotion ? 0.55 : 0.35 + 0.45 * (Math.sin(safeT * 7.4 + sp.phase) * 0.5 + 0.5);
-      ctx.fillStyle = '#fef9c3';
-      ctx.beginPath();
-      ctx.arc(cx - 2, cy - 3, 1.4, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.globalAlpha = 1;
     } else if (sp.effectKind === 'cooking_steam') {
       // Soft white curling cooking steam wisps rising gracefully from active stove / campfire
       const curlCount = reducedMotion ? 2 : 3;
@@ -15131,9 +15305,59 @@ function traceRegularPolygon(
   ctx.closePath();
 }
 
+export type ShipLaunchVisualStage = 0 | 1 | 2 | 3;
+
+export function getShipLaunchVisualStage(
+  shipLaunch?: { active?: boolean; progress?: number } | null
+): { stage: ShipLaunchVisualStage; progress: number; normalized: number } {
+  if (!shipLaunch?.active) {
+    return { stage: 0, progress: 0, normalized: 0 };
+  }
+  const raw =
+    typeof shipLaunch.progress === 'number' && Number.isFinite(shipLaunch.progress)
+      ? shipLaunch.progress
+      : 0;
+  const progress = Math.max(0, Math.min(100, raw));
+  const stage: ShipLaunchVisualStage = progress >= 67 ? 3 : progress >= 34 ? 2 : 1;
+  return { stage, progress, normalized: progress / 100 };
+}
+
+function hasNearbyStagedColonist(state: GameState, tx: number, ty: number, radius = 3.8): boolean {
+  const pawns = state.pawns;
+  if (!pawns || pawns.length === 0) return false;
+  const cx = tx + 0.5;
+  const cy = ty + 0.5;
+  const r2 = radius * radius;
+  for (let i = 0; i < pawns.length; i++) {
+    const p = pawns[i];
+    if (p.faction !== 'colony' || p.dead || p.downed) continue;
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;
+    const dx = p.x - cx;
+    const dy = p.y - cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= r2) return true;
+    if (p.job?.targetX === tx && p.job?.targetY === ty) return true;
+    const jLabel = String(p.job?.label ?? '').toLowerCase();
+    if (
+      (jLabel.includes('board') || jLabel.includes('casket') || jLabel.includes('launch')) &&
+      d2 <= 36
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Renders any of the 5 RimWorld-inspired 2.5D Modular Starship structures:
  * `ship_beam`, `ship_reactor`, `ship_engine`, `ship_ai_core`, `ship_casket`.
+ * Wave 24 upgrades active launch visuals across 3 deterministic stages:
+ * - Stage 1 (0..33% Ignition Warmup): warm amber core glow + compact thruster ignition cones.
+ * - Stage 2 (34..66% Reactor Overdrive): cyan-gold conduit surge pulses on connected beams +
+ *   double-layer thruster plasma exhaust + radar sweep intensification on ship_ai_core.
+ * - Stage 3 (67..100% Orbital Ascent Ready): radiant golden-cyan harmonic halo around reactor,
+ *   full-length multi-core thruster plumes, and emerald-gold illuminated ship_casket visors
+ *   when colonists are staged/boarding nearby.
  * Strictly deterministic (zero RNG calls, zero NaN) with graceful `lowPerf` culling.
  */
 export function drawShipModuleStructure(
@@ -15151,7 +15375,10 @@ export function drawShipModuleStructure(
   const safeTime = Number.isFinite(animTime) ? animTime : 0;
   const cx = px + TILE_SIZE / 2;
   const cy = py + TILE_SIZE / 2;
-  const launchActive = Boolean(state.shipLaunch?.active);
+  const launchInfo = getShipLaunchVisualStage(state.shipLaunch);
+  const launchActive = launchInfo.stage > 0;
+  const launchStage = launchInfo.stage;
+  const launchNorm = launchInfo.normalized;
   const connN = hasAdjacentShipTile(state, tile.x, tile.y - 1);
   const connS = hasAdjacentShipTile(state, tile.x, tile.y + 1);
   const connW = hasAdjacentShipTile(state, tile.x - 1, tile.y);
@@ -15168,7 +15395,14 @@ export function drawShipModuleStructure(
     if (connW) ctx.fillRect(px + 1, cy - 4.5, 16, 12);
     if (connE) ctx.fillRect(cx + 4, cy - 4.5, 16, 12);
 
-    const drawStrut = (sx: number, sy: number, sw: number, sh: number, horiz: boolean) => {
+    const drawStrut = (
+      sx: number,
+      sy: number,
+      sw: number,
+      sh: number,
+      horiz: boolean,
+      dirIdx: number
+    ) => {
       ctx.fillStyle = '#1e293b';
       ctx.fillRect(sx, sy, sw, sh);
       ctx.fillStyle = '#94a3b8';
@@ -15196,12 +15430,39 @@ export function drawShipModuleStructure(
       ctx.fillStyle = launchActive ? '#67e8f9' : '#0ea5e9';
       if (horiz) ctx.fillRect(sx, sy + sh / 2 - 0.8, sw, 1.6);
       else ctx.fillRect(sx + sw / 2 - 0.8, sy, 1.6, sh);
+
+      // Wave 24 Stage 2 & 3: Deterministic cyan-gold power-conduit surge pulses along connected trusses (culled in lowPerf)
+      if (launchStage >= 2 && !lowPerf) {
+        const pulseCount = launchStage === 3 ? 2 : 1;
+        const speed = launchStage === 3 ? 2.35 : 1.55;
+        const packetLen = launchStage === 3 ? 6.4 : 4.8;
+        for (let p = 0; p < pulseCount; p++) {
+          const u = reducedMotion
+            ? 0.3 + p * 0.42
+            : positiveMod(
+                safeTime * speed + tile.x * 0.37 + tile.y * 0.53 + dirIdx * 0.23 + p * 0.5,
+                1
+              );
+          const span = Math.max(2, (horiz ? sw : sh) - packetLen);
+          const offset = u * span;
+          ctx.fillStyle = launchStage === 3 ? 'rgba(34, 211, 238, 0.88)' : 'rgba(103, 232, 249, 0.80)';
+          if (horiz) {
+            ctx.fillRect(sx + offset, sy + sh / 2 - 1.5, packetLen, 3.0);
+            ctx.fillStyle = '#fde047';
+            ctx.fillRect(sx + offset + 1.1, sy + sh / 2 - 0.85, Math.max(1.8, packetLen - 2.2), 1.7);
+          } else {
+            ctx.fillRect(sx + sw / 2 - 1.5, sy + offset, 3.0, packetLen);
+            ctx.fillStyle = '#fde047';
+            ctx.fillRect(sx + sw / 2 - 0.85, sy + offset + 1.1, 1.7, Math.max(1.8, packetLen - 2.2));
+          }
+        }
+      }
     };
 
-    if (connN) drawStrut(cx - 6, py, 12, 15, false);
-    if (connS) drawStrut(cx - 6, cy + 5, 12, 15, false);
-    if (connW) drawStrut(px, cy - 6, 15, 12, true);
-    if (connE) drawStrut(cx + 5, cy - 6, 15, 12, true);
+    if (connN) drawStrut(cx - 6, py, 12, 15, false, 0);
+    if (connS) drawStrut(cx - 6, cy + 5, 12, 15, false, 1);
+    if (connW) drawStrut(px, cy - 6, 15, 12, true, 2);
+    if (connE) drawStrut(cx + 5, cy - 6, 15, 12, true, 3);
 
     // Central riveted titanium hub node
     ctx.fillStyle = '#94a3b8';
@@ -15229,12 +15490,37 @@ export function drawShipModuleStructure(
     ctx.fillRect(px + 27.2, py + 11.2, 1.6, 1.6);
     ctx.fillRect(px + 11.2, py + 27.2, 1.6, 1.6);
     ctx.fillRect(px + 27.2, py + 27.2, 1.6, 1.6);
-    ctx.fillStyle = launchActive ? '#fbbf24' : '#22d3ee';
+
+    if (launchActive && !lowPerf) {
+      const hubPulse = reducedMotion
+        ? 0.72
+        : 0.55 + Math.sin(safeTime * (4.5 + launchStage * 2.2) + tile.x * 0.7 + tile.y * 0.5) * 0.35;
+      if (launchStage === 1) {
+        ctx.fillStyle = `rgba(251, 191, 36, ${(hubPulse * 0.34).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.4, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = launchStage === 3 ? '#fde047' : '#67e8f9';
+        ctx.lineWidth = launchStage === 3 ? 1.55 : 1.2;
+        ctx.beginPath();
+        ctx.arc(cx, cy, launchStage === 3 ? 5.6 : 4.6, 0, Math.PI * 2);
+        ctx.stroke();
+        if (launchStage === 3) {
+          ctx.fillStyle = `rgba(34, 211, 238, ${(hubPulse * 0.36).toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 6.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    ctx.fillStyle = launchActive ? (launchStage === 3 ? '#fef08a' : '#fbbf24') : '#22d3ee';
     ctx.beginPath();
-    ctx.arc(cx, cy, 2.3, 0, Math.PI * 2);
+    ctx.arc(cx, cy, launchStage === 3 ? 2.8 : 2.3, 0, Math.PI * 2);
     ctx.fill();
   } else if (kind === 'ship_reactor') {
-    // Central fusion core turbine with radial golden fins, metallic octagonal housing & pulsing cyan/amber plasma ring
+    // Central fusion core turbine with radial golden fins, metallic octagonal housing & multi-stage plasma core
     drawBuildingShadow(ctx, px + 2, py + 2, TILE_SIZE - 4, TILE_SIZE - 3, 8);
     // Orthogonal docking collar stubs
     ctx.fillStyle = '#64748b';
@@ -15269,7 +15555,7 @@ export function drawShipModuleStructure(
       ctx.moveTo(cx + cos * 8.2, cy + sin * 8.2);
       ctx.lineTo(cx + cos * 14.8, cy + sin * 14.8);
       ctx.stroke();
-      ctx.fillStyle = '#fde68a';
+      ctx.fillStyle = launchStage >= 2 ? '#fef08a' : '#fde68a';
       ctx.beginPath();
       ctx.arc(cx + cos * 14.2, cy + sin * 14.2, 1.1, 0, Math.PI * 2);
       ctx.fill();
@@ -15281,21 +15567,59 @@ export function drawShipModuleStructure(
     ctx.arc(cx, cy, 10.6, 0, Math.PI * 2);
     ctx.fill();
 
-    const freq = launchActive ? 12 : 3.8;
-    const pulse = reducedMotion || lowPerf ? 0.84 : 0.65 + Math.sin(safeTime * freq + tile.x * 0.5) * 0.35;
+    const freq = launchStage === 0 ? 3.8 : 9.0 + launchStage * 2.5;
+    const pulse =
+      reducedMotion || lowPerf ? 0.84 : 0.65 + Math.sin(safeTime * freq + tile.x * 0.5) * 0.35;
 
     if (!lowPerf) {
+      // Stage 3 (67..100% Orbital Ascent Ready): Radiant golden-cyan harmonic halo around ship_reactor
+      if (launchStage === 3) {
+        const haloR = 23.5 + pulse * 3.8;
+        const grad = ctx.createRadialGradient(cx, cy, 4.5, cx, cy, haloR);
+        grad.addColorStop(0, `rgba(254, 240, 138, ${(0.42 + pulse * 0.22).toFixed(2)})`);
+        grad.addColorStop(0.52, `rgba(34, 211, 238, ${(0.28 + pulse * 0.16).toFixed(2)})`);
+        grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, haloR, 0, Math.PI * 2);
+        ctx.fill();
+
+        const harmRot = reducedMotion ? 0.4 : -safeTime * 3.4;
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = 1.65;
+        ctx.beginPath();
+        ctx.arc(cx, cy, 16.8, harmRot, harmRot + Math.PI * 0.72);
+        ctx.stroke();
+        ctx.strokeStyle = '#67e8f9';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 16.8, harmRot + Math.PI, harmRot + Math.PI * 1.72);
+        ctx.stroke();
+
+        // 4 Harmonic orbital flare nodes
+        for (let f = 0; f < 4; f++) {
+          const fa = harmRot * 1.35 + (f * Math.PI) / 2;
+          ctx.fillStyle = f % 2 === 0 ? '#fef9c3' : '#67e8f9';
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(fa) * 16.8, cy + Math.sin(fa) * 16.8, 1.55, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
       // Outer plasma halo + pulsing cyan/amber launch ring (culled in lowPerf)
+      const outerHaloR =
+        launchStage === 0 ? 12.8 : 13.4 + launchNorm * 3.6 + (launchStage === 3 ? 1.2 : 0);
       ctx.fillStyle = launchActive
-        ? `rgba(251, 191, 36, ${(pulse * 0.34).toFixed(2)})`
+        ? `rgba(251, 191, 36, ${(pulse * (0.28 + launchStage * 0.06)).toFixed(2)})`
         : `rgba(34, 211, 238, ${(pulse * 0.32).toFixed(2)})`;
       ctx.beginPath();
-      ctx.arc(cx, cy, launchActive ? 14.6 : 12.8, 0, Math.PI * 2);
+      ctx.arc(cx, cy, outerHaloR, 0, Math.PI * 2);
       ctx.fill();
 
-      const rot = reducedMotion ? 0 : safeTime * (launchActive ? 5.2 : 1.6);
+      const rot = reducedMotion
+        ? 0
+        : safeTime * (launchStage === 0 ? 1.6 : 3.6 + launchStage * 1.6);
       ctx.strokeStyle = launchActive ? '#fbbf24' : '#67e8f9';
-      ctx.lineWidth = 2.0;
+      ctx.lineWidth = launchStage >= 2 ? 2.25 : 2.0;
       ctx.beginPath();
       ctx.arc(cx, cy, 9.8, rot, rot + Math.PI * 0.65);
       ctx.stroke();
@@ -15303,6 +15627,19 @@ export function drawShipModuleStructure(
       ctx.beginPath();
       ctx.arc(cx, cy, 9.8, rot + Math.PI, rot + Math.PI * 1.65);
       ctx.stroke();
+
+      // Stage 2 & 3: Overdrive cyan-gold plasma conduit discharges from turbine ring to fins
+      if (launchStage >= 2) {
+        for (let d = 0; d < 4; d++) {
+          const da = rot * 0.8 + (d * Math.PI) / 2;
+          ctx.strokeStyle = d % 2 === 0 ? '#67e8f9' : '#fde047';
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(da) * 9.8, cy + Math.sin(da) * 9.8);
+          ctx.lineTo(cx + Math.cos(da) * 14.4, cy + Math.sin(da) * 14.4);
+          ctx.stroke();
+        }
+      }
     } else if (launchActive) {
       // Compact static high-contrast amber+cyan launch ring in lowPerf
       ctx.strokeStyle = '#fbbf24';
@@ -15312,24 +15649,31 @@ export function drawShipModuleStructure(
       ctx.stroke();
     }
 
-    // Containment cyan rim + radiant fusion core
+    // Containment cyan rim + radiant fusion core (Stage 1 warm amber warmup, Stage 2/3 cyan-gold overdrive)
     ctx.strokeStyle = '#22d3ee';
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.arc(cx, cy, 7.6, 0, Math.PI * 2);
     ctx.stroke();
 
-    ctx.fillStyle = `rgba(34, 211, 238, ${pulse.toFixed(2)})`;
+    ctx.fillStyle =
+      launchStage === 1
+        ? `rgba(245, 158, 11, ${(0.55 + pulse * 0.38).toFixed(2)})`
+        : `rgba(34, 211, 238, ${pulse.toFixed(2)})`;
     ctx.beginPath();
     ctx.arc(cx, cy, 6.4, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = launchActive ? '#fef08a' : '#ecfeff';
+    ctx.fillStyle = launchActive
+      ? launchStage === 3
+        ? '#ffffff'
+        : '#fef08a'
+      : '#ecfeff';
     ctx.beginPath();
-    ctx.arc(cx, cy, 3.4, 0, Math.PI * 2);
+    ctx.arc(cx, cy, launchStage === 3 ? 4.0 : 3.4, 0, Math.PI * 2);
     ctx.fill();
   } else if (kind === 'ship_engine') {
-    // Twin brushed-steel thruster nacelles with golden heat baffles + animated deterministic plasma exhaust
+    // Twin brushed-steel thruster nacelles with golden heat baffles + multi-stage deterministic plasma exhaust
     let angle = 0; // Exhaust faces South by default (+y)
     if (connN && !connS) angle = 0;
     else if (connS && !connN) angle = Math.PI;
@@ -15403,40 +15747,105 @@ export function drawShipModuleStructure(
       ctx.fillStyle = '#b45309';
       ctx.fillRect(nx - 4.8, 8.8, 9.6, 1.8);
 
-      // Launch plasma exhaust flames
+      // Multi-stage launch plasma exhaust flames
       if (launchActive) {
         if (!lowPerf) {
           const flick = reducedMotion
             ? 0.85
-            : 0.72 + Math.sin(safeTime * 18 + tile.x * 2.1 + tile.y * 1.3 + i * 1.9) * 0.28;
+            : 0.72 + Math.sin(safeTime * (14 + launchStage * 4) + tile.x * 2.1 + tile.y * 1.3 + i * 1.9) * 0.28;
           const sway = reducedMotion
             ? 0
-            : Math.sin(safeTime * 23 + tile.x + i * 2.4) * 1.1;
-          const flameLen = 10.5 + flick * 9.0;
+            : Math.sin(safeTime * (18 + launchStage * 4) + tile.x + i * 2.4) *
+              (launchStage === 3 ? 1.45 : 1.0);
+
+          // Stage 1: compact ignition cones; Stage 2: double-layer plasma exhaust; Stage 3: full-length multi-core plumes
+          const flameLen =
+            launchStage === 1
+              ? 7.8 + launchNorm * 9.0 + flick * 4.8
+              : launchStage === 2
+                ? 14.8 + Math.max(0, launchNorm - 0.33) * 14.0 + flick * 7.2
+                : 23.0 + Math.max(0, launchNorm - 0.66) * 15.0 + flick * 9.5;
+          const plumeWidth = launchStage === 1 ? 4.4 : launchStage === 2 ? 5.1 : 5.8;
+
+          // Stage 3 radiant nozzle heat halo
+          if (launchStage === 3) {
+            const exhaustHalo = ctx.createRadialGradient(nx, 18.0, 1.5, nx, 22.0, 14.5);
+            exhaustHalo.addColorStop(0, `rgba(254, 240, 138, ${(0.38 + flick * 0.14).toFixed(2)})`);
+            exhaustHalo.addColorStop(0.55, 'rgba(56, 189, 248, 0.24)');
+            exhaustHalo.addColorStop(1, 'rgba(249, 115, 22, 0)');
+            ctx.fillStyle = exhaustHalo;
+            ctx.beginPath();
+            ctx.arc(nx, 20.0, 14.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
 
           // Outer orange-amber thermal plume
-          ctx.fillStyle = `rgba(249, 115, 22, ${(0.76 + flick * 0.2).toFixed(2)})`;
+          ctx.fillStyle = `rgba(249, 115, 22, ${(0.72 + flick * 0.22).toFixed(2)})`;
           ctx.beginPath();
-          ctx.moveTo(nx - 4.9, 15.6);
-          ctx.quadraticCurveTo(nx - 4.4, 15.6 + flameLen * 0.55, nx + sway, 15.6 + flameLen);
-          ctx.quadraticCurveTo(nx + 4.4, 15.6 + flameLen * 0.55, nx + 4.9, 15.6);
+          ctx.moveTo(nx - plumeWidth, 15.6);
+          ctx.quadraticCurveTo(nx - plumeWidth * 0.88, 15.6 + flameLen * 0.55, nx + sway, 15.6 + flameLen);
+          ctx.quadraticCurveTo(nx + plumeWidth * 0.88, 15.6 + flameLen * 0.55, nx + plumeWidth, 15.6);
           ctx.closePath();
           ctx.fill();
+
+          // Stage 2 & 3 intermediate golden plasma overdrive sheath (double-layer exhaust)
+          if (launchStage >= 2) {
+            ctx.fillStyle = `rgba(250, 204, 21, ${(0.68 + flick * 0.2).toFixed(2)})`;
+            ctx.beginPath();
+            ctx.moveTo(nx - plumeWidth * 0.74, 15.6);
+            ctx.quadraticCurveTo(
+              nx - plumeWidth * 0.62,
+              15.6 + flameLen * 0.48,
+              nx + sway * 0.78,
+              15.6 + flameLen * 0.86
+            );
+            ctx.quadraticCurveTo(
+              nx + plumeWidth * 0.62,
+              15.6 + flameLen * 0.48,
+              nx + plumeWidth * 0.74,
+              15.6
+            );
+            ctx.closePath();
+            ctx.fill();
+          }
 
           // Electric blue-cyan inner plasma jet
+          const innerW = launchStage === 1 ? 2.6 : launchStage === 2 ? 3.3 : 3.9;
           ctx.fillStyle = '#38bdf8';
           ctx.beginPath();
-          ctx.moveTo(nx - 3.2, 15.6);
-          ctx.quadraticCurveTo(nx - 2.6, 15.6 + flameLen * 0.42, nx + sway * 0.6, 15.6 + flameLen * 0.72);
-          ctx.quadraticCurveTo(nx + 2.6, 15.6 + flameLen * 0.42, nx + 3.2, 15.6);
+          ctx.moveTo(nx - innerW, 15.6);
+          ctx.quadraticCurveTo(nx - innerW * 0.8, 15.6 + flameLen * 0.42, nx + sway * 0.6, 15.6 + flameLen * 0.72);
+          ctx.quadraticCurveTo(nx + innerW * 0.8, 15.6 + flameLen * 0.42, nx + innerW, 15.6);
           ctx.closePath();
           ctx.fill();
 
-          // White-hot core spear
+          // White-hot core spear (multi-core in Stage 3)
           ctx.fillStyle = '#e0f2fe';
           ctx.beginPath();
-          ctx.ellipse(nx, 17.8, 1.9, Math.max(2.0, flameLen * 0.22), 0, 0, Math.PI * 2);
+          ctx.ellipse(nx, 17.8, launchStage === 3 ? 2.2 : 1.7, Math.max(2.0, flameLen * 0.24), 0, 0, Math.PI * 2);
           ctx.fill();
+
+          if (launchStage === 3) {
+            ctx.fillStyle = '#ffffff';
+            ctx.beginPath();
+            ctx.ellipse(nx, 18.6, 1.15, Math.max(2.8, flameLen * 0.34), 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Stage 2 & 3 deterministic mach shock diamonds pulsing down the plasma jet
+          if (launchStage >= 2) {
+            const diamondCount = launchStage === 3 ? 3 : 1;
+            for (let d = 0; d < diamondCount; d++) {
+              const frac = 0.28 + d * 0.22;
+              const dy = 15.6 + flameLen * frac;
+              const dx = nx + sway * frac * 0.65;
+              const dw = Math.max(1.2, (3.2 - d * 0.65) * (0.85 + flick * 0.15));
+              ctx.fillStyle = d % 2 === 0 ? '#fef9c3' : '#67e8f9';
+              ctx.beginPath();
+              ctx.ellipse(dx, dy, dw, 1.35, 0, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
         } else {
           // Graceful lowPerf culling: compact static nozzle ignition glow only
           ctx.fillStyle = '#fb923c';
@@ -15451,7 +15860,7 @@ export function drawShipModuleStructure(
       }
     }
   } else if (kind === 'ship_ai_core') {
-    // Sleek hexagonal flight computer core with glowing cyan orbital sensor dish & deterministic rotating radar sweep
+    // Sleek hexagonal flight computer core with glowing cyan orbital sensor dish & multi-stage radar sweep
     drawBuildingShadow(ctx, px + 3, py + 3, TILE_SIZE - 6, TILE_SIZE - 5, 9);
     ctx.fillStyle = '#64748b';
     if (connN) ctx.fillRect(cx - 4.5, py, 9, 4);
@@ -15475,11 +15884,11 @@ export function drawShipModuleStructure(
     ctx.stroke();
 
     // Golden data-bus corner nodes at the 6 hex vertices
-    ctx.fillStyle = '#f59e0b';
+    ctx.fillStyle = launchStage >= 2 ? '#fde047' : '#f59e0b';
     for (let i = 0; i < 6; i++) {
       const a = (i * Math.PI) / 3;
       ctx.beginPath();
-      ctx.arc(cx + Math.cos(a) * 14.8, cy + Math.sin(a) * 14.8, 1.35, 0, Math.PI * 2);
+      ctx.arc(cx + Math.cos(a) * 14.8, cy + Math.sin(a) * 14.8, launchStage >= 2 ? 1.55 : 1.35, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -15502,11 +15911,13 @@ export function drawShipModuleStructure(
     ctx.lineTo(cx, cy + 10);
     ctx.stroke();
 
-    // Deterministic rotating radar sweep (culled cleanly in lowPerf)
+    // Deterministic rotating radar sweep (intensifies in Stage 2/3, culled cleanly in lowPerf)
     if (!lowPerf) {
+      const sweepSpeed =
+        launchStage === 0 ? 1.65 : launchStage === 1 ? 2.8 : launchStage === 2 ? 4.6 : 6.2;
       const sweep = reducedMotion
         ? -Math.PI * 0.35
-        : (safeTime * (launchActive ? 3.4 : 1.65) + tile.x * 0.7 + tile.y * 1.1) % (Math.PI * 2);
+        : (safeTime * sweepSpeed + tile.x * 0.7 + tile.y * 1.1) % (Math.PI * 2);
       ctx.fillStyle = 'rgba(34, 211, 238, 0.28)';
       ctx.beginPath();
       ctx.moveTo(cx, cy);
@@ -15526,10 +15937,53 @@ export function drawShipModuleStructure(
       ctx.beginPath();
       ctx.arc(cx + Math.cos(sweep - 0.28) * 6.8, cy + Math.sin(sweep - 0.28) * 6.8, 1.35, 0, Math.PI * 2);
       ctx.fill();
+
+      // Wave 24 Stage 2 & 3: Radar sweep intensification — counter-sweep golden harmonic wedge & expanding orbital lock pulse
+      if (launchStage >= 2) {
+        const counterSweep = reducedMotion ? Math.PI * 0.65 : sweep + Math.PI;
+        ctx.fillStyle =
+          launchStage === 3 ? 'rgba(253, 224, 71, 0.34)' : 'rgba(250, 204, 21, 0.24)';
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, 10.5, counterSweep - 0.62, counterSweep);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = 1.35;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(counterSweep) * 10.2, cy + Math.sin(counterSweep) * 10.2);
+        ctx.stroke();
+
+        // Expanding deterministic orbital telemetry lock ring
+        const pingPhase = reducedMotion
+          ? 0.55
+          : positiveMod(safeTime * (launchStage === 3 ? 1.7 : 1.15) + tile.x * 0.3, 1);
+        const pingR = 3.5 + pingPhase * 11.5;
+        const pingAlpha = Math.max(0.08, (1 - pingPhase) * (launchStage === 3 ? 0.85 : 0.65));
+        ctx.strokeStyle = `rgba(103, 232, 249, ${pingAlpha.toFixed(2)})`;
+        ctx.lineWidth = 1.35;
+        ctx.beginPath();
+        ctx.arc(cx, cy, pingR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Golden orbital lock blip
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.arc(
+          cx + Math.cos(counterSweep - 0.22) * 7.4,
+          cy + Math.sin(counterSweep - 0.22) * 7.4,
+          1.45,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+      }
     }
 
     // Central orbital transceiver core
-    ctx.fillStyle = '#22d3ee';
+    ctx.fillStyle = launchStage === 3 ? '#fde047' : '#22d3ee';
     ctx.beginPath();
     ctx.arc(cx, cy, 3.6, 0, Math.PI * 2);
     ctx.fill();
@@ -15569,15 +16023,20 @@ export function drawShipModuleStructure(
     ctx.lineTo(px + TILE_SIZE - 8.5, py + 27.5);
     ctx.stroke();
 
+    const stagedBoardingReady =
+      launchStage === 3 && hasNearbyStagedColonist(state, tile.x, tile.y);
+
     // Frosted cyan-ice glass visor dome
-    ctx.fillStyle = '#0c4a6e';
+    ctx.fillStyle = stagedBoardingReady ? '#064e3b' : '#0c4a6e';
     ctx.beginPath();
     ctx.ellipse(cx, py + 15.2, 7.2, 8.6, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = 'rgba(125, 211, 252, 0.78)';
-    ctx.strokeStyle = '#bae6fd';
-    ctx.lineWidth = 1.25;
+    ctx.fillStyle = stagedBoardingReady
+      ? 'rgba(52, 211, 153, 0.84)'
+      : 'rgba(125, 211, 252, 0.78)';
+    ctx.strokeStyle = stagedBoardingReady ? '#fde047' : '#bae6fd';
+    ctx.lineWidth = stagedBoardingReady ? 1.55 : 1.25;
     ctx.beginPath();
     ctx.ellipse(cx, py + 15.2, 6.4, 7.8, 0, 0, Math.PI * 2);
     ctx.fill();
@@ -15600,15 +16059,34 @@ export function drawShipModuleStructure(
     ctx.fillStyle = '#10b981';
     ctx.fillRect(px + 13.4, py + 30.2, 3.4, 2.0);
     ctx.fillRect(px + 18.2, py + 30.2, 3.4, 2.0);
-    ctx.fillStyle = '#22d3ee';
+    ctx.fillStyle = stagedBoardingReady ? '#fde047' : '#22d3ee';
     ctx.fillRect(px + 23.0, py + 30.2, 3.4, 2.0);
 
     if (launchActive && !lowPerf) {
-      const cryoPulse = reducedMotion ? 0.24 : 0.16 + Math.sin(safeTime * 5 + tile.x) * 0.10;
-      ctx.fillStyle = `rgba(34, 211, 238, ${Math.max(0.05, cryoPulse).toFixed(2)})`;
-      ctx.beginPath();
-      ctx.ellipse(cx, py + 15.2, 8.6, 10.2, 0, 0, Math.PI * 2);
-      ctx.fill();
+      const cryoPulse = reducedMotion ? 0.24 : 0.16 + Math.sin(safeTime * (4.5 + launchStage) + tile.x) * 0.1;
+      if (stagedBoardingReady) {
+        // Wave 24 Stage 3 Orbital Ascent Ready: Illuminated emerald-gold stasis visor when colonists are staged/boarding nearby
+        ctx.fillStyle = `rgba(16, 185, 129, ${(0.28 + cryoPulse).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.ellipse(cx, py + 15.2, 9.4, 11.0, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.45;
+        ctx.beginPath();
+        ctx.ellipse(cx, py + 15.2, 8.6, 10.2, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Golden boarding-ready lock pips on cradle clamps
+        ctx.fillStyle = '#fde047';
+        ctx.fillRect(cx - 3.2, py + 2.6, 6.4, 1.8);
+        ctx.fillRect(cx - 3.2, py + TILE_SIZE - 4.6, 6.4, 1.8);
+      } else {
+        ctx.fillStyle = `rgba(34, 211, 238, ${Math.max(0.05, cryoPulse + (launchStage >= 2 ? 0.08 : 0)).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.ellipse(cx, py + 15.2, 8.6, 10.2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
 
@@ -15772,6 +16250,148 @@ export function drawColonistHelmet(
       ctx.fillRect(-1.4, -17.2 + bob, 2.8, 1.3);
     }
   }
+
+  ctx.restore();
+}
+
+// ============================================================================
+// Wave 24: Allied Frontier Ranger Distinction (Mantle/Clasp & Nameplate Shield)
+// ============================================================================
+
+export function isAlliedRangerPawn(
+  pawn: Pick<Pawn, 'id' | 'faction' | 'job'> | null | undefined
+): boolean {
+  if (!pawn) return false;
+  if (typeof pawn.id === 'string' && pawn.id.startsWith('ally-ranger-')) return true;
+  if (pawn.faction === 'visitor' && pawn.job?.label === 'Allied Ranger') return true;
+  return false;
+}
+
+/**
+ * Draws a crisp emerald-gold frontier shoulder mantle, twin epaulets, and golden
+ * chest clasp on an arriving Allied Frontier Ranger pawn. Deterministic, 0 NaN.
+ */
+export function drawAlliedRangerMantle(ctx: CanvasRenderingContext2D, bob: number): void {
+  if (!Number.isFinite(bob)) return;
+  ctx.save();
+
+  // Emerald frontier shoulder mantle draped across upper shoulders & collar
+  ctx.fillStyle = '#047857';
+  ctx.strokeStyle = '#064e3b';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(-10.4, 2.2 + bob);
+  ctx.quadraticCurveTo(-9.6, -2.4 + bob, -4.6, -2.5 + bob);
+  ctx.lineTo(4.6, -2.5 + bob);
+  ctx.quadraticCurveTo(9.6, -2.4 + bob, 10.4, 2.2 + bob);
+  ctx.lineTo(8.4, 5.2 + bob);
+  ctx.quadraticCurveTo(0, 3.4 + bob, -8.4, 5.2 + bob);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Upper emerald-jade shoulder highlight bevel
+  ctx.fillStyle = '#10b981';
+  ctx.beginPath();
+  ctx.moveTo(-8.4, -0.4 + bob);
+  ctx.quadraticCurveTo(0, -2.1 + bob, 8.4, -0.4 + bob);
+  ctx.lineTo(7.4, 1.4 + bob);
+  ctx.quadraticCurveTo(0, -0.2 + bob, -7.4, 1.4 + bob);
+  ctx.closePath();
+  ctx.fill();
+
+  // Crisp golden frontier trim along lower mantle hem
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.moveTo(-8.2, 4.4 + bob);
+  ctx.quadraticCurveTo(0, 2.7 + bob, 8.2, 4.4 + bob);
+  ctx.stroke();
+
+  // Twin emerald-gold shoulder epaulets
+  for (const sign of [-1, 1]) {
+    ctx.fillStyle = '#059669';
+    ctx.strokeStyle = '#064e3b';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(sign < 0 ? -9.8 : 6.0, -1.6 + bob, 3.8, 2.6, 1.0);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(sign < 0 ? -8.6 : 7.2, -0.9 + bob, 1.4, 1.2);
+  }
+
+  // Ornate golden frontier collar clasp brooch
+  ctx.fillStyle = '#fbbf24';
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(0, -1.6 + bob);
+  ctx.lineTo(2.7, 0.7 + bob);
+  ctx.lineTo(0, 3.2 + bob);
+  ctx.lineTo(-2.7, 0.7 + bob);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#fef9c3';
+  ctx.beginPath();
+  ctx.arc(-0.4, 0.2 + bob, 0.85, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp miniature golden chevron/shield badge beside an Allied Frontier
+ * Ranger's nameplate so players immediately distinguish allies from travelers/raiders.
+ */
+export function drawAlliedRangerShieldBadge(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number
+): void {
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+  ctx.save();
+
+  // Miniature golden heraldic shield silhouette
+  ctx.fillStyle = '#f59e0b';
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 4.4);
+  ctx.lineTo(cx + 3.8, cy - 3.1);
+  ctx.lineTo(cx + 3.3, cy + 1.1);
+  ctx.quadraticCurveTo(cx + 2.0, cy + 3.4, cx, cy + 4.4);
+  ctx.quadraticCurveTo(cx - 2.0, cy + 3.4, cx - 3.3, cy + 1.1);
+  ctx.lineTo(cx - 3.8, cy - 3.1);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Emerald inner heraldic field
+  ctx.fillStyle = '#059669';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 3.1);
+  ctx.lineTo(cx + 2.5, cy - 2.2);
+  ctx.lineTo(cx + 2.1, cy + 0.7);
+  ctx.lineTo(cx, cy + 2.9);
+  ctx.lineTo(cx - 2.1, cy + 0.7);
+  ctx.lineTo(cx - 2.5, cy - 2.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Crisp golden chevron inside shield
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 1.15;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(cx - 1.6, cy - 0.5);
+  ctx.lineTo(cx, cy + 1.2);
+  ctx.lineTo(cx + 1.6, cy - 0.5);
+  ctx.stroke();
 
   ctx.restore();
 }
