@@ -9897,6 +9897,9 @@ export function renderGame(
   // Wave 42: Passive 2.5D Multi-District Quarter Banners & Bastion Pennants FX hook (0 draw calls when Day < 14 or inactive)
   drawLiveCityQuartersFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
 
+  // Wave 43: Passive 2.5D Wedding Pavilion Garlands, Child/Apprentice Schooling & Innovation Hologram FX hook (0 draw calls when inactive)
+  drawLiveDynastyInnovFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -29670,6 +29673,943 @@ export function drawLiveCityQuartersFx(
     });
   }
 }
+
+// ============================================================================
+// Wave 43 Track 3 — 2.5D Wedding Pavilion Garlands, Children/Schooling & Innovation Hologram FX
+// ============================================================================
+
+export type Wave43ChildGrowthStage = 'infant' | 'child' | 'apprentice' | 'young_adult';
+
+export type Wave43InnovationDomain =
+  | 'civic'
+  | 'agronomy'
+  | 'cybernetics'
+  | 'culture'
+  | 'defense'
+  | 'logistics';
+
+export const WAVE43_CHILD_GROWTH_STAGES: readonly Wave43ChildGrowthStage[] = [
+  'infant',
+  'child',
+  'apprentice',
+  'young_adult',
+] as const;
+
+export const WAVE43_INNOVATION_DOMAINS: readonly Wave43InnovationDomain[] = [
+  'civic',
+  'agronomy',
+  'cybernetics',
+  'culture',
+  'defense',
+  'logistics',
+] as const;
+
+export interface Wave43WeddingVisualEntry {
+  id: string;
+  spouseA: string;
+  spouseB: string;
+  day: number;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave43ChildSchoolingVisualEntry {
+  id: string;
+  name: string;
+  stage: Wave43ChildGrowthStage;
+  schooling: number; // 0..100
+  trait: string;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave43InnovationHologramVisualEntry {
+  id: string;
+  title: string;
+  domain: Wave43InnovationDomain;
+  progress: number; // 0..100
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave43ResolvedDynastyInnovVisual {
+  day: number;
+  weddings: Wave43WeddingVisualEntry[];
+  children: Wave43ChildSchoolingVisualEntry[];
+  innovations: Wave43InnovationHologramVisualEntry[];
+}
+
+export interface Wave43WeddingCeremonyFxOptions {
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  phaseOffset?: number;
+  celebrationIntensity?: number;
+}
+
+export interface Wave43ChildSchoolingSpriteOptions {
+  stage?: Wave43ChildGrowthStage;
+  schooling?: number; // 0..100
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  phaseOffset?: number;
+}
+
+export interface Wave43InnovationHologramOptions {
+  domain?: Wave43InnovationDomain;
+  progress?: number; // 0..100
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  phaseOffset?: number;
+}
+
+function normalizeChildStageW43(raw: unknown): Wave43ChildGrowthStage {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const n = Math.floor(raw);
+    if (n <= 0) return 'infant';
+    if (n === 1) return 'child';
+    if (n === 2) return 'apprentice';
+    return 'young_adult';
+  }
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (s === 'infant' || s === 'inf' || s === 'baby') return 'infant';
+  if (s === 'apprentice' || s === 'app' || s === 'student') return 'apprentice';
+  if (s === 'young_adult' || s === 'young adult' || s === 'ya' || s === 'youth') {
+    return 'young_adult';
+  }
+  return 'child';
+}
+
+function normalizeInnovationDomainW43(raw: unknown): Wave43InnovationDomain {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (s === 'agronomy' || s === 'agr' || s === 'farm' || s === 'bio') return 'agronomy';
+  if (s === 'cybernetics' || s === 'cyb' || s === 'bionics' || s === 'tech') return 'cybernetics';
+  if (s === 'culture' || s === 'cul' || s === 'art' || s === 'social') return 'culture';
+  if (s === 'defense' || s === 'def' || s === 'security' || s === 'bastion') return 'defense';
+  if (s === 'logistics' || s === 'log' || s === 'transport' || s === 'trade') return 'logistics';
+  return 'civic';
+}
+
+function extractAnchorW43(item: Record<string, unknown>): { x: number; y: number } | null {
+  const anchorRaw = item.anchor ?? item.a ?? item.pos ?? item.tile;
+  if (Array.isArray(anchorRaw) && anchorRaw.length >= 2) {
+    const ax = Number(anchorRaw[0]);
+    const ay = Number(anchorRaw[1]);
+    if (Number.isFinite(ax) && Number.isFinite(ay)) return { x: ax, y: ay };
+  } else if (anchorRaw && typeof anchorRaw === 'object') {
+    const pt = anchorRaw as Record<string, unknown>;
+    const ax = Number(pt.x);
+    const ay = Number(pt.y);
+    if (Number.isFinite(ax) && Number.isFinite(ay)) return { x: ax, y: ay };
+  }
+  const dx = Number(item.anchorX ?? item.ax ?? item.x);
+  const dy = Number(item.anchorY ?? item.ay ?? item.y);
+  if (Number.isFinite(dx) && Number.isFinite(dy)) return { x: dx, y: dy };
+  return null;
+}
+
+function findPassiveStructureAnchorW43(
+  state: GameState,
+  preferredTypes: readonly string[],
+  fallbackOffsetX: number,
+  fallbackOffsetY: number
+): { x: number; y: number } {
+  const tiles = state.tiles;
+  if (Array.isArray(tiles)) {
+    for (const target of preferredTypes) {
+      for (let y = 0; y < tiles.length; y++) {
+        const row = tiles[y];
+        if (!Array.isArray(row)) continue;
+        for (let x = 0; x < row.length; x++) {
+          const rawSt = row[x]?.structure;
+          const st = typeof rawSt === 'string' ? rawSt : rawSt?.type;
+          if (st === target) {
+            return { x, y };
+          }
+        }
+      }
+    }
+  }
+  const w = Math.max(8, finiteOr(Number(state.width), 32));
+  const h = Math.max(8, finiteOr(Number(state.height), 32));
+  const cx = Math.floor(w * 0.5);
+  const cy = Math.floor(h * 0.5);
+  return {
+    x: Math.max(2, Math.min(w - 3, cx + fallbackOffsetX)),
+    y: Math.max(2, Math.min(h - 3, cy + fallbackOffsetY)),
+  };
+}
+
+/**
+ * Pure read-only resolver for `state.livingExpansion?.dynastyInnov` (and mirror
+ * `state.wave43DynastyInnov` / `state.dynastyInnov`).
+ * Returns `null` when inactive or empty (0 draw calls, 0 state mutation).
+ */
+export function resolveLiveDynastyInnovVisual(
+  state: GameState
+): Wave43ResolvedDynastyInnovVisual | null {
+  if (!state) return null;
+  const currentDay = finiteOr(Number(state.day), 1);
+
+  const rec = state as unknown as {
+    dynastyInnov?: unknown;
+    wave43DynastyInnov?: unknown;
+    livingExpansion?: { dynastyInnov?: unknown };
+  };
+  let raw: unknown =
+    rec.livingExpansion?.dynastyInnov ?? rec.wave43DynastyInnov ?? rec.dynastyInnov;
+  if (!raw) return null;
+
+  if (typeof raw === 'string') {
+    if (raw.length < 2 || (raw.indexOf('{') < 0 && raw.indexOf('[') < 0)) return null;
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!raw || typeof raw !== 'object') return null;
+
+  const obj = raw as Record<string, unknown>;
+  if (obj.unlocked === false || obj.u === false || obj.u === 0 || obj.active === false) {
+    return null;
+  }
+
+  const weddings: Wave43WeddingVisualEntry[] = [];
+  const children: Wave43ChildSchoolingVisualEntry[] = [];
+  const innovations: Wave43InnovationHologramVisualEntry[] = [];
+
+  // 1. Resolve active wedding ceremonies
+  const rawMarriages = obj.marriages ?? obj.m ?? obj.weddings ?? obj.ceremonies;
+  const weddingBase = findPassiveStructureAnchorW43(
+    state,
+    ['hearth_cafe', 'table', 'art_bench', 'bed'],
+    -2,
+    -2
+  );
+  const pushWedding = (rawItem: unknown, idx: number) => {
+    if (weddings.length >= 2 || !rawItem || typeof rawItem !== 'object') return;
+    const item = rawItem as Record<string, unknown>;
+    const explicitActive = item.ceremonyActive ?? item.active ?? item.celebrating ?? item.ca;
+    if (explicitActive === false || explicitActive === 0) return;
+    const wedDay = finiteOr(Number(item.day ?? item.d ?? item.wedDay), currentDay);
+    const isRecent = Math.abs(currentDay - wedDay) <= 1;
+    const isActiveFlag =
+      explicitActive === true ||
+      explicitActive === 1 ||
+      String(item.status ?? item.st ?? '').toLowerCase() === 'ceremony';
+    if (!isActiveFlag && !isRecent) return;
+    const anchor = extractAnchorW43(item) ?? {
+      x: weddingBase.x + idx * 3,
+      y: weddingBase.y,
+    };
+    weddings.push({
+      id: String(item.id ?? item.i ?? `wed-${idx}`),
+      spouseA: String(item.spouseA ?? item.a ?? item.partnerA ?? 'Colonist A'),
+      spouseB: String(item.spouseB ?? item.b ?? item.partnerB ?? 'Colonist B'),
+      day: wedDay,
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+    });
+  };
+
+  if (obj.activeWedding && typeof obj.activeWedding === 'object') {
+    pushWedding({ ...(obj.activeWedding as Record<string, unknown>), ceremonyActive: true }, 0);
+  }
+  if (Array.isArray(rawMarriages)) {
+    for (let i = 0; i < rawMarriages.length; i++) {
+      pushWedding(rawMarriages[i], i);
+    }
+  }
+
+  // 2. Resolve active children / apprentices schooling sprites
+  const rawChildren = obj.children ?? obj.c ?? obj.ch ?? obj.kids ?? obj.apprentices;
+  const schoolBase = findPassiveStructureAnchorW43(
+    state,
+    ['table', 'hearth_cafe', 'research_bench', 'bed'],
+    2,
+    -1
+  );
+  if (Array.isArray(rawChildren)) {
+    for (let i = 0; i < rawChildren.length && children.length < 6; i++) {
+      const rawChild = rawChildren[i];
+      if (!rawChild || typeof rawChild !== 'object') continue;
+      const item = rawChild as Record<string, unknown>;
+      if (item.active === false || item.graduated === true) continue;
+      const stageRaw = item.stage ?? item.st ?? item.growthStage;
+      if (String(stageRaw ?? '').toLowerCase() === 'adult') continue;
+      const stage = normalizeChildStageW43(stageRaw);
+      const rawSchool = Number(item.schooling ?? item.sc ?? item.schoolProgress ?? item.progress ?? 0);
+      const schooling = Math.max(
+        0,
+        Math.min(100, finiteOr(rawSchool > 0 && rawSchool <= 1 ? rawSchool * 100 : rawSchool, 0))
+      );
+      const anchor = extractAnchorW43(item) ?? {
+        x: schoolBase.x + (i % 3) * 1.4 - 0.7,
+        y: schoolBase.y + Math.floor(i / 3) * 1.4 + 0.6,
+      };
+      children.push({
+        id: String(item.id ?? item.i ?? `child-${i}`),
+        name: String(item.name ?? item.n ?? `Apprentice ${i + 1}`),
+        stage,
+        schooling,
+        trait: String(item.trait ?? item.tr ?? item.inheritedTrait ?? 'Curious'),
+        anchorX: anchor.x,
+        anchorY: anchor.y,
+      });
+    }
+  }
+
+  // 3. Resolve active experimental innovation hologram(s)
+  const rawInnovs = obj.innovations ?? obj.in ?? obj.inn ?? obj.proposals;
+  const benchBase = findPassiveStructureAnchorW43(
+    state,
+    ['research_bench', 'fabrication_bench', 'machining_table', 'table'],
+    0,
+    2
+  );
+  const pushInnov = (rawItem: unknown, idx: number) => {
+    if (innovations.length >= 2 || !rawItem || typeof rawItem !== 'object') return;
+    const item = rawItem as Record<string, unknown>;
+    const status = String(item.status ?? item.st ?? '').trim().toLowerCase();
+    const rawProg = Number(item.progress ?? item.p ?? item.pct ?? 0);
+    const progress = Math.max(
+      0,
+      Math.min(100, finiteOr(rawProg > 0 && rawProg <= 1 ? rawProg * 100 : rawProg, 0))
+    );
+    const isActive =
+      item.active === true ||
+      item.funded === true ||
+      item.f === 1 ||
+      status === 'active' ||
+      status === 'researching' ||
+      status === 'funded' ||
+      status === 'in_progress' ||
+      (status !== 'completed' &&
+        status !== 'breakthrough' &&
+        status !== 'proposed' &&
+        status !== 'cancelled' &&
+        progress > 0 &&
+        progress < 100);
+    if (!isActive) return;
+    const anchor = extractAnchorW43(item) ?? {
+      x: benchBase.x + idx * 2,
+      y: benchBase.y,
+    };
+    innovations.push({
+      id: String(item.id ?? item.i ?? `innov-${idx}`),
+      title: String(item.title ?? item.name ?? item.n ?? 'Frontier Innovation'),
+      domain: normalizeInnovationDomainW43(item.domain ?? item.dom ?? item.d),
+      progress,
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+    });
+  };
+
+  if (obj.activeInnovation && typeof obj.activeInnovation === 'object') {
+    pushInnov({ ...(obj.activeInnovation as Record<string, unknown>), active: true }, 0);
+  }
+  if (Array.isArray(rawInnovs)) {
+    for (let i = 0; i < rawInnovs.length; i++) {
+      pushInnov(rawInnovs[i], i);
+    }
+  }
+
+  if (weddings.length === 0 && children.length === 0 && innovations.length === 0) {
+    return null;
+  }
+
+  return {
+    day: currentDay,
+    weddings,
+    children,
+    innovations,
+  };
+}
+
+/**
+ * Draws a crisp 2.5D golden festive Wedding Arch & drifting blossom petals
+ * using warm gold (#f59e0b) & soft rose (#f472b6).
+ * Balanced save/restore; 0 NaN; deterministic; lowPerf/reducedMotion aware.
+ */
+export function drawWeddingCeremonyFx25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave43WeddingCeremonyFxOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const intensity = Math.max(0.5, Math.min(1.5, finiteOr(opts.celebrationIntensity ?? 1, 1)));
+  const glowPulse = reducedMotion ? 0.85 : 0.76 + 0.22 * Math.sin(t * 2.8 + phase);
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // 1. Grounded 2.5D shadow & festive rose-gold aisle carpet
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.5, 22, 7.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#fbcfe8';
+  ctx.fillRect(-9.5, 1.5, 19, 9.5);
+  ctx.fillStyle = '#f472b6';
+  ctx.fillRect(-7.5, 2.5, 15, 7.5);
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.0;
+  ctx.strokeRect(-9.5, 1.5, 19, 9.5);
+
+  // 2. Warm celebratory golden radial aura (culled in lowPerf)
+  if (!lowPerf) {
+    const auraR = 26 * intensity;
+    const grad = ctx.createRadialGradient(0, -14, 2, 0, -14, auraR);
+    grad.addColorStop(0, `rgba(253, 230, 138, ${(0.36 * glowPulse).toFixed(3)})`);
+    grad.addColorStop(0.55, `rgba(244, 114, 182, ${(0.18 * glowPulse).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, -14, auraR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 3. Twin carved timber & gold wedding arch pillars
+  const pillarX = 14.5;
+  const pillarH = 24;
+  for (const dir of [-1, 1]) {
+    const x0 = dir * pillarX;
+    // Stone plinth
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(x0 - 3.6, 0.5, 7.2, 4.2);
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(x0 - 3.6, 0.5, 7.2, 4.2);
+    // Timber shaft + gilded collar
+    ctx.fillStyle = '#92400e';
+    ctx.fillRect(x0 - 2.2, -pillarH, 4.4, pillarH + 1);
+    ctx.fillStyle = '#fde68a';
+    ctx.fillRect(x0 - 1.2, -pillarH + 1, 1.2, pillarH - 1);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(x0 - 2.8, -pillarH + 1.5, 5.6, 2.2);
+    ctx.fillRect(x0 - 2.8, -4.5, 5.6, 2.0);
+  }
+
+  // 4. Sweeping Golden Wedding Arch & Foliage Garland
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 4.8;
+  ctx.beginPath();
+  ctx.arc(0, -pillarH + 1, pillarX, Math.PI, 0, false);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 3.2;
+  ctx.beginPath();
+  ctx.arc(0, -pillarH + 1, pillarX, Math.PI, 0, false);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#fde68a';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.arc(0, -pillarH + 1, pillarX - 1.0, Math.PI + 0.15, -0.15, false);
+  ctx.stroke();
+
+  // Garland greenery & rose blossoms along the arch curve
+  const blossomAngles = [Math.PI * 0.85, Math.PI * 0.68, Math.PI * 0.5, Math.PI * 0.32, Math.PI * 0.15];
+  for (let i = 0; i < blossomAngles.length; i++) {
+    const ang = blossomAngles[i];
+    const bx = Math.cos(ang) * pillarX;
+    const by = -pillarH + 1 - Math.sin(ang) * pillarX;
+    // Sage leaves
+    ctx.fillStyle = '#22c55e';
+    ctx.beginPath();
+    ctx.ellipse(bx - 2.2, by + 1.0, 2.4, 1.2, -0.4, 0, Math.PI * 2);
+    ctx.ellipse(bx + 2.2, by + 1.0, 2.4, 1.2, 0.4, 0, Math.PI * 2);
+    ctx.fill();
+    // Soft rose flower
+    ctx.fillStyle = i === 2 ? '#f472b6' : '#fbcfe8';
+    ctx.beginPath();
+    ctx.arc(bx, by, i === 2 ? 3.2 : 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(bx, by, i === 2 ? 1.2 : 0.9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Hanging golden silk ribbon lanterns under the arch shoulders
+  const lanternSway = reducedMotion ? 0 : Math.sin(t * 2.5 + phase) * 1.1;
+  for (const dir of [-1, 1]) {
+    const lx = dir * 9.5 + lanternSway * 0.45;
+    const ly = -pillarH - 4.5;
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(dir * 9.5, -pillarH - 10.5);
+    ctx.lineTo(lx, ly);
+    ctx.stroke();
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.ellipse(lx, ly + 2.4, 2.2, 2.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(lx - 1.6, ly - 0.4, 3.2, 1.1);
+    ctx.fillRect(lx - 1.3, ly + 4.8, 2.6, 1.0);
+  }
+
+  // 5. Deterministic drifting blossom petals (culled in lowPerf)
+  if (!lowPerf) {
+    const petalCount = 6;
+    for (let i = 0; i < petalCount; i++) {
+      const cycle = reducedMotion
+        ? (0.15 + i * 0.14) % 1
+        : (((t * 0.38 + phase * 0.29 + i * 0.17) % 1) + 1) % 1;
+      const driftX =
+        (i - 2.5) * 6.4 + Math.sin(cycle * Math.PI * 2 + i * 1.7 + phase) * 4.2;
+      const driftY = -pillarH - 12 + cycle * 38;
+      const rot = cycle * Math.PI * 2 + i * 0.9;
+      ctx.save();
+      ctx.translate(driftX, driftY);
+      ctx.rotate(rot);
+      ctx.globalAlpha = Math.max(0.15, (1 - Math.abs(cycle - 0.5) * 1.7) * 0.9);
+      ctx.fillStyle = i % 3 === 0 ? '#fde68a' : i % 2 === 0 ? '#f472b6' : '#fbcfe8';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 2.2, 1.25, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a distinct miniature 2.5D Child / Apprentice schooling sprite with chalk slate,
+ * wooden mentor desk, glowing desk lantern, and compact schooling progress bar.
+ * Balanced save/restore; 0 NaN; deterministic; lowPerf/reducedMotion aware.
+ */
+export function drawChildSchoolingSprite25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave43ChildSchoolingSpriteOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const stage: Wave43ChildGrowthStage = opts.stage ?? 'child';
+  const schooling = Math.max(0, Math.min(100, finiteOr(opts.schooling ?? 45, 45)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+
+  const bob = reducedMotion ? 0 : Math.sin(t * 3.4 + phase) * 0.9;
+  const lanternPulse = reducedMotion ? 0.85 : 0.74 + 0.22 * Math.sin(t * 4.1 + phase);
+  const scale =
+    stage === 'infant' ? 0.78 : stage === 'child' ? 0.92 : stage === 'apprentice' ? 1.02 : 1.08;
+  const tunicColor =
+    stage === 'infant'
+      ? '#fbcfe8'
+      : stage === 'child'
+        ? '#60a5fa'
+        : stage === 'apprentice'
+          ? '#34d399'
+          : '#a78bfa';
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // 1. Grounded 2.5D shadow beneath desk + miniature scholar
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(0, 5.2, 12.5, 4.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Miniature Mentor Study Desk (right side) & Brass Desk Lantern
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(2.0, -2.5, 10.5, 6.2);
+  ctx.fillStyle = '#b45309';
+  ctx.fillRect(1.5, -4.2, 11.5, 2.6);
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 0.8;
+  ctx.strokeRect(1.5, -4.2, 11.5, 2.6);
+
+  // Mentor desk lantern
+  const lx = 9.8;
+  const ly = -7.2;
+  if (!lowPerf) {
+    const grad = ctx.createRadialGradient(lx, ly, 0.8, lx, ly, 11.5);
+    grad.addColorStop(0, `rgba(251, 191, 36, ${(0.45 * lanternPulse).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(lx, ly, 11.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(lx - 1.9, ly + 1.8, 3.8, 1.3);
+  ctx.fillStyle = '#fbbf24';
+  ctx.fillRect(lx - 1.4, ly - 1.4, 2.8, 3.2);
+  ctx.fillStyle = '#fef08a';
+  ctx.fillRect(lx - 0.7, ly - 0.8, 1.4, 2.0);
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.moveTo(lx - 2.3, ly - 1.4);
+  ctx.lineTo(lx, ly - 3.3);
+  ctx.lineTo(lx + 2.3, ly - 1.4);
+  ctx.closePath();
+  ctx.fill();
+
+  // 3. Miniature Child / Apprentice 2.5D Sprite (left of desk)
+  ctx.save();
+  ctx.translate(-4.5, 2.2 + bob);
+  ctx.scale(scale, scale);
+
+  // Shoes / legs
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(-3.0, -1.8, 2.2, 2.8);
+  ctx.fillRect(0.8, -1.8, 2.2, 2.8);
+
+  // Tunic body (distinctly compact & rounded compared to adult pawns)
+  ctx.fillStyle = tunicColor;
+  ctx.beginPath();
+  ctx.roundRect(-4.2, -9.2, 8.4, 7.8, 2.6);
+  ctx.fill();
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+
+  // Apprentice sash or young_adult scholar collar
+  if (stage === 'apprentice' || stage === 'young_adult') {
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(-3.4, -8.5);
+    ctx.lineTo(3.4, -2.5);
+    ctx.stroke();
+  }
+
+  // Expressive miniature head
+  ctx.fillStyle = '#fed7aa';
+  ctx.beginPath();
+  ctx.arc(0, -13.2, 4.1, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 0.7;
+  ctx.stroke();
+
+  // Hair tuft / scholar cap
+  ctx.fillStyle = stage === 'young_adult' ? '#1e293b' : '#78350f';
+  ctx.beginPath();
+  ctx.arc(0, -14.5, 4.0, Math.PI * 1.05, Math.PI * 1.95);
+  ctx.fill();
+  if (stage === 'young_adult') {
+    // Graduation cap board + golden tassel
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-4.6, -18.2, 9.2, 1.5);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(3.8, -17.4);
+    ctx.lineTo(4.8, -14.2);
+    ctx.stroke();
+  }
+
+  // Eyes
+  ctx.fillStyle = '#0f172a';
+  ctx.fillRect(-1.8, -13.6, 1.1, 1.3);
+  ctx.fillRect(0.9, -13.6, 1.1, 1.3);
+
+  // Held Chalk Slate Board (angled toward the desk)
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(2.4, -8.6, 6.2, 5.0);
+  ctx.strokeStyle = '#92400e';
+  ctx.lineWidth = 0.95;
+  ctx.strokeRect(2.4, -8.6, 6.2, 5.0);
+  // Chalk glyphs on slate
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(3.4, -7.0);
+  ctx.lineTo(7.4, -7.0);
+  ctx.moveTo(3.4, -5.2);
+  ctx.lineTo(6.4, -5.2);
+  ctx.stroke();
+
+  ctx.restore();
+
+  // 4. Compact Schooling Progress Bar above desk (0..100%)
+  const barW = 16;
+  const barH = 2.6;
+  const barX = -8;
+  const barY = -20.5;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+  ctx.fillRect(barX, barY, barW, barH);
+  ctx.fillStyle = schooling >= 85 ? '#f59e0b' : '#38bdf8';
+  ctx.fillRect(barX + 0.5, barY + 0.5, ((barW - 1) * schooling) / 100, barH - 1);
+
+  // 5. Subtle floating study spark (culled in lowPerf)
+  if (!lowPerf) {
+    const sparkCycle = reducedMotion ? 0.4 : (((t * 0.6 + phase * 0.3) % 1) + 1) % 1;
+    const sx = 4.5 + Math.sin(sparkCycle * Math.PI * 2) * 3.0;
+    const sy = -11.5 - sparkCycle * 7.5;
+    ctx.globalAlpha = (1 - sparkCycle) * 0.85;
+    ctx.fillStyle = '#67e8f9';
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp 2.5D Cyan/Amber Holographic Innovation Blueprint Projector
+ * hovering above the Research Bench with R&D progress ring & deterministic orbital sparks.
+ * Balanced save/restore; 0 NaN; deterministic; lowPerf/reducedMotion aware.
+ */
+export function drawInnovationHologram25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave43InnovationHologramOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const domain: Wave43InnovationDomain = opts.domain ?? 'civic';
+  const progress = Math.max(0, Math.min(100, finiteOr(opts.progress ?? 50, 50)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+
+  const hoverY = -18.5 + (reducedMotion ? 0 : Math.sin(t * 2.9 + phase) * 1.8);
+  const pulse = reducedMotion ? 0.85 : 0.72 + 0.25 * Math.sin(t * 3.6 + phase);
+  const orbitAngle = reducedMotion ? 0.6 : t * 1.65 + phase;
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // 1. Bench-mounted Emitter Base Ring
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.ellipse(0, -1.5, 7.5, 3.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 0.9;
+  ctx.stroke();
+
+  ctx.fillStyle = '#0ea5e9';
+  ctx.beginPath();
+  ctx.ellipse(0, -1.8, 4.2, 1.7, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Translucent Upward Projection Beam & Radial Aura (radial glow culled in lowPerf)
+  ctx.fillStyle = `rgba(56, 189, 248, ${(0.18 * pulse).toFixed(3)})`;
+  ctx.beginPath();
+  ctx.moveTo(-4.0, -2.0);
+  ctx.lineTo(-13.0, hoverY + 4.0);
+  ctx.lineTo(13.0, hoverY + 4.0);
+  ctx.lineTo(4.0, -2.0);
+  ctx.closePath();
+  ctx.fill();
+
+  if (!lowPerf) {
+    const grad = ctx.createRadialGradient(0, hoverY, 1.5, 0, hoverY, 17.5);
+    grad.addColorStop(0, `rgba(103, 232, 249, ${(0.42 * pulse).toFixed(3)})`);
+    grad.addColorStop(0.55, `rgba(245, 158, 11, ${(0.16 * pulse).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(6, 182, 212, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, hoverY, 17.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 3. Hovering 2.5D Isometric Blueprint Wireframe Prism
+  const w = 8.2;
+  const h = 4.2;
+  const topY = hoverY - 5.2;
+  const botY = hoverY + 3.6;
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  // Top diamond
+  ctx.moveTo(0, topY - h);
+  ctx.lineTo(w, topY);
+  ctx.lineTo(0, topY + h);
+  ctx.lineTo(-w, topY);
+  ctx.closePath();
+  // Vertical edges to bottom diamond
+  ctx.moveTo(-w, topY);
+  ctx.lineTo(-w, botY);
+  ctx.lineTo(0, botY + h);
+  ctx.lineTo(w, botY);
+  ctx.lineTo(w, topY);
+  ctx.moveTo(0, topY + h);
+  ctx.lineTo(0, botY + h);
+  ctx.stroke();
+
+  // Inner domain blueprint core glyph (amber/cyan accent)
+  ctx.strokeStyle = '#f59e0b';
+  ctx.fillStyle = '#fbbf24';
+  ctx.lineWidth = 1.1;
+  if (domain === 'agronomy') {
+    // Greenhouse dome arc
+    ctx.beginPath();
+    ctx.arc(0, hoverY + 1.5, 4.2, Math.PI, 0);
+    ctx.stroke();
+  } else if (domain === 'defense') {
+    // Bastion chevron diamond
+    ctx.beginPath();
+    ctx.moveTo(0, hoverY - 3.6);
+    ctx.lineTo(3.4, hoverY);
+    ctx.lineTo(0, hoverY + 3.6);
+    ctx.lineTo(-3.4, hoverY);
+    ctx.closePath();
+    ctx.stroke();
+  } else if (domain === 'cybernetics') {
+    // Neural node triad
+    ctx.beginPath();
+    ctx.arc(-2.4, hoverY - 1.2, 1.1, 0, Math.PI * 2);
+    ctx.arc(2.4, hoverY - 1.2, 1.1, 0, Math.PI * 2);
+    ctx.arc(0, hoverY + 2.2, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Civic / culture / logistics blueprint compass star
+    ctx.beginPath();
+    ctx.moveTo(0, hoverY - 3.5);
+    ctx.lineTo(0, hoverY + 3.5);
+    ctx.moveTo(-3.5, hoverY);
+    ctx.lineTo(3.5, hoverY);
+    ctx.stroke();
+  }
+
+  // 4. R&D Progress Ring around the Hologram (0..100%)
+  const ringR = 11.8;
+  ctx.strokeStyle = 'rgba(6, 182, 212, 0.35)';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(0, hoverY, ringR, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (progress > 0) {
+    const startAng = -Math.PI * 0.5;
+    const endAng = startAng + (Math.PI * 2 * progress) / 100;
+    ctx.strokeStyle = progress >= 80 ? '#f59e0b' : '#67e8f9';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.arc(0, hoverY, ringR, startAng, endAng);
+    ctx.stroke();
+  }
+
+  // 5. Deterministic Orbital Sparks (culled in lowPerf)
+  if (!lowPerf) {
+    const sparkCount = 4;
+    for (let i = 0; i < sparkCount; i++) {
+      const ang = orbitAngle + (i * Math.PI * 2) / sparkCount;
+      const sx = Math.cos(ang) * (ringR + 2.2);
+      const sy = hoverY + Math.sin(ang) * (ringR * 0.55);
+      ctx.fillStyle = i % 2 === 0 ? '#67e8f9' : '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive Wave 43 live Wedding Pavilion Garlands, Child/Apprentice Schooling &
+ * Innovation Hologram FX hook.
+ * Draws 0 canvas calls when inactive; zero state mutation; deterministic (0 NaN,
+ * balanced save/restore, lowPerf/reducedMotion aware).
+ */
+export function drawLiveDynastyInnovFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveDynastyInnovVisual(state);
+  if (!visual) return;
+
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const margin = 4;
+  const inView = (ax: number, ay: number) =>
+    Number.isFinite(ax) &&
+    Number.isFinite(ay) &&
+    ax >= minX - margin &&
+    ax <= maxX + margin &&
+    ay >= minY - margin &&
+    ay <= maxY + margin;
+
+  for (let i = 0; i < visual.weddings.length; i++) {
+    const w = visual.weddings[i];
+    if (!inView(w.anchorX, w.anchorY)) continue;
+    drawWeddingCeremonyFx25d(
+      ctx,
+      (w.anchorX + 0.5) * TILE_SIZE,
+      (w.anchorY + 0.5) * TILE_SIZE,
+      {
+        time: safeAnimT,
+        lowPerf,
+        reducedMotion,
+        phaseOffset: i * 1.7,
+      }
+    );
+  }
+
+  for (let i = 0; i < visual.children.length; i++) {
+    const c = visual.children[i];
+    if (!inView(c.anchorX, c.anchorY)) continue;
+    drawChildSchoolingSprite25d(
+      ctx,
+      (c.anchorX + 0.5) * TILE_SIZE,
+      (c.anchorY + 0.5) * TILE_SIZE,
+      {
+        stage: c.stage,
+        schooling: c.schooling,
+        time: safeAnimT,
+        lowPerf,
+        reducedMotion,
+        phaseOffset: i * 1.15,
+      }
+    );
+  }
+
+  for (let i = 0; i < visual.innovations.length; i++) {
+    const inn = visual.innovations[i];
+    if (!inView(inn.anchorX, inn.anchorY)) continue;
+    drawInnovationHologram25d(
+      ctx,
+      (inn.anchorX + 0.5) * TILE_SIZE,
+      (inn.anchorY + 0.5) * TILE_SIZE,
+      {
+        domain: inn.domain,
+        progress: inn.progress,
+        time: safeAnimT,
+        lowPerf,
+        reducedMotion,
+        phaseOffset: i * 1.9,
+      }
+    );
+  }
+}
+
 
 
 

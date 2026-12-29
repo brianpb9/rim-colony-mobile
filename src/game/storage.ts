@@ -816,6 +816,9 @@ function compactRuntimeBridgeMetadata(
     if (le.cityQuarters && typeof le.cityQuarters === 'object') {
       compactedLe.cityQuarters = le.cityQuarters;
     }
+    if (le.dynastyInnov && typeof le.dynastyInnov === 'object') {
+      compactedLe.dynastyInnov = le.dynastyInnov;
+    }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -830,6 +833,7 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.norlandCourt) out.wave39NorlandCourt = undefined;
     if (compactedLe.strategicSiege) out.wave41StrategicSiege = undefined;
     if (compactedLe.cityQuarters) out.wave42CityQuarters = undefined;
+    if (compactedLe.dynastyInnov) out.wave43DynastyInnov = undefined;
   }
 
   return out;

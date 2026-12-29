@@ -257,6 +257,10 @@ import { runWave42AutoSiegeRespTests } from './wave42AutoSiegeResp.test';
 import { runWave42LiveDistrictsBridgeTests } from './wave42LiveDistrictsBridge.test';
 import { runWave42QuarterFx25dTests } from './wave42QuarterFx25d.test';
 import { runWave42TileDistrictUiTests } from './wave42TileDistrictUi.test';
+import { runWave43ExperimentalInnovationTests } from './wave43ExperimentalInnovation.test';
+import { runWave43LiveDynastyKidsBridgeTests } from './wave43LiveDynastyKidsBridge.test';
+import { runWave43WeddingKids25dTests } from './wave43WeddingKids25d.test';
+import { runWave43DynastyInnovUiTests } from './wave43DynastyInnovUi.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6102,6 +6106,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 305 (Wave 42 Live Multi-District City Planner Bridge — Day 14+ 4 Quarters, 373B Payload, <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave42LiveDistrictsBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 306 (Wave 42 2.5D Multi-District Quarter Banners & Street Lanterns in renderer.ts — 4 Quarters, 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave42QuarterFx25dTests();if(r.failed>0)throw new Error(`Wave 42 2.5D Quarter FX failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 42 2.5D Quarter Banners verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 307 (Wave 42 1-Tap District Quarter & Siege Fortification Tile Inspector in TileContextCard — >=44px, Paid Fortify & Zero Mutation)',fn:async()=>{const r=await runWave42TileDistrictUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 308 (Wave 43 Open-Ended Colony Experimental Innovation Engine — 12 Innovations, 6 Domains, Real Costs, Eureka/Setback & <2KB Save)',fn:async()=>{const r=await runWave43ExperimentalInnovationTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 309 (Wave 43 Live Marriages, Child Schooling & Experimental Innovation Bridge — Day 12+/14+, 493B Payload, <116KB Save & 30Hz===60Hz)',fn:async()=>{const r=runWave43LiveDynastyKidsBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 310 (Wave 43 2.5D Wedding Arch, Child Schooling & Innovation Lab Hologram in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=runWave43WeddingKids25dTests();if(r.failed>0)throw new Error(`Wave 43 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 43 2.5D Wedding/Kids/Hologram visuals verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 311 (Wave 43 Dynasty Marriages/Schooling & Experimental Innovation Lab UI in CivicDynastyTab — >=44px, Paid Funding & Zero Mutation)',fn:async()=>{const r=runWave43DynastyInnovUiTests();if(r.failed>0)throw new Error(r.summary);currentSuiteAssertions+=r.passed;return r.summary}},
 ];
 
 export async function runAllTests() {

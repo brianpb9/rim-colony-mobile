@@ -710,6 +710,8 @@ export interface LivingExpansionStorage {
   strategicSiege?: CompactStrategicSiegeSave;
   /** Compact Multi-District City Quarters save (strictly Day 14+, < 1.5 KB). */
   cityQuarters?: CompactLiveCityQuartersSave;
+  /** Compact Live Dynasty (Marriages/Children/Schooling) & Colony Innovation save (strictly Day 12+, < 1.2 KB). */
+  dynastyInnov?: CompactLiveDynastyInnovSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -947,6 +949,7 @@ type BridgeAugmentedState = GameState & {
   wave39NorlandCourt?: CompactNorlandCourtSave;
   wave41StrategicSiege?: CompactStrategicSiegeSave;
   wave42CityQuarters?: CompactLiveCityQuartersSave;
+  wave43DynastyInnov?: CompactLiveDynastyInnovSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -1111,6 +1114,7 @@ interface BridgeRuntimeClock {
   wasRaidActiveForCleaner: boolean;
   lastStrategicSiegeBucket: number;
   lastCityQuartersBucket: number;
+  lastDynastyInnovBucket: number;
 }
 
 const runtimeClocks = new WeakMap<GameState, BridgeRuntimeClock>();
@@ -1181,6 +1185,7 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     wasRaidActiveForCleaner: hasActiveColonyRaid(s),
     lastStrategicSiegeBucket: -Infinity,
     lastCityQuartersBucket: -Infinity,
+    lastDynastyInnovBucket: -Infinity,
   };
   runtimeClocks.set(s, clock);
   return clock;
@@ -4058,6 +4063,9 @@ export function compactLivingExpansionMetadata(
   }
   if (exp.cityQuarters) {
     out.cityQuarters = encodeCompactCityQuartersForSave(exp.cityQuarters);
+  }
+  if (exp.dynastyInnov) {
+    out.dynastyInnov = encodeCompactDynastyInnovForSave(exp.dynastyInnov);
   }
 
   return out;
@@ -12724,6 +12732,1030 @@ function stepLiveWave42CityQuarters(s: GameState, clock: BridgeRuntimeClock): vo
 }
 
 // ============================================================================
+// Wave 43 Track 2 — Live Marriages, Children, Schooling & Colony Innovation Bridge
+// ============================================================================
+// Day 12+ live dynasty lifecycle (marriages, child/apprentice growth & schooling
+// progression with inherited traits & mentors) and Day 14+ open-ended Colony
+// Innovation Proposals using real colony reserves.
+// Strictly untouched on Day 1-11 (innovations strictly untouched on Day 1-13).
+// Ultra-compact (< 1.2 KB) save under livingExpansion.dynastyInnov (+ wave43DynastyInnov
+// mirror), deterministic 1-day / 1s-bucket cadence (zero-RNG, 30Hz === 60Hz).
+
+export const LIVE_DYNASTY_START_DAY = 12;
+export const LIVE_INNOVATION_START_DAY = 14;
+export const LIVE_DYNASTY_INNOV_SAVE_VERSION = 1 as const;
+const LIVE_DYNASTY_INNOV_MAX_BYTES = 1200;
+
+export type DynastyChildStage = 'infant' | 'child' | 'apprentice' | 'young_adult';
+export type ColonyInnovationStatus = 'proposed' | 'in_progress' | 'completed';
+export type ColonyInnovationDomain =
+  | 'energy'
+  | 'agriculture'
+  | 'medicine'
+  | 'defense'
+  | 'industry'
+  | 'civic';
+
+export interface ColonyInnovationCost {
+  wood: number;
+  steel: number;
+  silver: number;
+  component: number;
+}
+
+export interface CompactDynastyMarriageEntry {
+  id: string;
+  a: string;
+  an: string;
+  b: string;
+  bn: string;
+  d: number;
+  h: string;
+  v: string;
+}
+
+export interface CompactDynastyChildEntry {
+  id: string;
+  n: string;
+  pa: string;
+  pb: string;
+  bd: number;
+  st: 0 | 1 | 2 | 3;
+  sc: number;
+  tr: string;
+  m?: string;
+  mn?: string;
+  gd?: number;
+}
+
+export interface CompactColonyInnovationEntry {
+  id: string;
+  pid: string;
+  pn: string;
+  d: number;
+  st: 0 | 1 | 2;
+  pr: number;
+  fc: number;
+  bd?: number;
+}
+
+export interface CompactLiveDynastyInnovSave {
+  v: 1;
+  d: number;
+  lb: number;
+  tw: number;
+  tg: number;
+  tb: number;
+  m: CompactDynastyMarriageEntry[];
+  c: CompactDynastyChildEntry[];
+  i: CompactColonyInnovationEntry[];
+}
+
+export interface LiveDynastyMarriageView {
+  id: string;
+  partnerAId: string;
+  partnerAName: string;
+  partnerBId: string;
+  partnerBName: string;
+  weddingDay: number;
+  houseName: string;
+  venue: string;
+}
+
+export interface LiveDynastyChildView {
+  id: string;
+  name: string;
+  parentAName: string;
+  parentBName: string;
+  birthDay: number;
+  ageDays: number;
+  stage: DynastyChildStage;
+  stageRank: 0 | 1 | 2 | 3;
+  stageLabel: string;
+  schoolingPct: number;
+  inheritedTrait: string;
+  mentorId: string | null;
+  mentorName: string | null;
+  graduatedDay: number | null;
+}
+
+export interface LiveColonyInnovationView {
+  id: string;
+  title: string;
+  domain: ColonyInnovationDomain;
+  summary: string;
+  proposerId: string;
+  proposerName: string;
+  proposedDay: number;
+  status: ColonyInnovationStatus;
+  progressPct: number;
+  fundingCount: number;
+  cost: ColonyInnovationCost;
+  breakthroughDay: number | null;
+}
+
+export interface LiveDynastyInnovSnapshot {
+  initialized: boolean;
+  dynastyUnlocked: boolean;
+  innovationUnlocked: boolean;
+  dynastyUnlockDay: number;
+  innovationUnlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  lastEvaluatedBucket: number;
+  totalWeddings: number;
+  totalGraduations: number;
+  totalBreakthroughs: number;
+  marriages: LiveDynastyMarriageView[];
+  children: LiveDynastyChildView[];
+  innovations: LiveColonyInnovationView[];
+  digest: string;
+  saveBytes: number;
+}
+
+export interface FundLiveColonyInnovationResult {
+  ok: boolean;
+  reason:
+    | 'funded'
+    | 'breakthrough'
+    | 'too_early'
+    | 'proposal_not_found'
+    | 'already_completed'
+    | 'insufficient_resources';
+  proposalId: string;
+  title?: string;
+  status?: ColonyInnovationStatus;
+  progressPct: number;
+  breakthroughReached: boolean;
+  costPaid: ColonyInnovationCost;
+  summary: string;
+}
+
+interface ColonyInnovationSpec {
+  id: string;
+  title: string;
+  domain: ColonyInnovationDomain;
+  summary: string;
+  cost: ColonyInnovationCost;
+}
+
+const COLONY_INNOVATION_CATALOG: readonly ColonyInnovationSpec[] = [
+  {
+    id: 'thermal-reclaim',
+    title: 'Thermal Reclaim Loop',
+    domain: 'energy',
+    summary: 'Recaptures forge waste heat to stabilize winter workshops.',
+    cost: { wood: 25, steel: 30, silver: 35, component: 1 },
+  },
+  {
+    id: 'hydro-seed-vault',
+    title: 'Hydroponic Seed Vault',
+    domain: 'agriculture',
+    summary: 'Preserves high-yield frontier cultivars against cold snaps.',
+    cost: { wood: 40, steel: 20, silver: 30, component: 1 },
+  },
+  {
+    id: 'modular-triage-kit',
+    title: 'Modular Field Triage Kit',
+    domain: 'medicine',
+    summary: 'Standardizes sterile splint and salve kits for faster recovery.',
+    cost: { wood: 15, steel: 25, silver: 40, component: 2 },
+  },
+  {
+    id: 'bastion-optic-relay',
+    title: 'Perimeter Optic Relay',
+    domain: 'defense',
+    summary: 'Links watchtower mirrors for earlier flank raid warnings.',
+    cost: { wood: 20, steel: 35, silver: 45, component: 2 },
+  },
+  {
+    id: 'alloy-loom-press',
+    title: 'Composite Alloy Press',
+    domain: 'industry',
+    summary: 'Tempers lighter workshop tools from reclaimed frontier scrap.',
+    cost: { wood: 30, steel: 40, silver: 35, component: 1 },
+  },
+  {
+    id: 'civic-archive-press',
+    title: 'Colony Chronicle Press',
+    domain: 'civic',
+    summary: 'Prints apprenticeship primers and settlement histories for students.',
+    cost: { wood: 45, steel: 15, silver: 35, component: 1 },
+  },
+];
+
+const DYNASTY_CHILD_STAGES: readonly DynastyChildStage[] = [
+  'infant',
+  'child',
+  'apprentice',
+  'young_adult',
+];
+
+const DYNASTY_CHILD_STAGE_LABELS: readonly string[] = [
+  'Infant',
+  'Child',
+  'Apprentice',
+  'Young Adult',
+];
+
+const DYNASTY_CHILD_NAMES: readonly string[] = [
+  'Sora',
+  'Mina',
+  'Taro',
+  'Lina',
+  'Kael',
+  'Nora',
+  'Ewan',
+  'Yuna',
+  'Bram',
+  'Cleo',
+  'Oren',
+  'Tessa',
+];
+
+const DYNASTY_INHERITED_TRAITS: readonly string[] = [
+  'Quick Learner',
+  'Steadfast',
+  'Nimble Hands',
+  'Keen Eye',
+  'Warm Heart',
+  'Iron Will',
+];
+
+const DYNASTY_WEDDING_VENUES: readonly string[] = [
+  'Hearth Hall',
+  'Colony Square',
+  'Lantern Courtyard',
+  'Timber Pavilion',
+];
+
+function getDynastyInnovTimeBucket(s: GameState): number {
+  const t = Number.isFinite(s.gameTime) ? Math.max(0, s.gameTime) : 0;
+  return Math.floor(t + 1e-6);
+}
+
+function sanitizePlainLabel(text: string, maxLen: number): string {
+  return text.replace(/_/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function getInnovationSpecById(id: string): ColonyInnovationSpec {
+  return (
+    COLONY_INNOVATION_CATALOG.find((spec) => spec.id === id) ?? COLONY_INNOVATION_CATALOG[0]
+  );
+}
+
+function childRankToStage(rank: number): DynastyChildStage {
+  const clamped = Math.max(0, Math.min(3, Math.floor(rank)));
+  return DYNASTY_CHILD_STAGES[clamped];
+}
+
+function childRankToLabel(rank: number): string {
+  const clamped = Math.max(0, Math.min(3, Math.floor(rank)));
+  return DYNASTY_CHILD_STAGE_LABELS[clamped];
+}
+
+function innovationRankToStatus(rank: number): ColonyInnovationStatus {
+  if (rank >= 2) return 'completed';
+  if (rank === 1) return 'in_progress';
+  return 'proposed';
+}
+
+function computeChildStageRank(schoolingPct: number): 0 | 1 | 2 | 3 {
+  if (schoolingPct >= 100) return 3;
+  if (schoolingPct >= 55) return 2;
+  if (schoolingPct >= 20) return 1;
+  return 0;
+}
+
+function encodeCompactDynastyInnovForSave(
+  raw: CompactLiveDynastyInnovSave
+): CompactLiveDynastyInnovSave {
+  const out: CompactLiveDynastyInnovSave = {
+    v: LIVE_DYNASTY_INNOV_SAVE_VERSION,
+    d: Math.max(1, Math.floor(raw.d || 1)),
+    lb: Math.max(0, Math.floor(raw.lb || 0)),
+    tw: Math.max(0, Math.floor(raw.tw || 0)),
+    tg: Math.max(0, Math.floor(raw.tg || 0)),
+    tb: Math.max(0, Math.floor(raw.tb || 0)),
+    m: (Array.isArray(raw.m) ? raw.m.slice(-3) : []).map((entry) => ({
+      id: String(entry.id || 'w1').slice(0, 12),
+      a: String(entry.a || '').slice(0, 24),
+      an: sanitizePlainLabel(String(entry.an || 'Colonist'), 18),
+      b: String(entry.b || '').slice(0, 24),
+      bn: sanitizePlainLabel(String(entry.bn || 'Colonist'), 18),
+      d: Math.max(1, Math.floor(entry.d || 1)),
+      h: sanitizePlainLabel(String(entry.h || 'Founders House'), 22),
+      v: sanitizePlainLabel(String(entry.v || 'Hearth Hall'), 18),
+    })),
+    c: (Array.isArray(raw.c) ? raw.c.slice(-3) : []).map((entry) => {
+      const sc = Math.max(0, Math.min(100, Math.round(entry.sc || 0)));
+      const st = Math.max(0, Math.min(3, Math.floor(entry.st ?? computeChildStageRank(sc)))) as
+        | 0
+        | 1
+        | 2
+        | 3;
+      const item: CompactDynastyChildEntry = {
+        id: String(entry.id || 'c1').slice(0, 12),
+        n: sanitizePlainLabel(String(entry.n || 'Sora'), 16),
+        pa: sanitizePlainLabel(String(entry.pa || 'Parent'), 16),
+        pb: sanitizePlainLabel(String(entry.pb || 'Parent'), 16),
+        bd: Math.max(1, Math.floor(entry.bd || 1)),
+        st,
+        sc,
+        tr: sanitizePlainLabel(String(entry.tr || 'Quick Learner'), 18),
+      };
+      if (typeof entry.m === 'string' && entry.m.length > 0) {
+        item.m = entry.m.slice(0, 24);
+      }
+      if (typeof entry.mn === 'string' && entry.mn.length > 0) {
+        item.mn = sanitizePlainLabel(entry.mn, 16);
+      }
+      if (typeof entry.gd === 'number' && Number.isFinite(entry.gd) && entry.gd >= 1) {
+        item.gd = Math.floor(entry.gd);
+      }
+      return item;
+    }),
+    i: (Array.isArray(raw.i) ? raw.i.slice(-3) : []).map((entry) => {
+      const pr = Math.max(0, Math.min(100, Math.round(entry.pr || 0)));
+      const st = Math.max(0, Math.min(2, Math.floor(entry.st ?? (pr >= 100 ? 2 : 0)))) as
+        | 0
+        | 1
+        | 2;
+      const item: CompactColonyInnovationEntry = {
+        id: String(entry.id || COLONY_INNOVATION_CATALOG[0].id).slice(0, 22),
+        pid: String(entry.pid || '').slice(0, 24),
+        pn: sanitizePlainLabel(String(entry.pn || 'Colonist'), 18),
+        d: Math.max(1, Math.floor(entry.d || 1)),
+        st,
+        pr,
+        fc: Math.max(0, Math.floor(entry.fc || 0)),
+      };
+      if (typeof entry.bd === 'number' && Number.isFinite(entry.bd) && entry.bd >= 1) {
+        item.bd = Math.floor(entry.bd);
+      }
+      return item;
+    }),
+  };
+
+  const encoder = new TextEncoder();
+  while (encoder.encode(JSON.stringify(out)).length >= LIVE_DYNASTY_INNOV_MAX_BYTES) {
+    if (out.i.length > 1) {
+      out.i.shift();
+    } else if (out.c.length > 1) {
+      out.c.shift();
+    } else if (out.m.length > 1) {
+      out.m.shift();
+    } else {
+      break;
+    }
+  }
+  return out;
+}
+
+function recordDynastyInnovThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    actorId: string;
+    actorName: string;
+    category: AiThoughtCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = sanitizePlainLabel(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = sanitizePlainLabel(opts.title, 96);
+  const cleanHeadline = sanitizePlainLabel(opts.headline, 180);
+  const cleanSituation = sanitizePlainLabel(opts.situation, 160);
+  const cleanDecision = sanitizePlainLabel(opts.decision, 120);
+  const cleanOutcome = sanitizePlainLabel(opts.outcome, 160);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.category,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 92, chosen: true },
+      {
+        label: 'Defer colony milestone and keep routine schedule',
+        score: 28,
+        rejectedReason: 'Settlement readiness and community morale support advancing this milestone',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: opts.actorId,
+    speakerName: opts.actorName,
+    speakerRole: 'Specialist AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: mayor.id ?? 'colony_steward',
+    speakerName: leaderName,
+    speakerRole: 'Leader AI',
+    targetName: opts.actorName,
+    intent: 'approval',
+    message: cleanOutcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, cleanTitle, cleanHeadline, 'ring', opts.plan);
+}
+
+function hasResourcesForCost(s: GameState, cost: ColonyInnovationCost, multiplier = 1): boolean {
+  const r = s.resources;
+  return (
+    (r.wood ?? 0) >= cost.wood * multiplier &&
+    (r.steel ?? 0) >= cost.steel * multiplier &&
+    (r.silver ?? 0) >= cost.silver * multiplier &&
+    (r.component ?? 0) >= cost.component * multiplier
+  );
+}
+
+function deductInnovationCost(s: GameState, cost: ColonyInnovationCost): void {
+  s.resources.wood = Math.max(0, (s.resources.wood ?? 0) - cost.wood);
+  s.resources.steel = Math.max(0, (s.resources.steel ?? 0) - cost.steel);
+  s.resources.silver = Math.max(0, (s.resources.silver ?? 0) - cost.silver);
+  s.resources.component = Math.max(0, (s.resources.component ?? 0) - cost.component);
+}
+
+function pickDeterministicMentor(
+  adults: Pawn[],
+  excludeNames: readonly string[]
+): { id: string; name: string } | null {
+  if (adults.length === 0) return null;
+  const preferred = adults.filter(
+    (p) => !excludeNames.includes(sanitizePlainLabel(p.name, 18))
+  );
+  const pool = preferred.length > 0 ? preferred : adults;
+  const sorted = [...pool].sort(
+    (a, b) =>
+      (b.skills.intellectual + b.skills.construction) -
+        (a.skills.intellectual + a.skills.construction) || a.id.localeCompare(b.id)
+  );
+  const chosen = sorted[0];
+  return chosen ? { id: chosen.id, name: sanitizePlainLabel(chosen.name, 16) } : null;
+}
+
+function pickWeddingVenue(s: GameState, seed: number): string {
+  const idx = getColonyIndex(s);
+  if ((idx.structureCounts.hearth_cafe ?? 0) > 0) return 'Hearth Hall';
+  if ((idx.structureCounts.tavern_bar ?? 0) > 0) return 'Tavern Courtyard';
+  if ((idx.structureCounts.game_hall ?? 0) > 0) return 'Festival Hall';
+  return DYNASTY_WEDDING_VENUES[seed % DYNASTY_WEDDING_VENUES.length];
+}
+
+function buildDynastyInnovDigest(
+  initialized: boolean,
+  day: number,
+  marriages: LiveDynastyMarriageView[],
+  children: LiveDynastyChildView[],
+  innovations: LiveColonyInnovationView[]
+): string {
+  if (!initialized) {
+    return `Dynasty ceremonies open on Day ${LIVE_DYNASTY_START_DAY} and Colony Innovations open on Day ${LIVE_INNOVATION_START_DAY} (currently Day ${day}).`;
+  }
+  const activeInnov = innovations.filter((x) => x.status !== 'completed').length;
+  const doneInnov = innovations.filter((x) => x.status === 'completed').length;
+  return `Day ${day}: ${marriages.length} marriage${marriages.length === 1 ? '' : 's'}, ${children.length} youth in schooling, ${activeInnov} active and ${doneInnov} completed frontier innovation${doneInnov === 1 ? '' : 's'}.`;
+}
+
+/**
+ * Pure read-only snapshot of Wave 43 Live Dynasty (Marriages/Children/Schooling)
+ * and Colony Innovation Proposals. Never mutates `s` or creates `livingExpansion`
+ * on Day 1-11 saves.
+ */
+export function getLiveDynastyInnovSnapshot(s: GameState): LiveDynastyInnovSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+  const initialized = Boolean(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+
+  const marriages: LiveDynastyMarriageView[] = (persisted?.m ?? []).map((entry) => ({
+    id: entry.id,
+    partnerAId: entry.a,
+    partnerAName: entry.an,
+    partnerBId: entry.b,
+    partnerBName: entry.bn,
+    weddingDay: entry.d,
+    houseName: entry.h,
+    venue: entry.v,
+  }));
+
+  const children: LiveDynastyChildView[] = (persisted?.c ?? []).map((entry) => {
+    const rank = Math.max(0, Math.min(3, Math.floor(entry.st))) as 0 | 1 | 2 | 3;
+    return {
+      id: entry.id,
+      name: entry.n,
+      parentAName: entry.pa,
+      parentBName: entry.pb,
+      birthDay: entry.bd,
+      ageDays: Math.max(0, day - entry.bd),
+      stage: childRankToStage(rank),
+      stageRank: rank,
+      stageLabel: childRankToLabel(rank),
+      schoolingPct: Math.max(0, Math.min(100, Math.round(entry.sc))),
+      inheritedTrait: entry.tr,
+      mentorId: entry.m ?? null,
+      mentorName: entry.mn ?? null,
+      graduatedDay: typeof entry.gd === 'number' ? entry.gd : null,
+    };
+  });
+
+  const innovations: LiveColonyInnovationView[] = (persisted?.i ?? []).map((entry) => {
+    const spec = getInnovationSpecById(entry.id);
+    const rank = Math.max(0, Math.min(2, Math.floor(entry.st))) as 0 | 1 | 2;
+    return {
+      id: entry.id,
+      title: spec.title,
+      domain: spec.domain,
+      summary: spec.summary,
+      proposerId: entry.pid,
+      proposerName: entry.pn,
+      proposedDay: entry.d,
+      status: innovationRankToStatus(rank),
+      progressPct: Math.max(0, Math.min(100, Math.round(entry.pr))),
+      fundingCount: Math.max(0, Math.floor(entry.fc)),
+      cost: { ...spec.cost },
+      breakthroughDay: typeof entry.bd === 'number' ? entry.bd : null,
+    };
+  });
+
+  const saveBytes = persisted
+    ? new TextEncoder().encode(JSON.stringify(encodeCompactDynastyInnovForSave(persisted))).length
+    : 0;
+
+  return {
+    initialized,
+    dynastyUnlocked: day >= LIVE_DYNASTY_START_DAY || initialized,
+    innovationUnlocked: day >= LIVE_INNOVATION_START_DAY || innovations.length > 0,
+    dynastyUnlockDay: LIVE_DYNASTY_START_DAY,
+    innovationUnlockDay: LIVE_INNOVATION_START_DAY,
+    day,
+    lastEvaluatedDay: persisted ? persisted.d : 0,
+    lastEvaluatedBucket: persisted ? persisted.lb : 0,
+    totalWeddings: persisted ? persisted.tw : 0,
+    totalGraduations: persisted ? persisted.tg : 0,
+    totalBreakthroughs: persisted ? persisted.tb : 0,
+    marriages,
+    children,
+    innovations,
+    digest: buildDynastyInnovDigest(initialized, day, marriages, children, innovations),
+    saveBytes,
+  };
+}
+
+/**
+ * Paid real-cost action to fund an open Colony Innovation Proposal using colony reserves.
+ * Strictly zero freebies: fails cleanly with 0 resource deduction when reserves are insufficient
+ * or when called before Day 14 on an uninitialized colony.
+ */
+export function fundLiveColonyInnovation(
+  s: GameState,
+  proposalId: string
+): FundLiveColonyInnovationResult {
+  const zeroCost: ColonyInnovationCost = { wood: 0, steel: 0, silver: 0, component: 0 };
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const existing = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+
+  if (day < LIVE_INNOVATION_START_DAY && !existing) {
+    return {
+      ok: false,
+      reason: 'too_early',
+      proposalId,
+      progressPct: 0,
+      breakthroughReached: false,
+      costPaid: zeroCost,
+      summary: `Colony Innovation funding unlocks on Day ${LIVE_INNOVATION_START_DAY}.`,
+    };
+  }
+
+  if (!existing) {
+    return {
+      ok: false,
+      reason: 'proposal_not_found',
+      proposalId,
+      progressPct: 0,
+      breakthroughReached: false,
+      costPaid: zeroCost,
+      summary: 'No active Colony Innovation proposal exists yet.',
+    };
+  }
+
+  const nextState: CompactLiveDynastyInnovSave = encodeCompactDynastyInnovForSave({
+    ...existing,
+    m: existing.m.map((x) => ({ ...x })),
+    c: existing.c.map((x) => ({ ...x })),
+    i: existing.i.map((x) => ({ ...x })),
+  });
+
+  const target = nextState.i.find((item) => item.id === proposalId);
+  if (!target) {
+    return {
+      ok: false,
+      reason: 'proposal_not_found',
+      proposalId,
+      progressPct: 0,
+      breakthroughReached: false,
+      costPaid: zeroCost,
+      summary: `Innovation proposal ${sanitizePlainLabel(proposalId, 24)} was not found.`,
+    };
+  }
+
+  const spec = getInnovationSpecById(target.id);
+  if (target.st === 2 || target.pr >= 100) {
+    return {
+      ok: false,
+      reason: 'already_completed',
+      proposalId,
+      title: spec.title,
+      status: 'completed',
+      progressPct: 100,
+      breakthroughReached: false,
+      costPaid: zeroCost,
+      summary: `${spec.title} has already achieved a breakthrough.`,
+    };
+  }
+
+  if (!hasResourcesForCost(s, spec.cost, 1)) {
+    return {
+      ok: false,
+      reason: 'insufficient_resources',
+      proposalId,
+      title: spec.title,
+      status: innovationRankToStatus(target.st),
+      progressPct: target.pr,
+      breakthroughReached: false,
+      costPaid: zeroCost,
+      summary: `Insufficient colony reserves to fund ${spec.title} (requires ${spec.cost.wood} wood, ${spec.cost.steel} steel, ${spec.cost.silver} silver, ${spec.cost.component} component).`,
+    };
+  }
+
+  deductInnovationCost(s, spec.cost);
+  target.fc += 1;
+  target.pr = Math.min(100, target.pr + 50);
+  const breakthroughReached = target.pr >= 100;
+  target.st = breakthroughReached ? 2 : 1;
+  if (breakthroughReached) {
+    target.bd = day;
+    nextState.tb += 1;
+    recordDynastyInnovThoughtAndChronicle(s, {
+      actorId: 'colony_innovation_lead',
+      actorName: 'Frontier Innovation Lead AI',
+      category: 'innovation',
+      title: `Innovation Breakthrough: ${spec.title}`,
+      headline: `${target.pn} completed the ${spec.title} experiment using real colony reserves. ${spec.summary}`,
+      plan: `w43_innov_done_${target.id}_${day}`,
+      situation: `Day ${day} funded frontier experiment ${spec.title} reached 100% completion.`,
+      decision: `Certify ${spec.title} breakthrough for colony adoption`,
+      outcome: `${spec.summary} Total colony breakthroughs: ${nextState.tb}.`,
+    });
+  } else {
+    recordDynastyInnovThoughtAndChronicle(s, {
+      actorId: 'colony_innovation_lead',
+      actorName: 'Frontier Innovation Lead AI',
+      category: 'innovation',
+      title: `Innovation Funded: ${spec.title}`,
+      headline: `Colony reserves funded ${spec.title} (${target.pr}% progress), proposed by ${target.pn}.`,
+      plan: `w43_innov_fund_${target.id}_${target.fc}`,
+      situation: `Day ${day} colony reserves allocated ${spec.cost.steel} steel and ${spec.cost.silver} silver to ${spec.title}.`,
+      decision: `Fund ${spec.title} frontier experiment`,
+      outcome: `${spec.title} is now in progress at ${target.pr}% completion.`,
+    });
+  }
+
+  nextState.d = Math.max(nextState.d, day);
+  nextState.lb = Math.max(nextState.lb, getDynastyInnovTimeBucket(s));
+  const compact = encodeCompactDynastyInnovForSave(nextState);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.dynastyInnov = compact;
+  aug.wave43DynastyInnov = compact;
+
+  return {
+    ok: true,
+    reason: breakthroughReached ? 'breakthrough' : 'funded',
+    proposalId,
+    title: spec.title,
+    status: innovationRankToStatus(target.st),
+    progressPct: target.pr,
+    breakthroughReached,
+    costPaid: { ...spec.cost },
+    summary: breakthroughReached
+      ? `${spec.title} reached 100% breakthrough!`
+      : `${spec.title} funded to ${target.pr}% progress.`,
+  };
+}
+
+/**
+ * Deterministic 1-day / 1s-bucket live Dynasty (Marriages/Children/Schooling)
+ * and Colony Innovation Proposals stepper.
+ * Strictly untouched on Day 1-11 (innovations untouched on Day 1-13).
+ * Guarantees zero-RNG determinism and exact 30Hz === 60Hz parity.
+ */
+function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const existing = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+
+  // Strictly untouched on Day 1-11 unless already persisted
+  if (day < LIVE_DYNASTY_START_DAY && !existing) {
+    return;
+  }
+
+  const bucketSec = getDynastyInnovTimeBucket(s);
+  if (clock.lastDynastyInnovBucket === -Infinity && existing) {
+    clock.lastDynastyInnovBucket = existing.lb;
+  }
+
+  const isFirstInit = !existing;
+  const isNewDay = Boolean(existing && day > existing.d);
+  const isNewSecond = bucketSec > clock.lastDynastyInnovBucket;
+
+  if (!isFirstInit && !isNewDay && !isNewSecond) {
+    return;
+  }
+
+  clock.lastDynastyInnovBucket = bucketSec;
+
+  const nextState: CompactLiveDynastyInnovSave = existing
+    ? {
+        v: LIVE_DYNASTY_INNOV_SAVE_VERSION,
+        d: Math.max(existing.d, day),
+        lb: bucketSec,
+        tw: existing.tw,
+        tg: existing.tg,
+        tb: existing.tb,
+        m: existing.m.map((x) => ({ ...x })),
+        c: existing.c.map((x) => ({ ...x })),
+        i: existing.i.map((x) => ({ ...x })),
+      }
+    : {
+        v: LIVE_DYNASTY_INNOV_SAVE_VERSION,
+        d: day,
+        lb: bucketSec,
+        tw: 0,
+        tg: 0,
+        tb: 0,
+        m: [],
+        c: [],
+        i: [],
+      };
+
+  // Run daily dynasty & innovation transitions strictly on first init or day rollover
+  if (isFirstInit || isNewDay) {
+    const aliveAdults = s.pawns
+      .filter((p) => p.faction === 'colony' && !p.dead && !p.downed)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const raidActive = hasActiveColonyRaid(s);
+    const idx = getColonyIndex(s);
+    const hasSchoolDesk =
+      (idx.structureCounts.research_bench ?? 0) > 0 || (idx.structureCounts.table ?? 0) > 0;
+
+    // 1. Visible Marriage Ceremonies (Day 12+, peaceful colony, 2+ unmarried living adults)
+    if (!raidActive && aliveAdults.length >= 2 && nextState.m.length < 3) {
+      const marriedIds = new Set<string>();
+      for (const m of nextState.m) {
+        marriedIds.add(m.a);
+        marriedIds.add(m.b);
+      }
+      const lastWedDay =
+        nextState.m.length > 0 ? nextState.m[nextState.m.length - 1].d : 0;
+      const canMarryToday = nextState.m.length === 0 || day - lastWedDay >= 4;
+      const singles = aliveAdults.filter((p) => !marriedIds.has(p.id));
+      if (canMarryToday && singles.length >= 2) {
+        const partnerA = singles[0];
+        const partnerB = singles[1];
+        const wedNum = nextState.tw + 1;
+        const nameA = sanitizePlainLabel(partnerA.name, 18);
+        const nameB = sanitizePlainLabel(partnerB.name, 18);
+        const firstWord = nameA.split(' ')[0] || 'Frontier';
+        const houseName = sanitizePlainLabel(`House ${firstWord}`, 22);
+        const seed = hashStringSeed(`${s.colonyName || 'New Horizon'}:${s.biome}|wed|${day}|${partnerA.id}|${partnerB.id}`);
+        const venue = pickWeddingVenue(s, seed);
+
+        nextState.tw = wedNum;
+        nextState.m.push({
+          id: `w${wedNum}`,
+          a: partnerA.id,
+          an: nameA,
+          b: partnerB.id,
+          bn: nameB,
+          d: day,
+          h: houseName,
+          v: venue,
+        });
+
+        recordDynastyInnovThoughtAndChronicle(s, {
+          actorId: 'colony_dynasty_steward',
+          actorName: 'Dynasty Chronicler AI',
+          category: 'faith',
+          title: `Colony Wedding: ${nameA} & ${nameB}`,
+          headline: `${nameA} and ${nameB} celebrated their wedding at ${venue}, founding ${houseName}.`,
+          plan: `w43_wedding_${wedNum}_${day}`,
+          situation: `Day ${day} colony bonds matured between ${nameA} and ${nameB}.`,
+          decision: `Host wedding ceremony at ${venue} for ${houseName}`,
+          outcome: `${houseName} established; total colony weddings: ${wedNum}.`,
+        });
+      }
+    }
+
+    // 2. Existing Child/Apprentice Growth & Schooling Progression (infant -> child -> apprentice -> young_adult)
+    for (const child of nextState.c) {
+      if (child.st >= 3 && child.sc >= 100) continue;
+      if (day <= child.bd) continue;
+
+      const mentor = pickDeterministicMentor(aliveAdults, [child.pa, child.pb]);
+      if (mentor && !child.m) {
+        child.m = mentor.id;
+        child.mn = mentor.name;
+      }
+
+      const prevStage = child.st;
+      let gain = 20 + (child.m ? 5 : 0) + (hasSchoolDesk ? 5 : 0);
+      // Guarantee smooth progression through every stage (infant -> child -> apprentice -> young_adult)
+      if (prevStage === 0) {
+        gain = Math.min(gain, 25);
+      } else if (prevStage === 1) {
+        gain = Math.min(gain, 35);
+      }
+      child.sc = Math.min(100, child.sc + gain);
+      child.st = computeChildStageRank(child.sc);
+
+      if (prevStage < 3 && child.st === 3) {
+        child.gd = day;
+        nextState.tg += 1;
+        const mentorLabel = child.mn ?? 'Colony Mentors';
+        recordDynastyInnovThoughtAndChronicle(s, {
+          actorId: 'colony_dynasty_steward',
+          actorName: 'Dynasty Chronicler AI',
+          category: 'research',
+          title: `Schooling Graduation: ${child.n}`,
+          headline: `${child.n} (${child.pa} & ${child.pb}) completed 100% schooling under ${mentorLabel} and came of age as a young adult with the ${child.tr} trait.`,
+          plan: `w43_grad_${child.id}_${day}`,
+          situation: `Day ${day} apprentice ${child.n} reached 100% schooling under mentor ${mentorLabel}.`,
+          decision: `Certify ${child.n} as a young adult frontier citizen`,
+          outcome: `${child.n} graduated with inherited trait ${child.tr} (total graduations: ${nextState.tg}).`,
+        });
+      }
+    }
+
+    // 3. New Child Birth for Married Couples (starting day after wedding, capped at 3 tracked youth)
+    if (!raidActive && nextState.m.length > 0 && nextState.c.length < 3) {
+      const lastBirthDay =
+        nextState.c.length > 0 ? nextState.c[nextState.c.length - 1].bd : 0;
+      const eligibleCouple = nextState.m.find(
+        (m) => day > m.d && (nextState.c.length === 0 || day - lastBirthDay >= 4)
+      );
+      if (eligibleCouple) {
+        const childNum = nextState.c.length + nextState.tg + 1;
+        const seed = hashStringSeed(
+          `${s.colonyName || 'New Horizon'}:${s.biome}|child|${day}|${eligibleCouple.id}|${childNum}`
+        );
+        const childName = DYNASTY_CHILD_NAMES[seed % DYNASTY_CHILD_NAMES.length];
+        const inheritedTrait =
+          DYNASTY_INHERITED_TRAITS[(seed >>> 4) % DYNASTY_INHERITED_TRAITS.length];
+        const mentor = pickDeterministicMentor(aliveAdults, [
+          eligibleCouple.an,
+          eligibleCouple.bn,
+        ]);
+
+        nextState.c.push({
+          id: `c${childNum}`,
+          n: childName,
+          pa: eligibleCouple.an,
+          pb: eligibleCouple.bn,
+          bd: day,
+          st: 0,
+          sc: 0,
+          tr: inheritedTrait,
+          ...(mentor ? { m: mentor.id, mn: mentor.name } : {}),
+        });
+      }
+    }
+
+    // 4. Day 14+ Open-Ended Colony Innovation Proposals (strictly Day 1-13 untouched!)
+    if (day >= LIVE_INNOVATION_START_DAY && !raidActive && aliveAdults.length >= 3) {
+      // 4a. Advance already-funded in_progress innovations daily
+      const dailyResearchGain = (idx.structureCounts.research_bench ?? 0) > 0 ? 35 : 25;
+      for (const innov of nextState.i) {
+        if (innov.st === 1 && innov.pr < 100 && day > innov.d) {
+          innov.pr = Math.min(100, innov.pr + dailyResearchGain);
+          if (innov.pr >= 100) {
+            innov.st = 2;
+            innov.bd = day;
+            nextState.tb += 1;
+            const spec = getInnovationSpecById(innov.id);
+            recordDynastyInnovThoughtAndChronicle(s, {
+              actorId: 'colony_innovation_lead',
+              actorName: 'Frontier Innovation Lead AI',
+              category: 'innovation',
+              title: `Innovation Breakthrough: ${spec.title}`,
+              headline: `${innov.pn} completed the ${spec.title} frontier experiment. ${spec.summary}`,
+              plan: `w43_innov_daily_done_${innov.id}_${day}`,
+              situation: `Day ${day} funded frontier experiment ${spec.title} reached 100% completion.`,
+              decision: `Certify ${spec.title} breakthrough for colony adoption`,
+              outcome: `${spec.summary} Total colony breakthroughs: ${nextState.tb}.`,
+            });
+          }
+        }
+      }
+
+      // 4b. Propose a new open-ended frontier experiment if fewer than 2 open proposals
+      const openCount = nextState.i.filter((x) => x.st < 2).length;
+      if (openCount < 2 && nextState.i.length < 3) {
+        const existingIds = new Set(nextState.i.map((x) => x.id));
+        const availableSpecs = COLONY_INNOVATION_CATALOG.filter(
+          (spec) => !existingIds.has(spec.id)
+        );
+        if (availableSpecs.length > 0) {
+          const seed = hashStringSeed(`${s.colonyName || 'New Horizon'}:${s.biome}|innov|${day}|${nextState.i.length}`);
+          const chosenSpec = availableSpecs[seed % availableSpecs.length];
+          const proposer = [...aliveAdults].sort(
+            (a, b) =>
+              (b.skills.intellectual + b.skills.construction) -
+                (a.skills.intellectual + a.skills.construction) || a.id.localeCompare(b.id)
+          )[0];
+          const proposerName = sanitizePlainLabel(proposer.name, 18);
+          nextState.i.push({
+            id: chosenSpec.id,
+            pid: proposer.id,
+            pn: proposerName,
+            d: day,
+            st: 0,
+            pr: 0,
+            fc: 0,
+          });
+        }
+      }
+
+      // 4c. Conservative autonomous real-cost funding on Day 15+ (strict surplus shield: >= 3x cost)
+      // Never steals reserves from unsheltered camps or active urgent dorm/starship milestones
+      const shelteredBeds = idx.shelteredBeds;
+      const waitingForStarshipReactor = Boolean(
+        s.research?.unlocked?.starship && (idx.structureCounts.ship_reactor ?? 0) === 0
+      );
+      const hasUrgentMilestone =
+        waitingForStarshipReactor ||
+        Boolean(
+          s.milestones &&
+            ((s.milestones.irrigator && !s.milestones.irrigator.done) ||
+              (s.milestones.ship_reactor && !s.milestones.ship_reactor.done))
+        );
+      if (
+        handsFreeActive(s) &&
+        aliveAdults.length >= 4 &&
+        shelteredBeds >= aliveAdults.length &&
+        !hasUrgentMilestone
+      ) {
+        const waitingProp = nextState.i.find(
+          (x) => x.st === 0 && day > x.d && hasResourcesForCost(s, getInnovationSpecById(x.id).cost, 3)
+        );
+        if (waitingProp) {
+          const spec = getInnovationSpecById(waitingProp.id);
+          deductInnovationCost(s, spec.cost);
+          waitingProp.fc += 1;
+          waitingProp.pr = Math.min(100, waitingProp.pr + 50);
+          waitingProp.st = waitingProp.pr >= 100 ? 2 : 1;
+          if (waitingProp.st === 2) {
+            waitingProp.bd = day;
+            nextState.tb += 1;
+          }
+        }
+      }
+    }
+  }
+
+  const compact = encodeCompactDynastyInnovForSave(nextState);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.dynastyInnov = compact;
+  aug.wave43DynastyInnov = compact;
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -12758,6 +13790,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // Wave 42 Track 2: O(1) deterministic Day 14+ 1-day / 1s-bucket live multi-district
   // city planner bridge (strictly untouched on Day 1-13).
   stepLiveWave42CityQuarters(s, clock);
+
+  // Wave 43 Track 2: O(1) deterministic Day 12+ Live Dynasty (Marriages/Children/Schooling)
+  // & Day 14+ Colony Innovation Proposals bridge (strictly untouched on Day 1-11).
+  stepLiveWave43DynastyInnov(s, clock);
 
   if (s.gameTime < clock.lastCoarseSim) {
     clock.lastCoarseSim = s.gameTime - COARSE_INTERVAL_SEC;

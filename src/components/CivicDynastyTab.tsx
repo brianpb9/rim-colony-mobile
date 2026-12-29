@@ -585,6 +585,7 @@ type StateWithOptionalDepth = GameState & {
   frontierTransport?: FrontierTransportUiSlice;
   norlandCourt?: NorlandCourtCombatState;
   architecturalEvolution?: ArchitecturalEvolutionState;
+  wave43DynastyInnov?: unknown;
   grandWorldAtlas?: {
     norlandCourt?: NorlandCourtCombatState;
   };
@@ -594,6 +595,7 @@ type StateWithOptionalDepth = GameState & {
     frontierTransport?: FrontierTransportUiSlice;
     norlandCourt?: NorlandCourtCombatState;
     architecturalEvolution?: ArchitecturalEvolutionState;
+    dynastyInnov?: unknown;
   };
 };
 
@@ -7945,6 +7947,853 @@ export function gestateBiotechHelperMechAction(
   };
 }
 
+// ============================================================================
+// WAVE 43: DYNASTY MARRIAGES / CHILDREN SCHOOLING & EXPERIMENTAL INNOVATION LAB
+// ============================================================================
+
+export type Wave43ChildGrowthStage = 'infant' | 'child' | 'apprentice' | 'young_adult';
+export type Wave43ChildGrowthStageLabel = 'Infant' | 'Child' | 'Apprentice' | 'Young Adult';
+export type Wave43InnovationDomain =
+  | 'civic'
+  | 'agronomy'
+  | 'cybernetics'
+  | 'culture'
+  | 'defense'
+  | 'logistics';
+export type Wave43InnovationStatus = 'proposed' | 'active' | 'completed';
+
+export interface Wave43MarriageViewModel {
+  id: string;
+  spouseAId: string;
+  spouseBId: string;
+  spouseAName: string;
+  spouseBName: string;
+  houseName: string;
+  marriedDay: number;
+  householdStatus: 'Newlywed' | 'Established Household' | 'Growing Family' | 'Legacy Household';
+  childCount: number;
+  harmonyPct: number;
+}
+
+export interface Wave43ChildSchoolingViewModel {
+  id: string;
+  name: string;
+  parentNames: string[];
+  stage: Wave43ChildGrowthStage;
+  stageLabel: Wave43ChildGrowthStageLabel;
+  ageYears: number;
+  schoolingPct: number;
+  mentorName: string | null;
+  inheritedTraits: string[];
+  graduated: boolean;
+}
+
+export interface Wave43InnovationViewModel {
+  id: string;
+  title: string;
+  domain: Wave43InnovationDomain;
+  domainLabel: string;
+  status: Wave43InnovationStatus;
+  statusLabel: 'Proposed' | 'In R&D' | 'Completed';
+  proposerName: string;
+  steelCost: number;
+  silverCost: number;
+  componentCost: number;
+  progressPct: number;
+  expectedModifier: string;
+  canFund: boolean;
+  fundBlockedReason: string | null;
+}
+
+export interface Wave43DynastyInnovViewModel {
+  day: number;
+  campaignEnded: boolean;
+  hasLiveData: boolean;
+  steelStock: number;
+  silverStock: number;
+  componentStock: number;
+  marriages: Wave43MarriageViewModel[];
+  children: Wave43ChildSchoolingViewModel[];
+  innovations: Wave43InnovationViewModel[];
+  marriedCoupleCount: number;
+  childCount: number;
+  apprenticeCount: number;
+  avgSchoolingPct: number;
+  proposedInnovationCount: number;
+  activeInnovationCount: number;
+  completedInnovationCount: number;
+}
+
+export interface Wave43FundInnovationResult {
+  ok: boolean;
+  proposalId: string;
+  title: string;
+  steelSpent: number;
+  silverSpent: number;
+  componentSpent: number;
+  progressPct: number;
+  chronicleEntry: string | null;
+  message: string;
+}
+
+interface Wave43CatalogEntry {
+  id: string;
+  title: string;
+  domain: Wave43InnovationDomain;
+  steelCost: number;
+  silverCost: number;
+  componentCost: number;
+  expectedModifier: string;
+}
+
+const WAVE43_DOMAIN_LABELS: Record<Wave43InnovationDomain, string> = {
+  civic: 'Civic',
+  agronomy: 'Agronomy',
+  cybernetics: 'Cybernetics',
+  culture: 'Culture',
+  defense: 'Defense',
+  logistics: 'Logistics',
+};
+
+const WAVE43_STAGE_LABELS: Record<Wave43ChildGrowthStage, Wave43ChildGrowthStageLabel> = {
+  infant: 'Infant',
+  child: 'Child',
+  apprentice: 'Apprentice',
+  young_adult: 'Young Adult',
+};
+
+export const WAVE43_INNOVATION_CATALOG: readonly Wave43CatalogEntry[] = [
+  {
+    id: 'geothermal_greenhouse_dome',
+    title: 'Geothermal Greenhouse Dome',
+    domain: 'agronomy',
+    steelCost: 45,
+    silverCost: 40,
+    componentCost: 2,
+    expectedModifier: '+12% Crop Yield & Frost Shelter',
+  },
+  {
+    id: 'acoustic_peace_bell',
+    title: 'Acoustic Peace-Bell',
+    domain: 'civic',
+    steelCost: 35,
+    silverCost: 50,
+    componentCost: 1,
+    expectedModifier: '+8% Colony Mood & -15% Unrest',
+  },
+  {
+    id: 'bionic_apprenticeship_guild',
+    title: 'Bionic Apprenticeship Guild',
+    domain: 'cybernetics',
+    steelCost: 55,
+    silverCost: 60,
+    componentCost: 3,
+    expectedModifier: '+15% Apprentice Schooling & +8% Craft Speed',
+  },
+  {
+    id: 'solar_night_market',
+    title: 'Solar Night Market',
+    domain: 'culture',
+    steelCost: 30,
+    silverCost: 45,
+    componentCost: 1,
+    expectedModifier: '+10% Trade Goodwill & +6% Evening Joy',
+  },
+  {
+    id: 'kinetic_rail_pylon',
+    title: 'Kinetic Rail-Pylon',
+    domain: 'defense',
+    steelCost: 60,
+    silverCost: 50,
+    componentCost: 3,
+    expectedModifier: '+12% Turret Range & +10% Perimeter Armor',
+  },
+  {
+    id: 'clockwork_postal_automata',
+    title: 'Clockwork Postal Automata',
+    domain: 'logistics',
+    steelCost: 40,
+    silverCost: 35,
+    componentCost: 2,
+    expectedModifier: '+10% Haul Speed & +8% Workshop Supply',
+  },
+];
+
+const WAVE43_CATALOG_BY_ID: Record<string, Wave43CatalogEntry> = Object.fromEntries(
+  WAVE43_INNOVATION_CATALOG.map((entry) => [entry.id, entry])
+);
+
+function formatWave43EnglishText(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.includes('_') || (!trimmed.includes(' ') && trimmed.includes('-'))) {
+    return formatWave39EnglishLabel(trimmed, fallback);
+  }
+  return sanitizeDepthUiText(trimmed, fallback);
+}
+
+function normalizeWave43Stage(rawStage: unknown, ageYears: number): Wave43ChildGrowthStage {
+  if (typeof rawStage === 'string') {
+    const k = rawStage.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    if (k === 'infant' || k === 'baby' || k === 'toddler') return 'infant';
+    if (k === 'child' || k === 'kid' || k === 'pupil') return 'child';
+    if (k === 'apprentice' || k === 'youth' || k === 'teen' || k === 'student') return 'apprentice';
+    if (k === 'young_adult' || k === 'adult' || k === 'graduate') return 'young_adult';
+  }
+  if (ageYears < 3) return 'infant';
+  if (ageYears < 12) return 'child';
+  if (ageYears < 17) return 'apprentice';
+  return 'young_adult';
+}
+
+function normalizeWave43Domain(rawDomain: unknown): Wave43InnovationDomain {
+  if (typeof rawDomain === 'string') {
+    const k = rawDomain.trim().toLowerCase();
+    if (
+      k === 'civic' ||
+      k === 'agronomy' ||
+      k === 'cybernetics' ||
+      k === 'culture' ||
+      k === 'defense' ||
+      k === 'logistics'
+    ) {
+      return k;
+    }
+  }
+  return 'civic';
+}
+
+function normalizeWave43Status(rawStatus: unknown, progressPct: number): Wave43InnovationStatus {
+  if (typeof rawStatus === 'string') {
+    const k = rawStatus.trim().toLowerCase();
+    if (k === 'completed' || k === 'done' || k === 'complete' || k === 'finished') return 'completed';
+    if (k === 'active' || k === 'in_progress' || k === 'researching' || k === 'funded') return 'active';
+    if (k === 'proposed' || k === 'queued' || k === 'pending') return 'proposed';
+  }
+  if (progressPct >= 100) return 'completed';
+  if (progressPct > 0) return 'active';
+  return 'proposed';
+}
+
+function parseWave43RawDynastyInnov(s: StateWithOptionalDepth): Record<string, unknown> | null {
+  const raw = s.livingExpansion?.dynastyInnov ?? s.wave43DynastyInnov;
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+}
+
+function readWave43Number(obj: Record<string, unknown>, keys: string[], fallback: number): number {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return fallback;
+}
+
+function resolveWave43PawnLabel(s: StateWithOptionalDepth, idOrName: unknown, fallback: string): string {
+  if (typeof idOrName !== 'string' || !idOrName.trim()) return fallback;
+  const trimmed = idOrName.trim();
+  const pawns = Array.isArray(s.pawns) ? s.pawns : [];
+  const byId = pawns.find((p) => p.id === trimmed);
+  if (byId?.name) return formatWave43EnglishText(byId.name, fallback);
+  return formatWave43EnglishText(trimmed, fallback);
+}
+
+/**
+ * Pure zero-mutation Wave 43 view-model passively reading `livingExpansion.dynastyInnov`
+ * (with read-only fallback from colony pawns, family ledger, and canonical frontier proposals).
+ */
+export function buildWave43DynastyInnovViewModel(state: GameState): Wave43DynastyInnovViewModel {
+  const s = (state ?? {}) as StateWithOptionalDepth;
+  const safeDay = Math.max(1, Math.floor(s.day || 1));
+  const campaignEnded = Boolean(s.gameOver || s.victory);
+  const livingPawns = getLivingColonyPawns(s);
+
+  const steelStock =
+    s.resources && Number.isFinite(s.resources.steel) ? Math.max(0, Math.floor(s.resources.steel)) : 0;
+  const silverStock =
+    s.resources && Number.isFinite(s.resources.silver) ? Math.max(0, Math.floor(s.resources.silver)) : 0;
+  const componentStock =
+    s.resources && Number.isFinite(s.resources.component)
+      ? Math.max(0, Math.floor(s.resources.component ?? 0))
+      : 0;
+
+  const rawDynasty = parseWave43RawDynastyInnov(s);
+  const hasLiveData = rawDynasty !== null;
+
+  // -------------------------------------------------------------------------
+  // 1. Married Couples & Household Status
+  // -------------------------------------------------------------------------
+  const rawMarriages = Array.isArray(rawDynasty?.marriages)
+    ? (rawDynasty.marriages as unknown[])
+    : Array.isArray(rawDynasty?.couples)
+      ? (rawDynasty.couples as unknown[])
+      : [];
+
+  const marriages: Wave43MarriageViewModel[] = [];
+  for (let i = 0; i < Math.min(8, rawMarriages.length); i++) {
+    const item = rawMarriages[i];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const spouseAId = String(rec.spouseAId ?? rec.partnerAId ?? rec.a ?? `spouse_a_${i + 1}`);
+    const spouseBId = String(rec.spouseBId ?? rec.partnerBId ?? rec.b ?? `spouse_b_${i + 1}`);
+    const spouseAName =
+      typeof rec.spouseAName === 'string' && rec.spouseAName.trim()
+        ? formatWave43EnglishText(rec.spouseAName, 'Settler')
+        : resolveWave43PawnLabel(s, spouseAId, `Settler ${i * 2 + 1}`);
+    const spouseBName =
+      typeof rec.spouseBName === 'string' && rec.spouseBName.trim()
+        ? formatWave43EnglishText(rec.spouseBName, 'Settler')
+        : resolveWave43PawnLabel(s, spouseBId, `Settler ${i * 2 + 2}`);
+    const marriedDay = Math.max(1, Math.floor(readWave43Number(rec, ['marriedDay', 'weddingDay', 'day', 'd'], safeDay)));
+    const childCount = Math.max(0, Math.floor(readWave43Number(rec, ['childCount', 'childrenCount', 'kids'], 0)));
+    const harmonyPct = Math.max(0, Math.min(100, Math.round(readWave43Number(rec, ['harmonyPct', 'harmony', 'affinity'], 82))));
+    const daysMarried = Math.max(0, safeDay - marriedDay);
+    const explicitStatus = typeof rec.householdStatus === 'string' ? rec.householdStatus.trim() : '';
+    const householdStatus: Wave43MarriageViewModel['householdStatus'] =
+      explicitStatus === 'Newlywed' ||
+      explicitStatus === 'Established Household' ||
+      explicitStatus === 'Growing Family' ||
+      explicitStatus === 'Legacy Household'
+        ? explicitStatus
+        : childCount >= 2 || daysMarried >= 15
+          ? 'Legacy Household'
+          : childCount > 0
+            ? 'Growing Family'
+            : daysMarried < 4
+              ? 'Newlywed'
+              : 'Established Household';
+    const rawHouse =
+      typeof rec.houseName === 'string' && rec.houseName.trim()
+        ? formatWave43EnglishText(rec.houseName, `House ${spouseAName.split(' ').pop() ?? 'Frontier'}`)
+        : `House ${spouseAName.split(' ').pop() ?? 'Frontier'}`;
+
+    marriages.push({
+      id: String(rec.id ?? `marriage-${i + 1}`),
+      spouseAId,
+      spouseBId,
+      spouseAName,
+      spouseBName,
+      houseName: rawHouse,
+      marriedDay,
+      householdStatus,
+      childCount,
+      harmonyPct,
+    });
+  }
+
+  // Pure read-only fallback: detect spouse links from state.relationships if no bridge marriages yet
+  if (marriages.length === 0 && livingPawns.length >= 2 && s.relationships) {
+    const seenPairs = new Set<string>();
+    for (const pawn of livingPawns) {
+      const rels = s.relationships[pawn.id] ?? {};
+      for (const [otherId, rel] of Object.entries(rels)) {
+        if (!rel || rel.status !== 'spouse') continue;
+        const pairKey = [pawn.id, otherId].sort().join('::');
+        if (seenPairs.has(pairKey)) continue;
+        seenPairs.add(pairKey);
+        const partner = livingPawns.find((p) => p.id === otherId);
+        if (!partner) continue;
+        const spouseAName = formatWave43EnglishText(pawn.name, 'Settler');
+        const spouseBName = formatWave43EnglishText(partner.name, 'Settler');
+        const surname = spouseAName.split(' ').pop() ?? 'Frontier';
+        marriages.push({
+          id: `household-${marriages.length + 1}`,
+          spouseAId: pawn.id,
+          spouseBId: partner.id,
+          spouseAName,
+          spouseBName,
+          houseName: `House ${surname}`,
+          marriedDay: Math.max(1, safeDay - 3),
+          householdStatus: 'Established Household',
+          childCount: 0,
+          harmonyPct: Math.max(
+            50,
+            Math.min(
+              100,
+              Math.round(
+                (rel as { score?: number; affinity?: number }).score ??
+                  (rel as { affinity?: number }).affinity ??
+                  80
+              )
+            )
+          ),
+        });
+        if (marriages.length >= 8) break;
+      }
+      if (marriages.length >= 8) break;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Children & Apprentices Schooling
+  // -------------------------------------------------------------------------
+  const rawChildren = Array.isArray(rawDynasty?.children)
+    ? (rawDynasty.children as unknown[])
+    : Array.isArray(rawDynasty?.youth)
+      ? (rawDynasty.youth as unknown[])
+      : [];
+
+  const children: Wave43ChildSchoolingViewModel[] = [];
+  for (let i = 0; i < Math.min(10, rawChildren.length); i++) {
+    const item = rawChildren[i];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const ageYears = Math.max(0, Math.floor(readWave43Number(rec, ['ageYears', 'age', 'a'], 8)));
+    const stage = normalizeWave43Stage(rec.stage ?? rec.lifeStage ?? rec.st, ageYears);
+    const schoolingPct = Math.max(
+      0,
+      Math.min(100, Math.round(readWave43Number(rec, ['schoolingPct', 'schooling', 'progressPct', 'sc'], stage === 'young_adult' ? 100 : 25)))
+    );
+    const rawTraits = Array.isArray(rec.inheritedTraits)
+      ? rec.inheritedTraits
+      : Array.isArray(rec.traits)
+        ? rec.traits
+        : typeof rec.inheritedTrait === 'string' && rec.inheritedTrait.trim()
+          ? [rec.inheritedTrait]
+          : typeof rec.trait === 'string' && rec.trait.trim()
+            ? [rec.trait]
+            : [];
+    const inheritedTraits = rawTraits
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .slice(0, 4)
+      .map((t) => formatWave43EnglishText(t, 'Resilient'));
+
+    const rawParents = Array.isArray(rec.parentNames)
+      ? rec.parentNames
+      : Array.isArray(rec.parentIds)
+        ? rec.parentIds
+        : [];
+    const parentNames = rawParents
+      .filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
+      .slice(0, 2)
+      .map((p) => resolveWave43PawnLabel(s, p, 'Parent'));
+
+    const mentorRaw = rec.mentorName ?? rec.mentorId ?? rec.mentor;
+    const mentorName =
+      typeof mentorRaw === 'string' && mentorRaw.trim()
+        ? resolveWave43PawnLabel(s, mentorRaw, 'Colony Mentor')
+        : null;
+
+    children.push({
+      id: String(rec.id ?? rec.childId ?? `child-${i + 1}`),
+      name: formatWave43EnglishText(rec.name, `Frontier Youth ${i + 1}`),
+      parentNames,
+      stage,
+      stageLabel: WAVE43_STAGE_LABELS[stage],
+      ageYears,
+      schoolingPct,
+      mentorName,
+      inheritedTraits: inheritedTraits.length > 0 ? inheritedTraits : ['Frontier Born'],
+      graduated: stage === 'young_adult' || schoolingPct >= 100,
+    });
+  }
+
+  // Pure read-only fallback: inspect youth colonists on state.pawns if bridge children absent
+  if (children.length === 0) {
+    const youthPawns = livingPawns.filter((p) => p.isYouth || (typeof p.age === 'number' && p.age < 20));
+    for (let i = 0; i < Math.min(8, youthPawns.length); i++) {
+      const yp = youthPawns[i];
+      const ageYears = Math.max(0, Math.floor(yp.age ?? 10));
+      const stage = normalizeWave43Stage(undefined, ageYears);
+      const schoolingPct =
+        stage === 'young_adult'
+          ? 100
+          : stage === 'apprentice'
+            ? Math.min(95, 55 + Math.max(0, ageYears - 12) * 8)
+            : stage === 'child'
+              ? Math.min(54, 15 + Math.max(0, ageYears - 3) * 4)
+              : 5;
+      const traits =
+        typeof yp.trait === 'string' && yp.trait.trim().length > 0
+          ? [formatWave43EnglishText(yp.trait, 'Quick Learner')]
+          : ['Frontier Born'];
+      children.push({
+        id: yp.id,
+        name: formatWave43EnglishText(yp.name, `Youth ${i + 1}`),
+        parentNames: [],
+        stage,
+        stageLabel: WAVE43_STAGE_LABELS[stage],
+        ageYears,
+        schoolingPct,
+        mentorName: livingPawns.find((p) => p.id !== yp.id && !p.isYouth)?.name ?? null,
+        inheritedTraits: traits.length > 0 ? traits : ['Frontier Born'],
+        graduated: stage === 'young_adult',
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. Active & Proposed Colony Experimental Innovations
+  // -------------------------------------------------------------------------
+  const rawInnovations = Array.isArray(rawDynasty?.innovations)
+    ? (rawDynasty.innovations as unknown[])
+    : Array.isArray(rawDynasty?.proposals)
+      ? (rawDynasty.proposals as unknown[])
+      : [];
+
+  const defaultProposer = livingPawns[0]?.name
+    ? formatWave43EnglishText(livingPawns[0].name, 'Lead Researcher')
+    : 'Colony Lab';
+
+  const innovations: Wave43InnovationViewModel[] = [];
+  const seenInnovIds = new Set<string>();
+
+  const buildInnovationVm = (input: {
+    id: string;
+    title: string;
+    domain: Wave43InnovationDomain;
+    status: Wave43InnovationStatus;
+    proposerName: string;
+    steelCost: number;
+    silverCost: number;
+    componentCost: number;
+    progressPct: number;
+    expectedModifier: string;
+  }): Wave43InnovationViewModel => {
+    const statusLabel: Wave43InnovationViewModel['statusLabel'] =
+      input.status === 'completed' ? 'Completed' : input.status === 'active' ? 'In R&D' : 'Proposed';
+
+    let fundBlockedReason: string | null = null;
+    if (campaignEnded) {
+      fundBlockedReason = 'Campaign ended';
+    } else if (input.status === 'completed') {
+      fundBlockedReason = 'Breakthrough completed';
+    } else if (input.status === 'active') {
+      fundBlockedReason = 'Already funded in R&D';
+    } else {
+      const missing: string[] = [];
+      if (steelStock < input.steelCost) missing.push(`${input.steelCost} Steel`);
+      if (silverStock < input.silverCost) missing.push(`${input.silverCost} Silver`);
+      if (componentStock < input.componentCost) missing.push(`${input.componentCost} Components`);
+      if (missing.length > 0) {
+        fundBlockedReason = `Need ${missing.join(', ')}`;
+      }
+    }
+
+    return {
+      ...input,
+      domainLabel: WAVE43_DOMAIN_LABELS[input.domain],
+      statusLabel,
+      canFund: fundBlockedReason === null,
+      fundBlockedReason,
+    };
+  };
+
+  for (let i = 0; i < Math.min(12, rawInnovations.length); i++) {
+    const item = rawInnovations[i];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const id = String(rec.id ?? rec.proposalId ?? `innovation_${i + 1}`);
+    if (seenInnovIds.has(id)) continue;
+    seenInnovIds.add(id);
+
+    const catalogMatch = WAVE43_CATALOG_BY_ID[id];
+    const progressPct = Math.max(
+      0,
+      Math.min(100, Math.round(readWave43Number(rec, ['progressPct', 'progress', 'pr'], 0)))
+    );
+    const status = normalizeWave43Status(rec.status ?? rec.st, progressPct);
+    const costObj = rec.cost && typeof rec.cost === 'object' ? (rec.cost as Record<string, unknown>) : {};
+    const steelCost = Math.max(
+      1,
+      Math.floor(readWave43Number(rec, ['steelCost'], readWave43Number(costObj, ['steel'], catalogMatch?.steelCost ?? 40)))
+    );
+    const silverCost = Math.max(
+      1,
+      Math.floor(readWave43Number(rec, ['silverCost'], readWave43Number(costObj, ['silver'], catalogMatch?.silverCost ?? 40)))
+    );
+    const componentCost = Math.max(
+      1,
+      Math.floor(
+        readWave43Number(
+          rec,
+          ['componentCost'],
+          readWave43Number(costObj, ['component', 'components'], catalogMatch?.componentCost ?? 2)
+        )
+      )
+    );
+
+    const domain = normalizeWave43Domain(rec.domain ?? rec.d ?? catalogMatch?.domain);
+    const title =
+      typeof rec.title === 'string' && rec.title.trim()
+        ? formatWave43EnglishText(rec.title, catalogMatch?.title ?? 'Frontier Prototype')
+        : catalogMatch?.title ?? formatWave43EnglishText(id, 'Frontier Prototype');
+    const expectedModifier =
+      typeof rec.expectedModifier === 'string' && rec.expectedModifier.trim()
+        ? formatWave43EnglishText(rec.expectedModifier, catalogMatch?.expectedModifier ?? '+10% Colony Efficiency')
+        : typeof rec.modifierSummary === 'string' && rec.modifierSummary.trim()
+          ? formatWave43EnglishText(rec.modifierSummary, catalogMatch?.expectedModifier ?? '+10% Colony Efficiency')
+          : catalogMatch?.expectedModifier ?? '+10% Colony Efficiency';
+    const proposerName =
+      typeof rec.proposerName === 'string' && rec.proposerName.trim()
+        ? formatWave43EnglishText(rec.proposerName, defaultProposer)
+        : typeof rec.proposerId === 'string' && rec.proposerId.trim()
+          ? resolveWave43PawnLabel(s, rec.proposerId, defaultProposer)
+          : defaultProposer;
+
+    innovations.push(
+      buildInnovationVm({
+        id,
+        title,
+        domain,
+        status,
+        proposerName,
+        steelCost,
+        silverCost,
+        componentCost,
+        progressPct: status === 'completed' ? 100 : progressPct,
+        expectedModifier,
+      })
+    );
+  }
+
+  // Pure read-only fallback: expose 3 frontier innovation proposals when bridge has none yet
+  if (innovations.length === 0) {
+    for (let i = 0; i < 3; i++) {
+      const cat = WAVE43_INNOVATION_CATALOG[i];
+      const proposer = livingPawns[i % Math.max(1, livingPawns.length)]?.name
+        ? formatWave43EnglishText(livingPawns[i % Math.max(1, livingPawns.length)].name, defaultProposer)
+        : defaultProposer;
+      innovations.push(
+        buildInnovationVm({
+          id: cat.id,
+          title: cat.title,
+          domain: cat.domain,
+          status: 'proposed',
+          proposerName: proposer,
+          steelCost: cat.steelCost,
+          silverCost: cat.silverCost,
+          componentCost: cat.componentCost,
+          progressPct: 0,
+          expectedModifier: cat.expectedModifier,
+        })
+      );
+    }
+  }
+
+  const marriedCoupleCount = marriages.length;
+  const childCount = children.length;
+  const apprenticeCount = children.filter((c) => c.stage === 'apprentice').length;
+  const avgSchoolingPct =
+    children.length > 0
+      ? Math.round(children.reduce((acc, c) => acc + c.schoolingPct, 0) / children.length)
+      : 0;
+  const proposedInnovationCount = innovations.filter((inv) => inv.status === 'proposed').length;
+  const activeInnovationCount = innovations.filter((inv) => inv.status === 'active').length;
+  const completedInnovationCount = innovations.filter((inv) => inv.status === 'completed').length;
+
+  return {
+    day: safeDay,
+    campaignEnded,
+    hasLiveData,
+    steelStock,
+    silverStock,
+    componentStock,
+    marriages,
+    children,
+    innovations,
+    marriedCoupleCount,
+    childCount,
+    apprenticeCount,
+    avgSchoolingPct,
+    proposedInnovationCount,
+    activeInnovationCount,
+    completedInnovationCount,
+  };
+}
+
+function appendWave43ChronicleEntry(state: GameState, title: string, detail: string): string {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const hourVal = Number.isFinite(state.hour) ? state.hour : 12;
+  const hh = String(Math.floor(hourVal) % 24).padStart(2, '0');
+  const mm = String(Math.floor((hourVal % 1) * 60)).padStart(2, '0');
+  const line = `D${day} ${hh}:${mm} — ${title}: ${detail}`;
+  if (!Array.isArray(state.eventLog)) state.eventLog = [];
+  state.eventLog.unshift(line);
+  if (state.eventLog.length > 24) state.eventLog.length = 24;
+
+  if (!Array.isArray(state.eventHistory)) state.eventHistory = [];
+  state.eventHistory.unshift({
+    id: `w43_innov_${day}_${state.eventHistory.length + 1}`,
+    day,
+    hour: hourVal,
+    severity: 'good',
+    title,
+    detail,
+  });
+  if (state.eventHistory.length > 60) state.eventHistory.length = 60;
+  return line;
+}
+
+/**
+ * 1-tap paid zero-freebie Colony Experimental Innovation funding action.
+ * Deducts real Steel, Silver, and Components with a strict zero-mutation shortfall guard
+ * and records a plain-English Colony Chronicle entry on success.
+ */
+export function fundWave43ColonyInnovationAction(
+  state: GameState,
+  proposalId: string
+): Wave43FundInnovationResult {
+  const cleanId = typeof proposalId === 'string' ? proposalId.trim() : '';
+  if (!state || state.gameOver || state.victory) {
+    return {
+      ok: false,
+      proposalId: cleanId,
+      title: 'Innovation Proposal',
+      steelSpent: 0,
+      silverSpent: 0,
+      componentSpent: 0,
+      progressPct: 0,
+      chronicleEntry: null,
+      message: 'Campaign has ended.',
+    };
+  }
+
+  // Pure read-only validation BEFORE any mutation to guarantee strict zero-mutation on shortfall
+  const vm = buildWave43DynastyInnovViewModel(state);
+  const target = vm.innovations.find((inv) => inv.id === cleanId);
+  if (!target) {
+    return {
+      ok: false,
+      proposalId: cleanId,
+      title: 'Unknown Proposal',
+      steelSpent: 0,
+      silverSpent: 0,
+      componentSpent: 0,
+      progressPct: 0,
+      chronicleEntry: null,
+      message: 'Experimental innovation proposal not found.',
+    };
+  }
+
+  if (target.status !== 'proposed') {
+    return {
+      ok: false,
+      proposalId: target.id,
+      title: target.title,
+      steelSpent: 0,
+      silverSpent: 0,
+      componentSpent: 0,
+      progressPct: target.progressPct,
+      chronicleEntry: null,
+      message:
+        target.status === 'completed'
+          ? `${target.title} has already achieved breakthrough.`
+          : `${target.title} is already funded and in active R&D.`,
+    };
+  }
+
+  const steelAvail =
+    state.resources && Number.isFinite(state.resources.steel)
+      ? Math.max(0, Math.floor(state.resources.steel))
+      : 0;
+  const silverAvail =
+    state.resources && Number.isFinite(state.resources.silver)
+      ? Math.max(0, Math.floor(state.resources.silver))
+      : 0;
+  const compAvail =
+    state.resources && Number.isFinite(state.resources.component)
+      ? Math.max(0, Math.floor(state.resources.component ?? 0))
+      : 0;
+
+  if (
+    steelAvail < target.steelCost ||
+    silverAvail < target.silverCost ||
+    compAvail < target.componentCost
+  ) {
+    const missing: string[] = [];
+    if (steelAvail < target.steelCost) missing.push(`${target.steelCost} Steel (have ${steelAvail})`);
+    if (silverAvail < target.silverCost) missing.push(`${target.silverCost} Silver (have ${silverAvail})`);
+    if (compAvail < target.componentCost) {
+      missing.push(`${target.componentCost} Components (have ${compAvail})`);
+    }
+    return {
+      ok: false,
+      proposalId: target.id,
+      title: target.title,
+      steelSpent: 0,
+      silverSpent: 0,
+      componentSpent: 0,
+      progressPct: target.progressPct,
+      chronicleEntry: null,
+      message: `Insufficient reserves to fund ${target.title}: need ${missing.join(', ')}.`,
+    };
+  }
+
+  // All guards passed — deduct real resources and persist updated innovation state
+  state.resources.steel = Math.max(0, Math.floor(state.resources.steel) - target.steelCost);
+  state.resources.silver = Math.max(0, Math.floor(state.resources.silver) - target.silverCost);
+  state.resources.component = Math.max(0, Math.floor(state.resources.component ?? 0) - target.componentCost);
+
+  const s = state as StateWithOptionalDepth;
+  const existingObj = parseWave43RawDynastyInnov(s) ?? {};
+  const nextProgress = Math.max(10, target.progressPct);
+  const nextInnovations = vm.innovations.map((inv) =>
+    inv.id === target.id
+      ? {
+          id: inv.id,
+          title: inv.title,
+          domain: inv.domain,
+          status: 'active' as const,
+          proposerName: inv.proposerName,
+          steelCost: inv.steelCost,
+          silverCost: inv.silverCost,
+          componentCost: inv.componentCost,
+          progressPct: nextProgress,
+          expectedModifier: inv.expectedModifier,
+          fundedDay: vm.day,
+        }
+      : {
+          id: inv.id,
+          title: inv.title,
+          domain: inv.domain,
+          status: inv.status,
+          proposerName: inv.proposerName,
+          steelCost: inv.steelCost,
+          silverCost: inv.silverCost,
+          componentCost: inv.componentCost,
+          progressPct: inv.progressPct,
+          expectedModifier: inv.expectedModifier,
+        }
+  );
+
+  if (!s.livingExpansion || typeof s.livingExpansion !== 'object') {
+    s.livingExpansion = {};
+  }
+  s.livingExpansion.dynastyInnov = {
+    ...existingObj,
+    lastUpdatedDay: vm.day,
+    innovations: nextInnovations,
+  };
+
+  const chronicleEntry = appendWave43ChronicleEntry(
+    state,
+    `Innovation Funded: ${target.title}`,
+    `Committed ${target.steelCost} Steel, ${target.silverCost} Silver, and ${target.componentCost} Components to launch ${target.domainLabel} R&D (${target.expectedModifier}).`
+  );
+
+  return {
+    ok: true,
+    proposalId: target.id,
+    title: target.title,
+    steelSpent: target.steelCost,
+    silverSpent: target.silverCost,
+    componentSpent: target.componentCost,
+    progressPct: nextProgress,
+    chronicleEntry,
+    message: `Funded ${target.title} (${target.steelCost} Steel, ${target.silverCost} Silver, ${target.componentCost} Components · R&D ${nextProgress}%).`,
+  };
+}
+
 type DynastySubFilter =
   | 'all'
   | 'faith'
@@ -8208,14 +9057,17 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [regimesOpen, setRegimesOpen] = useState(true);
   const [petsLandmarksOpen, setPetsLandmarksOpen] = useState(true);
   const [courtMechsOpen, setCourtMechsOpen] = useState(true);
+  const [dynastyInnovOpen, setDynastyInnovOpen] = useState(true);
   const [regimeFeedback, setRegimeFeedback] = useState<string | null>(null);
   const [petsStableFeedback, setPetsStableFeedback] = useState<string | null>(null);
   const [courtMechsFeedback, setCourtMechsFeedback] = useState<string | null>(null);
+  const [dynastyInnovFeedback, setDynastyInnovFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const depthVm = useMemo(() => buildCivilizationDepthUiViewModel(s), [s, panelTick]);
   const regimesPetsVm = useMemo(() => buildWave32RegimesAndPetsViewModel(s), [s, panelTick]);
   const courtMechsVm = useMemo(() => buildWave39CourtMechsViewModel(s), [s, panelTick]);
+  const dynastyInnovVm = useMemo(() => buildWave43DynastyInnovViewModel(s), [s, panelTick]);
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
   const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
@@ -8235,6 +9087,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
 
   const showFaith = filter === 'all' || filter === 'faith' || filter === 'politics';
   const showRegimes = filter === 'all' || filter === 'politics' || filter === 'faith';
+  const showDynastyInnov =
+    filter === 'all' || filter === 'dynasty' || filter === 'civic' || filter === 'stories';
   const showCourtMechs =
     filter === 'all' || filter === 'politics' || filter === 'civic' || filter === 'dynasty';
   const showPetsAndLandmarks =
@@ -8347,6 +9201,12 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     if (ok) save?.();
   };
 
+  const notifyDynastyInnov = (message: string, ok: boolean) => {
+    setDynastyInnovFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
   return (
     <div className="space-y-3 overflow-x-hidden" data-testid="civic-dynasty-tab">
       {/* Compact mobile section filter (>= 44px touch targets) */}
@@ -8370,6 +9230,249 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
           </button>
         ))}
       </div>
+
+      {/* ================================================================= */}
+      {/* WAVE 43 PANEL: DYNASTY MARRIAGES, SCHOOLING & INNOVATION LAB      */}
+      {/* ================================================================= */}
+      {showDynastyInnov && (
+        <section className={cardCls} data-testid="wave43-dynasty-innov-panel">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <h3 className={`${headingCls} min-w-0 break-words`}>
+              <Sparkles size={18} className="shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words">
+                Dynasty Households, Schooling &amp; Experimental Innovation Lab
+              </span>
+            </h3>
+            <div className="flex items-center gap-1.5 self-start sm:self-auto shrink-0">
+              <span
+                data-testid="wave43-dynasty-summary-badge"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {dynastyInnovVm.marriedCoupleCount} Couples · {dynastyInnovVm.childCount} Youth ·{' '}
+                {dynastyInnovVm.activeInnovationCount} Active R&amp;D
+              </span>
+              <button
+                type="button"
+                aria-expanded={dynastyInnovOpen}
+                aria-label={
+                  dynastyInnovOpen
+                    ? 'Collapse Dynasty and Innovation Lab panel'
+                    : 'Expand Dynasty and Innovation Lab panel'
+                }
+                onClick={() => setDynastyInnovOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0 disabled:opacity-50 disabled:text-slate-400"
+              >
+                {dynastyInnovOpen ? (
+                  <ChevronUp size={16} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={16} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {dynastyInnovFeedback && (
+            <div
+              role="status"
+              data-testid="wave43-dynasty-innov-feedback"
+              className="rounded-xl bg-[#18282C] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+            >
+              <span className="min-w-0 break-words">{dynastyInnovFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setDynastyInnovFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50 disabled:text-slate-400"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {dynastyInnovOpen && (
+            <div className="space-y-3">
+              {/* 1. Married Couples & Household Status */}
+              <div className={subCardCls} data-testid="wave43-marriages-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <HeartHandshake size={14} className="text-[#E8AD55] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Married Couples &amp; Households</span>
+                  </h4>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                    {dynastyInnovVm.marriedCoupleCount} Active Households
+                  </span>
+                </div>
+
+                {dynastyInnovVm.marriages.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {dynastyInnovVm.marriages.map((couple) => (
+                      <article
+                        key={couple.id}
+                        data-testid={`wave43-marriage-${couple.id}`}
+                        className="rounded-lg bg-[#162125] border border-white/10 p-2.5 space-y-1.5"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">
+                            {couple.spouseAName} &amp; {couple.spouseBName}
+                          </strong>
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#71BD88]/20 text-[#9BDFAC] whitespace-nowrap shrink-0 self-start sm:self-auto">
+                            {couple.householdStatus}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#B3C7C8] rf-nums">
+                          {couple.houseName} · Wed Day {couple.marriedDay} · Harmony {couple.harmonyPct}% ·{' '}
+                          {couple.childCount} Children
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>
+                    No married households recorded yet. Strong bonds and shared hearths will form lasting frontier families.
+                  </p>
+                )}
+              </div>
+
+              {/* 2. Children & Apprentices Schooling */}
+              <div className={subCardCls} data-testid="wave43-children-schooling-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <BookOpen size={14} className="text-[#65B5CE] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Children &amp; Apprentices Schooling</span>
+                  </h4>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                    {dynastyInnovVm.childCount} Youth · Avg Schooling {dynastyInnovVm.avgSchoolingPct}%
+                  </span>
+                </div>
+
+                {dynastyInnovVm.children.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {dynastyInnovVm.children.map((child) => (
+                      <article
+                        key={child.id}
+                        data-testid={`wave43-child-${child.id}`}
+                        className="rounded-lg bg-[#162125] border border-white/10 p-2.5 space-y-1.5"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">
+                            {child.name} (Age {child.ageYears})
+                          </strong>
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-[#65B5CE]/20 text-[#A1DCEB] whitespace-nowrap shrink-0 self-start sm:self-auto">
+                            {child.stageLabel}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-[#B3C7C8] rf-nums">
+                          <span>Schooling Progress</span>
+                          <span className="font-bold text-[#FFCA80]">{child.schoolingPct}%</span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[#65B5CE]"
+                            style={{ width: `${child.schoolingPct}%` }}
+                          />
+                        </div>
+                        {child.mentorName && (
+                          <p className="text-[11px] text-[#B3C7C8]">Mentor: {child.mentorName}</p>
+                        )}
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {child.inheritedTraits.map((trait) => (
+                            <span
+                              key={`${child.id}-${trait}`}
+                              className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#E8AD55]/15 text-[#FFCA80]"
+                            >
+                              {trait}
+                            </span>
+                          ))}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>
+                    No children or apprentices enrolled yet. Youth progress from Infant to Child, Apprentice, and Young Adult with inherited traits.
+                  </p>
+                )}
+              </div>
+
+              {/* 3. Colony Experimental Innovation Lab */}
+              <div className={subCardCls} data-testid="wave43-innovation-lab-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <Brain size={14} className="text-[#E8AD55] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Colony Experimental Innovation Lab</span>
+                  </h4>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                    {dynastyInnovVm.activeInnovationCount} In R&amp;D · {dynastyInnovVm.proposedInnovationCount}{' '}
+                    Proposed · {dynastyInnovVm.completedInnovationCount} Complete
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {dynastyInnovVm.innovations.map((inv) => (
+                    <article
+                      key={inv.id}
+                      data-testid={`wave43-innovation-${inv.id}`}
+                      className="rounded-lg bg-[#162125] border border-white/10 p-2.5 space-y-2 flex flex-col justify-between"
+                    >
+                      <div className="space-y-1.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">{inv.title}</strong>
+                          <span
+                            className={
+                              'px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap shrink-0 self-start sm:self-auto ' +
+                              (inv.status === 'completed'
+                                ? 'bg-[#71BD88]/25 text-[#9BDFAC]'
+                                : inv.status === 'active'
+                                  ? 'bg-[#65B5CE]/25 text-[#A1DCEB]'
+                                  : 'bg-[#E8AD55]/20 text-[#FFCA80]')
+                            }
+                          >
+                            {inv.domainLabel} · {inv.statusLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#9BDFAC] font-semibold">{inv.expectedModifier}</p>
+                        <p className="text-[11px] text-[#B3C7C8] rf-nums">
+                          Cost: {inv.steelCost} Steel, {inv.silverCost} Silver, {inv.componentCost} Components
+                        </p>
+                        <div className="flex items-center justify-between text-[11px] text-[#B3C7C8] rf-nums">
+                          <span>R&amp;D Progress ({inv.proposerName})</span>
+                          <span className="font-bold text-[#A1DCEB]">{inv.progressPct}%</span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-[#E8AD55]"
+                            style={{ width: `${inv.progressPct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          disabled={!inv.canFund}
+                          data-testid={`wave43-fund-${inv.id}`}
+                          onClick={() => {
+                            const res = fundWave43ColonyInnovationAction(s, inv.id);
+                            notifyDynastyInnov(res.message, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold leading-tight disabled:opacity-50 disabled:text-slate-400"
+                        >
+                          {inv.status === 'completed'
+                            ? 'Breakthrough Complete'
+                            : inv.status === 'active'
+                              ? `In R&D (${inv.progressPct}%)`
+                              : inv.canFund
+                                ? `Fund Lab (${inv.steelCost} Steel · ${inv.silverCost} Silver · ${inv.componentCost} Comp)`
+                                : inv.fundBlockedReason ?? 'Insufficient Reserves'}
+                        </button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* WAVE 39 CARD: NORLAND NOBLE COURT & BIOTECH HELPER MECH BAY       */}
