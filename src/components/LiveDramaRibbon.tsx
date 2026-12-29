@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bot,
   ChevronDown,
   ChevronUp,
@@ -8,6 +9,8 @@ import {
   Globe,
   HeartHandshake,
   Radio,
+  Rocket,
+  Shield,
   Sparkles,
   Users,
   X,
@@ -45,6 +48,18 @@ import {
   type StorytellerResourceMap,
   type StorytellerResourcePool,
 } from '../game/systems/dynamicStoryteller';
+import {
+  deserializeLivingTownMemoirs,
+  type LivingTownMemoirsState,
+} from '../game/systems/livingTownMemoirs';
+import {
+  deserializeOffworldMigration,
+  type OffworldMigrationState,
+} from '../game/systems/offworldMigration';
+import {
+  deserializeRivalGeopolitics,
+  type RivalGeopoliticsState,
+} from '../game/systems/rivalGeopolitics';
 import type { EventHistoryEntry, GameState, Pawn, StructureType } from '../game/types';
 import { newsOf, newsTopics } from '../game/world/campNews';
 import type {
@@ -141,6 +156,39 @@ export interface Wave47StorytellerRibbonViewModel {
   tickerDetail: string | null;
 }
 
+export type Wave54DramaPriorityKind =
+  | 'crusade_ultimatum'
+  | 'daughter_raid_distress'
+  | 'storyteller_surprise'
+  | 'town_festival'
+  | 'exoplanet_arrival';
+
+export interface Wave54DramaPriorityPillView {
+  id: string;
+  kind: Wave54DramaPriorityKind;
+  tone: LiveDramaTone;
+  urgency: number;
+  badgeLabel: string;
+  pillLabel: string;
+  shortPillLabel: string;
+  detail: string;
+  day: number;
+  countdownDays: number | null;
+  worldNumber?: number;
+}
+
+export interface Wave54DramaPriorityBadgeResult {
+  active: boolean;
+  primary: Wave54DramaPriorityPillView | null;
+  badges: Wave54DramaPriorityPillView[];
+  urgentCount: number;
+  hasCrusadeUltimatum: boolean;
+  hasActiveFestival: boolean;
+  hasDaughterRaidDistress: boolean;
+  hasExoplanetArrival: boolean;
+  hasStorytellerSurprise: boolean;
+}
+
 interface OptionalRuntimeCouncilEntry {
   id?: string;
   at?: number;
@@ -167,6 +215,11 @@ type StateWithOptionalSubsystems = GameState & {
     version?: number;
     lastExpansionDay?: number;
     storyteller?: unknown;
+    rivalGeopolitics?: unknown;
+    townMemoirs?: unknown;
+    offworld?: unknown;
+    activeExoplanet?: unknown;
+    alienAscension?: unknown;
     ideoligion?: {
       matriarch?: {
         standing?: number;
@@ -175,6 +228,7 @@ type StateWithOptionalSubsystems = GameState & {
     [key: string]: unknown;
   };
   wave47Storyteller?: unknown;
+  wave50Offworld?: unknown;
 };
 
 const DISTRICT_FOCUS_LABELS: Record<DistrictFocus, string> = {
@@ -311,10 +365,63 @@ function capitalizeFirstAlpha(segment: string): string {
   return segment;
 }
 
+const WAVE54_DRAMA_TOKEN_LABELS: Readonly<Record<string, string>> = {
+  convene_peace_summit: 'Peace Summit',
+  counter_crusade_envoy: 'Counter-Crusade Envoy',
+  found_daughter_colony: 'Daughter Colony',
+  reinforce_daughter_colony: 'Reinforce Daughter Colony',
+  xeno_forge: 'Xeno-Forge',
+  xeno_lab: 'Xeno-Decoding Lab',
+  android_cradle: 'Android Ascension Cradle',
+  synth_kitchen: 'Molecular Synth-Kitchen',
+  zero_point_gen: 'Zero-Point Reactor',
+  bio_alloy_wall: 'Bio-Alloy Citadel Wall',
+  dream_dome: 'Holographic Dream-Dome',
+  grav_pad: 'Anti-Grav Skimmer Pad',
+  phase_gate: 'Phase-Gate Teleporter',
+  host_town_festival: 'Town Festival',
+  sponsor_schoolhouse_fest: 'Schoolhouse Festival',
+  school_desk: 'Schoolhouse',
+  iron_crown_dominion: 'Iron Crown Dominion',
+  solstice_synod: 'Solstice Synod',
+  ashen_freehold: 'Ashen Freehold',
+  emerald_covenant: 'Emerald Covenant',
+  cyber_archon_cult: 'Cyber-Archon Cult',
+  pay_tribute: 'Pay Tribute',
+  summit_parley: 'Summit Parley',
+  defy_crusade: 'Defy Crusade',
+  spring_blossom_fair: 'Spring Blossom Fair',
+  midsummer_harvest_revel: 'Mid-Summer Harvest Revel',
+  autumn_lantern_parade: 'Autumn Lantern Parade',
+  winter_hearth_solstice: 'Winter Hearth Solstice',
+  grand_wedding_banquet: 'Grand Wedding Banquet',
+  schoolhouse_graduation_feast: 'Schoolhouse Graduation Feast',
+  alien_tech_exhibition: 'Alien Tech Exhibition',
+  mining_outpost: 'Deep-Vein Mining Outpost',
+  agrarian_breadbasket: 'River-Valley Breadbasket',
+  xeno_research_citadel: 'Xeno-Research Outpost',
+  verdant_gaia: 'Verdant Gaia-IV',
+  crystalline_forge: 'Crystalline Forge-IX',
+  archon_relic_world: 'Archon Prime',
+  crimson_frontier: 'Crimson Frontier',
+  xeno_drive_gravship: 'Xeno-Drive Gravship',
+  modular_starship: 'Modular Starship',
+  dual_fleet: 'Dual Interstellar Fleet',
+  under_raid: 'Under Raid',
+  alien_crash_rumor: 'Alien Crash Rumor',
+  harvest_miracle_festival: 'Harvest Miracle Festival',
+  rival_envoy_ultimatum: 'Rival Envoy Ultimatum',
+  leader_ai: 'Leader AI',
+  crew_ai: 'Crew Dialogue',
+  tactical_brain: 'Colony Brain',
+  llm_live: 'Live LLM',
+};
+
 /**
  * Pure display sanitizer for Live Drama Ribbon headlines, badges, and details:
  * - Redacts control chars, API keys, auth tokens, emails, and phone numbers
  * - Strips raw internal/plan/colony/pawn/event IDs (e.g. practice-2-col_my6utxic_29-2, life-96, col_*, pawn_*)
+ * - Humanizes any remaining Wave 48-53 snake_case internal IDs into plain English
  * - Collapses stray middle-dot separators (`· ·`, leading/trailing `·`)
  * - Capitalizes sentence/clause starts, known colonist names, and proper nouns after with/to/from
  */
@@ -344,6 +451,17 @@ export function sanitizeDramaDisplayText(raw: string): string {
       ''
     )
     .replace(/\b(?:gathering|sari_tavern|rel|owed|mentor|mark|scar|limb):[a-z0-9_-]*[\d_][a-z0-9_-]*\b/gi, '')
+    // Humanize any remaining raw snake_case IDs (skipping query param keys followed by '=')
+    .replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b(?!=)/gi, (token) => {
+      const lower = token.toLowerCase();
+      const mapped = WAVE54_DRAMA_TOKEN_LABELS[lower];
+      if (mapped) return mapped;
+      return lower
+        .split('_')
+        .filter(Boolean)
+        .map((part) => (part === 'ai' ? 'AI' : part.charAt(0).toUpperCase() + part.slice(1)))
+        .join(' ');
+    })
     // Remove empty parentheses or brackets left after ID stripping
     .replace(/\(\s*\)|\[\s*\]/g, '')
     // Clean empty colon before a middot separator and collapse duplicate middots
@@ -1292,6 +1410,28 @@ function collectWorldCivEntries(
       });
     }
   }
+
+  // 4. Wave 54 Urgent Living-World Priority Events (Crusade Ultimatum, Town Festival, Daughter Raid Distress, Exoplanet Arrival)
+  const wave54Priority = buildWave54DramaRibbonPriorityBadge(state);
+  for (let i = 0; i < wave54Priority.badges.length; i++) {
+    const badge = wave54Priority.badges[i];
+    if (badge.kind === 'storyteller_surprise') continue;
+    out.push({
+      id: `world-w54-${badge.id}`,
+      category: 'world',
+      badge: badge.badgeLabel,
+      headline: sanitizeLiveDramaText(badge.pillLabel, 92),
+      detail: sanitizeLiveDramaText(badge.detail, 130),
+      tone: badge.tone,
+      day: badge.day,
+      simTime:
+        badge.day === state.day
+          ? state.gameTime + 0.4 - i * 0.02
+          : dayToSimTime(state, badge.day, 17.2 - i * 0.05),
+      followTarget: null,
+      source: `wave54_${badge.kind}`,
+    });
+  }
 }
 
 /**
@@ -1639,6 +1779,357 @@ export function executeWave47StorytellerChoiceAction(
   return res;
 }
 
+// ============================================================================
+// Wave 54 Track 2 — Urgent Live World Priority Badge Pill (Pure Zero-Mutation)
+// ============================================================================
+
+function decodeRivalGeopoliticsPassive(state: GameState | null | undefined): RivalGeopoliticsState | null {
+  if (!state || typeof state !== 'object') return null;
+  const opt = state as StateWithOptionalSubsystems;
+  const raw = opt.livingExpansion?.rivalGeopolitics;
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return raw.trim().startsWith('{') ? deserializeRivalGeopolitics(raw) : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeRivalGeopolitics(inner);
+    }
+    if (Array.isArray(obj.e) && Array.isArray(obj.st)) {
+      return deserializeRivalGeopolitics(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.empires) || Array.isArray(obj.activeUltimatums) || Array.isArray(obj.activeRaidAlerts)) {
+      return obj as unknown as RivalGeopoliticsState;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeTownMemoirsPassive(state: GameState | null | undefined): LivingTownMemoirsState | null {
+  if (!state || typeof state !== 'object') return null;
+  const opt = state as StateWithOptionalSubsystems;
+  const raw = opt.livingExpansion?.townMemoirs;
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return raw.trim().startsWith('{') ? deserializeLivingTownMemoirs(raw) : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeLivingTownMemoirs(inner);
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.lm) || Array.isArray(obj.mh))) {
+      return deserializeLivingTownMemoirs(JSON.stringify(obj));
+    }
+    if ('activeFestival' in obj || Array.isArray(obj.livingMemoirs)) {
+      return obj as unknown as LivingTownMemoirsState;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeOffworldPassive(state: GameState | null | undefined): OffworldMigrationState | null {
+  if (!state || typeof state !== 'object') return null;
+  const opt = state as StateWithOptionalSubsystems;
+  const raw = opt.livingExpansion?.offworld ?? opt.wave50Offworld;
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return raw.trim().startsWith('{') ? deserializeOffworldMigration(raw) : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeOffworldMigration(inner);
+    }
+    if (Array.isArray(obj.dc) && Array.isArray(obj.st)) {
+      return deserializeOffworldMigration(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.daughterColonies)) {
+      return obj as unknown as OffworldMigrationState;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure zero-mutation Wave 54 priority badge builder for LiveDramaRibbon.
+ * Surfaces urgent live world events in clean 1-line mobile-safe pills:
+ *   1. Crusade Ultimatum countdown / active Crusade Raid
+ *   2. Daughter Colony Raid Distress
+ *   3. Dynamic Storyteller surprise event
+ *   4. Active Town Festival celebration banner
+ *   5. Exoplanet World #N arrival
+ * Strictly 100% English, zero raw snake_case leaks, zero mutations.
+ */
+export function buildWave54DramaRibbonPriorityBadge(
+  state: GameState | null | undefined
+): Wave54DramaPriorityBadgeResult {
+  if (!state || typeof state !== 'object') {
+    return {
+      active: false,
+      primary: null,
+      badges: [],
+      urgentCount: 0,
+      hasCrusadeUltimatum: false,
+      hasActiveFestival: false,
+      hasDaughterRaidDistress: false,
+      hasExoplanetArrival: false,
+      hasStorytellerSurprise: false,
+    };
+  }
+
+  const safeDay = clampDay(state.day, 1);
+  const badges: Wave54DramaPriorityPillView[] = [];
+  let hasCrusadeUltimatum = false;
+  let hasActiveFestival = false;
+  let hasDaughterRaidDistress = false;
+  let hasExoplanetArrival = false;
+  let hasStorytellerSurprise = false;
+
+  // 1. Crusade Ultimatum countdown / Active Crusade Raid Alert (Priority 100)
+  const rivalGeo = decodeRivalGeopoliticsPassive(state);
+  if (rivalGeo) {
+    const activeUlts = Array.isArray(rivalGeo.activeUltimatums)
+      ? rivalGeo.activeUltimatums.slice().sort((a, b) => (a.deadlineDay ?? 9999) - (b.deadlineDay ?? 9999))
+      : [];
+    if (activeUlts.length > 0) {
+      const ult = activeUlts[0];
+      hasCrusadeUltimatum = true;
+      const empireName = sanitizeLiveDramaText(ult.empireName || ult.empireId || 'Rival Empire', 36);
+      const deadlineDay = clampDay(ult.deadlineDay, safeDay);
+      const daysLeft = Math.max(0, deadlineDay - safeDay);
+      const countdown = daysLeft === 0 ? 'Due Today' : daysLeft === 1 ? '1d left' : `${daysLeft}d left`;
+      badges.push({
+        id: `crusade-${ult.id || ult.empireId || deadlineDay}`,
+        kind: 'crusade_ultimatum',
+        tone: 'danger',
+        urgency: 100,
+        badgeLabel: 'Crusade',
+        pillLabel: sanitizeLiveDramaText(`Crusade Ultimatum · ${empireName} (${countdown})`, 88),
+        shortPillLabel: sanitizeLiveDramaText(`Crusade · ${empireName} (${countdown})`, 52),
+        detail: sanitizeLiveDramaText(
+          `${empireName} ultimatum expires Day ${deadlineDay} — convene Peace Summit, pay tribute, or prepare bastion defenses.`,
+          130
+        ),
+        day: clampDay(ult.issuedDay, safeDay),
+        countdownDays: daysLeft,
+      });
+    } else if (Array.isArray(rivalGeo.activeRaidAlerts) && rivalGeo.activeRaidAlerts.length > 0) {
+      const alert = rivalGeo.activeRaidAlerts[0];
+      hasCrusadeUltimatum = true;
+      const empireName = sanitizeLiveDramaText(alert.empireName || alert.empireId || 'Rival Empire', 36);
+      badges.push({
+        id: `crusade-raid-${alert.id || alert.empireId || safeDay}`,
+        kind: 'crusade_ultimatum',
+        tone: 'danger',
+        urgency: 98,
+        badgeLabel: 'Crusade',
+        pillLabel: sanitizeLiveDramaText(`Crusade Raid Alert · ${empireName} marching`, 88),
+        shortPillLabel: sanitizeLiveDramaText(`Crusade Raid · ${empireName}`, 52),
+        detail: sanitizeLiveDramaText(
+          `${empireName} crusade force advancing — full garrison defense required.`,
+          130
+        ),
+        day: clampDay(alert.triggeredDay, safeDay),
+        countdownDays: 0,
+      });
+    }
+  }
+
+  // 2. Daughter Colony Raid Distress (Priority 90)
+  const offworld = decodeOffworldPassive(state);
+  if (offworld && Array.isArray(offworld.daughterColonies)) {
+    const raided = offworld.daughterColonies
+      .filter((c) => Boolean(c && (c.status === 'under_raid' || c.activeRaid)))
+      .sort(
+        (a, b) =>
+          (a.activeRaid?.deadlineDay ?? 9999) - (b.activeRaid?.deadlineDay ?? 9999)
+      );
+    if (raided.length > 0) {
+      const col = raided[0];
+      hasDaughterRaidDistress = true;
+      const colName = sanitizeLiveDramaText(col.name || 'Daughter Colony', 32);
+      const raider = sanitizeLiveDramaText(col.activeRaid?.raiderFaction || 'Frontier Raiders', 32);
+      const deadlineDay = clampDay(col.activeRaid?.deadlineDay, safeDay);
+      const daysLeft = Math.max(0, deadlineDay - safeDay);
+      const countdown = daysLeft === 0 ? 'Urgent' : daysLeft === 1 ? '1d left' : `${daysLeft}d left`;
+      badges.push({
+        id: `daughter-raid-${col.id || colName}`,
+        kind: 'daughter_raid_distress',
+        tone: 'danger',
+        urgency: 90,
+        badgeLabel: 'Distress',
+        pillLabel: sanitizeLiveDramaText(`Daughter Raid Distress · ${colName} (${countdown})`, 88),
+        shortPillLabel: sanitizeLiveDramaText(`Colony Distress · ${colName} (${countdown})`, 52),
+        detail: sanitizeLiveDramaText(
+          `${colName} under attack by ${raider} — dispatch reinforcement supplies before Day ${deadlineDay}.`,
+          130
+        ),
+        day: clampDay(col.activeRaid?.startedDay, safeDay),
+        countdownDays: daysLeft,
+      });
+    }
+  }
+
+  // 3. Dynamic Storyteller Surprise Event (Priority 80)
+  const storyteller = decodeStorytellerPassive(state);
+  const autopilotActive = handsFreeActive(state) || Boolean(state.autopilot?.enabled);
+  if (storyteller?.activeEvent && !autopilotActive) {
+    const ev = storyteller.activeEvent;
+    hasStorytellerSurprise = true;
+    const cleanTitle = sanitizeLiveDramaText(ev.title, 48) || 'Colony Turn';
+    const expiresOnDay = clampDay(ev.expiresOnDay, safeDay + 2);
+    const daysLeft = Math.max(0, expiresOnDay - safeDay);
+    badges.push({
+      id: `storyteller-${ev.eventId || cleanTitle}`,
+      kind: 'storyteller_surprise',
+      tone: ev.severity === 'high' ? 'danger' : 'warn',
+      urgency: 80,
+      badgeLabel: 'Surprise',
+      pillLabel: sanitizeLiveDramaText(`Surprise Event · ${cleanTitle}`, 88),
+      shortPillLabel: sanitizeLiveDramaText(`Surprise · ${cleanTitle}`, 52),
+      detail: sanitizeLiveDramaText(ev.summary, 130) || 'A live frontier decision awaits.',
+      day: clampDay(ev.triggeredDay, safeDay),
+      countdownDays: daysLeft,
+    });
+  }
+
+  // 4. Active Town Festival Celebration Banner (Priority 70)
+  const townMemoirs = decodeTownMemoirsPassive(state);
+  if (townMemoirs?.activeFestival) {
+    const fest = townMemoirs.activeFestival;
+    const endsOnDay = clampDay(fest.endsOnDay, safeDay);
+    if (safeDay <= endsOnDay || fest.startedDay === safeDay) {
+      hasActiveFestival = true;
+      const festName = sanitizeLiveDramaText(fest.name || fest.id || 'Town Festival', 42);
+      const moraleBoost = Math.max(0, Math.round(fest.moraleBoost ?? 0));
+      const daysLeft = Math.max(0, endsOnDay - safeDay);
+      badges.push({
+        id: `festival-${fest.id || festName}-${fest.startedDay ?? safeDay}`,
+        kind: 'town_festival',
+        tone: 'good',
+        urgency: 70,
+        badgeLabel: 'Festival',
+        pillLabel: sanitizeLiveDramaText(
+          moraleBoost > 0
+            ? `Town Festival · ${festName} (+${moraleBoost} Mood)`
+            : `Town Festival · ${festName} Live`,
+          88
+        ),
+        shortPillLabel: sanitizeLiveDramaText(`Festival · ${festName}`, 52),
+        detail: sanitizeLiveDramaText(
+          fest.spectacleBanner ||
+            `${fest.attendeeCount ?? 0} colonists celebrating ${festName} across the town square.`,
+          130
+        ),
+        day: clampDay(fest.startedDay, safeDay),
+        countdownDays: daysLeft,
+      });
+    }
+  }
+
+  // 5. Exoplanet World #N Arrival (Priority 60)
+  const opt = state as StateWithOptionalSubsystems;
+  const activeExo = opt.livingExpansion?.activeExoplanet as Record<string, unknown> | null | undefined;
+  const exoWorldNum =
+    activeExo && typeof activeExo === 'object' && !Array.isArray(activeExo) && typeof activeExo.worldNumber === 'number' && Number.isFinite(activeExo.worldNumber)
+      ? Math.floor(activeExo.worldNumber)
+      : offworld && typeof offworld.worldNumber === 'number' && offworld.worldNumber >= 2
+        ? Math.floor(offworld.worldNumber)
+        : 0;
+
+  if (exoWorldNum >= 2) {
+    hasExoplanetArrival = true;
+    const rawPlanetName =
+      activeExo && typeof activeExo.name === 'string' && activeExo.name.trim()
+        ? activeExo.name
+        : activeExo && typeof activeExo.id === 'string' && activeExo.id.trim()
+          ? activeExo.id
+          : offworld?.currentPlanetName || offworld?.currentExoplanetId || 'New Exoplanet';
+    const planetName = sanitizeLiveDramaText(rawPlanetName, 36) || 'New Exoplanet';
+    const dynastyName =
+      activeExo && typeof activeExo.dynastyName === 'string' && activeExo.dynastyName.trim()
+        ? sanitizeLiveDramaText(activeExo.dynastyName, 32)
+        : '';
+    badges.push({
+      id: `exoplanet-world-${exoWorldNum}`,
+      kind: 'exoplanet_arrival',
+      tone: 'info',
+      urgency: 60,
+      badgeLabel: `World #${exoWorldNum}`,
+      pillLabel: sanitizeLiveDramaText(`Exoplanet World #${exoWorldNum} · ${planetName}`, 88),
+      shortPillLabel: sanitizeLiveDramaText(`World #${exoWorldNum} · ${planetName}`, 52),
+      detail: sanitizeLiveDramaText(
+        `Touchdown on ${planetName} (World #${exoWorldNum})${dynastyName ? ` · ${dynastyName}` : ''}.`,
+        130
+      ),
+      day: safeDay,
+      countdownDays: null,
+      worldNumber: exoWorldNum,
+    });
+  }
+
+  badges.sort((a, b) => b.urgency - a.urgency || a.id.localeCompare(b.id));
+
+  return {
+    active: badges.length > 0,
+    primary: badges[0] ?? null,
+    badges,
+    urgentCount: badges.length,
+    hasCrusadeUltimatum,
+    hasActiveFestival,
+    hasDaughterRaidDistress,
+    hasExoplanetArrival,
+    hasStorytellerSurprise,
+  };
+}
+
+function priorityPillToneClasses(tone: LiveDramaTone): { pill: string; chip: string } {
+  if (tone === 'danger') {
+    return {
+      pill: 'bg-[#311719]/95 border-[#E56358]/75 text-[#FFE5E2] hover:border-[#FF9187]',
+      chip: 'bg-[#E56358]/25 border-[#E56358]/65 text-[#FFB4AC]',
+    };
+  }
+  if (tone === 'warn') {
+    return {
+      pill: 'bg-[#2B1F14]/95 border-[#E8AD55]/70 text-[#FCE8CA] hover:border-[#FFD28A]',
+      chip: 'bg-[#E8AD55]/25 border-[#E8AD55]/60 text-[#FFD28A]',
+    };
+  }
+  if (tone === 'good') {
+    return {
+      pill: 'bg-[#142A22]/95 border-[#71BD88]/70 text-[#E5F7EC] hover:border-[#9CE3B2]',
+      chip: 'bg-[#71BD88]/25 border-[#71BD88]/60 text-[#9CE3B2]',
+    };
+  }
+  return {
+    pill: 'bg-[#132531]/95 border-[#65B5CE]/70 text-[#E5F4F8] hover:border-[#98DBEC]',
+    chip: 'bg-[#65B5CE]/25 border-[#65B5CE]/60 text-[#98DBEC]',
+  };
+}
+
+function PriorityBadgeIcon({ kind, size = 12 }: { kind: Wave54DramaPriorityKind; size?: number }) {
+  if (kind === 'crusade_ultimatum') return <Shield size={size} className="shrink-0" aria-hidden />;
+  if (kind === 'daughter_raid_distress') return <AlertTriangle size={size} className="shrink-0" aria-hidden />;
+  if (kind === 'town_festival') return <Sparkles size={size} className="shrink-0" aria-hidden />;
+  if (kind === 'exoplanet_arrival') return <Rocket size={size} className="shrink-0" aria-hidden />;
+  return <Flame size={size} className="shrink-0" aria-hidden />;
+}
+
 function categoryMeta(category: LiveDramaCategory): {
   shortLabel: 'AI' | 'Drama' | 'World';
   pillClass: string;
@@ -1704,6 +2195,10 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
 
   const optState = state as StateWithOptionalSubsystems;
   const storytellerRef = optState.livingExpansion?.storyteller ?? optState.wave47Storyteller;
+  const rivalGeoRef = optState.livingExpansion?.rivalGeopolitics;
+  const townMemoirsRef = optState.livingExpansion?.townMemoirs;
+  const offworldRef = optState.livingExpansion?.offworld ?? optState.wave50Offworld;
+  const activeExoRef = optState.livingExpansion?.activeExoplanet;
   const refreshBucket = Math.floor(state.gameTime / 2);
 
   const summary = useMemo(
@@ -1718,6 +2213,10 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
       state.campNews?.serial,
       state.tacticalMedicine17?.mortalChoices?.length,
       storytellerRef,
+      rivalGeoRef,
+      townMemoirsRef,
+      offworldRef,
+      activeExoRef,
       storytellerTick,
     ]
   );
@@ -1740,6 +2239,20 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
     ]
   );
 
+  const priorityBadge = useMemo(
+    () => buildWave54DramaRibbonPriorityBadge(state),
+    [
+      state,
+      state.day,
+      storytellerRef,
+      rivalGeoRef,
+      townMemoirsRef,
+      offworldRef,
+      activeExoRef,
+      storytellerTick,
+    ]
+  );
+
   const filteredEntries = useMemo(
     () => filterLiveDramaEntries(summary.entries, filter),
     [summary.entries, filter]
@@ -1747,17 +2260,21 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
 
   const latest = summary.latest;
   const shouldRenderPill =
-    showPill && (Boolean(latest) || summary.autopilotActive || storytellerVm.available);
+    showPill &&
+    (Boolean(latest) || summary.autopilotActive || storytellerVm.available || priorityBadge.active);
 
   if (!shouldRenderPill && !drawerOpen) return null;
 
   const pillCategory: LiveDramaCategory =
-    latest?.category ?? (storytellerVm.available ? 'drama' : 'ai');
+    latest?.category ??
+    (storytellerVm.available ? 'drama' : priorityBadge.active ? 'world' : 'ai');
   const meta = categoryMeta(pillCategory);
   const pillHeadline = sanitizeDramaDisplayText(
     latest
       ? latest.headline
-      : storytellerVm.tickerHeadline || 'Autopilot Mind · Observing colony priorities'
+      : storytellerVm.tickerHeadline ||
+          priorityBadge.primary?.pillLabel ||
+          'Autopilot Mind · Observing colony priorities'
   );
 
   const handleStorytellerChoiceClick = (choiceId: string) => {
@@ -1776,6 +2293,19 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
         right: 'max(8px, env(safe-area-inset-right, 0px))',
         bottom: 'calc(max(6px, env(safe-area-inset-bottom, 0px)) + 68px)',
         zIndex: 28,
+        alignSelf: 'flex-end',
+        marginLeft: 'auto',
+        marginRight: 'calc(max(2px, var(--rf-feedback, 0px)) + 54px)',
+        maxWidth: 'min(328px, calc(100vw - 320px))',
+        maxHeight: '44px',
+      }
+    : undefined;
+  const landscapePriorityPillStyle: React.CSSProperties | undefined = isLandscape
+    ? {
+        position: 'fixed',
+        right: 'max(8px, env(safe-area-inset-right, 0px))',
+        bottom: 'calc(max(6px, env(safe-area-inset-bottom, 0px)) + 118px)',
+        zIndex: 29,
         alignSelf: 'flex-end',
         marginLeft: 'auto',
         marginRight: 'calc(max(2px, var(--rf-feedback, 0px)) + 54px)',
@@ -1804,6 +2334,51 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
       }
     : undefined;
 
+  const renderStandalonePriorityPill = () => {
+    const primary = priorityBadge.primary;
+    if (!priorityBadge.active || !primary || storytellerVm.mode === 'pending_banner') return null;
+    const toneStyles = priorityPillToneClasses(primary.tone);
+    const labelText = compact || isLandscape ? primary.shortPillLabel : primary.pillLabel;
+    return (
+      <div
+        data-testid="wave54-drama-priority-pill-wrap"
+        data-landscape-clearance={isLandscape ? 'right-lane' : undefined}
+        data-portrait-clearance={portraitMinimapSafe ? 'minimap-safe' : undefined}
+        style={landscapePriorityPillStyle}
+        className={`pointer-events-auto flex items-center ${
+          isLandscape
+            ? 'justify-end w-[min(328px,calc(100vw-320px))]'
+            : portraitMinimapSafe
+              ? 'self-start mb-1.5 w-[min(384px,calc(100vw-138px))] max-w-[calc(100vw-138px)]'
+              : 'mb-1.5 w-[min(100%,384px)]'
+        }`}
+      >
+        <button
+          type="button"
+          data-testid="wave54-drama-priority-pill"
+          data-priority-kind={primary.kind}
+          disabled={false}
+          onClick={() => onDrawerOpenChange(true)}
+          aria-label={`Urgent world alert: ${primary.pillLabel}`}
+          className={`min-h-[44px] max-h-[44px] w-full rounded-full border px-2.5 flex items-center gap-1.5 text-left shadow-lg transition disabled:text-slate-400 ${toneStyles.pill}`}
+        >
+          <span
+            className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold uppercase tracking-wide ${toneStyles.chip}`}
+          >
+            <PriorityBadgeIcon kind={primary.kind} size={10} />
+            <span>{primary.badgeLabel}</span>
+          </span>
+          <span className="min-w-0 flex-1 truncate text-xs font-bold">{labelText}</span>
+          {priorityBadge.urgentCount > 1 && (
+            <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-black/30 text-[10px] font-bold rf-nums">
+              +{priorityBadge.urgentCount - 1}
+            </span>
+          )}
+        </button>
+      </div>
+    );
+  };
+
   const renderPendingStorytellerBanner = (inDrawer: boolean) => {
     const ev = storytellerVm.pendingEvent;
     if (storytellerVm.mode !== 'pending_banner' || !ev) return null;
@@ -1811,6 +2386,8 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
       ev.severity === 'high'
         ? 'border-[#E56358]/65 bg-[#2A1818]/95'
         : 'border-[#E8AD55]/65 bg-[#261D14]/95';
+    const inlinePriority = !inDrawer ? priorityBadge.primary : null;
+    const inlineTone = inlinePriority ? priorityPillToneClasses(inlinePriority.tone) : null;
     return (
       <section
         aria-label={`Surprise Event: ${ev.title}`}
@@ -1828,6 +2405,27 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
                 : 'mb-1.5 w-[min(100%,384px)]'
         }`}
       >
+        {inlinePriority && inlineTone && (
+          <button
+            type="button"
+            data-testid="wave54-drama-priority-pill"
+            data-priority-kind={inlinePriority.kind}
+            disabled={false}
+            onClick={() => onDrawerOpenChange(true)}
+            aria-label={`Urgent world alert: ${inlinePriority.pillLabel}`}
+            className={`min-h-[44px] w-full mb-1.5 rounded-xl border px-2 flex items-center gap-1.5 text-left transition disabled:text-slate-400 ${inlineTone.pill}`}
+          >
+            <span
+              className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold uppercase tracking-wide ${inlineTone.chip}`}
+            >
+              <PriorityBadgeIcon kind={inlinePriority.kind} size={10} />
+              <span>{inlinePriority.badgeLabel}</span>
+            </span>
+            <span className="min-w-0 flex-1 truncate text-[11px] font-bold">
+              {compact || isLandscape ? inlinePriority.shortPillLabel : inlinePriority.pillLabel}
+            </span>
+          </button>
+        )}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-1">
           <div className="flex items-center gap-1.5 min-w-0">
             <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-[#E8AD55]/55 bg-[#E8AD55]/20 text-[10px] font-extrabold uppercase tracking-wide text-[#FFD28A]">
@@ -1879,6 +2477,7 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
   return (
     <>
       {shouldRenderPill && !drawerOpen && !collapsed && renderPendingStorytellerBanner(false)}
+      {shouldRenderPill && !drawerOpen && !collapsed && renderStandalonePriorityPill()}
 
       {shouldRenderPill && !drawerOpen && (
         <div
@@ -2039,6 +2638,41 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
 
             {/* Scrollable Live Feed */}
             <div className={isLandscape ? 'p-2 space-y-1.5' : 'flex-1 min-h-0 overflow-y-auto overscroll-contain p-2.5 space-y-1.5'}>
+              {priorityBadge.active && (
+                <div
+                  data-testid="wave54-drama-priority-strip"
+                  className="space-y-1.5 min-w-0"
+                >
+                  {priorityBadge.badges.map((badge) => {
+                    const toneStyles = priorityPillToneClasses(badge.tone);
+                    return (
+                      <div
+                        key={badge.id}
+                        data-testid={`wave54-drama-priority-card-${badge.kind.replace(/_/g, '-')}`}
+                        className={`rounded-xl border px-2.5 py-2 space-y-0.5 min-w-0 [overflow-wrap:anywhere] ${toneStyles.pill}`}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                          <span
+                            className={`inline-flex items-center gap-1 self-start px-1.5 py-0.5 rounded-full border text-[10px] font-extrabold uppercase tracking-wide ${toneStyles.chip}`}
+                          >
+                            <PriorityBadgeIcon kind={badge.kind} size={10} />
+                            <span>{badge.badgeLabel}</span>
+                          </span>
+                          <span className="text-[10px] opacity-85 rf-nums shrink-0">
+                            Day {badge.day}
+                          </span>
+                        </div>
+                        <div className="text-xs font-bold leading-snug break-words min-w-0">
+                          {badge.pillLabel}
+                        </div>
+                        <div className="text-[11px] opacity-90 leading-snug break-words min-w-0">
+                          {badge.detail}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               {renderPendingStorytellerBanner(true)}
               {storytellerVm.mode === 'resolved_headline' && storytellerVm.latestResolved && (
                 <div

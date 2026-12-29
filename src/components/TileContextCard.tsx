@@ -235,6 +235,12 @@ const POWER_FALLBACK_TITLES: Record<PowerContextStructureType, string> = {
 };
 
 const MACHINE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set<StructureType>([
+  'forge',
+  'sewing_table',
+  'loom',
+  'mill',
+  'herb_bench',
+  'research_bench',
   'stonecutter',
   'machining_table',
   'tool_cabinet',
@@ -2604,8 +2610,14 @@ export function buildTileContextViewModel(
   }
 
   // 2b. Wave 29 RimWorld Power Generators, Storage & Switches
-  if (st && stType && POWER_CONTEXT_STRUCTURES.has(stType)) {
-    const structureType = stType as PowerContextStructureType;
+  const normalizedPowerType =
+    stType === 'solar'
+      ? 'solar_panel'
+      : stType === 'geothermal_gen'
+        ? 'geothermal_generator'
+        : stType;
+  if (st && normalizedPowerType && POWER_CONTEXT_STRUCTURES.has(normalizedPowerType)) {
+    const structureType = normalizedPowerType as PowerContextStructureType;
     const structDef = STRUCTURES[structureType];
     const title = structDef?.name ?? POWER_FALLBACK_TITLES[structureType];
     const description = structDef?.description ?? '';
@@ -5790,6 +5802,970 @@ export function executeWave48AlienTileAction(
   };
 }
 
+// ============================================================================
+// Wave 54 Track 4 — Mobile Tile Inspector Power & Role Clarity
+// ============================================================================
+
+export const WAVE54_POWER_AUTOLINK_RANGE_TILES = 6;
+export const WAVE54_POWER_AUTOLINK_GUIDANCE =
+  'Auto-links within 6 tiles of batteries/conduits.';
+
+export type Wave54TileClarityCategory =
+  | 'power'
+  | 'production'
+  | 'armory'
+  | 'schoolhouse'
+  | 'defense'
+  | 'medical'
+  | 'depot'
+  | 'starship'
+  | 'comfort';
+
+export type Wave54PowerLinkState = 'connected' | 'bridged' | 'needs_conduit' | 'no_partner';
+
+export interface Wave54TilePowerClarityDetail {
+  structureKind: 'generator' | 'battery' | 'conduit' | 'switch';
+  partnerKind: 'battery' | 'generator' | 'grid';
+  partnerLabel: 'Battery' | 'Generator' | 'Power Node';
+  nearestDistanceTiles: number | null;
+  autolinkRangeTiles: number;
+  connected: boolean;
+  bridgedByConduit: boolean;
+  linkState: Wave54PowerLinkState;
+  statusBadge: string;
+  distanceLabel: string;
+  guidance: string;
+  outputLabel: string;
+}
+
+export interface Wave54TilePowerAndRoleClarityViewModel {
+  tx: number;
+  ty: number;
+  structureType: string;
+  title: string;
+  category: Wave54TileClarityCategory;
+  roleBadge: string;
+  statLabel: string;
+  guidance: string;
+  tone: 'good' | 'warn' | 'info';
+  power: Wave54TilePowerClarityDetail | null;
+}
+
+const WAVE54_POWER_GENERATOR_TYPES: ReadonlySet<string> = new Set([
+  'solar',
+  'solar_panel',
+  'wind_turbine',
+  'wood_generator',
+  'chemfuel_generator',
+  'watermill_generator',
+  'geothermal_gen',
+  'geothermal_generator',
+  'vanometric_cell',
+  'zero_point_gen',
+]);
+
+const WAVE54_POWER_RELAY_TYPES: ReadonlySet<string> = new Set([
+  'power_conduit',
+  'power_switch',
+]);
+
+const WAVE54_POWER_OUTPUT_LABELS: Readonly<Record<string, { title: string; output: string }>> = {
+  solar: { title: 'Solar Panel', output: '+420W Daytime Solar' },
+  solar_panel: { title: 'Solar Panel', output: '+420W Daytime Solar' },
+  battery: { title: 'Power Battery', output: '600 Wh · 320W Reserve' },
+  wind_turbine: { title: 'Wind Turbine', output: 'Up to +2,300W Wind' },
+  wood_generator: { title: 'Wood-Fired Generator', output: '+1,000W · 22 Wood/day' },
+  chemfuel_generator: { title: 'Chemfuel Generator', output: '+1,000W · 4.5 Chemfuel/day' },
+  watermill_generator: { title: 'Watermill Generator', output: '+1,100W Steady River' },
+  geothermal_gen: { title: 'Geothermal Generator', output: '+3,600W Steady Geyser' },
+  geothermal_generator: { title: 'Geothermal Generator', output: '+3,600W Steady Geyser' },
+  vanometric_cell: { title: 'Vanometric Power Cell', output: '+1,000W Relic Power' },
+  zero_point_gen: { title: 'Zero-Point Reactor', output: '+5,000W Clean Power · 0 Fuel' },
+  power_conduit: { title: 'Power Conduit', output: '6-Tile Power Relay' },
+  power_switch: { title: 'Power Switch', output: 'Load Shedding Breaker' },
+};
+
+interface Wave54RoleSpec {
+  category: Wave54TileClarityCategory;
+  title?: string;
+  roleBadge: string;
+  statLabel: string;
+  guidance: string;
+  tone: 'good' | 'warn' | 'info';
+}
+
+const WAVE54_STRUCTURE_ROLE_SPECS: Readonly<Record<string, Wave54RoleSpec>> = {
+  // Defense & Cover
+  sandbag: {
+    category: 'defense',
+    title: 'Sandbags',
+    roleBadge: '55% Cover',
+    statLabel: '55% cover · 75% wall peek beside corners',
+    guidance:
+      'Grants 55% ballistic cover to defenders behind it; pair with corner walls for 75% wall peek.',
+    tone: 'good',
+  },
+  wood_wall: {
+    category: 'defense',
+    title: 'Wood Wall',
+    roleBadge: '75% Wall Peek',
+    statLabel: '75% wall peek · Encloses rooms & corners',
+    guidance:
+      'Defenders leaning around corners gain 75% wall peek cover (vs 55% cover behind sandbags).',
+    tone: 'info',
+  },
+  stone_wall: {
+    category: 'defense',
+    title: 'Stone Wall',
+    roleBadge: '75% Wall Peek',
+    statLabel: '75% wall peek · Fireproof Blast Shield',
+    guidance:
+      'Grants 75% wall peek cover and separates nearby turrets to prevent chain explosions.',
+    tone: 'good',
+  },
+  steel_wall: {
+    category: 'defense',
+    title: 'Steel Wall',
+    roleBadge: '75% Wall Peek',
+    statLabel: '75% wall peek · Reinforced Bastion Wall',
+    guidance:
+      'High-HP bastion wall granting 75% wall peek cover and blast shielding for turrets.',
+    tone: 'good',
+  },
+  plasteel_wall: {
+    category: 'defense',
+    title: 'Plasteel Wall',
+    roleBadge: '75% Wall Peek',
+    statLabel: '75% wall peek · Citadel Blast Armor',
+    guidance:
+      'Top-tier fortification granting 75% wall peek cover and maximum siege durability.',
+    tone: 'good',
+  },
+  bio_alloy_wall: {
+    category: 'defense',
+    title: 'Bio-Alloy Citadel Wall',
+    roleBadge: '75% Wall Peek · +3 HP/s',
+    statLabel: '75% wall peek · Self-Healing (+3 HP/s)',
+    guidance:
+      'Provides 75% wall peek cover and self-heals +3 HP/s whenever not burning.',
+    tone: 'good',
+  },
+  turret: {
+    category: 'defense',
+    title: 'Auto-Turret',
+    roleBadge: '150W Auto-Turret',
+    statLabel: '150W Automated Fire · 35% cover · Space 3+ tiles',
+    guidance:
+      'Auto-fires on raiders while powered; pair with 55% cover sandbags or 75% wall peek corners and blast walls.',
+    tone: 'info',
+  },
+  mini_turret: {
+    category: 'defense',
+    title: 'Mini-Turret',
+    roleBadge: 'Automated Defense',
+    statLabel: 'Automated Perimeter Fire · 35% cover · Space 3+ tiles',
+    guidance:
+      'Fires automatically at approaching raiders; separate close turrets with a blast wall.',
+    tone: 'info',
+  },
+  autocannon_turret: {
+    category: 'defense',
+    title: 'Autocannon Turret',
+    roleBadge: 'Heavy Auto-Turret',
+    statLabel: 'Heavy Autocannon Fire · 40% cover · Space 3+ tiles',
+    guidance:
+      'High-impact perimeter gun; keep blast walls between nearby turrets to prevent chain blasts.',
+    tone: 'info',
+  },
+  uranium_slug_turret: {
+    category: 'defense',
+    title: 'Uranium Slug Turret',
+    roleBadge: 'Long-Range Turret',
+    statLabel: 'Armor-Piercing Slug Fire · 40% cover · Space 3+ tiles',
+    guidance:
+      'Long-range anti-armor turret; keep clear firing lanes and blast-wall separation.',
+    tone: 'info',
+  },
+  mortar: {
+    category: 'defense',
+    title: 'Mortar Artillery',
+    roleBadge: '0W Siege Artillery',
+    statLabel: '26-Tile Explosive Shells · 0W Solar-Flare Safe · 40% cover',
+    guidance:
+      'Fires indirect explosive shells across 26 tiles with zero power draw, even during solar flares.',
+    tone: 'good',
+  },
+  mortar_battery: {
+    category: 'defense',
+    title: 'Mortar Artillery',
+    roleBadge: '0W Siege Artillery',
+    statLabel: '26-Tile Explosive Shells · 0W Solar-Flare Safe · 40% cover',
+    guidance:
+      'Fires indirect explosive shells across 26 tiles with zero power draw.',
+    tone: 'good',
+  },
+  spike_trap: {
+    category: 'defense',
+    title: 'Spike Trap',
+    roleBadge: 'Chokepoint Trap',
+    statLabel: '42 Damage + Heavy Bleed · 0W Concealed',
+    guidance:
+      'Place in narrow corridors and doorway approaches to wound raiders before contact.',
+    tone: 'info',
+  },
+
+  // Armor & Weapon Crafting Stations
+  forge: {
+    category: 'armory',
+    title: 'Charcoal Forge',
+    roleBadge: 'Crafts Armor & Helmets',
+    statLabel: 'Crafts Armor & Helmets · Steel Tools & Blades (0W)',
+    guidance:
+      'Non-electric smithy crafting armor, helmets, and steel tools; links with up to 2 Tool Cabinets (+24% speed).',
+    tone: 'good',
+  },
+  machining_table: {
+    category: 'armory',
+    title: 'Machining Table',
+    roleBadge: 'Crafts Armor & Weapons',
+    statLabel: 'Crafts Armor & Helmets · Firearms & Precision Parts (150W)',
+    guidance:
+      'Electric lathe (150W) assembling firearms, armor plates, and precision components; links with Tool Cabinets (+24%).',
+    tone: 'info',
+  },
+  xeno_forge: {
+    category: 'armory',
+    title: 'Xeno-Forge Foundry',
+    roleBadge: 'Crafts Alien Arsenal',
+    statLabel: 'Crafts Armor & Helmets · Alien Weapons & Exo-Armor (420W)',
+    guidance:
+      'Alien plasma foundry (420W) forging Phase-Lance Rifles, Plasma-Edge Glaives, and Adaptive Phase Exo-Armor.',
+    tone: 'good',
+  },
+  sewing_table: {
+    category: 'armory',
+    title: 'Sewing Table',
+    roleBadge: 'Crafts Armor & Coats',
+    statLabel: 'Crafts Armor & Helmets · Protective Coats & Hoods (0W)',
+    guidance:
+      'Non-electric tailoring bench crafting insulated coats, protective hoods, and field gear from cloth.',
+    tone: 'good',
+  },
+  armor_bench: {
+    category: 'armory',
+    title: 'Armor Bench',
+    roleBadge: 'Crafts Armor & Helmets',
+    statLabel: 'Crafts Armor & Helmets · Ballistic Gear Outfitting',
+    guidance:
+      'Outfits colony defenders with ballistic vests, coats, and steel or flak helmets.',
+    tone: 'good',
+  },
+  weapons_bench: {
+    category: 'armory',
+    title: 'Weapons Bench',
+    roleBadge: 'Crafts Weapons & Ammo',
+    statLabel: 'Crafts Armor & Helmets · Firearms & Melee Weapons',
+    guidance:
+      'Equips colonists with ranged firearms and forged melee weapons for perimeter defense.',
+    tone: 'good',
+  },
+
+  // Production Benches & Industrial Facilities
+  fabrication_bench: {
+    category: 'production',
+    title: 'Fabrication Bench',
+    roleBadge: '10 Steel → 1 Component',
+    statLabel: 'Crafts Precision Components (10 Steel → 1 Component · 250W)',
+    guidance:
+      'Electric CNC fabricator (250W) keeping mature colonies supplied with precision components.',
+    tone: 'info',
+  },
+  electric_smelter: {
+    category: 'production',
+    title: 'Electric Smelter',
+    roleBadge: '+8 Steel / Batch',
+    statLabel: 'Smelts Stone & Scrap into Steel (+8 Steel · 175W)',
+    guidance:
+      'Electric furnace (175W) converting stone slag and surplus weapons into usable Steel.',
+    tone: 'info',
+  },
+  deep_drill: {
+    category: 'production',
+    title: 'Deep Drill',
+    roleBadge: '+8 Steel · +6 Stone/day',
+    statLabel: 'Deep-Core Ore Extraction (+8 Steel, +6 Stone/day · 200W)',
+    guidance:
+      'Powered subsurface drill (200W) extracting underground Steel and Stone veins steadily.',
+    tone: 'info',
+  },
+  biofuel_refinery: {
+    category: 'production',
+    title: 'Biofuel Refinery',
+    roleBadge: '+8 Chemfuel / Batch',
+    statLabel: 'Refines Timber or Food into Chemfuel (+8 Chemfuel · 170W)',
+    guidance:
+      'Electric distillery (170W) turning Wood or Raw Food into steady Chemfuel for generators and trade.',
+    tone: 'info',
+  },
+  nutrient_paste: {
+    category: 'production',
+    title: 'Nutrient Paste Dispenser',
+    roleBadge: '2× Food Efficiency',
+    statLabel: 'Dispenses 4 Paste Meals from 4 Raw Food (200W)',
+    guidance:
+      'High-efficiency electric hopper (200W) doubling colony food stretch during tight harvests.',
+    tone: 'info',
+  },
+  synth_kitchen: {
+    category: 'production',
+    title: 'Molecular Synth-Kitchen',
+    roleBadge: '10 Food → 14 Meals',
+    statLabel: 'Synthesizes 14 Meals from 10 Raw Food (Zero Waste · 260W)',
+    guidance:
+      'Alien nutrient synthesizer (260W) producing 14 high-nutrition meals per 10 Raw Food.',
+    tone: 'good',
+  },
+  brewery: {
+    category: 'production',
+    title: 'Brewery & Barrel',
+    roleBadge: 'Brews Frontier Ale',
+    statLabel: 'Brews Frontier Ale (+4 Mood & Tavern Silver · 0W)',
+    guidance:
+      'Non-electric mash kettle brewing Frontier Ale from Raw Food and Wood with zero power draw.',
+    tone: 'good',
+  },
+  butcher_table: {
+    category: 'production',
+    title: 'Butcher Table',
+    roleBadge: '+25% Hunt Meat Yield',
+    statLabel: 'Boosts Hunted Wildlife Meat Yield +25% (0W)',
+    guidance:
+      'Non-electric butcher block increasing Raw Food yields from every wildlife hunt.',
+    tone: 'good',
+  },
+  hydroponics_basin: {
+    category: 'production',
+    title: 'Hydroponics Basin',
+    roleBadge: 'Year-Round Indoor Food',
+    statLabel: 'Indoor Raw Food Harvest (70W · +35% with Sun Lamp)',
+    guidance:
+      'Powered indoor grow trough (70W) producing crops even through winter frost or heatwaves.',
+    tone: 'good',
+  },
+  sun_lamp: {
+    category: 'production',
+    title: 'Sun Lamp',
+    roleBadge: '+35% Hydroponics',
+    statLabel: 'Daytime +35% Hydroponics Boost (350W Day · 0W Night)',
+    guidance:
+      'Draws 350W from 06:00 to 20:00 and sleeps at 0W overnight; boosts basins within 4 tiles.',
+    tone: 'info',
+  },
+  drug_lab: {
+    category: 'production',
+    title: 'Drug Lab',
+    roleBadge: '+2 Medicine / Batch',
+    statLabel: 'Synthesizes +2 Field Medicine per Batch (0W)',
+    guidance:
+      'Non-electric apothecary bench synthesizing field medicine with zero electrical breakdowns.',
+    tone: 'good',
+  },
+  art_bench: {
+    category: 'production',
+    title: 'Art Bench',
+    roleBadge: 'Carves Sculptures',
+    statLabel: 'Carves Frontier Sculptures (+Beauty, +Mood & Silver · 0W)',
+    guidance:
+      'Non-electric sculptor bench creating permanent colony beauty and high-value trade art.',
+    tone: 'good',
+  },
+  stonecutter: {
+    category: 'production',
+    title: "Stonecutter's Table",
+    roleBadge: 'Cuts Masonry Blocks',
+    statLabel: 'Cuts Stone Blocks for Fireproof Walls & Floors (0W)',
+    guidance:
+      'Non-electric masonry bench (0W); links with up to 2 Tool Cabinets (+24% work speed).',
+    tone: 'good',
+  },
+  tool_cabinet: {
+    category: 'production',
+    title: 'Tool Cabinet',
+    roleBadge: '+12% Workshop Speed',
+    statLabel: 'Passive +12% Work Speed within 5 Tiles (Max 2 = +24% · 0W)',
+    guidance:
+      'Place within 5 tiles of workshops to accelerate crafting with zero power draw.',
+    tone: 'good',
+  },
+  multi_analyzer: {
+    category: 'production',
+    title: 'Multi-Analyzer',
+    roleBadge: '+20% Research Speed',
+    statLabel: 'Links to Research & Xeno Labs within 5 Tiles (+20% · 120W)',
+    guidance:
+      'Powered research pedestal (120W) accelerating linked Research Desks and Xeno-Decoding Labs.',
+    tone: 'info',
+  },
+  xeno_lab: {
+    category: 'production',
+    title: 'Xeno-Decoding Lab',
+    roleBadge: 'Decodes Alien Tech',
+    statLabel: 'Decodes Alien Salvage into Endgame Blueprints (300W)',
+    guidance:
+      'High-tech xeno chamber (300W) unlocking alien weapons, androids, and zero-point reactors.',
+    tone: 'info',
+  },
+  android_cradle: {
+    category: 'production',
+    title: 'Android Ascension Cradle',
+    roleBadge: 'Xeno-Android Upgrade',
+    statLabel: 'Ascends Adult Colonists into Xeno-Androids (+28% Work · 480W)',
+    guidance:
+      'Cybernetic ascension bay (480W) granting climate immunity, zero bleeding, and +28% efficiency.',
+    tone: 'info',
+  },
+  dream_dome: {
+    category: 'production',
+    title: 'Holographic Dream-Dome',
+    roleBadge: 'Colony Morale Aura',
+    statLabel: 'Projects Colony-Wide Morale & Joy Starscapes (320W)',
+    guidance:
+      'Immersive holographic pavilion (320W) raising recreation and morale across the colony.',
+    tone: 'good',
+  },
+  grav_pad: {
+    category: 'production',
+    title: 'Anti-Grav Skimmer Pad',
+    roleBadge: 'Rapid Skimmer Launch',
+    statLabel: 'Accelerates Caravans & Strike Launches (250W)',
+    guidance:
+      'Powered launchpad (250W) speeding up frontier expeditions and offensive strike squads.',
+    tone: 'info',
+  },
+  phase_gate: {
+    category: 'production',
+    title: 'Phase-Gate Teleporter',
+    roleBadge: 'Instant Logistics',
+    statLabel: 'Spatial Logistics & Rapid Deployment Relay (400W)',
+    guidance:
+      'Powered relay archway (400W) boosting colony logistics and expedition turnaround.',
+    tone: 'good',
+  },
+  loom: {
+    category: 'production',
+    title: 'Weaving Loom',
+    roleBadge: 'Weaves Cloth',
+    statLabel: 'Weaves Plant Fiber into Cloth for Apparel (0W)',
+    guidance:
+      'Non-electric loom supplying woven cloth to Sewing Tables for coats and protective gear.',
+    tone: 'good',
+  },
+  mill: {
+    category: 'production',
+    title: 'Grain Mill',
+    roleBadge: 'Mills Flour & Bread',
+    statLabel: 'Mills Raw Food into Flour & Travel Bread (0W)',
+    guidance:
+      'Non-electric grain mill producing durable travel rations for expeditions and caravans.',
+    tone: 'good',
+  },
+  herb_bench: {
+    category: 'production',
+    title: 'Herbalist Bench',
+    roleBadge: 'Crafts Bandages',
+    statLabel: 'Turns Herbs & Fiber into Infirmary Bandages (0W)',
+    guidance:
+      'Non-electric herbalist station keeping the colony infirmary stocked with bandages.',
+    tone: 'good',
+  },
+  research_bench: {
+    category: 'production',
+    title: 'Research Desk',
+    roleBadge: 'Unlocks Tech Tree',
+    statLabel: 'Researches Colony Tech (+35% Powered · +20% Analyzer)',
+    guidance:
+      'Works at 0W or draws 80W when powered for faster research; link a Multi-Analyzer within 5 tiles.',
+    tone: 'info',
+  },
+  irrigator: {
+    category: 'production',
+    title: 'Irrigation Tank',
+    roleBadge: '+35% Crop Growth',
+    statLabel: 'Boosts Crop Growth +35% within 5 Tiles (0W)',
+    guidance:
+      'Gravity-fed water tank accelerating nearby farm plots with zero power needed.',
+    tone: 'good',
+  },
+  stove: {
+    category: 'production',
+    title: 'Electric Stove',
+    roleBadge: '2× Cooking Speed',
+    statLabel: 'Cooks Fine Meals 2× Faster when Powered (140W)',
+    guidance:
+      'Draws 140W when cooking; pair with batteries so kitchen stays online overnight.',
+    tone: 'info',
+  },
+  med_bed: {
+    category: 'medical',
+    title: 'Medical Bed',
+    roleBadge: '1.45×–1.74× Bed Rest',
+    statLabel: 'Clinical Healing Bed (+20% with Vitals Monitor or Analyzer)',
+    guidance:
+      'Accelerates injury recovery and immunity; place a Vitals Monitor or Multi-Analyzer within 2 tiles.',
+    tone: 'good',
+  },
+  hospital_bed: {
+    category: 'medical',
+    title: 'Hospital Bed',
+    roleBadge: '1.45×–1.74× Bed Rest',
+    statLabel: 'Clinical Healing Bed (+20% with Vitals Monitor)',
+    guidance:
+      'Supports mandatory multi-day bed rest and surgery recovery with higher survival odds.',
+    tone: 'good',
+  },
+  shelf: {
+    category: 'depot',
+    title: 'Storage Shelf',
+    roleBadge: 'Protected Storage',
+    statLabel: 'Organizes Coats, Helmets, Weapons & Supplies (+3 Beauty)',
+    guidance:
+      'Place inside an enclosed room to shield stored gear and meals from outdoor weather decay.',
+    tone: 'info',
+  },
+};
+
+function formatWave54TileDistance(dist: number): string {
+  const rounded =
+    Math.abs(dist - Math.round(dist)) < 0.05
+      ? Math.round(dist)
+      : Math.round(dist * 10) / 10;
+  return `${rounded} ${rounded === 1 ? 'tile' : 'tiles'}`;
+}
+
+function sanitizeWave54PlainEnglish(raw: string, fallback: string): string {
+  const cleaned = raw
+    .replace(/\b([a-z0-9]+_[a-z0-9_]+)\b/gi, (token) =>
+      token
+        .split('_')
+        .filter(Boolean)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+        .join(' ')
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+function isWave54PowerNodeActive(tile: Tile): boolean {
+  const st = tile.structure;
+  if (!st) return false;
+  if (typeof st.hp === 'number' && st.hp <= 0) return false;
+  if ((tile.fire ?? 0) > 0) return false;
+  if (tile.designation === 'deconstruct') return false;
+  return true;
+}
+
+interface Wave54PowerNodePoint {
+  x: number;
+  y: number;
+  kind: 'generator' | 'battery' | 'relay';
+}
+
+function isWave54BridgedByConduit(
+  startX: number,
+  startY: number,
+  relays: readonly Wave54PowerNodePoint[],
+  targets: readonly Wave54PowerNodePoint[]
+): boolean {
+  if (relays.length === 0 || targets.length === 0) return false;
+  const maxHop = WAVE54_POWER_AUTOLINK_RANGE_TILES + 1e-6;
+  const visited = new Set<number>();
+  const queue: number[] = [];
+
+  for (let i = 0; i < relays.length; i += 1) {
+    const relay = relays[i];
+    if (Math.hypot(relay.x - startX, relay.y - startY) <= maxHop) {
+      visited.add(i);
+      queue.push(i);
+    }
+  }
+
+  let head = 0;
+  while (head < queue.length) {
+    const idx = queue[head];
+    head += 1;
+    const cur = relays[idx];
+
+    for (let t = 0; t < targets.length; t += 1) {
+      const target = targets[t];
+      if (Math.hypot(cur.x - target.x, cur.y - target.y) <= maxHop) {
+        return true;
+      }
+    }
+
+    for (let j = 0; j < relays.length; j += 1) {
+      if (visited.has(j)) continue;
+      const next = relays[j];
+      if (Math.hypot(cur.x - next.x, cur.y - next.y) <= maxHop) {
+        visited.add(j);
+        queue.push(j);
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Pure zero-mutation Wave 54 helper giving mobile players instant 1-glance clarity
+ * inside TileContextCard:
+ * - Power generators, batteries & conduits: exact nearest battery/generator distance,
+ *   Connected (<= 6 tiles or bridged by conduit) vs Needs Conduit (> 6 tiles), and
+ *   clear 1-sentence guidance ("Auto-links within 6 tiles of batteries/conduits.").
+ * - Production benches, armor/weapon stations, school desks & defense cover/turrets:
+ *   plain-English output/cover stats with zero raw snake_case leaks.
+ */
+export function buildWave54TilePowerAndRoleClarity(
+  state: GameState,
+  tx: number,
+  ty: number
+): Wave54TilePowerAndRoleClarityViewModel | null {
+  if (!isValidGrid(state)) return null;
+  if (!Number.isInteger(tx) || !Number.isInteger(ty)) return null;
+  if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) return null;
+
+  const tile = state.tiles[ty]?.[tx];
+  if (!tile) return null;
+
+  const stType = (tile.structure?.type as string | undefined) ?? null;
+
+  // 1. Power generators, batteries, conduits & switches
+  if (
+    stType &&
+    (WAVE54_POWER_GENERATOR_TYPES.has(stType) ||
+      stType === 'battery' ||
+      WAVE54_POWER_RELAY_TYPES.has(stType))
+  ) {
+    const isGenerator = WAVE54_POWER_GENERATOR_TYPES.has(stType);
+    const isBattery = stType === 'battery';
+    const isConduit = stType === 'power_conduit';
+    const structureKind: Wave54TilePowerClarityDetail['structureKind'] = isGenerator
+      ? 'generator'
+      : isBattery
+        ? 'battery'
+        : isConduit
+          ? 'conduit'
+          : 'switch';
+
+    const generators: Wave54PowerNodePoint[] = [];
+    const batteries: Wave54PowerNodePoint[] = [];
+    const relays: Wave54PowerNodePoint[] = [];
+
+    for (let y = 0; y < state.height; y += 1) {
+      const row = state.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < state.width; x += 1) {
+        if (x === tx && y === ty) continue;
+        const other = row[x];
+        if (!other || !isWave54PowerNodeActive(other)) continue;
+        const otherType = other.structure?.type as string | undefined;
+        if (!otherType) continue;
+        if (WAVE54_POWER_GENERATOR_TYPES.has(otherType)) {
+          generators.push({ x, y, kind: 'generator' });
+        } else if (otherType === 'battery') {
+          batteries.push({ x, y, kind: 'battery' });
+        } else if (WAVE54_POWER_RELAY_TYPES.has(otherType)) {
+          relays.push({ x, y, kind: 'relay' });
+        }
+      }
+    }
+
+    const powerMeta = WAVE54_POWER_OUTPUT_LABELS[stType] ?? {
+      title: sanitizeWave54PlainEnglish(stType, 'Power Unit'),
+      output: 'Colony Power Grid',
+    };
+    const canonicalDef =
+      stType in STRUCTURES ? STRUCTURES[stType as StructureType] : undefined;
+    const title = sanitizeWave54PlainEnglish(canonicalDef?.name ?? powerMeta.title, powerMeta.title);
+    const outputLabel = powerMeta.output;
+
+    const findNearestDist = (nodes: readonly Wave54PowerNodePoint[]): number | null => {
+      let best = Infinity;
+      for (let i = 0; i < nodes.length; i += 1) {
+        const d = Math.hypot(nodes[i].x - tx, nodes[i].y - ty);
+        if (d < best) best = d;
+      }
+      return Number.isFinite(best) ? Math.round(best * 10) / 10 : null;
+    };
+
+    if (isGenerator || isBattery) {
+      const partnerKind: 'battery' | 'generator' = isGenerator ? 'battery' : 'generator';
+      const partnerLabel: 'Battery' | 'Generator' = isGenerator ? 'Battery' : 'Generator';
+      const targets = isGenerator ? batteries : generators;
+      const nearestDistanceTiles = findNearestDist(targets);
+      const directConnected =
+        nearestDistanceTiles !== null &&
+        nearestDistanceTiles <= WAVE54_POWER_AUTOLINK_RANGE_TILES + 1e-6;
+      const bridgedByConduit =
+        !directConnected &&
+        nearestDistanceTiles !== null &&
+        isWave54BridgedByConduit(tx, ty, relays, targets);
+      const connected = directConnected || bridgedByConduit;
+
+      let linkState: Wave54PowerLinkState;
+      let statusBadge: string;
+      let distanceLabel: string;
+      let guidance: string;
+      let tone: 'good' | 'warn' | 'info';
+
+      if (nearestDistanceTiles === null) {
+        linkState = 'no_partner';
+        if (stType === 'zero_point_gen') {
+          statusBadge = 'Connected (+5,000W Direct)';
+          distanceLabel = 'No battery built yet · +5,000W clean power active';
+          guidance = `${WAVE54_POWER_AUTOLINK_GUIDANCE} Outputs +5,000W continuously with zero fuel.`;
+          tone = 'good';
+        } else {
+          statusBadge = isGenerator ? 'No Battery Built' : 'No Generator Built';
+          distanceLabel = isGenerator
+            ? 'No battery built yet (place within 6 tiles)'
+            : 'No generator built yet (place within 6 tiles)';
+          guidance = `${WAVE54_POWER_AUTOLINK_GUIDANCE} Place a ${partnerLabel.toLowerCase()} within 6 tiles to complete the link.`;
+          tone = 'warn';
+        }
+      } else if (directConnected) {
+        linkState = 'connected';
+        const distText = formatWave54TileDistance(nearestDistanceTiles);
+        statusBadge = 'Connected';
+        distanceLabel = `Nearest ${partnerLabel}: ${distText} (<= 6 tiles)`;
+        guidance = WAVE54_POWER_AUTOLINK_GUIDANCE;
+        tone = 'good';
+      } else if (bridgedByConduit) {
+        linkState = 'bridged';
+        const distText = formatWave54TileDistance(nearestDistanceTiles);
+        statusBadge = 'Connected (Conduit Bridge)';
+        distanceLabel = `Nearest ${partnerLabel}: ${distText} (Bridged by Conduit)`;
+        guidance = `${WAVE54_POWER_AUTOLINK_GUIDANCE} Conduit relay bridges this ${distText} span cleanly.`;
+        tone = 'good';
+      } else {
+        linkState = 'needs_conduit';
+        const distText = formatWave54TileDistance(nearestDistanceTiles);
+        statusBadge = 'Needs Conduit (> 6 tiles)';
+        distanceLabel = `Nearest ${partnerLabel}: ${distText} (> 6 tiles)`;
+        guidance = `${WAVE54_POWER_AUTOLINK_GUIDANCE} Build a conduit relay to bridge ${distText}.`;
+        tone = 'warn';
+      }
+
+      const effectiveConnected = connected || stType === 'zero_point_gen';
+      return {
+        tx,
+        ty,
+        structureType: stType,
+        title,
+        category: 'power',
+        roleBadge: statusBadge,
+        statLabel: `${title} · ${outputLabel}`,
+        guidance,
+        tone,
+        power: {
+          structureKind,
+          partnerKind,
+          partnerLabel,
+          nearestDistanceTiles,
+          autolinkRangeTiles: WAVE54_POWER_AUTOLINK_RANGE_TILES,
+          connected: effectiveConnected,
+          bridgedByConduit,
+          linkState,
+          statusBadge,
+          distanceLabel,
+          guidance,
+          outputLabel,
+        },
+      };
+    }
+
+    // Power Conduit or Power Switch
+    const allPowerEndpoints = [...generators, ...batteries];
+    const nearestGenDist = findNearestDist(generators);
+    const nearestBatDist = findNearestDist(batteries);
+    const nearestDistanceTiles = findNearestDist(allPowerEndpoints);
+    const reachesGen =
+      (nearestGenDist !== null && nearestGenDist <= WAVE54_POWER_AUTOLINK_RANGE_TILES + 1e-6) ||
+      isWave54BridgedByConduit(tx, ty, relays, generators);
+    const reachesBat =
+      (nearestBatDist !== null && nearestBatDist <= WAVE54_POWER_AUTOLINK_RANGE_TILES + 1e-6) ||
+      isWave54BridgedByConduit(tx, ty, relays, batteries);
+    const directNear =
+      nearestDistanceTiles !== null &&
+      nearestDistanceTiles <= WAVE54_POWER_AUTOLINK_RANGE_TILES + 1e-6;
+    const bridgedByConduit = reachesGen && reachesBat;
+    const connected = directNear || bridgedByConduit || reachesGen || reachesBat;
+
+    const linkState: Wave54PowerLinkState =
+      nearestDistanceTiles === null
+        ? 'no_partner'
+        : bridgedByConduit
+          ? 'bridged'
+          : connected
+            ? 'connected'
+            : 'needs_conduit';
+    const statusBadge =
+      linkState === 'bridged'
+        ? 'Connected (Bridging Grid)'
+        : linkState === 'connected'
+          ? 'Connected'
+          : linkState === 'needs_conduit'
+            ? 'Needs Conduit (> 6 tiles)'
+            : 'Awaiting Power Node';
+    const distText =
+      nearestDistanceTiles !== null ? formatWave54TileDistance(nearestDistanceTiles) : null;
+    const distanceLabel =
+      distText !== null
+        ? `Nearest Power Node: ${distText} (${connected ? '<= 6 tiles' : '> 6 tiles'})`
+        : 'No generator or battery built yet';
+    const guidance = WAVE54_POWER_AUTOLINK_GUIDANCE;
+    const tone: 'good' | 'warn' | 'info' = connected ? 'good' : 'warn';
+
+    return {
+      tx,
+      ty,
+      structureType: stType,
+      title,
+      category: 'power',
+      roleBadge: statusBadge,
+      statLabel: `${title} · ${outputLabel}`,
+      guidance,
+      tone,
+      power: {
+        structureKind,
+        partnerKind: 'grid',
+        partnerLabel: 'Power Node',
+        nearestDistanceTiles,
+        autolinkRangeTiles: WAVE54_POWER_AUTOLINK_RANGE_TILES,
+        connected,
+        bridgedByConduit,
+        linkState,
+        statusBadge,
+        distanceLabel,
+        guidance,
+        outputLabel,
+      },
+    };
+  }
+
+  // 2. Indoor Children's Schoolhouse Desk
+  if (stType === 'school_desk') {
+    const indoors = isTileIndoors(state, tx, ty);
+    return {
+      tx,
+      ty,
+      structureType: 'school_desk',
+      title: "Children's School & Play Desk",
+      category: 'schoolhouse',
+      roleBadge: indoors ? 'Indoor Schoolhouse +8%/day' : 'Needs Walls & Door',
+      statLabel: indoors
+        ? 'Indoor Schoolhouse +8%/day · Sheltered Playroom'
+        : 'Indoor Schoolhouse +8%/day once enclosed indoors',
+      guidance: indoors
+        ? 'Enrolled colony children study safely indoors (+8%/day schooling) in any weather.'
+        : 'Enclose with walls and a door to activate Indoor Schoolhouse +8%/day schooling.',
+      tone: indoors ? 'good' : 'warn',
+      power: null,
+    };
+  }
+
+  // 3. Modular Starship Modules
+  if (stType && SHIP_MODULE_TYPES.has(stType)) {
+    const def = STRUCTURES[stType as ShipModuleType];
+    return {
+      tx,
+      ty,
+      structureType: stType,
+      title: sanitizeWave54PlainEnglish(
+        def?.name ?? SHIP_MODULE_FALLBACK_TITLES[stType as ShipModuleType],
+        'Starship Module'
+      ),
+      category: 'starship',
+      roleBadge: 'Orbital Launch Module',
+      statLabel: 'Modular Starship Hull · Connect orthogonally to Ship Reactor',
+      guidance:
+        'Connect Reactor, Beams, Thrusters, AI Core, and Caskets orthogonally with +200W grid power to launch.',
+      tone: 'info',
+      power: null,
+    };
+  }
+
+  // 4. Production benches, armor/weapon stations, defense turrets/cover & medical beds
+  if (stType && WAVE54_STRUCTURE_ROLE_SPECS[stType]) {
+    const spec = WAVE54_STRUCTURE_ROLE_SPECS[stType];
+    const def = stType in STRUCTURES ? STRUCTURES[stType as StructureType] : undefined;
+    const title = sanitizeWave54PlainEnglish(
+      spec.title ?? def?.name ?? stType,
+      'Colony Structure'
+    );
+    return {
+      tx,
+      ty,
+      structureType: stType,
+      title,
+      category: spec.category,
+      roleBadge: spec.roleBadge,
+      statLabel: spec.statLabel,
+      guidance: spec.guidance,
+      tone: spec.tone,
+      power: null,
+    };
+  }
+
+  // 5. Wave 36 RimWorld placed structures (double_bed, royal_bed, autodoor, passive_cooler, chess_table, billiards_table)
+  const wave36 = buildWave36StructuresTempViewModel(state, tx, ty);
+  if (wave36 && wave36.inspectedPlacement) {
+    const p = wave36.inspectedPlacement;
+    const statLabel = wave36.autodoor
+      ? `Autodoor Speed: ${wave36.autodoor.openSpeedMultiplier}× (${wave36.autodoor.powerDrawW}W)`
+      : wave36.passiveCooler
+        ? `Passive Cooling ${wave36.passiveCooler.coolingDeltaC}°C · ${wave36.passiveCooler.fuelPct}% Wood Fuel`
+        : wave36.recreation
+          ? `${wave36.recreation.recreationKindLabel} · Trains ${wave36.recreation.trainedSkillLabel}`
+          : wave36.roomComfort && wave36.roomComfort.totalComfortPct > 0
+            ? `${wave36.roomComfort.totalComfortPct}% Room Comfort · Max-1 Dresser & End Table Links`
+            : sanitizeWave54PlainEnglish(p.description, p.title);
+    return {
+      tx,
+      ty,
+      structureType: p.id,
+      title: sanitizeWave54PlainEnglish(p.title, 'Colony Furniture'),
+      category: 'comfort',
+      roleBadge: sanitizeWave54PlainEnglish(p.categoryLabel, 'Colony Fixture'),
+      statLabel,
+      guidance: sanitizeWave54PlainEnglish(p.description, 'Improves colony comfort and daily life.'),
+      tone: 'info',
+      power: null,
+    };
+  }
+
+  // 6. Open stockpile depot fallback
+  if (tile.zone === 'stockpile') {
+    return {
+      tx,
+      ty,
+      structureType: 'stockpile',
+      title: 'Supply Stockpile',
+      category: 'depot',
+      roleBadge: isTileIndoors(state, tx, ty) ? 'Indoor Depot' : 'Open Stockpile',
+      statLabel: isTileIndoors(state, tx, ty)
+        ? 'Indoor Supply Storage · Protected from Weather'
+        : 'Outdoor Stockpile · Move indoors to prevent decay',
+      guidance:
+        'Build walls, a door, and Storage Shelves to shield colony gear and food from weather.',
+      tone: isTileIndoors(state, tx, ty) ? 'good' : 'warn',
+      power: null,
+    };
+  }
+
+  return null;
+}
+
 export interface TileContextCardProps {
   state: GameState;
   tx: number;
@@ -5933,7 +6909,131 @@ export function TileContextCard({
     state.weather?.type,
   ]);
 
-  if (!vm) return null;
+  const wave54Clarity = useMemo(
+    () => buildWave54TilePowerAndRoleClarity(state, tx, ty),
+    [
+      state,
+      tx,
+      ty,
+      actionTick,
+      state.gridVersion,
+      inspectedStruct?.type,
+      inspectedStruct?.hp,
+      inspectedStruct?.brokenDown,
+      state.weather?.type,
+    ]
+  );
+
+  const renderWave54ClarityPill = () => {
+    if (!wave54Clarity) return null;
+    return (
+      <div
+        data-testid="wave54-tile-clarity-pill"
+        className={`min-h-[44px] rounded-lg border px-2.5 py-2 space-y-1 text-[11px] min-w-0 disabled:text-slate-400 ${
+          wave54Clarity.tone === 'warn'
+            ? 'bg-[#2B2016]/90 border-[#F1A543]/60'
+            : wave54Clarity.tone === 'good'
+              ? 'bg-[#172821]/85 border-[#71BD88]/55'
+              : 'bg-[#13262E]/85 border-[#65B5CE]/50'
+        }`}
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+          <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2] min-w-0">
+            {wave54Clarity.category === 'power' ? (
+              <Zap className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+            ) : wave54Clarity.category === 'defense' ? (
+              <Shield className="w-3.5 h-3.5 text-[#98DBEC] shrink-0" aria-hidden />
+            ) : wave54Clarity.category === 'schoolhouse' ? (
+              <BookOpen className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" aria-hidden />
+            ) : (
+              <Wrench className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+            )}
+            <span data-testid="wave54-tile-clarity-stat" className="break-words">
+              {wave54Clarity.statLabel}
+            </span>
+          </span>
+          <span
+            data-testid="wave54-tile-clarity-badge"
+            className={`inline-flex items-center self-start sm:self-auto px-1.5 py-0.5 rounded-md border text-[10px] font-bold leading-none shrink-0 ${
+              wave54Clarity.tone === 'warn'
+                ? 'bg-[#351E19] border-[#F1A543]/70 text-[#FFD08A]'
+                : wave54Clarity.tone === 'good'
+                  ? 'bg-[#13262E] border-[#71BD88]/60 text-[#9CE3B2]'
+                  : 'bg-[#11191C] border-[#65B5CE]/55 text-[#98DBEC]'
+            }`}
+          >
+            {wave54Clarity.roleBadge}
+          </span>
+        </div>
+        {wave54Clarity.power && (
+          <div
+            data-testid="wave54-tile-power-distance"
+            className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[#C9D6D9] min-w-0"
+          >
+            <span className="font-semibold break-words">
+              {wave54Clarity.power.distanceLabel}
+            </span>
+            <span className="rf-nums font-bold text-[#98DBEC] shrink-0">
+              {wave54Clarity.power.outputLabel}
+            </span>
+          </div>
+        )}
+        <p
+          data-testid="wave54-tile-clarity-guidance"
+          className="text-[#AEC0C1] leading-snug break-words"
+        >
+          {wave54Clarity.guidance}
+        </p>
+      </div>
+    );
+  };
+
+  if (!vm) {
+    if (
+      wave54Clarity &&
+      (wave54Clarity.structureType === 'power_conduit' ||
+        wave54Clarity.structureType === 'armor_bench' ||
+        wave54Clarity.structureType === 'weapons_bench')
+    ) {
+      return (
+        <section
+          data-testid="tile-context-card"
+          data-tile-context-kind={wave54Clarity.category}
+          aria-label={`${wave54Clarity.title} inspector`}
+          style={{
+            maxHeight: 'min(58dvh, calc(100dvh - 148px - var(--sat) - var(--sab)))',
+            overflowY: 'auto',
+            overscrollBehavior: 'contain',
+          }}
+          className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
+            compactLandscape
+              ? 'max-w-[min(560px,calc(100vw-84px))] self-start mr-[68px]'
+              : 'max-w-[min(374px,calc(100vw-16px))] sm:max-w-xl'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2 min-w-0">
+            <div className="min-w-0 flex-1 flex items-center gap-1.5 flex-wrap">
+              <Zap className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden />
+              <span className="rim-display text-sm font-bold text-[#F1EDE2] leading-tight truncate">
+                {wave54Clarity.title}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="tile-context-close-btn"
+              onClick={onClose}
+              aria-label="Close tile inspector"
+              className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {renderWave54ClarityPill()}
+        </section>
+      );
+    }
+    return null;
+  }
 
   const handleWave48Action = (action: Wave48AlienTileAction) => {
     const res = executeWave48AlienTileAction(state, state.tiles?.[ty]?.[tx], action);
@@ -6309,6 +7409,9 @@ export function TileContextCard({
           <X className="w-4 h-4" />
         </button>
       </div>
+
+      {/* Wave 54: Mobile Tile Power & Role Clarity Pill */}
+      {renderWave54ClarityPill()}
 
       {/* Body: Indoor Shelf / Stockpile Inventory Summary */}
       {vm.kind === 'depot' && (

@@ -16,6 +16,7 @@ import {
   Crosshair,
   Flame,
   FlaskConical,
+  Globe,
   HeartPulse,
   Home,
   Lock,
@@ -23,6 +24,7 @@ import {
   Package,
   Power,
   Radio,
+  Rocket,
   ScrollText,
   Shield,
   Smile,
@@ -58,6 +60,7 @@ import {
   craftChemfuelAtRefinery,
   executeTrade,
   fabricateComponentAtBench,
+  getAlienPhysicalGridSummary,
   getAmbientTemperature,
   getColonyFoodAnalytics,
   getColonyPower,
@@ -2722,6 +2725,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const wave32Vm = buildWave32TechBooksLabViewModel(state);
   const wave37Vm = buildWave37OrbitalPodsViewModel(state);
   const wave47AlienVm = buildWave47AlienLabViewModel(state);
+  const wave54TechClarityVm = buildWave54TechChainClarityViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -3052,21 +3056,21 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
           {/* TAB 1: RESEARCH                                                */}
           {/* ============================================================== */}
           {tab === 'research' && (
-            <div className="space-y-3">
+            <div className="space-y-3 min-w-0">
               {/* Live Scholar RP/s & Desk Banner */}
-              <div className="rim-panel rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
+              <div className="rim-panel rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 min-w-0">
+                <div className="flex items-center gap-2.5 min-w-0">
                   <div className="w-10 h-10 rounded-xl bg-[#272238] border border-[#A799D6]/55 flex items-center justify-center text-[#A799D6] shrink-0">
                     <FlaskConical className="w-5 h-5" />
                   </div>
-                  <div>
-                    <div className="text-xs font-bold text-[#F1EDE2]">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#F1EDE2] break-words">
                       Active Project:{' '}
                       <span className="text-[#A799D6]">
                         {currentActiveTechId ? getTechName(currentActiveTechId) : 'None Selected'}
                       </span>
                     </div>
-                    <div className="text-[11px] text-[#AEC0C1] rf-nums">
+                    <div className="text-[11px] text-[#AEC0C1] rf-nums break-words">
                       {hasDesk
                         ? `${scholarMetrics.deskCount} Research Desk${scholarMetrics.deskCount > 1 ? 's' : ''} · ${scholarMetrics.workingCount} researching (${scholarMetrics.assignedCount} assigned)${scholarMetrics.poweredBonus ? ' · Grid powered' : ' · Slower without power'}`
                         : 'Build a Research Desk (Build → Tech → Desk) to begin generating Research Points.'}
@@ -3074,7 +3078,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                   </div>
                 </div>
 
-                <div className="rounded-xl bg-[#26363B] border border-[#A799D6]/45 px-3 py-2 text-right shrink-0">
+                <div className="rounded-xl bg-[#26363B] border border-[#A799D6]/45 px-3 py-2 text-left sm:text-right self-start sm:self-auto shrink-0">
                   <div className="text-[11px] uppercase font-bold text-[#AEC0C1]">Scholar Output</div>
                   <div className="rim-display text-lg font-bold text-[#A799D6] rf-nums leading-none mt-0.5">
                     {scholarMetrics.rpPerSec > 0 ? `+${scholarMetrics.rpPerSec} RP/s` : '0.0 RP/s'}
@@ -3083,14 +3087,25 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
               </div>
 
               {!hasDesk && (
-                <div className="rounded-xl bg-[#2A2233] border border-[#A799D6]/55 px-3.5 py-2.5 text-xs text-[#F1EDE2] flex items-center gap-2">
+                <div className="rounded-xl bg-[#2A2233] border border-[#A799D6]/55 px-3.5 py-2.5 text-xs text-[#F1EDE2] flex items-center gap-2 min-w-0">
                   <AlertTriangle className="w-4 h-4 text-[#F1A543] shrink-0" />
-                  <span>
+                  <span className="min-w-0 break-words">
                     No <strong>Research Desk</strong> built yet. Construct one so your scholars can
                     progress through Drift-7 technologies.
                   </span>
                 </div>
               )}
+
+              {/* Wave 54 Track 3: Mobile Civilization Tech & Alien Ascension Path Clarity Strip */}
+              <Wave54TechChainClaritySection
+                vm={wave54TechClarityVm}
+                onSelectTech={(techId) => {
+                  if (selectResearchTech(state, techId)) {
+                    setContractTick((t) => t + 1);
+                    onMutate();
+                  }
+                }}
+              />
 
               {/* Tech Tree Grid */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -3215,7 +3230,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                                 onMutate();
                               }
                             }}
-                            className={`w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold transition ${
+                            className={`w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold break-words transition disabled:text-slate-400 ${
                               active
                                 ? 'bg-[#A799D6]/20 border border-[#A799D6]/60 text-[#A799D6] cursor-default'
                                 : locked
@@ -8279,6 +8294,1141 @@ export const Wave47AlienLabSection: React.FC<Wave47AlienLabSectionProps> = ({
         )}
       </section>
     </div>
+  );
+};
+
+// ============================================================================
+// Wave 54 Track 3 — Mobile Civilization Tech & Alien Ascension Path Clarity Strip
+// ============================================================================
+
+export type Wave54TechChainStepId =
+  | 'electricity'
+  | 'armory'
+  | 'precision_turrets'
+  | 'fabrication_bionics'
+  | 'starship'
+  | 'alien_exoplanet';
+
+export type Wave54TechChainNodeStatus = 'unlocked' | 'active' | 'ready' | 'locked';
+
+export interface Wave54TechPrereqPillView {
+  label: string;
+  met: boolean;
+}
+
+export interface Wave54TechChainStepView {
+  id: Wave54TechChainStepId;
+  stepNumber: number;
+  label: string;
+  shortLabel: string;
+  status: Wave54TechChainNodeStatus;
+  statusLabel: string;
+  progressPct: number;
+  prerequisitePills: Wave54TechPrereqPillView[];
+  etaLabel: string;
+  unlockSummary: string;
+  selectableTechId: TechId | null;
+  canSelect: boolean;
+  actionLabel: string;
+  disabledReason: string | null;
+}
+
+export type Wave54AlienFacilityId =
+  | 'xeno_lab'
+  | 'xeno_forge'
+  | 'zero_point_gen'
+  | 'android_cradle'
+  | 'synth_kitchen';
+
+export interface Wave54AlienFacilityUnlockView {
+  id: Wave54AlienFacilityId;
+  testIdSlug: string;
+  label: string;
+  shortRole: string;
+  powerBadge: string;
+  requiredTechLabel: string;
+  techUnlocked: boolean;
+  builtCount: number;
+  operationalCount: number;
+  brokenCount: number;
+  status: 'online' | 'broken' | 'ready_to_build' | 'tech_locked';
+  statusLabel: string;
+}
+
+export interface Wave54TechChainClarityViewModel {
+  day: number;
+  worldNumber: number;
+  isExoplanet: boolean;
+  worldLabel: string;
+  completedSteps: number;
+  totalSteps: 6;
+  overallProgressPct: number;
+  activeResearchName: string | null;
+  activeResearchProgressPct: number;
+  activeResearchEtaLabel: string;
+  researchRateRpPerSec: number;
+  hasResearchDesk: boolean;
+  gridPowered: boolean;
+  solarFlare: boolean;
+  nextRecommendedStepLabel: string;
+  nextRecommendedActionHint: string;
+  steps: Wave54TechChainStepView[];
+  alienFacilities: Wave54AlienFacilityUnlockView[];
+  alienFacilitiesBuiltTotal: number;
+  alienFacilitiesOnlineTotal: number;
+  zeroPointPowerW: number;
+  zeroPointPowerLabel: string;
+  decodedAlienBlueprints: number;
+  totalAlienBlueprints: number;
+  summaryLine: string;
+}
+
+const WAVE54_EXOPLANET_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  verdant_gaia: 'Verdant Gaia-IV',
+  crystalline_forge: 'Crystalline Forge-IX',
+  archon_relic_world: 'Archon Prime',
+  crimson_frontier: 'Crimson Frontier',
+});
+
+const WAVE54_EXOPLANET_INDEX_NAMES: readonly string[] = [
+  'Verdant Gaia-IV',
+  'Crystalline Forge-IX',
+  'Archon Prime',
+  'Crimson Frontier',
+];
+
+function formatWave54CommaInt(value: number): string {
+  const safe = Number.isFinite(value) ? Math.round(value) : 0;
+  return safe.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function hasValidWave54Grid(state: GameState | null | undefined): boolean {
+  return Boolean(
+    state &&
+      Array.isArray(state.tiles) &&
+      state.tiles.length > 0 &&
+      typeof state.width === 'number' &&
+      Number.isFinite(state.width) &&
+      state.width > 0 &&
+      typeof state.height === 'number' &&
+      Number.isFinite(state.height) &&
+      state.height > 0 &&
+      Array.isArray(state.tiles[0]) &&
+      state.tiles[0].length > 0
+  );
+}
+
+function readWave54WorldStatusReadOnly(state: GameState): {
+  worldNumber: number;
+  isExoplanet: boolean;
+  worldLabel: string;
+} {
+  const rec = state && typeof state === 'object' ? (state as unknown as Record<string, unknown>) : undefined;
+  const le =
+    rec?.livingExpansion && typeof rec.livingExpansion === 'object' && !Array.isArray(rec.livingExpansion)
+      ? (rec.livingExpansion as Record<string, unknown>)
+      : undefined;
+
+  let worldNumber = 1;
+  let planetName = 'Homeworld';
+
+  const activeExo =
+    le?.activeExoplanet && typeof le.activeExoplanet === 'object' && !Array.isArray(le.activeExoplanet)
+      ? (le.activeExoplanet as Record<string, unknown>)
+      : undefined;
+  if (activeExo) {
+    const num =
+      typeof activeExo.worldNumber === 'number' && Number.isFinite(activeExo.worldNumber)
+        ? Math.floor(activeExo.worldNumber)
+        : 0;
+    if (num >= 2) {
+      worldNumber = Math.min(999, num);
+      const rawName = typeof activeExo.name === 'string' ? activeExo.name : '';
+      const rawId = typeof activeExo.id === 'string' ? activeExo.id.trim().toLowerCase() : '';
+      planetName = sanitizeWave47PlainText(
+        rawName || WAVE54_EXOPLANET_NAMES[rawId],
+        'Exoplanet',
+        26
+      );
+    }
+  }
+
+  if (worldNumber < 2) {
+    const rawOffworld = le?.offworld ?? rec?.wave50Offworld;
+    let parsedOffworld: Record<string, unknown> | null = null;
+    if (typeof rawOffworld === 'string' && rawOffworld.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawOffworld) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedOffworld = parsed as Record<string, unknown>;
+        }
+      } catch {
+        parsedOffworld = null;
+      }
+    } else if (rawOffworld && typeof rawOffworld === 'object' && !Array.isArray(rawOffworld)) {
+      const obj = rawOffworld as Record<string, unknown>;
+      if ('p' in obj && obj.p !== undefined) {
+        if (typeof obj.p === 'string') {
+          try {
+            const inner = JSON.parse(obj.p) as unknown;
+            if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+              parsedOffworld = inner as Record<string, unknown>;
+            }
+          } catch {
+            parsedOffworld = null;
+          }
+        } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+          parsedOffworld = obj.p as Record<string, unknown>;
+        }
+      } else {
+        parsedOffworld = obj;
+      }
+    }
+
+    if (parsedOffworld) {
+      const rawW =
+        typeof parsedOffworld.worldNumber === 'number'
+          ? parsedOffworld.worldNumber
+          : typeof parsedOffworld.w === 'number'
+            ? parsedOffworld.w
+            : 1;
+      if (Number.isFinite(rawW) && Math.floor(rawW) >= 2) {
+        worldNumber = Math.min(999, Math.floor(rawW));
+        const rawPlanet =
+          typeof parsedOffworld.currentPlanetName === 'string'
+            ? parsedOffworld.currentPlanetName
+            : typeof parsedOffworld.cp === 'string'
+              ? parsedOffworld.cp
+              : '';
+        const rawCe =
+          typeof parsedOffworld.ce === 'number' && WAVE54_EXOPLANET_INDEX_NAMES[parsedOffworld.ce]
+            ? WAVE54_EXOPLANET_INDEX_NAMES[parsedOffworld.ce]
+            : '';
+        const rawExoId =
+          typeof parsedOffworld.currentExoplanetId === 'string'
+            ? WAVE54_EXOPLANET_NAMES[parsedOffworld.currentExoplanetId] ?? ''
+            : '';
+        planetName = sanitizeWave47PlainText(rawPlanet || rawExoId || rawCe, 'Exoplanet', 26);
+      }
+    }
+  }
+
+  const isExoplanet = worldNumber >= 2;
+  const worldLabel = isExoplanet ? `Exoplanet #${worldNumber} · ${planetName}` : 'World #1 · Homeworld';
+  return { worldNumber, isExoplanet, worldLabel };
+}
+
+function estimateWave54ScholarRateReadOnly(
+  state: GameState,
+  validGrid: boolean,
+  gridPowered: boolean
+): {
+  hasResearchDesk: boolean;
+  assignedCount: number;
+  workingCount: number;
+  rpPerSec: number;
+} {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  const living = pawns.filter((p) => p && p.faction === 'colony' && !p.dead);
+  const hasResearchDesk = validGrid ? hasBuiltStructure(state, 'research_bench') : false;
+
+  const researchers = living.filter(
+    (p) =>
+      !p.downed &&
+      !p.awayOnExpeditionId &&
+      Boolean(p.roles?.researcher) &&
+      (p.priorities?.researcher ?? 2) > 0
+  );
+
+  const activeTech = state?.research?.activeTech;
+  const unlockedMap = (state?.research?.unlocked ?? {}) as Partial<Record<TechId, boolean>>;
+  const activelyResearching = validGrid
+    ? researchers.filter((p) => {
+        if (p.job?.type !== 'research' || !activeTech || unlockedMap[activeTech]) return false;
+        const { targetX: x, targetY: y } = p.job;
+        return (
+          x != null &&
+          y != null &&
+          state.tiles[y]?.[x]?.structure?.type === 'research_bench' &&
+          Math.hypot(p.x - x - 0.5, p.y - y - 0.5) <= 1.55
+        );
+      })
+    : [];
+
+  const perSecond = activelyResearching.reduce((sum, p) => {
+    const trait = p.trait === 'Industrious' ? 1.3 : p.trait === 'Lazy' ? 0.8 : 1;
+    const work =
+      trait *
+      (state.activeEdict === 'overtime' ? 1.25 : 1) *
+      (p.hasBionic ? 1.3 : 1) *
+      getPawnImpairment(p).workMult;
+    const lab = getRoomAt(state, p.job.targetX!, p.job.targetY!)?.kind === 'lab' ? 1.18 : 1;
+    const intel = typeof p.skills?.intellectual === 'number' ? p.skills.intellectual : 5;
+    return sum + (0.26 + intel * 0.032) * work * (gridPowered ? 1.25 : 0.85) * lab;
+  }, 0);
+
+  return {
+    hasResearchDesk,
+    assignedCount: researchers.length,
+    workingCount: activelyResearching.length,
+    rpPerSec: Number(perSecond.toFixed(1)),
+  };
+}
+
+/**
+ * Pure zero-mutation Wave 54 ViewModel for the Civilization Tech & Alien Ascension Path strip
+ * inside ResearchTradeModal. Surfaces the 6-milestone progression spine
+ * (Electricity -> Armory -> Precision Turrets -> Fabrication & Bionics -> Modular Starship ->
+ * Xeno-Decoding & Exoplanet Ascension), clear prerequisite pills, active research ETA,
+ * and physical Alien facility build-unlock indicators in 100% plain English.
+ */
+export function buildWave54TechChainClarityViewModel(
+  state: GameState
+): Wave54TechChainClarityViewModel {
+  const day =
+    typeof state?.day === 'number' && Number.isFinite(state.day)
+      ? Math.max(1, Math.floor(state.day))
+      : 1;
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const validGrid = hasValidWave54Grid(state);
+
+  const unlocked = (state?.research?.unlocked ?? {}) as Partial<Record<TechId, boolean>>;
+  const progress = (state?.research?.progress ?? {}) as Partial<Record<TechId, number>>;
+  const rawActiveTech = state?.research?.activeTech ?? null;
+
+  const techCostById = (id: TechId): number =>
+    TECH_TREE.find((t) => t.id === id)?.cost ?? 150;
+  const techPct = (id: TechId): number => {
+    if (unlocked[id]) return 100;
+    const cost = Math.max(1, techCostById(id));
+    const cur = Math.max(0, Number(progress[id] ?? 0));
+    return Math.min(100, Math.round((cur / cost) * 100));
+  };
+
+  const electricityUnlocked = Boolean(unlocked.electricity);
+  const armoryUnlocked = Boolean(unlocked.armory);
+  const turretsUnlocked = Boolean(unlocked.precision_turrets);
+  const medicineUnlocked = Boolean(unlocked.medicine_craft);
+  const starshipUnlocked = Boolean(unlocked.starship);
+
+  const deepUnlocked = resolveWave32UnlockedDeepTechs(
+    (state ?? {}) as Wave32AugmentedGameState
+  );
+  const fabricationUnlocked = deepUnlocked.has('fabrication');
+  const bionicsUnlocked = deepUnlocked.has('bionic_surgery');
+  const fabBionicsUnlocked = fabricationUnlocked && bionicsUnlocked;
+
+  const alienVm = buildWave47AlienLabViewModel(state);
+  const worldInfo = readWave54WorldStatusReadOnly(state);
+
+  const powerSnap = validGrid
+    ? getColonyPower(state)
+    : { generated: 0, demand: 0, powered: false, storedWh: 0, maxWh: 0 };
+  const alienGrid = validGrid
+    ? getAlienPhysicalGridSummary(state)
+    : {
+        xenoLab: { built: 0, operational: 0, broken: 0 },
+        xenoForge: { built: 0, operational: 0, broken: 0 },
+        androidCradle: { built: 0, operational: 0, broken: 0 },
+        synthKitchen: { built: 0, operational: 0, broken: 0 },
+        zeroPointGen: { built: 0, operational: 0, broken: 0 },
+        totalAlienMachinesBuilt: 0,
+        totalAlienMachinesOperational: 0,
+        zeroPointPowerW: 0,
+        gridPowered: false,
+        solarFlare: false,
+      };
+  const gridPowered = !alienGrid.solarFlare && powerSnap.powered;
+  const scholar = estimateWave54ScholarRateReadOnly(state, validGrid, gridPowered);
+
+  // Determine valid active standard research project
+  const activeStdTechId: TechId | null = (() => {
+    if (!rawActiveTech || unlocked[rawActiveTech]) return null;
+    const def = TECH_TREE.find((t) => t.id === rawActiveTech);
+    if (!def) return null;
+    if (def.requires && !def.requires.every((req) => unlocked[req])) return null;
+    return rawActiveTech;
+  })();
+
+  const formatStdTechEta = (techId: TechId, isCurrentActive: boolean): string => {
+    const cost = techCostById(techId);
+    const cur = Math.min(cost, Math.max(0, Math.round(Number(progress[techId] ?? 0))));
+    const remaining = Math.max(0, cost - cur);
+    if (!isCurrentActive) {
+      return `${remaining} RP needed`;
+    }
+    if (scholar.rpPerSec > 0) {
+      const sec = Math.max(1, Math.ceil(remaining / scholar.rpPerSec));
+      return `ETA ~${formatTimer(sec)} (${scholar.rpPerSec.toFixed(1)} RP/s)`;
+    }
+    if (!scholar.hasResearchDesk) return 'Build Research Desk';
+    if (scholar.assignedCount === 0) return 'Assign a Scholar';
+    return `${remaining} RP left · Scholar Idle`;
+  };
+
+  // Build 6-step Civilization Tech & Alien Ascension Path
+  const elecActive = !electricityUnlocked && activeStdTechId === 'electricity';
+  const armoryActive = !armoryUnlocked && electricityUnlocked && activeStdTechId === 'armory';
+  const turretsActive =
+    !turretsUnlocked && electricityUnlocked && armoryUnlocked && activeStdTechId === 'precision_turrets';
+  const medActiveForFab =
+    !fabBionicsUnlocked && !medicineUnlocked && activeStdTechId === 'medicine_craft';
+  const starshipActive =
+    !starshipUnlocked && electricityUnlocked && turretsUnlocked && activeStdTechId === 'starship';
+
+  const alienSalvageReady =
+    day >= MIN_RAID_DISCOVERY_DAY &&
+    (alienVm.totalSalvageCount > 0 || alienVm.unlockedCount > 0 || worldInfo.isExoplanet);
+  const alienAscended =
+    worldInfo.isExoplanet || (starshipUnlocked && alienVm.unlockedCount >= 3);
+  const alienActive =
+    !alienAscended && (alienVm.activeDecoding !== null || alienVm.unlockedCount > 0);
+  const alienReady =
+    !alienAscended &&
+    !alienActive &&
+    (starshipUnlocked || (electricityUnlocked && alienSalvageReady));
+
+  const fabBionicsProgressPct = fabBionicsUnlocked
+    ? 100
+    : Math.round(
+        ((Number(electricityUnlocked) +
+          Number(turretsUnlocked) +
+          (medicineUnlocked ? 1 : techPct('medicine_craft') / 100)) /
+          3) *
+          100
+      );
+
+  const alienAscensionProgressPct = alienAscended
+    ? 100
+    : alienVm.activeDecoding
+      ? Math.max(15, Math.min(95, Math.round((alienVm.unlockedCount / Math.max(1, alienVm.totalBlueprints)) * 70 + alienVm.activeDecoding.progressPct * 0.3)))
+      : Math.min(
+          95,
+          Math.round(
+            (alienVm.unlockedCount / Math.max(1, alienVm.totalBlueprints)) * 80 +
+              (starshipUnlocked ? 15 : 0)
+          )
+        );
+
+  const steps: Wave54TechChainStepView[] = [
+    {
+      id: 'electricity',
+      stepNumber: 1,
+      label: 'Electricity',
+      shortLabel: 'Electricity',
+      status: electricityUnlocked ? 'unlocked' : elecActive ? 'active' : 'ready',
+      statusLabel: electricityUnlocked ? 'Unlocked' : elecActive ? 'Researching' : 'Ready',
+      progressPct: techPct('electricity'),
+      prerequisitePills: [{ label: 'Research Desk', met: scholar.hasResearchDesk }],
+      etaLabel: electricityUnlocked ? 'Completed' : formatStdTechEta('electricity', elecActive),
+      unlockSummary:
+        'Solar Panels, Batteries, Xeno-Decoding Lab, Molecular Synth-Kitchen & Zero-Point Reactor (+5,000W).',
+      selectableTechId: 'electricity',
+      canSelect: !electricityUnlocked && !elecActive && !campaignLocked,
+      actionLabel: electricityUnlocked
+        ? 'Unlocked'
+        : elecActive
+          ? 'Researching Now'
+          : 'Select Electricity',
+      disabledReason: electricityUnlocked
+        ? 'Already unlocked'
+        : elecActive
+          ? 'Currently researching'
+          : campaignLocked
+            ? 'Campaign has ended'
+            : null,
+    },
+    {
+      id: 'armory',
+      stepNumber: 2,
+      label: 'Armory',
+      shortLabel: 'Armory',
+      status: armoryUnlocked
+        ? 'unlocked'
+        : armoryActive
+          ? 'active'
+          : electricityUnlocked
+            ? 'ready'
+            : 'locked',
+      statusLabel: armoryUnlocked
+        ? 'Unlocked'
+        : armoryActive
+          ? 'Researching'
+          : electricityUnlocked
+            ? 'Ready'
+            : 'Locked',
+      progressPct: techPct('armory'),
+      prerequisitePills: [{ label: 'Electricity', met: electricityUnlocked }],
+      etaLabel: armoryUnlocked
+        ? 'Completed'
+        : electricityUnlocked
+          ? formatStdTechEta('armory', armoryActive)
+          : 'Needs Electricity',
+      unlockSummary:
+        'Composite Vests, Precision Firearms, Xeno-Forge Foundry & Android Ascension Cradle.',
+      selectableTechId: 'armory',
+      canSelect: !armoryUnlocked && !armoryActive && electricityUnlocked && !campaignLocked,
+      actionLabel: armoryUnlocked
+        ? 'Unlocked'
+        : armoryActive
+          ? 'Researching Now'
+          : electricityUnlocked
+            ? 'Select Armory'
+            : 'Needs Electricity',
+      disabledReason: armoryUnlocked
+        ? 'Already unlocked'
+        : armoryActive
+          ? 'Currently researching'
+          : !electricityUnlocked
+            ? 'Research Electricity first'
+            : campaignLocked
+              ? 'Campaign has ended'
+              : null,
+    },
+    {
+      id: 'precision_turrets',
+      stepNumber: 3,
+      label: 'Precision Turrets',
+      shortLabel: 'Turrets',
+      status: turretsUnlocked
+        ? 'unlocked'
+        : turretsActive
+          ? 'active'
+          : electricityUnlocked && armoryUnlocked
+            ? 'ready'
+            : 'locked',
+      statusLabel: turretsUnlocked
+        ? 'Unlocked'
+        : turretsActive
+          ? 'Researching'
+          : electricityUnlocked && armoryUnlocked
+            ? 'Ready'
+            : 'Locked',
+      progressPct: techPct('precision_turrets'),
+      prerequisitePills: [
+        { label: 'Electricity', met: electricityUnlocked },
+        { label: 'Armory', met: armoryUnlocked },
+      ],
+      etaLabel: turretsUnlocked
+        ? 'Completed'
+        : electricityUnlocked && armoryUnlocked
+          ? formatStdTechEta('precision_turrets', turretsActive)
+          : 'Needs Electricity & Armory',
+      unlockSummary: 'Automated Optical Auto-Turrets (150W) & Long-Range Mortar Artillery.',
+      selectableTechId: 'precision_turrets',
+      canSelect:
+        !turretsUnlocked &&
+        !turretsActive &&
+        electricityUnlocked &&
+        armoryUnlocked &&
+        !campaignLocked,
+      actionLabel: turretsUnlocked
+        ? 'Unlocked'
+        : turretsActive
+          ? 'Researching Now'
+          : electricityUnlocked && armoryUnlocked
+            ? 'Select Precision Turrets'
+            : 'Needs Armory',
+      disabledReason: turretsUnlocked
+        ? 'Already unlocked'
+        : turretsActive
+          ? 'Currently researching'
+          : !electricityUnlocked || !armoryUnlocked
+            ? 'Research Electricity & Armory first'
+            : campaignLocked
+              ? 'Campaign has ended'
+              : null,
+    },
+    {
+      id: 'fabrication_bionics',
+      stepNumber: 4,
+      label: 'Fabrication & Bionics',
+      shortLabel: 'Fab & Bionics',
+      status: fabBionicsUnlocked
+        ? 'unlocked'
+        : medActiveForFab
+          ? 'active'
+          : electricityUnlocked && turretsUnlocked
+            ? 'ready'
+            : 'locked',
+      statusLabel: fabBionicsUnlocked
+        ? 'Unlocked'
+        : medActiveForFab
+          ? 'Researching'
+          : electricityUnlocked && turretsUnlocked
+            ? 'Ready'
+            : 'Locked',
+      progressPct: fabBionicsProgressPct,
+      prerequisitePills: [
+        { label: 'Electricity', met: electricityUnlocked },
+        { label: 'Precision Turrets', met: turretsUnlocked },
+        { label: 'Field Medicine', met: medicineUnlocked || bionicsUnlocked },
+      ],
+      etaLabel: fabBionicsUnlocked
+        ? 'Completed'
+        : !medicineUnlocked
+          ? formatStdTechEta('medicine_craft', medActiveForFab)
+          : 'Needs Precision Turrets',
+      unlockSummary:
+        'Fabrication Bench, Component Assembly & Cybernetic Bionic Limb Surgery.',
+      selectableTechId: !fabBionicsUnlocked && !medicineUnlocked ? 'medicine_craft' : null,
+      canSelect:
+        !fabBionicsUnlocked &&
+        !medicineUnlocked &&
+        !medActiveForFab &&
+        !campaignLocked,
+      actionLabel: fabBionicsUnlocked
+        ? 'Unlocked'
+        : medActiveForFab
+          ? 'Researching Medicine'
+          : !medicineUnlocked
+            ? 'Select Field Medicine'
+            : 'Needs Precision Turrets',
+      disabledReason: fabBionicsUnlocked
+        ? 'Already unlocked'
+        : medActiveForFab
+          ? 'Currently researching Field Medicine'
+          : medicineUnlocked
+            ? 'Research Precision Turrets to complete Fabrication & Bionics'
+            : campaignLocked
+              ? 'Campaign has ended'
+              : null,
+    },
+    {
+      id: 'starship',
+      stepNumber: 5,
+      label: 'Modular Starship',
+      shortLabel: 'Starship',
+      status: starshipUnlocked
+        ? 'unlocked'
+        : starshipActive
+          ? 'active'
+          : electricityUnlocked && turretsUnlocked
+            ? 'ready'
+            : 'locked',
+      statusLabel: starshipUnlocked
+        ? 'Unlocked'
+        : starshipActive
+          ? 'Researching'
+          : electricityUnlocked && turretsUnlocked
+            ? 'Ready'
+            : 'Locked',
+      progressPct: techPct('starship'),
+      prerequisitePills: [
+        { label: 'Electricity', met: electricityUnlocked },
+        { label: 'Precision Turrets', met: turretsUnlocked },
+      ],
+      etaLabel: starshipUnlocked
+        ? 'Completed'
+        : electricityUnlocked && turretsUnlocked
+          ? formatStdTechEta('starship', starshipActive)
+          : 'Needs Precision Turrets',
+      unlockSummary:
+        'Ship Reactor, Structural Beams, Thruster Engines, AI Core & Cryptosleep Caskets.',
+      selectableTechId: 'starship',
+      canSelect:
+        !starshipUnlocked &&
+        !starshipActive &&
+        electricityUnlocked &&
+        turretsUnlocked &&
+        !campaignLocked,
+      actionLabel: starshipUnlocked
+        ? 'Unlocked'
+        : starshipActive
+          ? 'Researching Now'
+          : electricityUnlocked && turretsUnlocked
+            ? 'Select Modular Starship'
+            : 'Needs Precision Turrets',
+      disabledReason: starshipUnlocked
+        ? 'Already unlocked'
+        : starshipActive
+          ? 'Currently researching'
+          : !electricityUnlocked || !turretsUnlocked
+            ? 'Research Electricity & Precision Turrets first'
+            : campaignLocked
+              ? 'Campaign has ended'
+              : null,
+    },
+    {
+      id: 'alien_exoplanet',
+      stepNumber: 6,
+      label: 'Xeno-Decoding & Exoplanet Ascension',
+      shortLabel: 'Xeno & Exoplanet',
+      status: alienAscended
+        ? 'unlocked'
+        : alienActive
+          ? 'active'
+          : alienReady
+            ? 'ready'
+            : 'locked',
+      statusLabel: worldInfo.isExoplanet
+        ? `Exoplanet #${worldInfo.worldNumber}`
+        : alienAscended
+          ? 'Ascended'
+          : alienVm.activeDecoding
+            ? 'Decoding'
+            : alienActive
+              ? `${alienVm.unlockedCount}/${alienVm.totalBlueprints} Decoded`
+              : alienReady
+                ? 'Ready'
+                : 'Locked',
+      progressPct: alienAscensionProgressPct,
+      prerequisitePills: [
+        { label: 'Electricity', met: electricityUnlocked },
+        { label: 'Armory', met: armoryUnlocked },
+        { label: 'Modular Starship', met: starshipUnlocked },
+        { label: 'Day 10+ Vault Relics', met: alienSalvageReady },
+      ],
+      etaLabel: worldInfo.isExoplanet
+        ? `Settled ${worldInfo.worldLabel}`
+        : alienVm.activeDecoding
+          ? `${Math.max(0.1, alienVm.activeDecoding.durationDays - alienVm.activeDecoding.progressDays).toFixed(1)}d left (${alienVm.activeDecoding.blueprintName})`
+          : alienAscended
+            ? 'Ready for World #2 Launch'
+            : alienVm.totalSalvageCount > 0
+              ? `${alienVm.totalSalvageCount} Relics Ready to Decode`
+              : `Day ${MIN_RAID_DISCOVERY_DAY}+ Raid Vault Relics`,
+      unlockSummary:
+        'Reverse-engineer Alien Arsenal, Zero-Point Reactors, Xeno-Androids & settle Exoplanet World #2+.',
+      selectableTechId: null,
+      canSelect: false,
+      actionLabel: worldInfo.isExoplanet
+        ? `World #${worldInfo.worldNumber} Active`
+        : alienVm.activeDecoding
+          ? 'Decoding Below'
+          : alienReady || alienActive
+            ? 'Use Xeno Lab Below'
+            : 'Unlock Prerequisites',
+      disabledReason: worldInfo.isExoplanet
+        ? `Colony has ascended to ${worldInfo.worldLabel}`
+        : 'Manage Xeno-Decoding in the Alien Lab below and Exoplanet launch in World Map',
+    },
+  ];
+
+  // Physical Alien Facility Build-Unlock Indicators (5 core facilities)
+  const buildFacilityRow = (
+    id: Wave54AlienFacilityId,
+    testIdSlug: string,
+    label: string,
+    shortRole: string,
+    powerBadge: string,
+    requiredTechLabel: string,
+    techUnlocked: boolean,
+    counts: { built: number; operational: number; broken: number }
+  ): Wave54AlienFacilityUnlockView => {
+    let status: Wave54AlienFacilityUnlockView['status'];
+    let statusLabel: string;
+    if (counts.operational > 0 && counts.broken > 0) {
+      status = 'online';
+      statusLabel = `${counts.operational}/${counts.built} Online · ${counts.broken} Broken`;
+    } else if (counts.operational > 0) {
+      if (id === 'zero_point_gen' && alienGrid.solarFlare) {
+        status = 'broken';
+        statusLabel = `${counts.built} Built · Solar Flare 0W`;
+      } else if (id === 'zero_point_gen') {
+        status = 'online';
+        statusLabel = `${counts.operational} Online · +${formatWave54CommaInt(counts.operational * 5000)}W`;
+      } else {
+        status = 'online';
+        statusLabel = `${counts.operational} Online`;
+      }
+    } else if (counts.broken > 0) {
+      status = 'broken';
+      statusLabel = `${counts.broken} Broken · Needs Repair`;
+    } else if (techUnlocked) {
+      status = 'ready_to_build';
+      statusLabel = 'Build Unlocked';
+    } else {
+      status = 'tech_locked';
+      statusLabel = `Needs ${requiredTechLabel}`;
+    }
+
+    return {
+      id,
+      testIdSlug,
+      label,
+      shortRole,
+      powerBadge,
+      requiredTechLabel,
+      techUnlocked,
+      builtCount: counts.built,
+      operationalCount: counts.operational,
+      brokenCount: counts.broken,
+      status,
+      statusLabel,
+    };
+  };
+
+  const alienFacilities: Wave54AlienFacilityUnlockView[] = [
+    buildFacilityRow(
+      'xeno_lab',
+      'xeno-lab',
+      'Xeno-Decoding Lab',
+      'Decodes Alien Salvage into tech blueprints',
+      '-300W Grid',
+      'Electricity',
+      electricityUnlocked,
+      alienGrid.xenoLab
+    ),
+    buildFacilityRow(
+      'xeno_forge',
+      'xeno-forge',
+      'Xeno-Forge Foundry',
+      'Forges Alien Weapons & Phase Exo-Armor',
+      '-420W Grid',
+      'Armory',
+      armoryUnlocked,
+      alienGrid.xenoForge
+    ),
+    buildFacilityRow(
+      'zero_point_gen',
+      'zero-point-gen',
+      'Zero-Point Reactor',
+      'Clean fuel-free vacuum power (+5,000W each)',
+      '+5,000W Clean Power',
+      'Electricity',
+      electricityUnlocked,
+      alienGrid.zeroPointGen
+    ),
+    buildFacilityRow(
+      'android_cradle',
+      'android-cradle',
+      'Android Ascension Cradle',
+      'Ascends colonists into Xeno-Androids',
+      '-480W Grid',
+      'Armory',
+      armoryUnlocked,
+      alienGrid.androidCradle
+    ),
+    buildFacilityRow(
+      'synth_kitchen',
+      'synth-kitchen',
+      'Molecular Synth-Kitchen',
+      'Converts 10 Raw Food into 14 Nutrient Meals',
+      '-260W Grid',
+      'Electricity',
+      electricityUnlocked,
+      alienGrid.synthKitchen
+    ),
+  ];
+
+  const alienFacilitiesBuiltTotal = alienFacilities.reduce((sum, f) => sum + f.builtCount, 0);
+  const alienFacilitiesOnlineTotal = alienFacilities.reduce((sum, f) => sum + f.operationalCount, 0);
+
+  const zeroPointPowerW = alienGrid.zeroPointPowerW;
+  const zeroPointPowerLabel =
+    alienGrid.solarFlare && alienGrid.zeroPointGen.built > 0
+      ? '0W · Solar Flare'
+      : zeroPointPowerW > 0
+        ? `+${formatWave54CommaInt(zeroPointPowerW)}W Clean Power`
+        : '+5,000W per Reactor';
+
+  const completedSteps = steps.filter((s) => s.status === 'unlocked').length;
+  const overallProgressPct = Math.round(
+    steps.reduce((sum, s) => sum + s.progressPct, 0) / steps.length
+  );
+
+  let activeResearchName: string | null = null;
+  let activeResearchProgressPct = 0;
+  let activeResearchEtaLabel = 'Select Next Tech Below';
+
+  if (activeStdTechId) {
+    activeResearchName = getTechName(activeStdTechId);
+    activeResearchProgressPct = techPct(activeStdTechId);
+    activeResearchEtaLabel = formatStdTechEta(activeStdTechId, true);
+  } else if (alienVm.activeDecoding) {
+    activeResearchName = `Xeno-Decoding: ${alienVm.activeDecoding.blueprintName}`;
+    activeResearchProgressPct = alienVm.activeDecoding.progressPct;
+    activeResearchEtaLabel = `${Math.max(0.1, alienVm.activeDecoding.durationDays - alienVm.activeDecoding.progressDays).toFixed(1)}d left (${alienVm.activeDecoding.scientistName})`;
+  } else if (completedSteps === 6) {
+    activeResearchEtaLabel = 'Ascension Path Complete';
+  }
+
+  const nextPendingStep = steps.find((s) => s.status !== 'unlocked') ?? steps[steps.length - 1];
+  const nextRecommendedStepLabel = nextPendingStep.label;
+  const nextRecommendedActionHint =
+    completedSteps === 6
+      ? `Colony mastered the full Ascension Path (${worldInfo.worldLabel}).`
+      : nextPendingStep.canSelect
+        ? `Tap "${nextPendingStep.actionLabel}" to start researching ${nextPendingStep.label}.`
+        : nextPendingStep.status === 'active'
+          ? `${nextPendingStep.label} is actively progressing (${nextPendingStep.etaLabel}).`
+          : `Complete prerequisites for ${nextPendingStep.label} (${nextPendingStep.etaLabel}).`;
+
+  const summaryLine = `${worldInfo.worldLabel} · Tech Path ${completedSteps}/6 (${overallProgressPct}%) · ${activeResearchName ? `${activeResearchName} (${activeResearchEtaLabel})` : activeResearchEtaLabel} · Alien Facilities ${alienFacilitiesOnlineTotal}/${alienFacilitiesBuiltTotal} Online (${zeroPointPowerLabel})`;
+
+  return {
+    day,
+    worldNumber: worldInfo.worldNumber,
+    isExoplanet: worldInfo.isExoplanet,
+    worldLabel: worldInfo.worldLabel,
+    completedSteps,
+    totalSteps: 6,
+    overallProgressPct,
+    activeResearchName,
+    activeResearchProgressPct,
+    activeResearchEtaLabel,
+    researchRateRpPerSec: scholar.rpPerSec,
+    hasResearchDesk: scholar.hasResearchDesk,
+    gridPowered,
+    solarFlare: alienGrid.solarFlare,
+    nextRecommendedStepLabel,
+    nextRecommendedActionHint,
+    steps,
+    alienFacilities,
+    alienFacilitiesBuiltTotal,
+    alienFacilitiesOnlineTotal,
+    zeroPointPowerW,
+    zeroPointPowerLabel,
+    decodedAlienBlueprints: alienVm.unlockedCount,
+    totalAlienBlueprints: alienVm.totalBlueprints,
+    summaryLine,
+  };
+}
+
+export interface Wave54TechChainClaritySectionProps {
+  vm: Wave54TechChainClarityViewModel;
+  onSelectTech: (techId: TechId) => void;
+}
+
+export const Wave54TechChainClaritySection: React.FC<Wave54TechChainClaritySectionProps> = ({
+  vm,
+  onSelectTech,
+}) => {
+  const stepTone = (status: Wave54TechChainNodeStatus): string => {
+    if (status === 'unlocked') return 'bg-[#172821] border-[#71BD88]/50';
+    if (status === 'active') return 'bg-[#221F30] border-[#A799D6]/65';
+    if (status === 'ready') return 'bg-[#18252C] border-[#5CE1E6]/45';
+    return 'bg-[#151E22] border-white/10';
+  };
+
+  const statusPillTone = (status: Wave54TechChainNodeStatus): string => {
+    if (status === 'unlocked') return 'bg-[#71BD88]/20 text-[#9BE3B2] border-[#71BD88]/45';
+    if (status === 'active') return 'bg-[#A799D6]/25 text-[#C9BEF0] border-[#A799D6]/50';
+    if (status === 'ready') return 'bg-[#5CE1E6]/20 text-[#8EEFF2] border-[#5CE1E6]/45';
+    return 'bg-[#26363B] text-[#AEC0C1] border-white/10';
+  };
+
+  const facilityTone = (status: Wave54AlienFacilityUnlockView['status']): string => {
+    if (status === 'online') return 'bg-[#172821] border-[#71BD88]/45 text-[#9BE3B2]';
+    if (status === 'ready_to_build') return 'bg-[#16272B] border-[#5CE1E6]/40 text-[#8EEFF2]';
+    if (status === 'broken') return 'bg-[#2E2119] border-[#F1A543]/50 text-[#F5BE6B]';
+    return 'bg-[#151E22] border-white/10 text-[#AEC0C1]';
+  };
+
+  return (
+    <section
+      data-testid="wave54-tech-clarity-strip"
+      aria-label="Civilization Tech and Alien Ascension Path"
+      className="rim-panel rounded-2xl border border-[#5CE1E6]/40 p-3.5 space-y-3 min-w-0 overflow-hidden"
+    >
+      {/* Header Row: Mobile-First flex-col sm:flex-row */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-[#16272B] border border-[#5CE1E6]/50 flex items-center justify-center text-[#5CE1E6] shrink-0">
+            <Rocket className="w-4 h-4" aria-hidden />
+          </div>
+          <div className="min-w-0">
+            <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+              Civilization Tech &amp; Alien Ascension Path
+            </h3>
+            <p className="text-[11px] text-[#AEC0C1] break-words">
+              Electricity → Armory → Precision Turrets → Fabrication &amp; Bionics → Modular Starship → Xeno-Decoding &amp; Exoplanet Ascension
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto shrink-0">
+          <span
+            data-testid="wave54-tech-world-pill"
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-bold ${
+              vm.isExoplanet
+                ? 'bg-[#152B2B] border-[#5CE1E6]/55 text-[#8EEFF2]'
+                : 'bg-[#1A2632] border-[#65B5CE]/45 text-[#BEE6F2]'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5 shrink-0" aria-hidden />
+            <span>{vm.worldLabel}</span>
+          </span>
+          <span
+            data-testid="wave54-tech-progress-pill"
+            className="px-2.5 py-1 rounded-lg bg-[#272238] border border-[#A799D6]/45 text-[11px] font-bold text-[#C9BEF0] rf-nums"
+          >
+            {vm.completedSteps}/{vm.totalSteps} Milestones · {vm.overallProgressPct}%
+          </span>
+        </div>
+      </div>
+
+      {/* Active Research ETA Strip */}
+      <div
+        data-testid="wave54-active-eta-banner"
+        className="rounded-xl bg-[#11191C] border border-[#A799D6]/35 px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0"
+      >
+        <div className="min-w-0">
+          <div className="text-xs font-bold text-[#F1EDE2] break-words">
+            {vm.activeResearchName ? `Active: ${vm.activeResearchName}` : `Next Milestone: ${vm.nextRecommendedStepLabel}`}
+          </div>
+          <div className="text-[11px] text-[#AEC0C1] break-words">
+            {vm.nextRecommendedActionHint}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto shrink-0">
+          <span
+            data-testid="wave54-active-eta-pill"
+            className="px-2.5 py-1 rounded-lg bg-[#272238] border border-[#A799D6]/50 text-[11px] font-bold text-[#C9BEF0] rf-nums"
+          >
+            {vm.activeResearchEtaLabel}
+          </span>
+          {vm.activeResearchName && (
+            <span className="px-2 py-1 rounded-lg bg-[#182923] border border-[#71BD88]/45 text-[11px] font-bold text-[#9BE3B2] rf-nums">
+              {vm.activeResearchProgressPct}%
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* 6-Step Tech & Ascension Spine */}
+      <div
+        data-testid="wave54-tech-steps-grid"
+        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 min-w-0"
+      >
+        {vm.steps.map((step) => (
+          <div
+            key={step.id}
+            data-testid={`wave54-tech-step-${step.id.replace(/_/g, '-')}`}
+            className={`rounded-xl border p-2.5 flex flex-col justify-between gap-2 min-w-0 ${stepTone(step.status)}`}
+          >
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-start justify-between gap-1.5 min-w-0">
+                <span className="text-xs font-bold text-[#F1EDE2] leading-tight break-words min-w-0">
+                  {step.stepNumber}. {step.label}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-bold shrink-0 ${statusPillTone(step.status)}`}
+                >
+                  {step.statusLabel}
+                </span>
+              </div>
+
+              {/* Prerequisite Pills */}
+              <div className="flex flex-wrap gap-1 min-w-0">
+                {step.prerequisitePills.map((pill) => (
+                  <span
+                    key={pill.label}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-semibold break-words ${
+                      pill.met
+                        ? 'bg-[#182923] border-[#71BD88]/45 text-[#9BE3B2]'
+                        : 'bg-[#2E2419] border-[#F1A543]/45 text-[#F5BE6B]'
+                    }`}
+                  >
+                    {pill.met ? (
+                      <CheckCircle2 className="w-3 h-3 shrink-0" aria-hidden />
+                    ) : (
+                      <Lock className="w-3 h-3 shrink-0" aria-hidden />
+                    )}
+                    <span>{pill.label}</span>
+                  </span>
+                ))}
+              </div>
+
+              <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                {step.unlockSummary}
+              </p>
+
+              <div className="flex items-center justify-between gap-2 text-[10px] font-bold rf-nums">
+                <span className="text-[#8EEFF2] truncate">{step.etaLabel}</span>
+                <span className="text-[#D7E0DF] shrink-0">{step.progressPct}%</span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-[#11191C] border border-white/10 overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all"
+                  style={{
+                    width: `${step.progressPct}%`,
+                    backgroundColor:
+                      step.status === 'unlocked'
+                        ? '#71BD88'
+                        : step.status === 'active'
+                          ? '#A799D6'
+                          : '#5CE1E6',
+                  }}
+                />
+              </div>
+            </div>
+
+            {step.selectableTechId && step.status !== 'unlocked' ? (
+              <button
+                type="button"
+                data-testid={`wave54-select-step-${step.id.replace(/_/g, '-')}`}
+                disabled={!step.canSelect}
+                title={step.disabledReason ?? `Research ${step.label}`}
+                onClick={() => {
+                  if (step.selectableTechId && step.canSelect) {
+                    onSelectTech(step.selectableTechId);
+                  }
+                }}
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words transition disabled:opacity-45 disabled:text-slate-400"
+              >
+                {step.actionLabel}
+              </button>
+            ) : (
+              <div className="rounded-xl bg-[#11191C]/80 border border-white/10 px-2.5 py-2 text-center text-[11px] font-bold text-[#9BE3B2] break-words">
+                {step.actionLabel}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {/* Physical Alien Facility Build-Unlock Indicators */}
+      <div
+        data-testid="wave54-alien-facilities-unlock-strip"
+        className="rounded-xl bg-[#11191C]/85 border border-[#5CE1E6]/25 p-2.5 space-y-2 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Cpu className="w-3.5 h-3.5 text-[#5CE1E6] shrink-0" aria-hidden />
+            <span className="text-[11px] font-bold uppercase tracking-wide text-[#8EEFF2] break-words">
+              Physical Alien Facilities &amp; Build Unlocks
+            </span>
+          </div>
+          <span
+            data-testid="wave54-zero-point-summary-pill"
+            className="inline-flex items-center gap-1 self-start sm:self-auto px-2 py-0.5 rounded-md bg-[#16272B] border border-[#5CE1E6]/45 text-[11px] font-bold text-[#8EEFF2] rf-nums shrink-0"
+          >
+            <Zap className="w-3 h-3 shrink-0" aria-hidden />
+            <span>Zero-Point: {vm.zeroPointPowerLabel}</span>
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 min-w-0">
+          {vm.alienFacilities.map((fac) => (
+            <div
+              key={fac.id}
+              data-testid={`wave54-alien-facility-${fac.testIdSlug}`}
+              className={`rounded-xl border p-2 flex flex-col justify-between gap-1.5 min-w-0 ${facilityTone(fac.status)}`}
+            >
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-xs font-bold text-[#F1EDE2] leading-tight break-words">
+                  {fac.label}
+                </div>
+                <div className="text-[10px] text-[#AEC0C1] leading-snug break-words">
+                  {fac.shortRole}
+                </div>
+              </div>
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-bold rf-nums">
+                  <span className="text-[#8EEFF2]">{fac.powerBadge}</span>
+                  <span className="text-[#D7E0DF]">Req: {fac.requiredTechLabel}</span>
+                </div>
+                <div className="rounded-md bg-[#11191C]/80 border border-white/10 px-1.5 py-0.5 text-[10px] font-bold text-center break-words">
+                  {fac.statusLabel}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </section>
   );
 };
 

@@ -647,6 +647,232 @@ export async function executeAppExoplanetTouchdown(
   };
 }
 
+export type Wave54PlacementGuideCategory =
+  | 'power'
+  | 'school'
+  | 'alien'
+  | 'defense'
+  | 'structure'
+  | 'general';
+
+export interface Wave54PlacementGuide {
+  toolId: string;
+  canonicalId: string;
+  title: string;
+  category: Wave54PlacementGuideCategory;
+  wattageBadge: string;
+  headline: string;
+  placementTip: string;
+  unlockNote: string | null;
+  liveStatusNote: string | null;
+  isPowerRelated: boolean;
+  isLocked: boolean;
+}
+
+export type Wave54BuildFilterId =
+  | 'all'
+  | 'essential'
+  | 'power'
+  | 'alien'
+  | 'school_town'
+  | 'defense';
+
+export interface Wave54BuildFilterGroup {
+  id: Wave54BuildFilterId;
+  label: string;
+  shortDescription: string;
+  structures: StructureType[];
+}
+
+type W54Cat = 'p' | 's' | 'a' | 'd' | 't';
+type W54Spec = readonly [
+  cat: W54Cat,
+  badge: string,
+  headline: string,
+  tip: string,
+  pwr?: 1,
+  title?: string,
+  unlock?: string,
+];
+
+const W54_CAT_MAP: Readonly<Record<W54Cat, Wave54PlacementGuideCategory>> = {
+  p: 'power',
+  s: 'school',
+  a: 'alien',
+  d: 'defense',
+  t: 'structure',
+};
+
+const W54_GRID =
+  'Connects automatically within 6 tiles of batteries/conduits — or extend with Power Conduits.';
+const W54_BAT = 'Pair with Power Batteries';
+const W54_C55 = '55% cover';
+const W54_C75 = '75% corner peek';
+const W54_24 = 'clean 24/7 fuel-free';
+
+const WAVE54_TOOL_ALIASES: Readonly<Record<string, string>> = {
+  solar: 'solar_panel',
+  geothermal_gen: 'geothermal_generator',
+  sandbags: 'sandbag',
+  zero_point_generator: 'zero_point_gen',
+  molecular_synth_kitchen: 'synth_kitchen',
+  holographic_dream_dome: 'dream_dome',
+  anti_grav_skimmer: 'grav_pad',
+  phase_gate_teleporter: 'phase_gate',
+};
+
+const WAVE54_PLACEMENT_SPECS: Readonly<Record<string, W54Spec>> = {
+  solar_panel: ['p', '+420W/panel (+1,700W Daytime)', 'Daytime solar power (+420W/panel; +1,700W 4-panel array, 06:00–19:00).', `${W54_GRID} ${W54_BAT} for overnight power.`, 1],
+  battery: ['p', '600 Wh · 320W Night', 'Stores 600 Wh of daytime surplus to run turrets, heaters, and stoves overnight.', `${W54_GRID} Place indoors under a roof to shield from rain and raiders.`, 1],
+  wind_turbine: ['p', 'Up to +2,300W Wind', 'Up to +2,300W wind output; keep its 6×3 zone clear of trees, rocks, and walls.', `${W54_GRID} ${W54_BAT} for calm lulls.`, 1],
+  wood_generator: ['p', '+1,000W 24/7', 'Burns 22 Wood/day for steady +1,000W 24/7 baseload power.', `${W54_GRID} ${W54_BAT} for peak loads.`, 1],
+  chemfuel_generator: ['p', '+1,000W 24/7', 'Burns 4.5 Chemfuel/day for steady +1,000W 24/7 power.', `${W54_GRID} Pairs with Biofuel Refinery & Batteries.`, 1],
+  watermill_generator: ['p', '+1,100W 24/7', 'Riverbank turbine (+1,100W 24/7); space >3 tiles apart to avoid turbulence.', `Place within 2 tiles of water. ${W54_GRID}`, 1],
+  geothermal_generator: ['p', '+3,600W 24/7', `Taps a Steam Geyser for +3,600W ${W54_24} power.`, `Build directly on a Steam Geyser. ${W54_GRID} ${W54_BAT}.`, 1],
+  vanometric_cell: ['p', '+1,000W 24/7 Relic', `Archotech relic outputting +1,000W ${W54_24} power with zero breakdowns.`, `${W54_GRID} Place indoors.`, 1],
+  power_switch: ['p', '0W Load Shedding', 'Breaker toggling Colony Load Shedding to pause heavy industry during deficits.', `${W54_GRID} Flip OFF to protect defenses and stoves.`, 1],
+  school_desk: ['s', '0W Power · +8%/day', "Build inside an enclosed roofed room to create an Indoor Children's Schoolhouse (+8%/day learning, 0W power).", 'Enclose with walls & door so children study safely in any weather. Buildable Day 1.', undefined, undefined, 'Available Day 1'],
+  zero_point_gen: ['a', '+5,000W Clean 24/7', `Alien reactor generating +5,000W ${W54_24} power across camp.`, `${W54_GRID} ${W54_BAT} for solar flare reserve.`, 1],
+  xeno_lab: ['a', '-300W Power', 'Decodes Alien Salvage from Day 10+ vaults (+35% speed powered).', `${W54_GRID} Link Tool Cabinets & Multi-Analyzers within 5 tiles.`, 1],
+  xeno_forge: ['a', '-420W Power', 'Crafts Alien Weapons & Phase-Exo Armor (Rifles, Glaives, Arc Cannons, Exo-Armor).', 'Needs decoded blueprints & Alien Salvage. Link Tool Cabinets within 5 tiles.', 1],
+  android_cradle: ['a', '-480W Power', 'Upgrades colonists into Xeno-Androids (no bleeding, climate immune, +28% efficiency).', 'Needs decoded Xeno-Android Chassis, Bio-Circuit & Xeno-Core. Place indoors.', 1],
+  synth_kitchen: ['a', '-260W Power', 'Synthesizes 10 Raw Food -> 14 Meals with zero waste.', 'Strictly requires Raw Food and steady power. Link Tool Cabinets within 5 tiles.', 1],
+  bio_alloy_wall: ['a', '0W · +3 HP/s Heal', `+3 HP/s self-healing wall (560 HP, ${W54_C75} cover, fireproof, 0W).`, 'Drag 3×3+ for insulated rooms; heals automatically when not burning.'],
+  dream_dome: ['a', '-320W Power', 'Holographic starscapes granting +8 Colony Morale and +25% Recreation Joy.', 'Place indoors or in a town plaza for rapid stress relief.', 1],
+  grav_pad: ['a', '-250W Power', 'Walkable skimmer launchpad (+22% strike launch speed, +25% caravan speed, 1-day faster logistics).', 'Place on an open perimeter avenue for fast departures.', 1],
+  phase_gate: ['a', '-400W Power', 'Walkable spatial relay (+30% instant colony logistics, +32% faster expedition reach).', 'Place near central stockpiles with steady grid power.', 1],
+  zero_g_arena: ['a', '-360W Power', 'Low-gravity civic arena boosting recreation joy and festival morale.', `${W54_GRID} Place near dormitories.`, 1, 'Zero-G Recreation Arena', 'Requires decoded Alien Blueprint'],
+  empathic_resonance_spire: ['a', '-380W Power', 'Harmonic psychic beacon calming colony stress and rivalries.', `${W54_GRID} Place near living quarters.`, 1, 'Empathic Resonance Spire', 'Requires decoded Alien Blueprint'],
+  sandbag: ['d', `0W · ${W54_C55}`, `${W54_C55} for drafted shooters with clear line of sight; slows melee rushers.`, `Alternate with solid walls for ${W54_C75} firing embrasures.`],
+  barricade: ['d', `0W · ${W54_C55}`, `${W54_C55} timber-steel barrier with clear friendly line of sight.`, `Alternate with walls for ${W54_C75} protection while slowing breachers.`, undefined, 'Fortified Barricade', 'Available Day 1'],
+  turret: ['d', '-150W · 12-Tile Range', 'Automated perimeter gun (12-tile range, -150W) engaging raiders on sight.', `${W54_GRID} Place behind ${W54_C55} Sandbags; separate with stone blast walls.`, 1],
+  autocannon_turret: ['d', '-150W · 18-Tile Range', 'Heavy armor-piercing burst turret (18-tile range, -150W) vs armored raiders & mechs.', `Place down open lanes behind ${W54_C55} barriers; separate with stone walls (3.2-tile blast).`, 1, 'Autocannon Turret', 'Requires Precision Turrets'],
+  uranium_slug_turret: ['d', '-200W · 24-Tile Range', 'Long-range sniper railgun turret (24-tile range, high AP, -200W).', `Set deep behind ${W54_C75} walls with long sightlines & Battery backup.`, 1, 'Uranium Slug Turret', 'Requires Precision Turrets'],
+  mortar: ['d', '0W · 26-Tile Range', 'Long-range 26-tile explosive shell artillery (0W power; Solar Flare immune).', `Build in an open-sky courtyard behind ${W54_C75} walls to shell sieges.`],
+  spike_trap: ['d', '0W · 42 Dmg', 'Hidden ambush trap dealing 42 damage + heavy bleed (0W power).', 'Place in 1-tile chokepoints; leave a separate safe door lane for colonists.'],
+  ied_he: ['d', '0W · Blast Mine', 'Pressure-triggered explosive mine shattering clustered raider waves (0W power).', `Place in killbox lanes >=4 tiles clear of ${W54_C55} Sandbags & ${W54_C75} walls.`, undefined, 'High-Explosive IED Trap', 'Requires Precision Turrets'],
+  wood_wall: ['t', `0W · ${W54_C75}`, `Encloses roofed rooms and gives ${W54_C75} cover.`, 'Drag 3×3+ for hollow rooms; tap any wall with Door to enclose.'],
+  stone_wall: ['t', `0W · ${W54_C75}`, `Fireproof 340 HP wall with ${W54_C75} cover and blast shielding.`, 'Drag 3×3+ for fireproof rooms or place between turrets.'],
+};
+
+const WAVE54_FILTER_TUPLES: ReadonlyArray<readonly [Wave54BuildFilterId, string, string, readonly StructureType[]]> = [
+  ['all', 'All', 'All structures & prefabs', BUILD_MENU_ORDER],
+  ['essential', 'Essential', 'Day-1 shelter, school, defense & power', ['wood_wall', 'door', 'bed', 'campfire', 'table', 'torch', 'school_desk', 'research_bench', 'sandbag', 'spike_trap', 'solar_panel', 'battery', 'stone_wall', 'wood_floor']],
+  ['power', 'Power', 'Generators, batteries & climate', ['solar_panel', 'battery', 'wind_turbine', 'wood_generator', 'chemfuel_generator', 'watermill_generator', 'geothermal_generator', 'zero_point_gen', 'power_switch', 'lamp', 'heater', 'cooler']],
+  ['alien', 'Alien & Sci-Fi', 'Xeno machines, Zero-Point & citadel tech', ['xeno_lab', 'xeno_forge', 'zero_point_gen', 'android_cradle', 'synth_kitchen', 'bio_alloy_wall', 'dream_dome', 'grav_pad', 'phase_gate']],
+  ['school_town', 'School & Town', 'Schoolhouse, taverns, homes & culture', ['school_desk', 'tavern_bar', 'hearth_cafe', 'game_hall', 'horseshoe_pin', 'table', 'bed', 'med_bed', 'shelf', 'art_bench', 'brewery']],
+  ['defense', 'Defense', 'Cover, traps, turrets & walls', ['sandbag', 'spike_trap', 'turret', 'mortar', 'stone_wall', 'bio_alloy_wall', 'wood_wall', 'door']],
+];
+
+/**
+ * Wave 54 Track 1: Pure zero-mutation quick-filter catalog for the Mobile Build Drawer.
+ */
+export function getWave54BuildDrawerFilterGroups(): Wave54BuildFilterGroup[] {
+  return WAVE54_FILTER_TUPLES.map(([id, label, shortDescription, structures]) => ({
+    id,
+    label,
+    shortDescription,
+    structures: [...structures],
+  }));
+}
+
+/**
+ * Wave 54 Track 1: Pure zero-mutation mobile placement guide for build tools.
+ */
+export function buildWave54PlacementGuide(
+  buildTool: string,
+  state?: GameState | null
+): Wave54PlacementGuide | null {
+  const normalized = typeof buildTool === 'string' ? buildTool.trim().toLowerCase() : '';
+  if (!normalized) return null;
+
+  const canonicalId = WAVE54_TOOL_ALIASES[normalized] ?? normalized;
+  const spec = WAVE54_PLACEMENT_SPECS[canonicalId];
+  const structDef = (STRUCTURES as Record<string, (typeof STRUCTURES)[StructureType] | undefined>)[
+    canonicalId
+  ];
+  if (!spec && !structDef) return null;
+
+  const reqTechId = structDef?.requiresTech;
+  const reqTechDef = reqTechId ? TECH_TREE.find((t) => t.id === reqTechId) : undefined;
+  const isUnlocked = reqTechId ? Boolean(state?.research?.unlocked?.[reqTechId]) : true;
+  const isLocked = Boolean(reqTechId && state && !isUnlocked);
+  const unlockNote = reqTechDef
+    ? state && isUnlocked
+      ? `Unlocked (${reqTechDef.name})`
+      : `Requires ${reqTechDef.name}`
+    : spec?.[6] ?? 'Available Day 1';
+
+  const isPowerRelated = Boolean(
+    spec?.[4] === 1 ||
+      structDef?.category === 'power' ||
+      structDef?.powerGen ||
+      structDef?.powerUse ||
+      structDef?.powerDraw
+  );
+
+  let liveStatusNote: string | null = null;
+  if (state) {
+    if (isPowerRelated && Array.isArray(state.tiles) && state.tiles.length > 0) {
+      const p = getColonyPower(state);
+      const hint =
+        p.maxWh === 0 && (canonicalId === 'solar_panel' || canonicalId === 'wind_turbine')
+          ? ' · Add a Power Battery for night backup'
+          : '';
+      liveStatusNote = `Colony Grid: ${p.generated}W / -${p.demand}W · Battery ${p.storedWh}/${p.maxWh} Wh${hint}`;
+    } else if (canonicalId === 'school_desk' && Array.isArray(state.pawns)) {
+      const kids = state.pawns.filter(
+        (p) => p && p.faction === 'colony' && !p.dead && Boolean(p.isYouth)
+      ).length;
+      liveStatusNote =
+        kids > 0
+          ? `${kids} colony ${kids === 1 ? 'child' : 'children'} ready for Indoor Schoolhouse`
+          : 'Enclose with walls & door to prepare an Indoor Schoolhouse';
+    }
+  }
+
+  if (spec) {
+    return {
+      toolId: normalized,
+      canonicalId,
+      title: spec[5] ?? structDef?.name ?? canonicalId,
+      category: W54_CAT_MAP[spec[0]],
+      wattageBadge: spec[1],
+      headline: spec[2],
+      placementTip: spec[3],
+      unlockNote,
+      liveStatusNote,
+      isPowerRelated,
+      isLocked,
+    };
+  }
+
+  const def = structDef!;
+  const drawW = def.powerUse ?? def.powerDraw ?? 0;
+  const genW = def.powerGen ?? 0;
+  return {
+    toolId: normalized,
+    canonicalId,
+    title: def.name,
+    category:
+      def.category === 'power'
+        ? 'power'
+        : def.category === 'defense'
+          ? 'defense'
+          : def.category === 'structure' || def.category === 'floor'
+            ? 'structure'
+            : 'general',
+    wattageBadge:
+      genW > 0 ? `+${genW.toLocaleString('en-US')}W Power` : drawW > 0 ? `-${drawW}W Power` : '0W Power',
+    headline: def.description,
+    placementTip: def.helpTip ?? (drawW > 0 || genW > 0 ? W54_GRID : def.description),
+    unlockNote,
+    liveStatusNote,
+    isPowerRelated,
+    isLocked,
+  };
+}
+
 export function App() {
   const [started, setStarted] = useState(false);
   const [saveConflict,setSaveConflict] = useState(false);
@@ -664,6 +890,7 @@ export function App() {
   // Active tools & dock state
   const [dockTab, setDockTab] = useState<DockTab>('select');
   const [buildCat, setBuildCat] = useState<BuildCategory>('structure');
+  const [buildQuickFilter, setBuildQuickFilter] = useState<Wave54BuildFilterId>('all');
   const [zoneReview,setZoneReview] = useState<ZoneReview|null>(null);
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
   const [buildInfoDismissed, setBuildInfoDismissed] = useState(false);
@@ -1541,7 +1768,15 @@ export function App() {
   // Derived HUD snapshot (only evaluated when started)
   const state = stateRef.current;
 
+  const buildQuickFilterGroups = useMemo(() => getWave54BuildDrawerFilterGroups(), []);
+
   const filteredBuildStructures = useMemo(() => {
+    if (buildQuickFilter !== 'all') {
+      const activeGroup = buildQuickFilterGroups.find((g) => g.id === buildQuickFilter);
+      if (activeGroup) {
+        return activeGroup.structures.filter((st) => Boolean(STRUCTURES[st]));
+      }
+    }
     return BUILD_MENU_ORDER.filter((st) => {
       const def = STRUCTURES[st];
       if (buildCat === 'structure') return def.category === 'structure' || def.category === 'floor';
@@ -1551,7 +1786,7 @@ export function App() {
       if (buildCat === 'power') return def.category === 'power' || def.category === 'special';
       return false;
     });
-  }, [buildCat]);
+  }, [buildCat, buildQuickFilter, buildQuickFilterGroups]);
 
   useEffect(() => {
     if (!started || mealDecision || selectedPawnIds.length || state.gameOver || state.victory ||
@@ -2508,6 +2743,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      setBuildQuickFilter('power');
                       setBuildCat('power');
                       handleSelectTool({ category: 'build', structure: 'solar_panel' }, 'build');
                     }}
@@ -2518,6 +2754,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      setBuildQuickFilter('power');
                       setBuildCat('power');
                       handleSelectTool({ category: 'build', structure: 'battery' }, 'build');
                     }}
@@ -4355,6 +4592,7 @@ export function App() {
         {(() => {
           const inspectedType = lockedPreview ?? (activeTool.category === 'build' ? activeTool.structure : null);
           const activeBuildDef = dockTab === 'build' && inspectedType ? STRUCTURES[inspectedType] : null;
+          const placementGuide = dockTab === 'build' && inspectedType ? buildWave54PlacementGuide(inspectedType, state) : null;
           const requiredTech = lockedPreview && TECH_TREE.find(t => t.id === activeBuildDef?.requiresTech);
           const showBuildInfo = Boolean(activeBuildDef && !buildInfoDismissed && !anyFullModalOpen);
           const showFloatingPills = (undoCount > 0 || isPlacementOrOrderTool) && !anyFullModalOpen;
@@ -4362,22 +4600,27 @@ export function App() {
 
           const isPowerItem = Boolean(
             activeBuildDef &&
-              (activeBuildDef.id === 'solar_panel' ||
+              (placementGuide?.isPowerRelated ||
+                activeBuildDef.id === 'solar_panel' ||
                 activeBuildDef.id === 'battery' ||
+                activeBuildDef.category === 'power' ||
+                activeBuildDef.powerGen ||
                 activeBuildDef.powerUse)
           );
           const isBedItem = Boolean(
             activeBuildDef && (activeBuildDef.id === 'bed' || activeBuildDef.id === 'med_bed')
           );
-          const powerTag = activeBuildDef
+          const powerTag = placementGuide?.wattageBadge ?? (activeBuildDef
             ? activeBuildDef.id === 'solar_panel'
               ? '+420W Day'
               : activeBuildDef.id === 'battery'
                 ? '600 Wh / 320W Night'
-                : activeBuildDef.powerUse
-                  ? `-${activeBuildDef.powerUse}W Auto-Grid`
-                  : null
-            : null;
+                : activeBuildDef.powerGen
+                  ? `+${activeBuildDef.powerGen.toLocaleString('en-US')}W Grid`
+                  : activeBuildDef.powerUse
+                    ? `-${activeBuildDef.powerUse}W Auto-Grid`
+                    : null
+            : null);
 
           return (
             <div
@@ -4450,7 +4693,7 @@ export function App() {
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <BuildIcon type={activeBuildDef.id} className="w-4 h-4 shrink-0" />
                         <span className="rim-display text-[13px] font-bold text-[#F1EDE2] leading-tight">
-                          {activeBuildDef.name}
+                          {placementGuide?.title ?? activeBuildDef.name}
                         </span>
                         {powerTag && (
                           <span className="px-1.5 py-0.5 rounded bg-[#65B5CE]/20 border border-[#65B5CE]/50 text-[#98DBEC] text-[10px] font-bold rf-nums leading-none">
@@ -4463,13 +4706,36 @@ export function App() {
                           </span>
                         )}
                       </div>
-                      <p
-                        className={`text-[11px] text-[#F1EDE2]/90 leading-snug ${
-                          compactLandscape && !lockedPreview ? 'line-clamp-1' : ''
-                        }`}
-                      >
-                        {activeBuildDef.helpTip ?? activeBuildDef.description}
-                      </p>
+                      {placementGuide ? (
+                        <div
+                          data-testid="wave54-placement-guide-banner"
+                          className={`min-w-0 break-words space-y-0.5 text-[11px] leading-snug ${
+                            compactLandscape && !lockedPreview ? 'line-clamp-1' : ''
+                          }`}
+                        >
+                          <p className="min-w-0 break-words text-[#F1EDE2]/95 font-medium">
+                            {placementGuide.headline}
+                          </p>
+                          {!compactLandscape && (
+                            <p className="min-w-0 break-words text-[#AEC0C1]">
+                              {placementGuide.placementTip}
+                            </p>
+                          )}
+                          {!compactLandscape && !isPowerItem && placementGuide.liveStatusNote && (
+                            <p className="min-w-0 break-words text-[#E8AD55] font-semibold">
+                              {placementGuide.liveStatusNote}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <p
+                          className={`text-[11px] text-[#F1EDE2]/90 leading-snug min-w-0 break-words ${
+                            compactLandscape && !lockedPreview ? 'line-clamp-1' : ''
+                          }`}
+                        >
+                          {activeBuildDef.helpTip ?? activeBuildDef.description}
+                        </p>
+                      )}
                     </div>
                     <button
                       type="button"
@@ -4485,11 +4751,11 @@ export function App() {
                   {isPowerItem && !(compactLandscape && lockedPreview) && (
                     <div
                       data-testid="build-power-grid-badge"
-                      className="rounded-lg bg-[#11191C]/80 border border-[#65B5CE]/40 px-2 py-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#98DBEC] rf-nums leading-snug"
+                      className="rounded-lg bg-[#11191C]/80 border border-[#65B5CE]/40 px-2 py-1 flex items-center gap-1.5 text-[11px] font-semibold text-[#98DBEC] rf-nums leading-snug min-w-0"
                     >
                       <Zap className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
-                      <span className={compactLandscape ? 'truncate' : ''}>
-                        Colony Grid: Auto-linked (no distance limit) · Now {power.generated}W / -
+                      <span className={compactLandscape ? 'truncate' : 'min-w-0 break-words'}>
+                        Colony Grid: Now {power.generated}W / -
                         {power.demand}W · Battery {power.storedWh}/{power.maxWh} Wh
                       </span>
                     </div>
@@ -4546,7 +4812,7 @@ export function App() {
           </div>
         )}
 
-        {/* CONTEXTUAL SUB-BAR: BUILD (Categorized, Unambiguous Cost Icons & Prefabs) */}
+        {/* CONTEXTUAL SUB-BAR: BUILD (Categorized, Wave 54 Quick-Filters, Unambiguous Cost Icons & Prefabs) */}
         {dockTab === 'build' && (
           <div
             data-testid="build-palette"
@@ -4556,35 +4822,115 @@ export function App() {
                 : 'w-full max-w-3xl p-2 space-y-1.5'
             }`}
           >
-            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
-              {(
-                [
-                  { id: 'structure', label: 'Walls & Floors' },
-                  { id: 'production', label: 'Production' },
-                  { id: 'furniture', label: 'Shelter & Living' },
-                  { id: 'defense', label: 'Defense' },
-                  { id: 'power', label: 'Power & Tech' },
-                  { id: 'prefab', label: 'Room Prefabs' },
-                ] as const
-              ).map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => { setBuildCat(cat.id); setLockedPreview(null); setBuildInfoDismissed(true); }}
-                  className={`min-h-[44px] px-2.5 rounded-lg text-xs font-semibold shrink-0 border transition ${
-                    buildCat === cat.id
-                      ? 'bg-[#E8AD55]/20 text-[#E8AD55] border-[#E8AD55]'
-                      : 'bg-[#26363B]/70 text-[#AEC0C1] border-transparent hover:text-[#F1EDE2]'
-                  }`}
-                >
-                  {cat.label}
-                </button>
-              ))}
-            </div>
+            {(() => {
+              const buildCategories = [
+                { id: 'structure', label: 'Walls & Floors' },
+                { id: 'production', label: 'Production' },
+                { id: 'furniture', label: 'Shelter & Living' },
+                { id: 'defense', label: 'Defense' },
+                { id: 'power', label: 'Power & Tech' },
+                { id: 'prefab', label: 'Room Prefabs' },
+              ] as const;
+
+              const renderQuickFilterButtons = () =>
+                buildQuickFilterGroups.map((group) => {
+                  const isActive = buildQuickFilter === group.id;
+                  return (
+                    <button
+                      key={group.id}
+                      type="button"
+                      data-testid={`wave54-build-filter-${group.id}`}
+                      aria-pressed={isActive}
+                      onClick={() => {
+                        setBuildQuickFilter(group.id);
+                        if (group.id !== 'all' && buildCat === 'prefab') {
+                          setBuildCat(group.id === 'power' ? 'power' : group.id === 'defense' ? 'defense' : 'structure');
+                        }
+                        setLockedPreview(null);
+                      }}
+                      className={`min-h-[44px] px-2.5 rounded-lg text-xs font-bold shrink-0 whitespace-nowrap border transition ${
+                        isActive
+                          ? 'bg-[#65B5CE]/25 text-[#98DBEC] border-[#65B5CE]'
+                          : 'bg-[#1C282D]/85 text-[#AEC0C1] border-[#3E5056]/60 hover:text-[#F1EDE2]'
+                      }`}
+                    >
+                      {group.label}
+                    </button>
+                  );
+                });
+
+              const renderCategoryButtons = () =>
+                buildCategories.map((cat) => (
+                  <button
+                    key={cat.id}
+                    type="button"
+                    onClick={() => {
+                      setBuildQuickFilter('all');
+                      setBuildCat(cat.id);
+                      setLockedPreview(null);
+                      setBuildInfoDismissed(true);
+                    }}
+                    className={`min-h-[44px] px-2.5 rounded-lg text-xs font-semibold shrink-0 whitespace-nowrap border transition ${
+                      buildQuickFilter === 'all' && buildCat === cat.id
+                        ? 'bg-[#E8AD55]/20 text-[#E8AD55] border-[#E8AD55]'
+                        : 'bg-[#26363B]/70 text-[#AEC0C1] border-transparent hover:text-[#F1EDE2]'
+                    }`}
+                  >
+                    {cat.label}
+                  </button>
+                ));
+
+              if (compactLandscape) {
+                return (
+                  <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                    <div
+                      data-testid="wave54-build-quick-filters"
+                      role="group"
+                      aria-label="Quick build filters"
+                      className="flex items-center gap-1 shrink-0"
+                    >
+                      {renderQuickFilterButtons()}
+                    </div>
+                    {buildQuickFilter === 'all' && (
+                      <>
+                        <span aria-hidden="true" className="w-px h-6 bg-[#3E5056]/80 shrink-0 mx-0.5" />
+                        {renderCategoryButtons()}
+                      </>
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <>
+                  <div
+                    data-testid="wave54-build-quick-filters"
+                    role="group"
+                    aria-label="Quick build filters"
+                    className="flex items-center gap-1 overflow-x-auto no-scrollbar"
+                  >
+                    {renderQuickFilterButtons()}
+                  </div>
+                  {buildQuickFilter === 'all' && (
+                    <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                      {renderCategoryButtons()}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
 
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-              {buildCat==='production'&&<button className="shrink-0 min-h-[56px] px-3 text-sm font-bold rounded-xl rim-btn-brass" onClick={()=>openStation('sewing_table')}>Work orders</button>}
-              {buildCat === 'prefab'
+              {buildQuickFilter === 'all' && buildCat === 'production' && (
+                <button
+                  type="button"
+                  className="shrink-0 min-h-[56px] px-3 text-sm font-bold rounded-xl rim-btn-brass"
+                  onClick={() => openStation('sewing_table')}
+                >
+                  Work orders
+                </button>
+              )}
+              {buildQuickFilter === 'all' && buildCat === 'prefab'
                 ? ROOM_PREFABS.map((pf) => {
                     const isAct = activeTool.category === 'prefab' && activeTool.prefab === pf.id;
                     const cost = prefabCost(pf);
@@ -4623,6 +4969,9 @@ export function App() {
                 : filteredBuildStructures.map((st: StructureType) => {
                     const def = STRUCTURES[st];
                     const locked = Boolean(def.requiresTech && !state.research.unlocked[def.requiresTech]);
+                    const lockedTechName = def.requiresTech
+                      ? TECH_TREE.find((t) => t.id === def.requiresTech)?.name ?? 'Research'
+                      : null;
                     const isAct = activeTool.category === 'build' && activeTool.structure === st;
                     return (
                       <button
@@ -4630,7 +4979,7 @@ export function App() {
                         type="button"
                         aria-label={locked ? `${def.name} locked · View requirements` : undefined}
                         onClick={() => handleSelectTool({ category: 'build', structure: st }, 'build')}
-                        title={locked ? `Requires ${def.requiresTech} technology` : def.description}
+                        title={locked ? `Requires ${lockedTechName}` : def.description}
                         className={`min-h-[56px] px-2.5 py-1.5 rounded-xl border flex flex-col items-start gap-1 shrink-0 transition ${
                           locked
                             ? 'bg-[#11191C]/70 border-[#A799D6]/50 text-[#D7D3E8]'
@@ -4649,7 +4998,9 @@ export function App() {
                     );
                   })}
             </div>
-            {buildCat==='prefab'&&<p className="px-2 text-xs text-[#eec380]">{neighborhoodStatus(state)}</p>}
+            {buildQuickFilter === 'all' && buildCat === 'prefab' && (
+              <p className="px-2 text-xs text-[#eec380]">{neighborhoodStatus(state)}</p>
+            )}
           </div>
         )}
 
@@ -5168,6 +5519,7 @@ export function App() {
             state={state}
             onSelectBuild={(structure) => {
               setGuideOpen(false);
+              setBuildQuickFilter('all');
               setBuildCat(STRUCTURES[structure].category === 'production' ? 'production' : (STRUCTURES[structure].category === 'power' || STRUCTURES[structure].category === 'special') ? 'power' : STRUCTURES[structure].category === 'defense' ? 'defense' : STRUCTURES[structure].category === 'furniture' ? 'furniture' : 'structure');
               handleSelectTool({ category: 'build', structure }, 'build');
             }}

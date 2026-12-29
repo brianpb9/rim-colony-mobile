@@ -7,7 +7,7 @@ import * as adviserModule from '../game/ai/adviser';
 import { analyzeAllRooms } from '../game/ai/roomDynamics';
 import { getColonyIndex } from '../game/colonyIndex';
 import { getPendingMortalChoices, type MortalChoiceRecord } from '../game/combat/tacticalMedicine17';
-import { getAlienPhysicalGridSummary } from '../game/engine';
+import { getAlienPhysicalGridSummary, getColonyPower } from '../game/engine';
 import {
   prioritizeSingleMapEvent,
   selectOnMapSceneCue,
@@ -23,6 +23,23 @@ import {
   evaluateCivilizationMission,
   type CivilizationStageNumber,
 } from '../game/systems/civilizationMissionDirector';
+import {
+  TOWN_FESTIVAL_CATALOG,
+  deserializeLivingTownMemoirs,
+  type LivingTownMemoirsState,
+} from '../game/systems/livingTownMemoirs';
+import {
+  DEFAULT_HOME_PLANET_NAME,
+  EXOPLANET_CATALOG,
+  deserializeOffworldMigration,
+  type ExoplanetId,
+  type OffworldMigrationState,
+} from '../game/systems/offworldMigration';
+import {
+  RIVAL_EMPIRE_CATALOG,
+  deserializeRivalGeopolitics,
+  type RivalGeopoliticsState,
+} from '../game/systems/rivalGeopolitics';
 import { BattleScalesBar, hasActiveRaidForBattleScales } from './BattleScalesBar';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { phoneLink, resolveLiveAiMindResolution, type PhoneDecisionTrace } from './PhoneBrain';
@@ -1529,6 +1546,343 @@ export function buildWave49WatchCivGridBadge(state: GameState): Wave49WatchCivGr
   };
 }
 
+export type Wave54WatchUrgentAlertKind =
+  | 'crusade_ultimatum'
+  | 'daughter_colony_raid'
+  | 'frontier_raid'
+  | null;
+
+export interface Wave54WatchBarMobileAudit {
+  worldNumber: number;
+  isExoplanet: boolean;
+  planetName: string;
+  activeWorldLabel: string;
+  activeFestivalName: string | null;
+  activeFestivalLabel: string | null;
+  urgentAlertKind: Wave54WatchUrgentAlertKind;
+  urgentAlertLabel: string | null;
+  gridScore: number;
+  schoolhouseActive: boolean;
+  powerHeadroomW: number;
+  powerGeneratedW: number;
+  powerDemandW: number;
+  solarFlare: boolean;
+  gridHealthLabel: string;
+  statusSummaryLine: string;
+}
+
+const WAVE54_TAVERN_FESTIVAL_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  harvest_feast: 'Harvest Feast',
+  victory_toast: 'Victory Toast',
+  winter_hearth: 'Winter Hearth',
+  founding_day: 'Founding Day',
+});
+
+function sanitizeWave54PlainText(raw: unknown, fallback: string, maxLen = 40): string {
+  if (typeof raw !== 'string') return fallback;
+  const spaced = raw.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!spaced) return fallback;
+  const clean = adviserModule.sanitizeCouncilText(spaced, maxLen);
+  return clean || fallback;
+}
+
+function decodeWave54OffworldReadOnly(
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): OffworldMigrationState | null {
+  const raw = le?.offworld ?? stateRec?.wave50Offworld;
+  if (!raw) return null;
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return deserializeOffworldMigration(raw);
+  }
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if ('p' in obj && obj.p !== undefined) {
+    if (typeof obj.p === 'string') return deserializeOffworldMigration(obj.p);
+    if (asRecord(obj.p)) return deserializeOffworldMigration(JSON.stringify(obj.p));
+  }
+  if (Array.isArray(obj.dc) && Array.isArray(obj.st)) {
+    return deserializeOffworldMigration(JSON.stringify(obj));
+  }
+  if (
+    typeof obj.worldNumber === 'number' ||
+    Array.isArray(obj.daughterColonies) ||
+    typeof obj.currentPlanetName === 'string'
+  ) {
+    return obj as unknown as OffworldMigrationState;
+  }
+  return null;
+}
+
+function decodeWave54TownMemoirsReadOnly(
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): LivingTownMemoirsState | null {
+  const raw = le?.townMemoirs ?? stateRec?.wave53TownMemoirs;
+  if (!raw) return null;
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return deserializeLivingTownMemoirs(raw);
+  }
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if ('p' in obj && obj.p !== undefined) {
+    if (typeof obj.p === 'string') return deserializeLivingTownMemoirs(obj.p);
+    if (asRecord(obj.p)) return deserializeLivingTownMemoirs(JSON.stringify(obj.p));
+  }
+  if (Array.isArray(obj.st) && ('af' in obj || Array.isArray(obj.lm))) {
+    return deserializeLivingTownMemoirs(JSON.stringify(obj));
+  }
+  if ('activeFestival' in obj || Array.isArray(obj.livingMemoirs)) {
+    return obj as unknown as LivingTownMemoirsState;
+  }
+  return null;
+}
+
+function decodeWave54RivalGeopoliticsReadOnly(
+  stateRec: Record<string, unknown> | undefined,
+  le: Record<string, unknown> | undefined
+): RivalGeopoliticsState | null {
+  const raw = le?.rivalGeopolitics ?? stateRec?.wave53RivalGeopolitics;
+  if (!raw) return null;
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return deserializeRivalGeopolitics(raw);
+  }
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  if ('p' in obj && obj.p !== undefined) {
+    if (typeof obj.p === 'string') return deserializeRivalGeopolitics(obj.p);
+    if (asRecord(obj.p)) return deserializeRivalGeopolitics(JSON.stringify(obj.p));
+  }
+  if (Array.isArray(obj.e) && Array.isArray(obj.st)) {
+    return deserializeRivalGeopolitics(JSON.stringify(obj));
+  }
+  if (
+    Array.isArray(obj.activeUltimatums) ||
+    Array.isArray(obj.activeRaidAlerts) ||
+    Array.isArray(obj.empires)
+  ) {
+    return obj as unknown as RivalGeopoliticsState;
+  }
+  return null;
+}
+
+function resolveWave54ExoplanetDisplayName(rawId: unknown, rawName: unknown): string {
+  if (typeof rawName === 'string' && rawName.trim()) {
+    return sanitizeWave54PlainText(rawName, 'Exoplanet', 26);
+  }
+  if (typeof rawId === 'string') {
+    const key = rawId.trim().toLowerCase() as ExoplanetId;
+    if (EXOPLANET_CATALOG[key]) return EXOPLANET_CATALOG[key].name;
+  }
+  return 'Frontier Exoplanet';
+}
+
+/**
+ * Pure zero-mutation Wave 54 1-glance civilization status selector for WatchBar.
+ * Surfaces active world (World #1 vs Exoplanet #2+), live Seasonal Festival,
+ * urgent geopolitical/raid alerts (Crusade Ultimatum / Daughter Colony Raid / Frontier Raid),
+ * and City Grid + Schoolhouse + Power headroom health in 100% plain English.
+ */
+export function buildWave54WatchBarMobileAudit(state: GameState): Wave54WatchBarMobileAudit {
+  const currentDay =
+    typeof state?.day === 'number' && Number.isFinite(state.day)
+      ? Math.max(1, Math.floor(state.day))
+      : 1;
+  const stateRec = asRecord(state);
+  const le = asRecord(stateRec?.livingExpansion);
+
+  // 1. Active World (World #1 Homeworld vs Exoplanet #2+)
+  const offworld = decodeWave54OffworldReadOnly(stateRec, le);
+  const activeExo = asRecord(le?.activeExoplanet);
+  let worldNumber = 1;
+  let planetName = DEFAULT_HOME_PLANET_NAME;
+
+  if (activeExo) {
+    const rawNum =
+      typeof activeExo.worldNumber === 'number' && Number.isFinite(activeExo.worldNumber)
+        ? Math.floor(activeExo.worldNumber)
+        : 0;
+    if (rawNum >= 2) {
+      worldNumber = Math.min(999, rawNum);
+      planetName = resolveWave54ExoplanetDisplayName(activeExo.id, activeExo.name);
+    }
+  }
+  if (worldNumber < 2 && offworld && typeof offworld.worldNumber === 'number' && offworld.worldNumber >= 2) {
+    worldNumber = Math.min(999, Math.floor(offworld.worldNumber));
+    planetName = resolveWave54ExoplanetDisplayName(
+      offworld.currentExoplanetId,
+      offworld.currentPlanetName
+    );
+  }
+  const isExoplanet = worldNumber >= 2;
+  const activeWorldLabel = isExoplanet
+    ? `Exoplanet #${worldNumber} · ${planetName}`
+    : 'World #1 · Homeworld';
+
+  // 2. Live Seasonal Festival / Town Ceremony (Wave 52/53 Town Memoirs + Wave 13 Tavern Festivals)
+  let activeFestivalName: string | null = null;
+  const townMemoirs = decodeWave54TownMemoirsReadOnly(stateRec, le);
+  const liveTownFest = townMemoirs?.activeFestival;
+  if (
+    liveTownFest &&
+    typeof liveTownFest.endsOnDay === 'number' &&
+    liveTownFest.endsOnDay >= currentDay
+  ) {
+    const catalogSpec = TOWN_FESTIVAL_CATALOG[liveTownFest.id];
+    activeFestivalName = sanitizeWave54PlainText(
+      liveTownFest.name || catalogSpec?.name,
+      'Seasonal Festival',
+      32
+    );
+  }
+  if (!activeFestivalName) {
+    const civicRec = asRecord(stateRec?.civicPolitics16);
+    const festHistory = Array.isArray(civicRec?.festivalHistory)
+      ? (civicRec.festivalHistory as Array<Record<string, unknown>>)
+      : [];
+    for (let i = festHistory.length - 1; i >= 0; i -= 1) {
+      const entry = asRecord(festHistory[i]);
+      if (!entry) continue;
+      const entryDay = typeof entry.day === 'number' && Number.isFinite(entry.day) ? Math.floor(entry.day) : 0;
+      const endsOnDay =
+        typeof entry.endsOnDay === 'number' && Number.isFinite(entry.endsOnDay)
+          ? Math.floor(entry.endsOnDay)
+          : entryDay;
+      if (entry.active === true || (entryDay > 0 && currentDay >= entryDay && currentDay <= endsOnDay)) {
+        const rawKind = typeof entry.kind === 'string' ? entry.kind.trim().toLowerCase() : '';
+        const mapped = WAVE54_TAVERN_FESTIVAL_LABELS[rawKind];
+        activeFestivalName = sanitizeWave54PlainText(
+          mapped || (typeof entry.title === 'string' ? entry.title : rawKind),
+          'Colony Festival',
+          32
+        );
+        break;
+      }
+    }
+  }
+  const activeFestivalLabel = activeFestivalName ? `Festival Live · ${activeFestivalName}` : null;
+
+  // 3. Urgent Alert (Priority: Crusade Ultimatum -> Daughter Colony Raid -> Frontier Raid)
+  let urgentAlertKind: Wave54WatchUrgentAlertKind = null;
+  let urgentAlertLabel: string | null = null;
+
+  const geo = decodeWave54RivalGeopoliticsReadOnly(stateRec, le);
+  if (geo) {
+    const activeUltimatums = Array.isArray(geo.activeUltimatums) ? geo.activeUltimatums : [];
+    const activeCrusadeRaids = Array.isArray(geo.activeRaidAlerts) ? geo.activeRaidAlerts : [];
+    if (activeUltimatums.length > 0) {
+      const sorted = [...activeUltimatums].sort((a, b) => (a.deadlineDay ?? 999) - (b.deadlineDay ?? 999));
+      const top = sorted[0];
+      const empireSpec = top.empireId ? RIVAL_EMPIRE_CATALOG[top.empireId] : undefined;
+      const empireName = sanitizeWave54PlainText(
+        top.empireName || empireSpec?.name,
+        'Rival Empire',
+        26
+      );
+      const daysLeft = Math.max(0, Math.floor((top.deadlineDay ?? currentDay) - currentDay));
+      const timerText = daysLeft === 0 ? 'Due Today' : `${daysLeft}d left`;
+      urgentAlertKind = 'crusade_ultimatum';
+      urgentAlertLabel = `Crusade Ultimatum · ${empireName} (${timerText})`;
+    } else if (activeCrusadeRaids.length > 0) {
+      const topRaid = activeCrusadeRaids[0];
+      const empireSpec = topRaid.empireId ? RIVAL_EMPIRE_CATALOG[topRaid.empireId] : undefined;
+      const empireName = sanitizeWave54PlainText(
+        topRaid.empireName || empireSpec?.name,
+        'Rival Empire',
+        26
+      );
+      urgentAlertKind = 'crusade_ultimatum';
+      urgentAlertLabel = `Crusade Ultimatum · ${empireName} Marching`;
+    }
+  }
+
+  if (!urgentAlertKind && offworld && Array.isArray(offworld.daughterColonies)) {
+    const raidedOutposts = offworld.daughterColonies.filter(
+      (c) => Boolean(c && (c.activeRaid || c.status === 'under_raid'))
+    );
+    if (raidedOutposts.length > 0) {
+      urgentAlertKind = 'daughter_colony_raid';
+      if (raidedOutposts.length === 1) {
+        const name = sanitizeWave54PlainText(raidedOutposts[0].name, 'Daughter Outpost', 24);
+        urgentAlertLabel = `Daughter Colony Raid · ${name}`;
+      } else {
+        urgentAlertLabel = `Daughter Colony Raid · ${raidedOutposts.length} Outposts`;
+      }
+    }
+  }
+
+  if (!urgentAlertKind) {
+    const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+    const activeRaiders = pawns.filter(
+      (p) => p && p.faction === 'raider' && !p.dead && !p.downed && !p.fleeing && isAtCamp(p)
+    ).length;
+    const siegeRec = asRecord(le?.strategicSiege);
+    const siegeRaid = asRecord(siegeRec?.activeRaid);
+    const siegeActive = Boolean(
+      siegeRaid &&
+        siegeRaid.phase !== 'repelled' &&
+        typeof siegeRaid.raidersAlive === 'number' &&
+        siegeRaid.raidersAlive > 0
+    );
+    if (activeRaiders > 0) {
+      urgentAlertKind = 'frontier_raid';
+      urgentAlertLabel = `Frontier Raid · ${activeRaiders} ${activeRaiders === 1 ? 'Raider' : 'Raiders'} at Camp`;
+    } else if (state?.pendingRaidNegotiation) {
+      urgentAlertKind = 'frontier_raid';
+      urgentAlertLabel = 'Frontier Raid · Parley Pending';
+    } else if (state?.defense || siegeActive) {
+      urgentAlertKind = 'frontier_raid';
+      urgentAlertLabel = 'Frontier Raid · Perimeter Alert';
+    }
+  }
+
+  // 4. Grid Health (City Grid Score + Schoolhouse + Net Power Headroom)
+  const gridBadge = buildWave49WatchCivGridBadge(state);
+  const validGrid = hasValidWatchTileGrid(state);
+  const powerSnap = validGrid
+    ? getColonyPower(state)
+    : { generated: 0, demand: 0, powered: false, storedWh: 0, maxWh: 0 };
+  const powerGeneratedW = Number.isFinite(powerSnap.generated) ? Math.round(powerSnap.generated) : 0;
+  const powerDemandW = Number.isFinite(powerSnap.demand) ? Math.round(powerSnap.demand) : 0;
+  const powerHeadroomW = gridBadge.solarFlare ? 0 : powerGeneratedW - powerDemandW;
+
+  const schoolTag = gridBadge.schoolhouseActive ? 'School Active' : 'School Pending';
+  const powerTag = gridBadge.solarFlare
+    ? 'Solar Flare 0W'
+    : powerHeadroomW > 0
+      ? `+${formatWatchCommaInt(powerHeadroomW)}W`
+      : powerHeadroomW < 0
+        ? `-${formatWatchCommaInt(Math.abs(powerHeadroomW))}W Deficit`
+        : '0W Net';
+  const gridHealthLabel = `Grid ${gridBadge.layoutScore}/100 · ${schoolTag} · ${powerTag}`;
+
+  const summaryParts = [
+    activeWorldLabel,
+    activeFestivalLabel,
+    urgentAlertLabel,
+    gridHealthLabel,
+  ].filter((part): part is string => Boolean(part));
+
+  return {
+    worldNumber,
+    isExoplanet,
+    planetName,
+    activeWorldLabel,
+    activeFestivalName,
+    activeFestivalLabel,
+    urgentAlertKind,
+    urgentAlertLabel,
+    gridScore: gridBadge.layoutScore,
+    schoolhouseActive: gridBadge.schoolhouseActive,
+    powerHeadroomW,
+    powerGeneratedW,
+    powerDemandW,
+    solarFlare: gridBadge.solarFlare,
+    gridHealthLabel,
+    statusSummaryLine: summaryParts.join(' · '),
+  };
+}
+
 interface WatchBarProps {
   state: GameState;
   follow: string | null;
@@ -1772,6 +2126,19 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
     () => (aiMindOpen ? buildWave49WatchCivGridBadge(state) : null),
     [aiMindOpen, state, state.day, spotlightBucket, state.gridVersion, liveMindTickKey]
   );
+  const mobileAudit = useMemo(
+    () => (aiMindOpen ? buildWave54WatchBarMobileAudit(state) : null),
+    [
+      aiMindOpen,
+      state,
+      state.day,
+      spotlightBucket,
+      state.gridVersion,
+      state.alerts.length,
+      state.pawns.length,
+      liveMindTickKey,
+    ]
+  );
   const showPulseStrip =
     true ||
     autopilotActive ||
@@ -1808,21 +2175,22 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
     data-mandate={active ? 'hands-free' : state.autonomy?.policy.mode ?? 'manual'}
     className="rp-watch rw-watch">
     <div className="rw-bar rw-nav">
-      <button onClick={onExit} aria-label="Exit Watch" title="Exit Watch"><ArrowLeft size={20}/></button>
+      <button onClick={onExit} aria-label="Exit Watch" title="Exit Watch" className="min-h-[44px] min-w-[44px]"><ArrowLeft size={20}/></button>
       <div className="rw-clock"><span>Day {state.day}</span><b>{clock}</b></div>
       {handsFreeAvailable(state) && <button aria-label="Hands-free" title="Hands-free" aria-pressed={active}
-        className="rw-mandate" data-testid="watch-mandate" onClick={()=>openPanel({kind:'mandate'})}>
+        className="rw-mandate min-h-[44px]" data-testid="watch-mandate" onClick={()=>openPanel({kind:'mandate'})}>
         <span>Hands-<wbr/>free</span>{active && <small><Radio size={13}/> On</small>}
       </button>}
       <button onClick={()=>onSpeed(paused ? state.lastActiveSpeed ?? 1 : 0)}
         aria-label={paused ? 'Play simulation' : 'Pause simulation'}
         title={'Day '+state.day+' · '+clock}
-        className={'rw-pause '+(paused ? 'rim-btn-brass' : 'rim-btn-steel')}>
+        className={'rw-pause min-h-[44px] '+(paused ? 'rim-btn-brass' : 'rim-btn-steel')}>
         <span>{paused ? <Play size={17} fill="currentColor"/> : <Pause size={17} fill="currentColor"/>}
           <span className="rw-compact-time">D{state.day}</span></span>
         <b className="rw-compact-time">{clock}</b>
       </button>
       {([1,2,3,5] as const).map(speed=><button key={speed} aria-pressed={state.speed===speed}
+        className="min-h-[44px] min-w-[44px]"
         onClick={()=>onSpeed(speed)} aria-label={'Set speed '+speed+'x'}>{speed}×</button>)}
     </div>
     {showRaidScales && (
@@ -1839,7 +2207,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
           else openPanel({ kind: 'transcript' });
         }}
         aria-label={`Live scene spotlight: ${spotlight.badge}. ${spotlight.headline}. ${spotlight.subline}`}
-        className={`mt-1.5 w-[min(100%,440px)] min-h-[44px] px-2.5 py-1.5 rounded-2xl border shadow-md pointer-events-auto flex items-center justify-between gap-2 text-left transition ${spotlightTone}`}
+        className={`mt-1.5 w-[min(100%,440px)] min-h-[44px] min-w-0 px-2.5 py-1.5 rounded-2xl border shadow-md pointer-events-auto flex items-center justify-between gap-2 text-left transition ${spotlightTone}`}
       >
         <span className="flex items-center gap-2 min-w-0 flex-1">
           <span className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${spotlightBadgeTone}`}>
@@ -1864,7 +2232,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
     {showPulseStrip && (
       <div
         data-testid="watch-district-pulse"
-        className="rf-watch-pulse-strip mt-1.5 w-[min(100%,440px)] sm:w-full sm:max-w-[calc(100vw-24px)] pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
+        className="rf-watch-pulse-strip mt-1.5 w-[min(100%,440px)] sm:w-full sm:max-w-[calc(100vw-24px)] min-w-0 pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5"
       >
         {pendingMortalChoice && (
           <button
@@ -1872,10 +2240,10 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             data-testid="watch-mortal-pill"
             onClick={() => onOpenMortalChoice?.()}
             aria-label={`Mortal Choice awaiting for ${pendingMortalChoice.pawnName}`}
-            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#3A1718]/95 border border-[#E56358]/75 text-[#FFB4AC] text-xs font-extrabold shadow-md flex items-center gap-1.5 transition hover:bg-[#491D1F]"
+            className="shrink-0 whitespace-nowrap min-h-[44px] min-w-0 px-2.5 rounded-full bg-[#3A1718]/95 border border-[#E56358]/75 text-[#FFB4AC] text-xs font-extrabold shadow-md flex items-center gap-1.5 transition hover:bg-[#491D1F]"
           >
             <Skull size={14} className="shrink-0" />
-            <span>Mortal Choice · {pendingMortalChoice.pawnName}</span>
+            <span className="max-w-[175px] truncate sm:max-w-[260px]">Mortal Choice · {pendingMortalChoice.pawnName}</span>
           </button>
         )}
         {pendingStorylet && (
@@ -1884,7 +2252,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             data-testid="watch-storylet-pill"
             onClick={() => onOpenStorylet?.()}
             aria-label={`Storylet awaiting decision: ${pendingStorylet.title}`}
-            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-md flex items-center gap-1.5 transition hover:bg-[#3B2D19]"
+            className="shrink-0 whitespace-nowrap min-h-[44px] min-w-0 px-2.5 rounded-full bg-[#2E2314]/95 border border-[#E8AD55]/75 text-[#FFD28A] text-xs font-bold shadow-md flex items-center gap-1.5 transition hover:bg-[#3B2D19]"
           >
             <BookOpen size={14} className="shrink-0" />
             <span className="max-w-[160px] truncate sm:max-w-[240px]">{pendingStorylet.title}</span>
@@ -1966,7 +2334,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
                 ? `Leader Decree${villageHud.electedLeader ? ` (${villageHud.electedLeader.name})` : ''}: ${villageHud.activeDecree.text}`
                 : `Leader: ${villageHud.electedLeader?.name ?? 'Colony'}`
             }
-            className="shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full bg-[#15252E]/94 border border-[#65B5CE]/55 text-[#DCEFF5] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#98DBEC]"
+            className="shrink-0 whitespace-nowrap min-h-[44px] min-w-0 px-2.5 rounded-full bg-[#15252E]/94 border border-[#65B5CE]/55 text-[#DCEFF5] text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition hover:border-[#98DBEC]"
           >
             <Crown size={13} className="text-[#98DBEC] shrink-0" aria-hidden />
             <span className="max-w-[170px] truncate sm:max-w-[260px]">{leaderPillText}</span>
@@ -2002,7 +2370,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             }}
             aria-label={`Frontier Trade Pulse: ${tradePulse.detail}`}
             title={tradePulse.detail}
-            className={`shrink-0 whitespace-nowrap min-h-[44px] px-2.5 rounded-full border text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition ${
+            className={`shrink-0 whitespace-nowrap min-h-[44px] min-w-0 px-2.5 rounded-full border text-[11px] font-bold shadow-sm flex items-center gap-1.5 transition ${
               tradePulse.kind === 'contract_ready'
                 ? 'bg-[#162C23]/94 border-[#71BD88]/65 text-[#B4F0C8] hover:border-[#9CE3B2]'
                 : 'bg-[#2B2214]/94 border-[#E8AD55]/60 text-[#FFD996] hover:border-[#FFE5B4]'
@@ -2063,7 +2431,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
       </div>
     )}
     <div className="rw-lower">
-      {resumeLabel && <button className="rw-bar rw-resume" onClick={()=>onFollow('director')}>
+      {resumeLabel && <button className="rw-bar rw-resume min-h-[44px] whitespace-nowrap" onClick={()=>onFollow('director')}>
         <ScanEye size={17}/> Resume camera
       </button>}
       <div className="rw-bar rw-feed">
@@ -2078,7 +2446,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               else openPanel({ kind: 'transcript' });
             }}
             aria-label={`AI Council decision: ${councilTicker.line}`}
-            className="w-full min-h-[44px] px-3 py-1.5 border-b border-white/10 text-left flex items-center gap-2 text-xs text-[#E4EFF2] hover:bg-white/5 transition"
+            className="w-full min-h-[44px] min-w-0 px-3 py-1.5 border-b border-white/10 text-left flex items-center gap-2 text-xs text-[#E4EFF2] hover:bg-white/5 transition"
           >
             <span className={`shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold uppercase tracking-wide ${councilBadgeTone}`}>
               <Bot size={11} />
@@ -2087,23 +2455,23 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
             <span className="min-w-0 flex-1 truncate font-medium">{councilTicker.line}</span>
           </button>
         )}
-        {(captions || background) && <div className="rw-speaking">
-          <button className="rw-face" onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}
+        {(captions || background) && <div className="rw-speaking min-w-0">
+          <button className="rw-face min-h-[44px] min-w-[44px]" onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})}
             aria-label={actor ? 'About '+actor.name : 'View transcript'}>
             {actor ? <CharacterPortraitSVG pawn={actor} size={46} animate={false}/> : <History size={20}/>}
           </button>
-          <button data-plan-source="watch" className="rw-words" onClick={openMessage}
+          <button data-plan-source="watch" className="rw-words min-h-[44px] min-w-0" onClick={openMessage}
             onPointerDown={()=>{pressed.current=read;}}
             onPointerCancel={()=>{pressed.current=null;}}
             onKeyDown={()=>{pressed.current=null;}}
             aria-label={(target?.result ? 'Project result' : target ? 'Colony plans' : heading) + ' · ' + line}>
-            <span className="rw-byline"><strong>{heading}</strong>
-              {event && <small>{watchTopic(event)}{read.story?' ›':''}
+            <span className="rw-byline min-w-0"><strong className="truncate">{heading}</strong>
+              {event && <small className="truncate">{watchTopic(event)}{read.story?' ›':''}
                 {' · '}{eventClock(state,event).slice(-5)}</small>}
               {observation && !event && !background && <small>{eventClock(state,observation).slice(-5)}</small>}
               {background && <small>Paused</small>}
             </span>
-            <span className="rw-line" data-testid="watch-caption" key={event?.id}>{line}</span>
+            <span className="rw-line break-words" data-testid="watch-caption" key={event?.id}>{line}</span>
           </button>
         </div>}
         <div className="rw-tools">
@@ -2123,7 +2491,7 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               {crew.map(p=><option key={p.id} value={p.id}>Follow {p.name}</option>)}
             </select>
           </label>
-          <button onClick={()=>openPanel({kind:'transcript'})} aria-label="Transcript" title="Transcript and captions" className="shrink-0">
+          <button onClick={()=>openPanel({kind:'transcript'})} aria-label="Transcript" title="Transcript and captions" className="min-h-[44px] min-w-[44px] shrink-0">
             {captions ? <History size={18}/> : <Captions size={18}/>}
           </button>
           {onOpenLiveDrama && (
@@ -2139,11 +2507,11 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
               <span>Mind</span>
             </button>
           )}
-          <button onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})} className="shrink-0 whitespace-nowrap">Why?</button>
-          <button onClick={()=>onPlans()} aria-label="Plans" title="Plans" className="rw-plans shrink-0 whitespace-nowrap">
+          <button onClick={()=>openPanel(actor ? prompt : {kind:'transcript'})} className="min-h-[44px] shrink-0 whitespace-nowrap">Why?</button>
+          <button onClick={()=>onPlans()} aria-label="Plans" title="Plans" className="rw-plans min-h-[44px] shrink-0 whitespace-nowrap">
             <ClipboardList size={20}/><span>Plans</span>
           </button>
-          {active && <button onClick={()=>openPanel({kind:'takeover'})} className="rw-take shrink-0 whitespace-nowrap">Take over</button>}
+          {active && <button onClick={()=>openPanel({kind:'takeover'})} className="rw-take min-h-[44px] shrink-0 whitespace-nowrap">Take over</button>}
         </div>
       </div>
     </div>
@@ -2321,6 +2689,72 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
                     />
                     <span className="truncate">{civGridBadge.zeroPointPowerLabel}</span>
                   </div>
+                </div>
+              )}
+              {mobileAudit && (
+                <div
+                  data-testid="wave54-watch-mobile-audit"
+                  aria-label={mobileAudit.statusSummaryLine}
+                  className="mt-1.5 pt-1.5 border-t border-slate-800/80 flex flex-col sm:flex-row sm:flex-wrap gap-1.5 min-w-0 overflow-hidden"
+                >
+                  <div
+                    data-testid="wave54-watch-world-badge"
+                    title={mobileAudit.activeWorldLabel}
+                    className={`rounded-lg border px-2 py-1 flex items-center gap-1.5 min-w-0 text-[10px] font-bold ${
+                      mobileAudit.isExoplanet
+                        ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200'
+                        : 'bg-slate-900/85 border-slate-700/60 text-slate-200'
+                    }`}
+                  >
+                    <Globe
+                      size={11}
+                      className={mobileAudit.isExoplanet ? 'text-cyan-300 shrink-0' : 'text-sky-300 shrink-0'}
+                      aria-hidden
+                    />
+                    <span className="truncate break-words">{mobileAudit.activeWorldLabel}</span>
+                  </div>
+                  <div
+                    data-testid="wave54-watch-grid-health-badge"
+                    title={mobileAudit.gridHealthLabel}
+                    className={`rounded-lg border px-2 py-1 flex items-center gap-1.5 min-w-0 text-[10px] font-bold rf-nums ${
+                      mobileAudit.solarFlare || mobileAudit.powerHeadroomW < 0
+                        ? 'bg-amber-500/15 border-amber-400/45 text-amber-200'
+                        : 'bg-emerald-500/10 border-emerald-400/35 text-emerald-200'
+                    }`}
+                  >
+                    <Zap
+                      size={11}
+                      className={
+                        mobileAudit.solarFlare || mobileAudit.powerHeadroomW < 0
+                          ? 'text-amber-300 shrink-0'
+                          : 'text-emerald-300 shrink-0'
+                      }
+                      aria-hidden
+                    />
+                    <span className="truncate break-words">{mobileAudit.gridHealthLabel}</span>
+                  </div>
+                  {mobileAudit.activeFestivalLabel && (
+                    <div
+                      data-testid="wave54-watch-festival-badge"
+                      title={mobileAudit.activeFestivalLabel}
+                      className="rounded-lg bg-amber-500/15 border border-amber-400/45 px-2 py-1 flex items-center gap-1.5 min-w-0 text-[10px] font-bold text-amber-200"
+                    >
+                      <Sparkles size={11} className="text-amber-300 shrink-0" aria-hidden />
+                      <span className="truncate break-words">{mobileAudit.activeFestivalLabel}</span>
+                    </div>
+                  )}
+                  {mobileAudit.urgentAlertLabel && (
+                    <div
+                      data-testid="wave54-watch-urgent-alert-badge"
+                      data-alert-kind={mobileAudit.urgentAlertKind ?? undefined}
+                      role="status"
+                      title={mobileAudit.urgentAlertLabel}
+                      className="rounded-lg bg-rose-950/90 border border-rose-400/60 px-2 py-1 flex items-center gap-1.5 min-w-0 text-[10px] font-extrabold text-rose-200"
+                    >
+                      <AlertTriangle size={11} className="text-rose-300 shrink-0" aria-hidden />
+                      <span className="truncate break-words">{mobileAudit.urgentAlertLabel}</span>
+                    </div>
+                  )}
                 </div>
               )}
             </section>

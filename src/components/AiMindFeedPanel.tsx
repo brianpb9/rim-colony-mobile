@@ -9,10 +9,13 @@ import {
   Clock,
   Copy,
   Cpu,
+  Globe,
   MessageSquare,
   Pause,
   Play,
+  Rocket,
   Search,
+  Shield,
   Sparkles,
   Users,
   X,
@@ -34,6 +37,22 @@ import {
   type InterAiDialogueIntent,
   type InterAiDialogueTurn,
 } from '../game/systems/aiThoughtStream';
+import {
+  deserializeAlienTechAscension,
+  type AlienTechAscensionState,
+} from '../game/systems/alienTechAscension';
+import {
+  deserializeLivingTownMemoirs,
+  type LivingTownMemoirsState,
+} from '../game/systems/livingTownMemoirs';
+import {
+  deserializeOffworldMigration,
+  type OffworldMigrationState,
+} from '../game/systems/offworldMigration';
+import {
+  deserializeRivalGeopolitics,
+  type RivalGeopoliticsState,
+} from '../game/systems/rivalGeopolitics';
 import type { GameState } from '../game/types';
 
 export type AiMindFeedTab = 'leader_mind' | 'ai_chat' | 'sim_actions';
@@ -73,6 +92,8 @@ export interface AiMindDecisionCardView {
   actorId: string;
   actorName: string;
   actorRoleLabel: string;
+  speakerBadge?: Wave54SpeakerBadge;
+  whyDecided?: string;
   brainSource: AiBrainSource;
   brainSourceBadge: 'Live LLM' | 'Colony Brain';
   category: AiThoughtCategory;
@@ -94,6 +115,7 @@ export interface AiMindDialogueBubbleView {
   speakerId: string;
   speakerName: string;
   speakerRoleLabel: string;
+  speakerBadge?: Wave54SpeakerBadge;
   targetName: string;
   routeLabel: string;
   intent: InterAiDialogueIntent;
@@ -148,6 +170,7 @@ export interface AiMindFeedPanelProps {
   state?: GameState | null;
   initialTab?: AiMindFeedTab;
   initialInnovCategory?: Wave44AiMindInnovCategory;
+  initialClarityCategory?: Wave54AiMindClarityCategory;
   onClose?: () => void;
   onSelectActor?: (actorId: string) => void;
   className?: string;
@@ -302,35 +325,60 @@ export function buildAiMindFeedViewModel(
         .map((opt) => {
           const score = Math.max(0, Math.min(100, Math.round(opt.score)));
           return {
-            label: sanitizeHumanDisplayText(opt.label) || 'Evaluate option',
+            label: sanitizeWave54AiMindText(opt.label, 'Evaluate option'),
             score,
             barWidthPct: Math.max(8, score),
             chosen: Boolean(opt.chosen),
             rejectedReason: opt.chosen
               ? null
               : opt.rejectedReason
-                ? sanitizeHumanDisplayText(opt.rejectedReason)
+                ? sanitizeWave54AiMindText(opt.rejectedReason)
                 : 'Lower priority score for current conditions.',
           };
         });
 
-      const outcomeText = t.outcome ? sanitizeHumanDisplayText(t.outcome) : '';
+      const actorName = sanitizeWave54AiMindText(t.actorName, 'Leader AI');
+      const actorRoleLabel = formatActorRoleLabel(t.actorRole);
+      const situationText = sanitizeWave54AiMindText(t.situation);
+      const decisionText = sanitizeWave54AiMindText(t.decision);
+      const actionText = sanitizeWave54AiMindText(t.actionTaken);
+      const outcomeText = t.outcome ? sanitizeWave54AiMindText(t.outcome) : '';
+      const speakerBadge = resolveWave54SpeakerBadge({
+        actorId: t.actorId,
+        actorRole: t.actorRole,
+        actorName,
+        kind: 'decision',
+        category: t.category,
+      });
+      const chosenOpt = options.find((o) => o.chosen) ?? options[0];
+      const rejectedOpt = options.find((o) => !o.chosen);
+      const whyDecided = buildWave54CompactWhyDecided({
+        situation: situationText,
+        chosenLabel: chosenOpt?.label,
+        chosenScore: chosenOpt?.score,
+        rejectedReason: rejectedOpt?.rejectedReason ?? undefined,
+        decision: decisionText,
+        actionTaken: actionText,
+      });
+
       return {
         id: t.id,
         day: t.day,
         hour: t.hour,
         timestamp: formatAiTimestamp(t.day, t.hour),
         actorId: t.actorId,
-        actorName: sanitizeHumanDisplayText(t.actorName) || 'Leader AI',
-        actorRoleLabel: formatActorRoleLabel(t.actorRole),
+        actorName,
+        actorRoleLabel,
+        speakerBadge,
+        whyDecided,
         brainSource: t.brainSource,
         brainSourceBadge: formatBrainSourceLabel(t.brainSource),
         category: t.category,
         categoryLabel: formatCategoryLabel(t.category),
-        situation: sanitizeHumanDisplayText(t.situation),
+        situation: situationText,
         options,
-        decision: sanitizeHumanDisplayText(t.decision),
-        actionTaken: sanitizeHumanDisplayText(t.actionTaken),
+        decision: decisionText,
+        actionTaken: actionText,
         outcome: outcomeText || 'In progress — awaiting field report.',
         hasOutcome: outcomeText.length > 0,
         linkedDialogueCount: dialogueCountByDecision.get(t.id) ?? 0,
@@ -356,10 +404,16 @@ export function buildAiMindFeedViewModel(
     .flatMap((group) => group.turns.slice().sort((a, b) => a.id - b.id));
 
   const dialogueBubbles: AiMindDialogueBubbleView[] = orderedDialogues.map((d) => {
-    const speakerName = sanitizeHumanDisplayText(d.speakerName) || 'Colonist';
-    const speakerRoleLabel = sanitizeHumanDisplayText(d.speakerRole) || 'Specialist';
-    const targetName = sanitizeHumanDisplayText(d.targetName) || 'Leader AI';
+    const speakerName = sanitizeWave54AiMindText(d.speakerName, 'Colonist');
+    const speakerRoleLabel = sanitizeWave54AiMindText(d.speakerRole, 'Specialist');
+    const targetName = sanitizeWave54AiMindText(d.targetName, 'Leader AI');
     const linkedThought = d.linkedDecisionId != null ? thoughtById.get(d.linkedDecisionId) : undefined;
+    const speakerBadge = resolveWave54SpeakerBadge({
+      actorId: d.speakerId,
+      actorRole: d.speakerRole,
+      actorName: speakerName,
+      kind: 'dialogue',
+    });
     return {
       id: d.id,
       day: d.day,
@@ -368,13 +422,14 @@ export function buildAiMindFeedViewModel(
       speakerId: d.speakerId,
       speakerName,
       speakerRoleLabel,
+      speakerBadge,
       targetName,
       routeLabel: `${formatSpeakerHeader(speakerName, speakerRoleLabel)} -> ${targetName}`,
       intent: d.intent,
       intentLabel: formatDialogueIntentLabel(d.intent),
-      message: sanitizeHumanDisplayText(d.message),
+      message: sanitizeWave54AiMindText(d.message),
       linkedDecisionId: d.linkedDecisionId ?? null,
-      linkedDecisionLabel: linkedThought ? sanitizeHumanDisplayText(linkedThought.decision) : null,
+      linkedDecisionLabel: linkedThought ? sanitizeWave54AiMindText(linkedThought.decision) : null,
       isLeaderSpeaker: isLeaderIdentity(d.speakerId, d.speakerRole),
     };
   });
@@ -388,17 +443,17 @@ export function buildAiMindFeedViewModel(
       hour: t.hour,
       timestamp: formatAiTimestamp(t.day, t.hour),
       actorId: t.actorId,
-      actorName: sanitizeHumanDisplayText(t.actorName) || 'Leader AI',
+      actorName: sanitizeWave54AiMindText(t.actorName, 'Leader AI'),
       actorRoleLabel: formatActorRoleLabel(t.actorRole),
       kind: 'decision',
       badgeLabel: formatCategoryLabel(t.category),
-      headline: sanitizeHumanDisplayText(t.decision),
-      detail: sanitizeHumanDisplayText(t.actionTaken),
-      outcome: t.outcome ? sanitizeHumanDisplayText(t.outcome) : null,
+      headline: sanitizeWave54AiMindText(t.decision),
+      detail: sanitizeWave54AiMindText(t.actionTaken),
+      outcome: t.outcome ? sanitizeWave54AiMindText(t.outcome) : null,
       brainSourceBadge: formatBrainSourceLabel(t.brainSource),
     })),
     ...filtered.dialogues.map((d): AiMindSimActionRowView => {
-      const targetName = sanitizeHumanDisplayText(d.targetName) || 'Leader AI';
+      const targetName = sanitizeWave54AiMindText(d.targetName, 'Leader AI');
       const intentLabel = formatDialogueIntentLabel(d.intent);
       return {
         id: `dialogue-${d.id}`,
@@ -407,12 +462,12 @@ export function buildAiMindFeedViewModel(
         hour: d.hour,
         timestamp: formatAiTimestamp(d.day, d.hour),
         actorId: d.speakerId,
-        actorName: sanitizeHumanDisplayText(d.speakerName) || 'Colonist',
-        actorRoleLabel: sanitizeHumanDisplayText(d.speakerRole) || 'Specialist',
+        actorName: sanitizeWave54AiMindText(d.speakerName, 'Colonist'),
+        actorRoleLabel: sanitizeWave54AiMindText(d.speakerRole, 'Specialist'),
         kind: 'dialogue',
         badgeLabel: intentLabel,
         headline: `${intentLabel} to ${targetName}`,
-        detail: sanitizeHumanDisplayText(d.message),
+        detail: sanitizeWave54AiMindText(d.message),
         outcome: null,
         brainSourceBadge: null,
       };
@@ -580,8 +635,17 @@ interface Wave44StateLike {
     dynastyInnov?: unknown;
     aiMindStream?: AiMindStreamState | null;
     aiThoughtStream?: AiMindStreamState | null;
+    rivalGeopolitics?: unknown;
+    townMemoirs?: unknown;
+    offworld?: unknown;
+    activeExoplanet?: unknown;
+    alienAscension?: unknown;
+    storyteller?: unknown;
   };
   wave43DynastyInnov?: unknown;
+  wave46AlienAscension?: unknown;
+  wave47Storyteller?: unknown;
+  wave50Offworld?: unknown;
   aiMindStream?: AiMindStreamState | null;
   aiThoughtStream?: AiMindStreamState | null;
 }
@@ -653,20 +717,7 @@ function titleCaseWave44Words(text: string): string {
 }
 
 function cleanWave44Text(raw: unknown, fallback = ''): string {
-  if (typeof raw !== 'string') return fallback;
-  const trimmed = raw.trim();
-  if (!trimmed) return fallback;
-  const base = sanitizeHumanDisplayText(trimmed);
-  const deSnaked = base.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/gi, (token) => {
-    const cleaned = token
-      .replace(/^w\d+_col_\d+$/i, 'Colonist')
-      .replace(/^pawn_\d+$/i, 'Colonist')
-      .replace(/^col_\d+$/i, 'Colonist')
-      .replace(/_/g, ' ');
-    return titleCaseWave44Words(cleaned);
-  });
-  const collapsed = deSnaked.replace(/\s+/g, ' ').trim();
-  return collapsed || fallback;
+  return sanitizeWave54AiMindText(raw, fallback);
 }
 
 function humanizeWave44Identifier(raw: unknown, fallback: string): string {
@@ -1133,11 +1184,940 @@ export function buildWave44AiMindInnovViewModel(
   };
 }
 
+// ============================================================================
+// Wave 54 Track 2 — Mobile AI Mind Stream Clarity & Living-World Readability
+// ============================================================================
+
+export type Wave54AiMindClarityCategory =
+  | 'all'
+  | 'leader'
+  | 'crew'
+  | 'geopolitics'
+  | 'festivals_kids'
+  | 'alien_tech';
+
+export type Wave54SpeakerBadge =
+  | 'Leader AI'
+  | 'Crew Dialogue'
+  | 'Colony Steward'
+  | 'Diplomatic Envoy';
+
+export interface Wave54ClarityCategoryChip {
+  id: Wave54AiMindClarityCategory;
+  label: 'All' | 'Leader' | 'Crew' | 'Geopolitics' | 'Festivals & Kids' | 'Alien & Tech';
+  count: number;
+}
+
+export interface Wave54AiMindClarityEntryView {
+  id: string;
+  day: number;
+  timestamp: string;
+  speakerName: string;
+  speakerBadge: Wave54SpeakerBadge;
+  primaryCategory: Exclude<Wave54AiMindClarityCategory, 'all'>;
+  categories: Exclude<Wave54AiMindClarityCategory, 'all'>[];
+  categoryLabel: 'Leader' | 'Crew' | 'Geopolitics' | 'Festivals & Kids' | 'Alien & Tech';
+  headline: string;
+  whyDecided: string;
+  actionSummary: string;
+  kind: 'decision' | 'dialogue' | 'world_event';
+  sortOrder: number;
+}
+
+export interface Wave54AiMindClaritySummary {
+  activeCategory: Wave54AiMindClarityCategory;
+  categoryChips: Wave54ClarityCategoryChip[];
+  counts: {
+    all: number;
+    leader: number;
+    crew: number;
+    geopolitics: number;
+    festivals_kids: number;
+    alien_tech: number;
+  };
+  entries: Wave54AiMindClarityEntryView[];
+  visibleEntries: Wave54AiMindClarityEntryView[];
+  speakerBadgeCounts: Record<Wave54SpeakerBadge, number>;
+  hasAnyData: boolean;
+  emptyStateMessage: string;
+}
+
+export type Wave54ClarityEntriesInput =
+  | AiMindStreamState
+  | readonly (
+      | AiThoughtEntry
+      | InterAiDialogueTurn
+      | AiMindDecisionCardView
+      | AiMindDialogueBubbleView
+      | Wave44StreamEntryView
+      | Record<string, unknown>
+    )[]
+  | null
+  | undefined;
+
+const WAVE54_TOKEN_LABELS: Readonly<Record<string, string>> = {
+  convene_peace_summit: 'Peace Summit',
+  counter_crusade_envoy: 'Counter-Crusade Envoy',
+  found_daughter_colony: 'Daughter Colony',
+  reinforce_daughter_colony: 'Reinforce Daughter Colony',
+  xeno_forge: 'Xeno-Forge',
+  xeno_lab: 'Xeno-Decoding Lab',
+  android_cradle: 'Android Ascension Cradle',
+  synth_kitchen: 'Molecular Synth-Kitchen',
+  zero_point_gen: 'Zero-Point Reactor',
+  bio_alloy_wall: 'Bio-Alloy Citadel Wall',
+  dream_dome: 'Holographic Dream-Dome',
+  grav_pad: 'Anti-Grav Skimmer Pad',
+  phase_gate: 'Phase-Gate Teleporter',
+  host_town_festival: 'Town Festival',
+  sponsor_schoolhouse_fest: 'Schoolhouse Festival',
+  sponsor_schooling: 'Apprentice Schooling',
+  school_desk: 'Schoolhouse',
+  commission_alien_forge: 'Xeno-Forge Commission',
+  expand_city_avenues: 'City Avenues',
+  fund_innovation: 'Colony Innovation',
+  propose_frontier_doctrine: 'Frontier Doctrine',
+  iron_crown_dominion: 'Iron Crown Dominion',
+  solstice_synod: 'Solstice Synod',
+  ashen_freehold: 'Ashen Freehold',
+  emerald_covenant: 'Emerald Covenant',
+  cyber_archon_cult: 'Cyber-Archon Cult',
+  pay_tribute: 'Pay Tribute',
+  summit_parley: 'Summit Parley',
+  defy_crusade: 'Defy Crusade',
+  spring_blossom_fair: 'Spring Blossom Fair',
+  midsummer_harvest_revel: 'Mid-Summer Harvest Revel',
+  autumn_lantern_parade: 'Autumn Lantern Parade',
+  winter_hearth_solstice: 'Winter Hearth Solstice',
+  grand_wedding_banquet: 'Grand Wedding Banquet',
+  schoolhouse_graduation_feast: 'Schoolhouse Graduation Feast',
+  alien_tech_exhibition: 'Alien Tech Exhibition',
+  mining_outpost: 'Deep-Vein Mining Outpost',
+  agrarian_breadbasket: 'River-Valley Breadbasket',
+  xeno_research_citadel: 'Xeno-Research Outpost',
+  verdant_gaia: 'Verdant Gaia-IV',
+  crystalline_forge: 'Crystalline Forge-IX',
+  archon_relic_world: 'Archon Prime',
+  crimson_frontier: 'Crimson Frontier',
+  xeno_drive_gravship: 'Xeno-Drive Gravship',
+  modular_starship: 'Modular Starship',
+  dual_fleet: 'Dual Interstellar Fleet',
+  alien_ascension: 'Alien Ascension',
+  offworld_voyage: 'Off-World Voyage',
+  masterwork_craft: 'Masterwork Craft',
+  battle_valor: 'Battle Valor',
+  under_raid: 'Under Raid',
+  leader_ai: 'Leader AI',
+  crew_ai: 'Crew Dialogue',
+  tactical_brain: 'Colony Brain',
+  llm_live: 'Live LLM',
+  dynamic_storyteller_director: 'Colony Storyteller',
+  geopolitics_council_ai: 'Diplomatic Envoy',
+  foreign_envoy_ai: 'Diplomatic Envoy',
+  colony_steward: 'Colony Steward',
+  alien_crash_rumor: 'Alien Crash Rumor',
+  harvest_miracle_festival: 'Harvest Miracle Festival',
+  rival_envoy_ultimatum: 'Rival Envoy Ultimatum',
+  dispatch_scouts: 'Dispatch Scouts',
+  verify_via_traders: 'Verify via Traders',
+  throw_grand_festival: 'Host Grand Festival',
+  quick_learner: 'Quick Learner',
+  iron_willed: 'Iron-Willed',
+  young_adult: 'Young Adult',
+};
+
+const WAVE54_GEOPOLITICS_RE =
+  /\b(geopolitic|crusade|ultimatum|peace\s+summit|summit|parley|envoy|diploma|rival\s+empire|iron\s+crown|solstice\s+synod|ashen\s+freehold|emerald\s+covenant|cyber-archon|coalition|treaty|tribute|bloc|daughter\s+colon|outpost\s+raid|reinforce\s+daughter|missionary|trade\s+pact|foreign)\b/i;
+
+const WAVE54_FESTIVALS_KIDS_RE =
+  /\b(festival|blossom\s+fair|harvest\s+revel|lantern\s+parade|hearth\s+solstice|wedding|banquet|graduation|schoolhouse|schooling|school|apprentice|child(?:ren)?|kid|kids|youth|mentor|memoir|memorial|dynasty|family|ceremony|celebrat|feast)\b/i;
+
+const WAVE54_ALIEN_TECH_RE =
+  /\b(alien|xeno|xeno-forge|xeno-decoding|xeno-research|xeno-drive|android|ascension|zero-point|bio-alloy|dream-dome|phase-gate|skimmer|gravship|starship|exoplanet|verdant\s+gaia|crystalline\s+forge|archon\s+prime|crimson\s+frontier|off-world|world\s*#\d+|blueprint|salvage|innovation|r&d|research|tech\b|prototype|bionic|cybernetic|breakthrough)\b/i;
+
+const WAVE54_CATEGORY_LABELS: Readonly<
+  Record<Exclude<Wave54AiMindClarityCategory, 'all'>, Wave54AiMindClarityEntryView['categoryLabel']>
+> = {
+  leader: 'Leader',
+  crew: 'Crew',
+  geopolitics: 'Geopolitics',
+  festivals_kids: 'Festivals & Kids',
+  alien_tech: 'Alien & Tech',
+};
+
+export function sanitizeWave54AiMindText(raw: unknown, fallback = ''): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+
+  // Replace explicit Wave 48-53 snake_case IDs BEFORE generic humanizer so exact domain labels win
+  const withExplicit = trimmed.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/gi, (token) => {
+    const lower = token.toLowerCase();
+    const mapped = WAVE54_TOKEN_LABELS[lower];
+    if (mapped) return mapped;
+    if (/^(?:w\d+_col_\d+|pawn_\d+|col_\d+)$/i.test(lower)) return 'Colonist';
+    return token;
+  });
+
+  const base = sanitizeHumanDisplayText(withExplicit);
+  const deSnaked = base.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/gi, (token) => {
+    const lower = token.toLowerCase();
+    const mapped = WAVE54_TOKEN_LABELS[lower];
+    if (mapped) return mapped;
+    const cleaned = lower
+      .replace(/^w\d+_col_\d+$/i, 'Colonist')
+      .replace(/^pawn_\d+$/i, 'Colonist')
+      .replace(/^col_\d+$/i, 'Colonist')
+      .replace(/_/g, ' ');
+    return titleCaseWave44Words(cleaned);
+  });
+
+  const normalized = deSnaked
+    .replace(/\bXeno Forge\b/g, 'Xeno-Forge')
+    .replace(/\bSchool Desk\b/g, 'Schoolhouse')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return normalized || fallback;
+}
+
+function normalizeWave54ClarityCategory(
+  category: Wave54AiMindClarityCategory | string | undefined
+): Wave54AiMindClarityCategory {
+  if (
+    category === 'leader' ||
+    category === 'crew' ||
+    category === 'geopolitics' ||
+    category === 'festivals_kids' ||
+    category === 'alien_tech' ||
+    category === 'all'
+  ) {
+    return category;
+  }
+  return 'all';
+}
+
+function resolveWave54SpeakerBadge(opts: {
+  actorId?: string;
+  actorRole?: string;
+  actorName?: string;
+  kind?: 'decision' | 'dialogue' | 'world_event';
+  category?: string;
+}): Wave54SpeakerBadge {
+  const id = (opts.actorId ?? '').toLowerCase();
+  const role = (opts.actorRole ?? '').toLowerCase();
+  const name = (opts.actorName ?? '').toLowerCase();
+  const combined = `${id} ${role} ${name}`;
+
+  if (
+    /\b(envoy|diplomat|ambassador|geopolitics|foreign)\b/.test(combined) ||
+    id.includes('geopolitics') ||
+    id.includes('envoy')
+  ) {
+    return 'Diplomatic Envoy';
+  }
+  if (isLeaderIdentity(id, role) || /\b(mayor|commander|governor)\b/.test(role)) {
+    return 'Leader AI';
+  }
+  if (
+    /\b(steward|quartermaster|director|storyteller|architect|civic|chronicler)\b/.test(combined) ||
+    id.includes('steward') ||
+    id.includes('storyteller')
+  ) {
+    return 'Colony Steward';
+  }
+  if (opts.kind === 'dialogue') {
+    return 'Crew Dialogue';
+  }
+  if (opts.category === 'diplomacy') {
+    return 'Diplomatic Envoy';
+  }
+  if (opts.kind === 'world_event') {
+    return 'Colony Steward';
+  }
+  return 'Crew Dialogue';
+}
+
+function buildWave54CompactWhyDecided(opts: {
+  situation?: string;
+  chosenLabel?: string;
+  chosenScore?: number;
+  rejectedReason?: string;
+  decision?: string;
+  actionTaken?: string;
+  message?: string;
+  intentLabel?: string;
+  fallback?: string;
+}): string {
+  const clampLine = (text: string): string => {
+    const clean = sanitizeWave54AiMindText(text).replace(/\s+/g, ' ').trim();
+    if (clean.length <= 120) return clean;
+    return clean.slice(0, 119).trimEnd() + '…';
+  };
+
+  if (opts.situation && opts.situation.trim().length > 0) {
+    const base = clampLine(opts.situation);
+    if (opts.rejectedReason && base.length < 78) {
+      const rej = sanitizeWave54AiMindText(opts.rejectedReason);
+      if (rej && !base.toLowerCase().includes(rej.toLowerCase())) {
+        return clampLine(`${base} (${rej})`);
+      }
+    }
+    return base;
+  }
+
+  if (opts.chosenLabel && opts.chosenLabel.trim().length > 0) {
+    const scorePart = typeof opts.chosenScore === 'number' ? ` (score ${Math.round(opts.chosenScore)})` : '';
+    return clampLine(`Selected ${opts.chosenLabel}${scorePart} for current colony conditions.`);
+  }
+
+  if (opts.message && opts.message.trim().length > 0) {
+    const prefix = opts.intentLabel ? `${opts.intentLabel}: ` : '';
+    return clampLine(`${prefix}${opts.message}`);
+  }
+
+  if (opts.actionTaken && opts.actionTaken.trim().length > 0) {
+    return clampLine(opts.actionTaken);
+  }
+
+  if (opts.decision && opts.decision.trim().length > 0) {
+    return clampLine(opts.decision);
+  }
+
+  return clampLine(opts.fallback || 'Evaluated colony priorities from live settlement telemetry.');
+}
+
+function classifyWave54ClarityCategories(opts: {
+  speakerBadge: Wave54SpeakerBadge;
+  kind: 'decision' | 'dialogue' | 'world_event';
+  rawCategory?: string;
+  text: string;
+}): {
+  primaryCategory: Exclude<Wave54AiMindClarityCategory, 'all'>;
+  categories: Exclude<Wave54AiMindClarityCategory, 'all'>[];
+} {
+  const categories = new Set<Exclude<Wave54AiMindClarityCategory, 'all'>>();
+  const rawCat = (opts.rawCategory ?? '').toLowerCase();
+  const isGeopolitics =
+    rawCat === 'diplomacy' ||
+    opts.speakerBadge === 'Diplomatic Envoy' ||
+    WAVE54_GEOPOLITICS_RE.test(opts.text);
+  const isFestivalsKids = WAVE54_FESTIVALS_KIDS_RE.test(opts.text);
+  const isAlienTech =
+    rawCat === 'innovation' ||
+    rawCat === 'research' ||
+    WAVE54_ALIEN_TECH_RE.test(opts.text);
+
+  if (opts.speakerBadge === 'Leader AI') {
+    categories.add('leader');
+  } else if (opts.speakerBadge === 'Crew Dialogue' || opts.kind === 'dialogue') {
+    categories.add('crew');
+  }
+
+  if (isGeopolitics) categories.add('geopolitics');
+  if (isFestivalsKids) categories.add('festivals_kids');
+  if (isAlienTech) categories.add('alien_tech');
+
+  if (categories.size === 0) {
+    categories.add(opts.speakerBadge === 'Leader AI' ? 'leader' : 'crew');
+  }
+
+  // Primary category highlights the most specific living-world domain first, else actor lens
+  const primaryCategory: Exclude<Wave54AiMindClarityCategory, 'all'> = isGeopolitics
+    ? 'geopolitics'
+    : isFestivalsKids
+      ? 'festivals_kids'
+      : isAlienTech
+        ? 'alien_tech'
+        : opts.speakerBadge === 'Leader AI'
+          ? 'leader'
+          : 'crew';
+
+  return {
+    primaryCategory,
+    categories: Array.from(categories),
+  };
+}
+
+function decodeWave54RivalGeopoliticsPassive(raw: unknown): RivalGeopoliticsState | null {
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return raw.trim().startsWith('{') ? deserializeRivalGeopolitics(raw) : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeRivalGeopolitics(inner);
+    }
+    if (Array.isArray(obj.e) && Array.isArray(obj.st)) {
+      return deserializeRivalGeopolitics(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.empires) && Array.isArray(obj.blocs)) {
+      return obj as unknown as RivalGeopoliticsState;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeWave54TownMemoirsPassive(raw: unknown): LivingTownMemoirsState | null {
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return raw.trim().startsWith('{') ? deserializeLivingTownMemoirs(raw) : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeLivingTownMemoirs(inner);
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.lm) || Array.isArray(obj.mh))) {
+      return deserializeLivingTownMemoirs(JSON.stringify(obj));
+    }
+    if ('activeFestival' in obj || Array.isArray(obj.livingMemoirs)) {
+      return obj as unknown as LivingTownMemoirsState;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeWave54OffworldPassive(raw: unknown): OffworldMigrationState | null {
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return raw.trim().startsWith('{') ? deserializeOffworldMigration(raw) : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeOffworldMigration(inner);
+    }
+    if (Array.isArray(obj.dc) && Array.isArray(obj.st)) {
+      return deserializeOffworldMigration(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.daughterColonies)) {
+      return obj as unknown as OffworldMigrationState;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeWave54AlienAscensionPassive(raw: unknown): AlienTechAscensionState | null {
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return raw.trim().startsWith('{') ? deserializeAlienTechAscension(raw) : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeAlienTechAscension(inner);
+    }
+    if (typeof obj.v === 'number' && ('sv' in obj || 'u' in obj || 'an' in obj)) {
+      return deserializeAlienTechAscension(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.unlockedTechs) && Array.isArray(obj.androids)) {
+      return obj as unknown as AlienTechAscensionState;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function speakerBadgeClasses(badge: Wave54SpeakerBadge): string {
+  switch (badge) {
+    case 'Leader AI':
+      return 'bg-emerald-500/20 border-emerald-400/55 text-emerald-200';
+    case 'Diplomatic Envoy':
+      return 'bg-cyan-500/20 border-cyan-400/55 text-cyan-200';
+    case 'Colony Steward':
+      return 'bg-amber-500/20 border-amber-400/55 text-amber-200';
+    case 'Crew Dialogue':
+    default:
+      return 'bg-sky-500/20 border-sky-400/55 text-sky-200';
+  }
+}
+
+/**
+ * Pure zero-mutation Wave 54 AI Mind Clarity summary builder.
+ * Provides crystal-clear mobile readability across Wave 48-53 living-world AI decisions
+ * with category filter chips (All, Leader, Crew, Geopolitics, Festivals & Kids, Alien & Tech),
+ * plain-English speaker badges, zero raw snake_case leaks, and 1-line "Why They Decided This"
+ * rationale summaries. Safe on null, undefined, legacy, or deeply frozen GameState objects.
+ */
+export function buildWave54AiMindClaritySummary(
+  state: GameState | Wave44StateLike | null | undefined,
+  entries?: Wave54ClarityEntriesInput,
+  activeCategory: Wave54AiMindClarityCategory = 'all'
+): Wave54AiMindClaritySummary {
+  const category = normalizeWave54ClarityCategory(activeCategory);
+  const s = (state ?? null) as Wave44StateLike | null;
+  const safeDay = Math.max(1, Math.floor(typeof s?.day === 'number' && Number.isFinite(s.day) ? s.day : 1));
+  const collected: Wave54AiMindClarityEntryView[] = [];
+  let seq = 1;
+
+  const isStreamObj = (val: unknown): val is AiMindStreamState =>
+    Boolean(
+      val &&
+        typeof val === 'object' &&
+        !Array.isArray(val) &&
+        Array.isArray((val as AiMindStreamState).thoughts) &&
+        Array.isArray((val as AiMindStreamState).dialogues)
+    );
+
+  const pushThought = (t: AiThoughtEntry) => {
+    const speakerName = sanitizeWave54AiMindText(t.actorName, formatActorRoleLabel(t.actorRole));
+    const decisionText = sanitizeWave54AiMindText(t.decision, 'Evaluated colony priority');
+    const situationText = sanitizeWave54AiMindText(t.situation, '');
+    const actionText = sanitizeWave54AiMindText(t.actionTaken, '');
+    const outcomeText = t.outcome ? sanitizeWave54AiMindText(t.outcome, '') : '';
+    const chosenOpt = Array.isArray(t.optionsConsidered)
+      ? t.optionsConsidered.find((o) => o.chosen) ?? t.optionsConsidered[0]
+      : undefined;
+    const rejectedOpt = Array.isArray(t.optionsConsidered)
+      ? t.optionsConsidered.find((o) => !o.chosen)
+      : undefined;
+
+    const speakerBadge = resolveWave54SpeakerBadge({
+      actorId: t.actorId,
+      actorRole: t.actorRole,
+      actorName: speakerName,
+      kind: 'decision',
+      category: t.category,
+    });
+    const whyDecided = buildWave54CompactWhyDecided({
+      situation: situationText,
+      chosenLabel: chosenOpt?.label,
+      chosenScore: chosenOpt?.score,
+      rejectedReason: rejectedOpt?.rejectedReason,
+      decision: decisionText,
+      actionTaken: actionText,
+    });
+    const combined = `${decisionText} ${situationText} ${actionText} ${outcomeText} ${speakerName}`;
+    const { primaryCategory, categories } = classifyWave54ClarityCategories({
+      speakerBadge,
+      kind: 'decision',
+      rawCategory: t.category,
+      text: combined,
+    });
+
+    collected.push({
+      id: `w54-thought-${t.id}`,
+      day: Math.max(1, Math.floor(t.day || safeDay)),
+      timestamp: formatAiTimestamp(t.day || safeDay, t.hour ?? 12),
+      speakerName,
+      speakerBadge,
+      primaryCategory,
+      categories,
+      categoryLabel: WAVE54_CATEGORY_LABELS[primaryCategory],
+      headline: decisionText,
+      whyDecided,
+      actionSummary: outcomeText || actionText || decisionText,
+      kind: 'decision',
+      sortOrder: Math.max(1, Math.floor(t.day || safeDay)) * 10000 + Math.round((t.hour ?? 12) * 100) + t.id,
+    });
+  };
+
+  const pushDialogue = (d: InterAiDialogueTurn) => {
+    const speakerName = sanitizeWave54AiMindText(d.speakerName, 'Colonist');
+    const targetName = sanitizeWave54AiMindText(d.targetName, 'Leader AI');
+    const messageText = sanitizeWave54AiMindText(d.message, 'Coordinated colony plans.');
+    const intentLabel = formatDialogueIntentLabel(d.intent);
+    const speakerBadge = resolveWave54SpeakerBadge({
+      actorId: d.speakerId,
+      actorRole: d.speakerRole,
+      actorName: speakerName,
+      kind: 'dialogue',
+    });
+    const whyDecided = buildWave54CompactWhyDecided({
+      message: messageText,
+      intentLabel,
+    });
+    const combined = `${speakerName} ${targetName} ${d.speakerRole ?? ''} ${messageText}`;
+    const { primaryCategory, categories } = classifyWave54ClarityCategories({
+      speakerBadge,
+      kind: 'dialogue',
+      text: combined,
+    });
+
+    collected.push({
+      id: `w54-dialogue-${d.id}`,
+      day: Math.max(1, Math.floor(d.day || safeDay)),
+      timestamp: formatAiTimestamp(d.day || safeDay, d.hour ?? 12),
+      speakerName,
+      speakerBadge,
+      primaryCategory,
+      categories,
+      categoryLabel: WAVE54_CATEGORY_LABELS[primaryCategory],
+      headline: `${speakerName} to ${targetName}: ${intentLabel}`,
+      whyDecided,
+      actionSummary: messageText,
+      kind: 'dialogue',
+      sortOrder: Math.max(1, Math.floor(d.day || safeDay)) * 10000 + Math.round((d.hour ?? 12) * 100) + d.id,
+    });
+  };
+
+  // 1. Read passed entries (AiMindStreamState or mixed array) or passively fall back to state stream
+  if (isStreamObj(entries)) {
+    const filtered = filterAiMindStream(entries, {});
+    for (const t of filtered.thoughts) pushThought(t);
+    for (const d of filtered.dialogues) pushDialogue(d);
+  } else if (Array.isArray(entries)) {
+    for (let idx = 0; idx < entries.length; idx++) {
+      const item = entries[idx];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.decision === 'string' && ('optionsConsidered' in rec || 'situation' in rec)) {
+        pushThought({
+          id: typeof rec.id === 'number' ? rec.id : idx + 1,
+          day: typeof rec.day === 'number' ? rec.day : safeDay,
+          hour: typeof rec.hour === 'number' ? rec.hour : 12,
+          actorId: typeof rec.actorId === 'string' ? rec.actorId : 'leader_ai',
+          actorName: typeof rec.actorName === 'string' ? rec.actorName : 'Leader AI',
+          actorRole: (typeof rec.actorRole === 'string' ? rec.actorRole : 'leader_ai') as AiThoughtEntry['actorRole'],
+          brainSource: (rec.brainSource === 'llm_live' ? 'llm_live' : 'tactical_brain') as AiBrainSource,
+          situation: typeof rec.situation === 'string' ? rec.situation : '',
+          optionsConsidered: Array.isArray(rec.optionsConsidered)
+            ? (rec.optionsConsidered as AiThoughtEntry['optionsConsidered'])
+            : Array.isArray(rec.options)
+              ? (rec.options as AiThoughtEntry['optionsConsidered'])
+              : [],
+          decision: rec.decision,
+          actionTaken: typeof rec.actionTaken === 'string' ? rec.actionTaken : rec.decision,
+          outcome: typeof rec.outcome === 'string' ? rec.outcome : undefined,
+          category: (typeof rec.category === 'string' ? rec.category : 'economy') as AiThoughtCategory,
+        });
+      } else if (typeof rec.message === 'string' && ('speakerName' in rec || 'speakerId' in rec)) {
+        pushDialogue({
+          id: typeof rec.id === 'number' ? rec.id : idx + 1,
+          day: typeof rec.day === 'number' ? rec.day : safeDay,
+          hour: typeof rec.hour === 'number' ? rec.hour : 12,
+          speakerId: typeof rec.speakerId === 'string' ? rec.speakerId : `crew_${idx + 1}`,
+          speakerName: typeof rec.speakerName === 'string' ? rec.speakerName : 'Colonist',
+          speakerRole: typeof rec.speakerRole === 'string' ? rec.speakerRole : 'Specialist',
+          targetName: typeof rec.targetName === 'string' ? rec.targetName : 'Leader AI',
+          message: rec.message,
+          intent: (typeof rec.intent === 'string' ? rec.intent : 'report') as InterAiDialogueIntent,
+          linkedDecisionId: typeof rec.linkedDecisionId === 'number' ? rec.linkedDecisionId : undefined,
+        });
+      } else if (typeof rec.headline === 'string') {
+        const speakerName = sanitizeWave54AiMindText(rec.actorName ?? rec.speakerName ?? '', 'Colony Steward');
+        const headline = sanitizeWave54AiMindText(rec.headline, 'Colony decision');
+        const detail = sanitizeWave54AiMindText(rec.detail ?? rec.summary ?? '', '');
+        const dayVal = typeof rec.day === 'number' && Number.isFinite(rec.day) ? Math.max(1, Math.floor(rec.day)) : safeDay;
+        const speakerBadge = resolveWave54SpeakerBadge({
+          actorId: typeof rec.actorId === 'string' ? rec.actorId : undefined,
+          actorRole: typeof rec.kindLabel === 'string' ? rec.kindLabel : undefined,
+          actorName: speakerName,
+          kind: rec.kind === 'debate' ? 'dialogue' : 'decision',
+        });
+        const whyDecided = buildWave54CompactWhyDecided({
+          situation: detail,
+          decision: headline,
+        });
+        const { primaryCategory, categories } = classifyWave54ClarityCategories({
+          speakerBadge,
+          kind: rec.kind === 'debate' ? 'dialogue' : 'decision',
+          rawCategory: typeof rec.category === 'string' ? rec.category : undefined,
+          text: `${headline} ${detail} ${speakerName}`,
+        });
+        collected.push({
+          id: typeof rec.id === 'string' ? `w54-ext-${rec.id}` : `w54-ext-${idx + 1}`,
+          day: dayVal,
+          timestamp: typeof rec.timestamp === 'string' ? sanitizeWave54AiMindText(rec.timestamp) : `Day ${dayVal}`,
+          speakerName,
+          speakerBadge,
+          primaryCategory,
+          categories,
+          categoryLabel: WAVE54_CATEGORY_LABELS[primaryCategory],
+          headline,
+          whyDecided,
+          actionSummary: detail || headline,
+          kind: rec.kind === 'debate' ? 'dialogue' : 'decision',
+          sortOrder: dayVal * 10000 + seq++,
+        });
+      }
+    }
+  } else {
+    const stateStream =
+      s?.livingExpansion?.aiMindStream ??
+      s?.livingExpansion?.aiThoughtStream ??
+      s?.aiMindStream ??
+      s?.aiThoughtStream ??
+      null;
+    if (isStreamObj(stateStream)) {
+      const filtered = filterAiMindStream(stateStream, {});
+      for (const t of filtered.thoughts) pushThought(t);
+      for (const d of filtered.dialogues) pushDialogue(d);
+    }
+  }
+
+  // 2. Passively synthesize grounded Wave 48-53 living-world context from state.livingExpansion (zero mutation)
+  const geo = decodeWave54RivalGeopoliticsPassive(s?.livingExpansion?.rivalGeopolitics);
+  if (geo) {
+    for (const ult of (geo.activeUltimatums ?? []).slice(0, 2)) {
+      const empire = sanitizeWave54AiMindText(ult.empireName, 'Rival Empire');
+      const daysLeft = Math.max(0, Math.floor((ult.deadlineDay ?? safeDay) - safeDay));
+      const countdown = daysLeft === 0 ? 'due today' : `${daysLeft}d remaining`;
+      const headline = `Crusade Ultimatum from ${empire} (${countdown})`;
+      const whyDecided = buildWave54CompactWhyDecided({
+        situation: `${empire} issued an ideological ultimatum — Peace Summit, tribute, or full defense required by Day ${ult.deadlineDay}.`,
+      });
+      collected.push({
+        id: `w54-geo-ult-${ult.id ?? seq}`,
+        day: Math.max(1, Math.floor(ult.issuedDay || safeDay)),
+        timestamp: `Day ${Math.max(1, Math.floor(ult.issuedDay || safeDay))}`,
+        speakerName: 'Diplomatic Council',
+        speakerBadge: 'Diplomatic Envoy',
+        primaryCategory: 'geopolitics',
+        categories: ['geopolitics'],
+        categoryLabel: 'Geopolitics',
+        headline,
+        whyDecided,
+        actionSummary: sanitizeWave54AiMindText(ult.reason, 'Preparing diplomatic response or bastion defenses.'),
+        kind: 'world_event',
+        sortOrder: safeDay * 10000 + 880 + seq++,
+      });
+    }
+    for (const entry of (geo.aiMindLog ?? []).slice(-2)) {
+      const cleanText = sanitizeWave54AiMindText(entry.text);
+      if (!cleanText) continue;
+      collected.push({
+        id: `w54-geo-mind-${entry.day}-${seq}`,
+        day: Math.max(1, Math.floor(entry.day || safeDay)),
+        timestamp: `Day ${Math.max(1, Math.floor(entry.day || safeDay))}`,
+        speakerName: 'Diplomatic Council',
+        speakerBadge: 'Diplomatic Envoy',
+        primaryCategory: 'geopolitics',
+        categories: ['geopolitics'],
+        categoryLabel: 'Geopolitics',
+        headline: cleanText,
+        whyDecided: buildWave54CompactWhyDecided({
+          situation: cleanText,
+        }),
+        actionSummary: cleanText,
+        kind: 'world_event',
+        sortOrder: Math.max(1, Math.floor(entry.day || safeDay)) * 10000 + 700 + seq++,
+      });
+    }
+  }
+
+  const town = decodeWave54TownMemoirsPassive(s?.livingExpansion?.townMemoirs);
+  if (town?.activeFestival) {
+    const fest = town.activeFestival;
+    const festName = sanitizeWave54AiMindText(fest.name || fest.id, 'Town Festival');
+    const moraleBoost = Math.max(0, Math.round(fest.moraleBoost ?? 0));
+    const headline = `${festName} underway (+${moraleBoost} Mood)`;
+    const whyDecided = buildWave54CompactWhyDecided({
+      situation: sanitizeWave54AiMindText(
+        fest.spectacleBanner || `${fest.attendeeCount ?? 0} colonists gathered to celebrate ${festName} and lift settlement unity.`
+      ),
+    });
+    collected.push({
+      id: `w54-town-fest-${fest.id}-${fest.startedDay ?? safeDay}`,
+      day: Math.max(1, Math.floor(fest.startedDay || safeDay)),
+      timestamp: `Day ${Math.max(1, Math.floor(fest.startedDay || safeDay))}`,
+      speakerName: 'Town Hearth Council',
+      speakerBadge: 'Colony Steward',
+      primaryCategory: 'festivals_kids',
+      categories: ['festivals_kids'],
+      categoryLabel: 'Festivals & Kids',
+      headline,
+      whyDecided,
+      actionSummary: `${festName} celebration boosts morale and neighborhood bonds.`,
+      kind: 'world_event',
+      sortOrder: safeDay * 10000 + 820 + seq++,
+    });
+  }
+
+  const offworld = decodeWave54OffworldPassive(s?.livingExpansion?.offworld ?? s?.wave50Offworld);
+  if (offworld) {
+    for (const col of (offworld.daughterColonies ?? []).slice(0, 3)) {
+      if (col.status === 'under_raid' || col.activeRaid) {
+        const colName = sanitizeWave54AiMindText(col.name, 'Daughter Colony');
+        const raider = sanitizeWave54AiMindText(col.activeRaid?.raiderFaction, 'Frontier Raiders');
+        const headline = `Daughter Colony Distress · ${colName} under raid`;
+        const whyDecided = buildWave54CompactWhyDecided({
+          situation: `${raider} assaulted ${colName} — relief supplies needed by Day ${col.activeRaid?.deadlineDay ?? safeDay} to hold tribute lanes.`,
+        });
+        collected.push({
+          id: `w54-daughter-raid-${col.id}`,
+          day: Math.max(1, Math.floor(col.activeRaid?.startedDay || safeDay)),
+          timestamp: `Day ${Math.max(1, Math.floor(col.activeRaid?.startedDay || safeDay))}`,
+          speakerName: colName,
+          speakerBadge: 'Diplomatic Envoy',
+          primaryCategory: 'geopolitics',
+          categories: ['geopolitics'],
+          categoryLabel: 'Geopolitics',
+          headline,
+          whyDecided,
+          actionSummary: `Reinforce ${colName} garrison to defend regional frontier output.`,
+          kind: 'world_event',
+          sortOrder: safeDay * 10000 + 860 + seq++,
+        });
+      }
+    }
+  }
+
+  const activeExo = s?.livingExpansion?.activeExoplanet as Record<string, unknown> | null | undefined;
+  if (activeExo && typeof activeExo === 'object' && !Array.isArray(activeExo)) {
+    const worldNum = typeof activeExo.worldNumber === 'number' && Number.isFinite(activeExo.worldNumber)
+      ? Math.floor(activeExo.worldNumber)
+      : 0;
+    if (worldNum >= 2) {
+      const planetName = sanitizeWave54AiMindText(
+        typeof activeExo.name === 'string' && activeExo.name.trim()
+          ? activeExo.name
+          : typeof activeExo.id === 'string'
+            ? activeExo.id
+            : 'Exoplanet Frontier',
+        'Exoplanet Frontier'
+      );
+      const headline = `World #${worldNum} Arrival · ${planetName}`;
+      const whyDecided = buildWave54CompactWhyDecided({
+        situation: `Colony landed on ${planetName} with carried archives and blueprints to build a new interstellar dynasty.`,
+      });
+      collected.push({
+        id: `w54-exo-world-${worldNum}`,
+        day: safeDay,
+        timestamp: `Day ${safeDay}`,
+        speakerName: 'Expedition Command',
+        speakerBadge: 'Colony Steward',
+        primaryCategory: 'alien_tech',
+        categories: ['alien_tech'],
+        categoryLabel: 'Alien & Tech',
+        headline,
+        whyDecided,
+        actionSummary: `Active planetary modifiers engaged on ${planetName}.`,
+        kind: 'world_event',
+        sortOrder: safeDay * 10000 + 810 + seq++,
+      });
+    }
+  }
+
+  const alien = decodeWave54AlienAscensionPassive(
+    s?.livingExpansion?.alienAscension ?? s?.wave46AlienAscension
+  );
+  if (
+    alien &&
+    ((alien.unlockedTechs?.length ?? 0) > 0 ||
+      (alien.androids?.length ?? 0) > 0 ||
+      (alien.totalRaidsDiscovered ?? 0) > 0)
+  ) {
+    const bpCount = alien.unlockedTechs?.length ?? 0;
+    const androidCount = alien.androids?.length ?? 0;
+    const headline =
+      androidCount > 0
+        ? `Alien Ascension Active · ${bpCount} Xeno Blueprints & ${androidCount} Ascended`
+        : `Xeno-Tech Research Active · ${bpCount} Decoded Blueprint${bpCount === 1 ? '' : 's'}`;
+    const whyDecided = buildWave54CompactWhyDecided({
+      situation: `Salvaged alien relics power Xeno-Forge production and late-game civilization ascension.`,
+    });
+    collected.push({
+      id: `w54-alien-ascension-${bpCount}-${androidCount}`,
+      day: safeDay,
+      timestamp: `Day ${safeDay}`,
+      speakerName: 'Xeno-Decoding Lab',
+      speakerBadge: 'Colony Steward',
+      primaryCategory: 'alien_tech',
+      categories: ['alien_tech'],
+      categoryLabel: 'Alien & Tech',
+      headline,
+      whyDecided,
+      actionSummary: `Advancing alien tech blueprints and colony marvels.`,
+      kind: 'world_event',
+      sortOrder: safeDay * 10000 + 790 + seq++,
+    });
+  }
+
+  // Deduplicate cleanly by normalized headline + speakerBadge (newest wins)
+  const dedupedMap = new Map<string, Wave54AiMindClarityEntryView>();
+  for (const item of collected) {
+    const dedupKey = `${item.speakerBadge}::${item.headline.toLowerCase()}`;
+    const existing = dedupedMap.get(dedupKey);
+    if (!existing || item.sortOrder > existing.sortOrder) {
+      dedupedMap.set(dedupKey, item);
+    }
+  }
+
+  const allEntries = Array.from(dedupedMap.values()).sort(
+    (a, b) => b.sortOrder - a.sortOrder || a.id.localeCompare(b.id)
+  );
+
+  const counts = {
+    all: allEntries.length,
+    leader: allEntries.filter((e) => e.categories.includes('leader')).length,
+    crew: allEntries.filter((e) => e.categories.includes('crew')).length,
+    geopolitics: allEntries.filter((e) => e.categories.includes('geopolitics')).length,
+    festivals_kids: allEntries.filter((e) => e.categories.includes('festivals_kids')).length,
+    alien_tech: allEntries.filter((e) => e.categories.includes('alien_tech')).length,
+  };
+
+  const categoryChips: Wave54ClarityCategoryChip[] = [
+    { id: 'all', label: 'All', count: counts.all },
+    { id: 'leader', label: 'Leader', count: counts.leader },
+    { id: 'crew', label: 'Crew', count: counts.crew },
+    { id: 'geopolitics', label: 'Geopolitics', count: counts.geopolitics },
+    { id: 'festivals_kids', label: 'Festivals & Kids', count: counts.festivals_kids },
+    { id: 'alien_tech', label: 'Alien & Tech', count: counts.alien_tech },
+  ];
+
+  const speakerBadgeCounts: Record<Wave54SpeakerBadge, number> = {
+    'Leader AI': 0,
+    'Crew Dialogue': 0,
+    'Colony Steward': 0,
+    'Diplomatic Envoy': 0,
+  };
+  for (const item of allEntries) {
+    speakerBadgeCounts[item.speakerBadge] += 1;
+  }
+
+  const visibleEntries =
+    category === 'all'
+      ? allEntries
+      : allEntries.filter((entry) => entry.categories.includes(category));
+
+  const emptyStateMessage =
+    category === 'geopolitics'
+      ? 'No geopolitical summits, rival ultimatums, or daughter colony alerts logged yet.'
+      : category === 'festivals_kids'
+        ? 'No town festivals, weddings, or schoolhouse milestones logged yet.'
+        : category === 'alien_tech'
+          ? 'No Xeno-Forge, alien ascension, exoplanet, or R&D decisions logged yet.'
+          : category === 'leader'
+            ? 'No Leader AI directives logged yet. Decisions will appear here with plain-English rationale.'
+            : category === 'crew'
+              ? 'No Crew Dialogue exchanges logged yet. Colonist discussions will appear here as events unfold.'
+              : 'No living-world AI decisions logged yet. As the colony grows, every Leader, Crew, Geopolitics, Festival, and Alien Tech decision appears here in plain English.';
+
+  return {
+    activeCategory: category,
+    categoryChips,
+    counts,
+    entries: allEntries,
+    visibleEntries,
+    speakerBadgeCounts,
+    hasAnyData: allEntries.length > 0,
+    emptyStateMessage,
+  };
+}
+
 export function AiMindFeedPanel({
   stream,
   state = null,
   initialTab = 'leader_mind',
   initialInnovCategory = 'all',
+  initialClarityCategory = 'all',
   onClose,
   onSelectActor,
   className = '',
@@ -1146,6 +2126,10 @@ export function AiMindFeedPanel({
   const [innovCategory, setInnovCategory] = useState<Wave44AiMindInnovCategory>(() =>
     normalizeWave44Category(initialInnovCategory)
   );
+  const [clarityCategory, setClarityCategory] = useState<Wave54AiMindClarityCategory>(() =>
+    normalizeWave54ClarityCategory(initialClarityCategory)
+  );
+  const [clarityExpanded, setClarityExpanded] = useState<boolean>(false);
   const [actorFilter, setActorFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -1194,6 +2178,11 @@ export function AiMindFeedPanel({
   const innovVm = useMemo(
     () => buildWave44AiMindInnovViewModel(state, innovCategory, activeStream),
     [state, innovCategory, activeStream]
+  );
+
+  const clarityVm = useMemo(
+    () => buildWave54AiMindClaritySummary(state, activeStream, clarityCategory),
+    [state, activeStream, clarityCategory]
   );
 
   const hasActiveFilter =
@@ -1563,6 +2552,130 @@ export function AiMindFeedPanel({
         )}
       </div>
 
+      {/* Wave 54: Living-World AI Mind Clarity Strip (Mobile 390x844 Optimized) */}
+      <div
+        data-testid="wave54-aimind-clarity-strip"
+        className="px-2.5 py-2 bg-slate-950/90 border-b border-slate-800 space-y-2 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Globe size={13} className="text-emerald-300 shrink-0" aria-hidden />
+              <h3 className="text-xs font-bold text-slate-100 truncate">
+                Living-World AI Clarity Stream
+              </h3>
+            </div>
+            <p className="text-[11px] text-slate-300 leading-snug break-words">
+              {clarityVm.counts.leader} Leader · {clarityVm.counts.crew} Crew ·{' '}
+              {clarityVm.counts.geopolitics} Geopolitics · {clarityVm.counts.festivals_kids}{' '}
+              Festivals &amp; Kids · {clarityVm.counts.alien_tech} Alien &amp; Tech
+            </p>
+          </div>
+
+          <button
+            type="button"
+            data-testid="wave54-clarity-scroll-toggle"
+            disabled={clarityVm.visibleEntries.length <= 4}
+            onClick={() => setClarityExpanded((prev) => !prev)}
+            className="min-h-[44px] shrink-0 px-3 rounded-xl border border-slate-700 bg-slate-900 text-xs font-semibold text-slate-100 hover:border-slate-500 disabled:bg-slate-900/60 disabled:border-slate-800 disabled:text-slate-400 disabled:cursor-not-allowed transition"
+          >
+            {clarityExpanded ? 'Compact View' : `Show All (${clarityVm.visibleEntries.length})`}
+          </button>
+        </div>
+
+        <div
+          data-testid="wave54-clarity-category-chips"
+          className="flex items-center gap-1.5 overflow-x-auto pb-0.5 min-w-0"
+        >
+          {clarityVm.categoryChips.map((chip) => {
+            const selected = clarityVm.activeCategory === chip.id;
+            const slug = chip.id.replace(/_/g, '-');
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                data-testid={`wave54-clarity-filter-${slug}`}
+                aria-pressed={selected}
+                disabled={false}
+                onClick={() => setClarityCategory(chip.id)}
+                className={`min-h-[44px] shrink-0 whitespace-nowrap px-2.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1 transition disabled:text-slate-400 ${
+                  selected
+                    ? 'bg-emerald-500/20 border-emerald-400/65 text-emerald-100'
+                    : 'bg-slate-900 border-slate-700 text-slate-300 hover:text-slate-100 hover:border-slate-500'
+                }`}
+              >
+                <span>{chip.label}</span>
+                <span className="text-[10px] tabular-nums text-slate-300">{chip.count}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {clarityVm.visibleEntries.length === 0 ? (
+          <div
+            data-testid="wave54-clarity-empty"
+            className="rounded-xl bg-slate-900/75 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-300 leading-snug break-words"
+          >
+            {clarityVm.emptyStateMessage}
+          </div>
+        ) : (
+          <div data-testid="wave54-clarity-list" className="space-y-1.5 min-w-0">
+            {clarityVm.visibleEntries.slice(0, clarityExpanded ? 12 : 4).map((entry) => (
+              <article
+                key={entry.id}
+                data-testid="wave54-clarity-card"
+                className="rounded-xl bg-slate-900/90 border border-slate-700/80 p-2.5 space-y-1.5 min-w-0 [overflow-wrap:anywhere]"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span
+                      data-testid="wave54-speaker-badge"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold ${speakerBadgeClasses(
+                        entry.speakerBadge
+                      )}`}
+                    >
+                      {entry.speakerBadge === 'Diplomatic Envoy' ? (
+                        <Shield size={10} aria-hidden />
+                      ) : entry.primaryCategory === 'alien_tech' ? (
+                        <Rocket size={10} aria-hidden />
+                      ) : (
+                        <Brain size={10} aria-hidden />
+                      )}
+                      <span>{entry.speakerBadge}</span>
+                    </span>
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-200">
+                      {entry.categoryLabel}
+                    </span>
+                    <span className="text-[11px] font-semibold text-slate-200 truncate min-w-0">
+                      {entry.speakerName}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-slate-300 tabular-nums shrink-0">
+                    {entry.timestamp}
+                  </span>
+                </div>
+
+                <div className="text-xs font-bold text-slate-100 leading-snug min-w-0 break-words">
+                  {entry.headline}
+                </div>
+
+                <div
+                  data-testid="wave54-why-decided"
+                  className="flex flex-col sm:flex-row sm:items-baseline gap-1 rounded-lg bg-slate-950/85 border border-slate-800 px-2 py-1.5 min-w-0"
+                >
+                  <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                    Why They Decided This
+                  </span>
+                  <span className="text-[11px] text-slate-200 leading-snug min-w-0 break-words">
+                    {entry.whyDecided}
+                  </span>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* Main Content Feed */}
       <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2.5 min-w-0">
         {/* TAB 1: LEADER MIND */}
@@ -1582,8 +2695,18 @@ export function AiMindFeedPanel({
                 className="rounded-xl bg-slate-900/90 border border-slate-700/75 p-3 space-y-2.5 min-w-0 [overflow-wrap:anywhere]"
               >
                 {/* Card Meta Row */}
-                <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    {card.speakerBadge && (
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[11px] font-bold ${speakerBadgeClasses(
+                          card.speakerBadge
+                        )}`}
+                      >
+                        {card.speakerBadge}
+                      </span>
+                    )}
+
                     <span
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-bold ${
                         card.brainSource === 'llm_live'
@@ -1619,9 +2742,9 @@ export function AiMindFeedPanel({
                 </div>
 
                 {/* Why / Situation */}
-                <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2 space-y-0.5">
+                <div className="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2 space-y-0.5 min-w-0">
                   <div className="text-[11px] font-bold uppercase tracking-wide text-slate-300">
-                    Why
+                    Why They Decided This
                   </div>
                   <p className="text-xs text-slate-100 leading-relaxed break-words">
                     {card.situation}
@@ -1736,15 +2859,26 @@ export function AiMindFeedPanel({
                     : 'bg-slate-900/90 border-slate-700/75'
                 }`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
-                  <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-bold ${intentBadgeClasses(
-                      bubble.intent
-                    )}`}
-                  >
-                    <MessageSquare size={10} aria-hidden />
-                    <span>{bubble.intentLabel}</span>
-                  </span>
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    {bubble.speakerBadge && (
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[11px] font-bold ${speakerBadgeClasses(
+                          bubble.speakerBadge
+                        )}`}
+                      >
+                        {bubble.speakerBadge}
+                      </span>
+                    )}
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-bold ${intentBadgeClasses(
+                        bubble.intent
+                      )}`}
+                    >
+                      <MessageSquare size={10} aria-hidden />
+                      <span>{bubble.intentLabel}</span>
+                    </span>
+                  </div>
                   <span className="text-[11px] text-slate-300 tabular-nums shrink-0">
                     {bubble.timestamp}
                   </span>
