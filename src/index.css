@@ -58,7 +58,7 @@
 
 /* Typography utilities */
 .rim-display {
-  font-family: 'Rajdhani', 'Inter', system-ui, sans-serif;
+  font-family: 'Rajdhani', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   letter-spacing: 0.04em;
 }
 
@@ -543,4 +543,66 @@ body:has(> vercel-live-feedback) { --rf-feedback: 72px; }
   background-size: 6px 6px;
   background-repeat: no-repeat;
   font-size: 16px;
+}
+
+/* Wave 59 landscape CombatOrders & DefenseCard zero-overlap (844x390 & 667x375):
+   keep tactical raid bars right-aligned clear of the bottom-left colonist portrait rail
+   (x <= 206px for 3 cards) and right-rail Zoom/Center buttons (right >= 60px), while
+   leaving .rf-fight-side left-aligned when the right-docked ColonistInspector is open. */
+.rf-fight.rf-fight-landscape:not(.rf-fight-side) {
+  align-self: flex-end;
+  margin-left: auto;
+  margin-right: max(60px, var(--rf-feedback) + 54px);
+  width: min(460px, calc(100% - 268px));
+  max-width: min(460px, calc(100% - 210px));
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  .rf-fight {
+    padding: 4px 6px 3px;
+  }
+  .rf-fight:not(.rf-fight-side) {
+    align-self: flex-end;
+    margin-left: auto;
+    margin-right: max(60px, var(--rf-feedback) + 54px);
+    width: min(460px, calc(100% - 268px));
+    max-width: min(460px, calc(100% - 210px));
+  }
+  .rf-fight-main button {
+    min-height: 44px;
+    gap: 2px;
+    padding: 2px 2px;
+  }
+  .rf-fight-line {
+    margin: 2px 0 0;
+    font-size: 10.5px;
+    line-height: 1.15;
+  }
+  [data-testid="defense-card"]:not(.self-start) {
+    align-self: flex-end;
+    margin-left: auto;
+    margin-right: max(60px, var(--rf-feedback) + 54px);
+    max-width: min(360px, calc(100% - 268px));
+  }
+}
+
+/* Wave 59 short-landscape More combat orders popover cap (390px height):
+   keeps expanded .rf-fight-extra strictly below the Top Bar & Resource Strip. */
+@media (max-height: 480px) {
+  .rf-fight-extra {
+    bottom: calc(100% + 4px);
+    max-height: min(135px, 34vh);
+    padding: 6px 8px;
+    font-size: 11px;
+    line-height: 1.25;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+  }
+  .rf-fight-extra p {
+    margin-bottom: 5px;
+  }
+  .rf-fight-extra button {
+    min-height: 44px;
+    padding: 3px 8px;
+  }
 }

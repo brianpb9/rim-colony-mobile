@@ -873,6 +873,88 @@ export function buildWave54PlacementGuide(
   };
 }
 
+const WAVE59_FILTER_GUIDE_SPECS: Readonly<Record<Exclude<Wave54BuildFilterId, 'all'>, W54Spec>> = {
+  power: ['p', '+420W–+5,000W Auto-Grid', `Solar (+1,700W array), Batteries (600 Wh), Power Switch load-shedding & Zero-Point (+5,000W ${W54_24}).`, `${W54_GRID} ${W54_BAT} indoors.`, 1, 'Power Grid Guide'],
+  alien: ['a', 'Vault Tech · +5,000W', 'Build Xeno Lab (-300W) to decode Alien Salvage into Zero-Point Reactor (+5,000W), Xeno Forge & Phase Gate.', `${W54_GRID} Link Tool Cabinets within 5 tiles.`, 1, 'Alien & Sci-Fi Guide'],
+  school_town: ['s', '0W Schoolhouse · +8%/day', "Build a School Desk inside a roofed room for an Indoor Children's Schoolhouse (+8%/day learning, 0W power), plus Tavern & Beds.", 'Enclose rooms with Walls & Door for warm schoolhouses, bedrooms, and dining halls.', undefined, 'School & Town Guide'],
+  defense: ['d', `${W54_C55} · ${W54_C75}`, `Pair Sandbags (${W54_C55}), stone walls (${W54_C75}), Spike Traps in 1-tile chokepoints, and powered Turrets.`, 'Leave a separate safe door lane past traps; back -150W turrets with indoor Power Batteries.', undefined, 'Defense Guide'],
+  essential: ['t', 'Day-1 Shelter & Grid', 'Start with a 3×3+ walled room, Door, Beds, Campfire, and School Desk — then add Sandbags, Solar Panels & Batteries.', 'Drag Walls 3×3+ for hollow rooms; tap any wall with Door to enclose a warm roofed shelter.', undefined, 'Essential Camp Guide'],
+};
+
+/**
+ * Wave 59 Track 1: Pure zero-mutation filter-level placement guide for non-'all' Build Drawer chips.
+ */
+export function buildWave59FilterPlacementGuide(
+  filterId: Wave54BuildFilterId,
+  state?: GameState | null
+): Wave54PlacementGuide | null {
+  if (filterId === 'all') return null;
+  const spec = WAVE59_FILTER_GUIDE_SPECS[filterId];
+  if (!spec) return null;
+  const isPowerRelated = spec[4] === 1;
+  let liveStatusNote: string | null = null;
+  if (state) {
+    if (isPowerRelated && Array.isArray(state.tiles) && state.tiles.length > 0) {
+      const p = getColonyPower(state);
+      liveStatusNote = `Colony Grid: ${p.generated}W / -${p.demand}W · Battery ${p.storedWh}/${p.maxWh} Wh`;
+    } else if (filterId === 'school_town' && Array.isArray(state.pawns)) {
+      const kids = state.pawns.filter((p) => p && p.faction === 'colony' && !p.dead && Boolean(p.isYouth)).length;
+      liveStatusNote =
+        kids > 0
+          ? `${kids} colony ${kids === 1 ? 'child' : 'children'} ready for Indoor Schoolhouse`
+          : 'Enclose with walls & door to prepare an Indoor Schoolhouse';
+    }
+  }
+  return {
+    toolId: `filter:${filterId}`,
+    canonicalId: filterId,
+    title: spec[5] ?? filterId,
+    category: W54_CAT_MAP[spec[0]],
+    wattageBadge: spec[1],
+    headline: spec[2],
+    placementTip: spec[3],
+    unlockNote: null,
+    liveStatusNote,
+    isPowerRelated,
+    isLocked: false,
+  };
+}
+
+/**
+ * Wave 59 Track 1: Hide CombatOrders & DefenseCard while Build Drawer is open (and Orders in landscape).
+ */
+export function shouldHideTacticalHudForDrawer(
+  dockTab: DockTab,
+  isLandscape: boolean,
+  compactLandscape: boolean
+): boolean {
+  return dockTab === 'build' || (dockTab === 'orders' && (isLandscape || compactLandscape));
+}
+
+/**
+ * Wave 59 Track 1: Pure portrait minimap visibility rule — hides minimap whenever any proposal or bottom card is visible.
+ */
+export function shouldShowPortraitMinimap(opts: {
+  showPlan: boolean;
+  showCamp: boolean;
+  plansOpen: boolean;
+  settingEnabled: boolean;
+  isLandscape: boolean;
+  isWide: boolean;
+  dockTab: DockTab;
+  hasSelectedPawn: boolean;
+  hasBottomOverlayCard: boolean;
+}): boolean {
+  return (
+    !opts.showPlan &&
+    !opts.plansOpen &&
+    opts.settingEnabled &&
+    !opts.isLandscape &&
+    !opts.showCamp &&
+    (opts.isWide || (opts.dockTab === 'select' && !opts.hasSelectedPawn && !opts.hasBottomOverlayCard))
+  );
+}
+
 export function App() {
   const [started, setStarted] = useState(false);
   const [saveConflict,setSaveConflict] = useState(false);
@@ -891,6 +973,7 @@ export function App() {
   const [dockTab, setDockTab] = useState<DockTab>('select');
   const [buildCat, setBuildCat] = useState<BuildCategory>('structure');
   const [buildQuickFilter, setBuildQuickFilter] = useState<Wave54BuildFilterId>('all');
+  const [buildFilterGuideActive, setBuildFilterGuideActive] = useState(false);
   const [zoneReview,setZoneReview] = useState<ZoneReview|null>(null);
   const [activeTool, setActiveTool] = useState<ActiveTool>({ category: 'select' });
   const [buildInfoDismissed, setBuildInfoDismissed] = useState(false);
@@ -1625,6 +1708,7 @@ export function App() {
     const preview = tool.category === 'build' && tech && !stateRef.current.research.unlocked[tech]
       ? tool.structure : null;
     setLockedPreview(preview);
+    setBuildFilterGuideActive(false);
     setActiveTool(preview ? { category: 'select' } : tool);
     if (tab) setDockTab(tab);
     if (tool.category === 'build') {
@@ -2078,7 +2162,21 @@ export function App() {
 
   const inlineTools = !isLandscape && viewport.h < 755 && freeHUD;
   const compactMap = ((showPlan || showCamp) && isLandscape) || inlineTools;
-  const showMinimap = !showPlan && !plansOpen && settings.showMinimap && !isLandscape && (isWide || (dockTab === 'select' && !selectedPawn));
+  const hideTacticalForDrawer = shouldHideTacticalHudForDrawer(dockTab, isLandscape, compactLandscape);
+  const hasPortraitBottomOverlayCard = Boolean(
+    showCamp ||
+      activePostRaidProposal ||
+      pendingReciprocityOffer ||
+      activeStoryPrototypeCard ||
+      (firstLightChipMode && !storyChipCollapsed) ||
+      isTacticalMode ||
+      criticalTriage ||
+      critical ||
+      inspectedStructure ||
+      isTileContextTarget ||
+      movingStructureFrom
+  );
+  const showMinimap = !showPlan && !plansOpen && settings.showMinimap && !isLandscape && !showCamp && (isWide || (dockTab === 'select' && !selectedPawn && !hasPortraitBottomOverlayCard));
   const planTools = freeHUD && (
     <div className="pointer-events-auto flex gap-1.5 text-[12px] font-bold">
           <button type="button" data-plan-source="plans" onClick={() => openPlans()}
@@ -2123,7 +2221,10 @@ export function App() {
   </>;
 
   return (
-    <div className="relative w-screen h-[100dvh] overflow-hidden bg-[#11191C] text-[#F1EDE2] select-none">
+    <div
+      data-minimap-visible={showMinimap ? 'true' : 'false'}
+      className="relative w-screen h-[100dvh] overflow-hidden bg-[#11191C] text-[#F1EDE2] select-none"
+    >
       {audioStalled && !muted && !settingsOpen && (
         <button type="button" aria-live="polite"
           onClick={() => { if (sound.needsTap()) sound.repairAudio(); }}
@@ -2573,8 +2674,8 @@ export function App() {
           )}
         </div>
 
-        {/* LIVE RAID BATTLE SCALES HUD (top-center, active raids only) */}
-        {activeRaidersAtCamp && !anyFullModalOpen && !state.gameOver && !state.victory && (
+        {/* LIVE RAID BATTLE SCALES HUD (top-center, active raids only; yields in compact landscape Build/Orders mode) */}
+        {activeRaidersAtCamp && !compactLandscapeBuildOpen && !anyFullModalOpen && !state.gameOver && !state.victory && (
           <Suspense fallback={null}>
             <BattleScalesBar state={state} compact={shortLandscape || isExtraNarrow} />
           </Suspense>
@@ -4530,16 +4631,16 @@ export function App() {
           </div>
         )}
 
-        {isTacticalMode && !anyFullModalOpen && !criticalTriage && !critical && (
+        {isTacticalMode && !hideTacticalForDrawer && !anyFullModalOpen && !criticalTriage && !critical && (
           <Suspense fallback={null}>
             <DefenseCard state={state} refresh={forceUiSync} narrow={isInspectorOpenInLandscape} />
           </Suspense>
         )}
         {/* TACTICAL RAID MODE BAR */}
-        {isTacticalMode && canMobilize && !anyFullModalOpen && (
+        {isTacticalMode && canMobilize && !hideTacticalForDrawer && !anyFullModalOpen && (
           <Suspense fallback={null}>
             <CombatOrders state={state} refresh={forceUiSync} toast={showToast} reserve={!criticalTriage?.release}
-              narrow={isInspectorOpenInLandscape} select={setSelectedPawnIds} resume={handleSetSpeed}/>
+              narrow={isInspectorOpenInLandscape} isLandscape={isLandscape} select={setSelectedPawnIds} resume={handleSetSpeed}/>
           </Suspense>
         )}
 
@@ -4590,10 +4691,24 @@ export function App() {
 
         {/* FLOATING TOP-LEFT ACTION PILLS (Undo + Quick Pan/Select) & BUILD STRUCTURE INFO CARD */}
         {(() => {
-          const inspectedType = lockedPreview ?? (activeTool.category === 'build' ? activeTool.structure : null);
+          const activeQuickFilterGroup =
+            dockTab === 'build' && buildQuickFilter !== 'all'
+              ? buildQuickFilterGroups.find((g) => g.id === buildQuickFilter) ?? null
+              : null;
+          const useFilterGuide = Boolean(activeQuickFilterGroup && buildFilterGuideActive);
+          const inspectedType = useFilterGuide
+            ? activeQuickFilterGroup!.structures[0]
+            : lockedPreview ?? (activeTool.category === 'build' ? activeTool.structure : null);
           const activeBuildDef = dockTab === 'build' && inspectedType ? STRUCTURES[inspectedType] : null;
-          const placementGuide = dockTab === 'build' && inspectedType ? buildWave54PlacementGuide(inspectedType, state) : null;
-          const requiredTech = lockedPreview && TECH_TREE.find(t => t.id === activeBuildDef?.requiresTech);
+          const placementGuide =
+            dockTab === 'build'
+              ? useFilterGuide
+                ? buildWave59FilterPlacementGuide(buildQuickFilter, state)
+                : inspectedType
+                  ? buildWave54PlacementGuide(inspectedType, state)
+                  : null
+              : null;
+          const requiredTech = !useFilterGuide && lockedPreview && TECH_TREE.find(t => t.id === activeBuildDef?.requiresTech);
           const showBuildInfo = Boolean(activeBuildDef && !buildInfoDismissed && !anyFullModalOpen);
           const showFloatingPills = (undoCount > 0 || isPlacementOrOrderTool) && !anyFullModalOpen;
           if (!showFloatingPills && !showBuildInfo) return null;
@@ -4601,14 +4716,15 @@ export function App() {
           const isPowerItem = Boolean(
             activeBuildDef &&
               (placementGuide?.isPowerRelated ||
-                activeBuildDef.id === 'solar_panel' ||
-                activeBuildDef.id === 'battery' ||
-                activeBuildDef.category === 'power' ||
-                activeBuildDef.powerGen ||
-                activeBuildDef.powerUse)
+                (!useFilterGuide &&
+                  (activeBuildDef.id === 'solar_panel' ||
+                    activeBuildDef.id === 'battery' ||
+                    activeBuildDef.category === 'power' ||
+                    activeBuildDef.powerGen ||
+                    activeBuildDef.powerUse)))
           );
           const isBedItem = Boolean(
-            activeBuildDef && (activeBuildDef.id === 'bed' || activeBuildDef.id === 'med_bed')
+            !useFilterGuide && activeBuildDef && (activeBuildDef.id === 'bed' || activeBuildDef.id === 'med_bed')
           );
           const powerTag = placementGuide?.wattageBadge ?? (activeBuildDef
             ? activeBuildDef.id === 'solar_panel'
@@ -4843,12 +4959,18 @@ export function App() {
                       aria-pressed={isActive}
                       onClick={() => {
                         setBuildQuickFilter(group.id);
-                        if (group.id !== 'all' && buildCat === 'prefab') {
-                          setBuildCat(group.id === 'power' ? 'power' : group.id === 'defense' ? 'defense' : 'structure');
+                        if (group.id !== 'all') {
+                          if (buildCat === 'prefab') {
+                            setBuildCat(group.id === 'power' ? 'power' : group.id === 'defense' ? 'defense' : 'structure');
+                          }
+                          setBuildFilterGuideActive(true);
+                          setBuildInfoDismissed(false);
+                        } else {
+                          setBuildFilterGuideActive(false);
                         }
                         setLockedPreview(null);
                       }}
-                      className={`min-h-[44px] px-2.5 rounded-lg text-xs font-bold shrink-0 whitespace-nowrap border transition ${
+                      className={`min-w-[44px] min-h-[44px] inline-flex items-center justify-center px-2.5 rounded-lg text-xs font-bold shrink-0 whitespace-nowrap border transition ${
                         isActive
                           ? 'bg-[#65B5CE]/25 text-[#98DBEC] border-[#65B5CE]'
                           : 'bg-[#1C282D]/85 text-[#AEC0C1] border-[#3E5056]/60 hover:text-[#F1EDE2]'
@@ -4866,11 +4988,12 @@ export function App() {
                     type="button"
                     onClick={() => {
                       setBuildQuickFilter('all');
+                      setBuildFilterGuideActive(false);
                       setBuildCat(cat.id);
                       setLockedPreview(null);
                       setBuildInfoDismissed(true);
                     }}
-                    className={`min-h-[44px] px-2.5 rounded-lg text-xs font-semibold shrink-0 whitespace-nowrap border transition ${
+                    className={`min-w-[44px] min-h-[44px] inline-flex items-center justify-center px-2.5 rounded-lg text-xs font-semibold shrink-0 whitespace-nowrap border transition ${
                       buildQuickFilter === 'all' && buildCat === cat.id
                         ? 'bg-[#E8AD55]/20 text-[#E8AD55] border-[#E8AD55]'
                         : 'bg-[#26363B]/70 text-[#AEC0C1] border-transparent hover:text-[#F1EDE2]'

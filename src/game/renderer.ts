@@ -6138,6 +6138,285 @@ function drawPawnBody(
 }
 
 // ============================================================================
+// Wave 59 Track 3: Mobile & Desktop Speech Bubble HUD Safe-Zone Clamping
+// (100% pure, deterministic, zero RNG, zero mutation, zero NaN)
+// ============================================================================
+
+export interface SpeechBubbleHudSafeRect {
+  safeLeft: number;
+  safeRight: number;
+  safeTop: number;
+  safeBottom: number;
+  leftRailClearX: number;
+  leftRailTop: number;
+  leftRailBottom: number;
+  isCompactLandscape: boolean;
+  isNarrowPortrait: boolean;
+}
+
+export interface SpeechBubbleRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export interface PlaceSpeechBubbleInput {
+  pawnX: number;
+  pawnY: number;
+  preferredY: number;
+  text: string;
+  hasGlyph: boolean;
+  safeRect: SpeechBubbleHudSafeRect;
+  measureTextWidth: (text: string) => number;
+  occupied?: ReadonlyArray<SpeechBubbleRect>;
+  pillHeight?: number;
+  stackHeight?: number;
+  maxStackAttempts?: number;
+}
+
+export interface PlacedSpeechBubble {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  pillLeft: number;
+  pillRight: number;
+  text: string;
+  truncated: boolean;
+  glyphSlot: number;
+  showTail: boolean;
+  tailX: number;
+  reservedRect: SpeechBubbleRect;
+}
+
+/**
+ * Pure deterministic helper returning the inner HUD-safe bounding box on the
+ * canvas where floating speech bubbles (and floating texts) may appear without
+ * colliding with mobile portrait/landscape HUD chrome:
+ * - Top bar + Resource bar (+ Hostiles Active badge in portrait when active)
+ * - Left colonist portrait cards (`Lina`/`Bram`/`Dax`) & left HUD rail
+ * - Right viewport edge (12px safety margin so no bubble clips off-screen)
+ * - Bottom dock & tactical minimap
+ */
+export function computeSpeechBubbleHudSafeRect(
+  viewportW: number,
+  viewportH: number,
+  hasHostiles = false
+): SpeechBubbleHudSafeRect {
+  const w = Number.isFinite(viewportW) && viewportW > 0 ? viewportW : 390;
+  const h = Number.isFinite(viewportH) && viewportH > 0 ? viewportH : 844;
+  const hostiles = Boolean(hasHostiles);
+
+  const isCompactLandscape = h <= 460;
+  const isNarrowPortrait = !isCompactLandscape && w <= 440;
+
+  const safeTop = isCompactLandscape ? 104 : hostiles ? 156 : 124;
+  const safeBottom = h - (isCompactLandscape ? 84 : 118);
+  const safeRight = Math.max(12, w - 12);
+
+  let leftRailClearX = 12;
+  let leftRailTop = safeTop;
+  let leftRailBottom = safeTop;
+  if (isCompactLandscape) {
+    // Compact landscape (e.g. 844x390): left colonist cards & rail occupy x: 0..168
+    leftRailClearX = Math.min(170, Math.max(12, Math.floor(w * 0.3)));
+    leftRailTop = safeTop;
+    leftRailBottom = Math.max(safeTop, safeBottom);
+  } else if (isNarrowPortrait) {
+    // Narrow mobile portrait (e.g. 390x844): left colonist cards & rail occupy x: 0..146
+    leftRailClearX = Math.min(148, Math.max(12, Math.floor(w * 0.42)));
+    leftRailTop = safeTop;
+    leftRailBottom = Math.max(safeTop, safeBottom);
+  }
+
+  const safeLeft = Math.min(leftRailClearX, Math.max(12, safeRight - 24));
+  return {
+    safeLeft,
+    safeRight,
+    safeTop,
+    safeBottom,
+    leftRailClearX: safeLeft,
+    leftRailTop,
+    leftRailBottom,
+    isCompactLandscape,
+    isNarrowPortrait,
+  };
+}
+
+function fitSpeechBubbleTextToWidth(
+  rawText: string,
+  hasGlyph: boolean,
+  maxW: number,
+  measureSafe: (sample: string) => number
+): { text: string; w: number; glyphSlot: number; truncated: boolean } {
+  const padX = 12;
+  if (rawText.length === 0) {
+    const glyphSlot = hasGlyph ? 10 : 0;
+    const w = Math.min(maxW, Math.max(22, padX + glyphSlot));
+    return { text: '', w, glyphSlot, truncated: false };
+  }
+
+  const glyphSlot = hasGlyph ? 11 : 0;
+  const maxTextW = Math.max(0, maxW - padX - glyphSlot);
+  const fullW = measureSafe(rawText);
+  if (fullW <= maxTextW) {
+    const w = Math.min(maxW, Math.max(22, fullW + padX + glyphSlot));
+    return { text: rawText, w, glyphSlot, truncated: false };
+  }
+
+  let lo = 1;
+  let hi = rawText.length - 1;
+  let best = '';
+  let bestW = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const prefix = rawText.slice(0, mid).replace(/[…\s]+$/u, '');
+    const candidate = prefix.length > 0 ? `${prefix}…` : '…';
+    const cw = measureSafe(candidate);
+    if (cw <= maxTextW) {
+      best = candidate;
+      bestW = cw;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (best.length === 0) {
+    const ellipsisW = measureSafe('…');
+    if (ellipsisW <= maxTextW) {
+      best = '…';
+      bestW = ellipsisW;
+    }
+  }
+
+  const finalGlyphSlot = hasGlyph ? (best.length > 0 ? 11 : 10) : 0;
+  const w = Math.min(maxW, Math.max(22, bestW + padX + finalGlyphSlot));
+  return { text: best, w, glyphSlot: finalGlyphSlot, truncated: true };
+}
+
+/**
+ * Pure deterministic placement helper for a single floating speech bubble pill.
+ * Guarantees:
+ * - Returns `null` when the pawn or stacked pill falls outside `[safeTop, safeBottom]`
+ *   (clean suppression instead of peeking behind top Resource Bar or bottom Dock).
+ * - Shifts bubbles clear of the left portrait rail (`pillLeft >= leftRailClearX`),
+ *   clamps within `[safeLeft, safeRight]`, and re-truncates text with `'…'` if needed
+ *   so `pillLeft >= safeLeft` AND `pillLeft + w <= safeRight` always holds.
+ * - Does not mutate `input` or `input.occupied`; returns `reservedRect` for caller bookkeeping.
+ */
+export function placeSpeechBubbleInHudSafeZone(
+  input: PlaceSpeechBubbleInput
+): PlacedSpeechBubble | null {
+  const { pawnX, pawnY, preferredY, safeRect } = input;
+  if (
+    !Number.isFinite(pawnX) ||
+    !Number.isFinite(pawnY) ||
+    !Number.isFinite(preferredY) ||
+    !Number.isFinite(safeRect.safeLeft) ||
+    !Number.isFinite(safeRect.safeRight) ||
+    !Number.isFinite(safeRect.safeTop) ||
+    !Number.isFinite(safeRect.safeBottom) ||
+    !Number.isFinite(safeRect.leftRailClearX) ||
+    !Number.isFinite(safeRect.leftRailTop) ||
+    !Number.isFinite(safeRect.leftRailBottom)
+  ) {
+    return null;
+  }
+
+  const pillH =
+    Number.isFinite(input.pillHeight) && (input.pillHeight as number) > 0
+      ? (input.pillHeight as number)
+      : 18;
+  const stackH =
+    Number.isFinite(input.stackHeight) && (input.stackHeight as number) > 0
+      ? (input.stackHeight as number)
+      : 19;
+  const maxAttempts =
+    Number.isFinite(input.maxStackAttempts) && (input.maxStackAttempts as number) >= 1
+      ? Math.floor(input.maxStackAttempts as number)
+      : 6;
+
+  if (safeRect.safeBottom - safeRect.safeTop < pillH) return null;
+
+  // Suppress bubbles for pawns parked under the top HUD/Resource Bar or bottom Dock
+  if (pawnY < safeRect.safeTop || pawnY > safeRect.safeBottom) return null;
+  // Ignore pawns far outside the horizontal viewport bounds
+  if (pawnX < -60 || pawnX > safeRect.safeRight + 72) return null;
+
+  const rawText = String(input.text ?? '').trim();
+  const hasGlyph = Boolean(input.hasGlyph);
+  if (rawText.length === 0 && !hasGlyph) return null;
+
+  const occupied = input.occupied ?? [];
+  const measureSafe = (sample: string): number => {
+    if (!sample) return 0;
+    const measured = input.measureTextWidth(sample);
+    return Number.isFinite(measured) && measured >= 0 ? measured : sample.length * 6.5;
+  };
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const y = preferredY - attempt * (stackH + 2);
+    if (y < safeRect.safeTop) break;
+    if (y + pillH > safeRect.safeBottom) continue;
+
+    const inLeftRailBand =
+      safeRect.leftRailBottom > safeRect.leftRailTop &&
+      y < safeRect.leftRailBottom &&
+      y + pillH > safeRect.leftRailTop;
+    const laneLeft = inLeftRailBand
+      ? Math.max(safeRect.safeLeft, safeRect.leftRailClearX)
+      : safeRect.safeLeft;
+    const laneRight = safeRect.safeRight;
+    const maxW = laneRight - laneLeft;
+    if (maxW < 24) continue;
+
+    const fitted = fitSpeechBubbleTextToWidth(rawText, hasGlyph, maxW, measureSafe);
+    const w = fitted.w;
+    const pillLeft = Math.max(laneLeft, Math.min(laneRight - w, pawnX - w / 2));
+    const pillRight = pillLeft + w;
+    const x = pillLeft + w / 2;
+
+    const candLeft = pillLeft - 2;
+    const candRight = pillRight + 2;
+    let collides = false;
+    for (let i = 0; i < occupied.length; i++) {
+      const r = occupied[i];
+      if (candLeft < r.right && candRight > r.left && y < r.bottom + 1 && y + stackH + 1 > r.top) {
+        collides = true;
+        break;
+      }
+    }
+    if (collides) continue;
+
+    const tailMinX = pillLeft + 8;
+    const tailMaxX = pillRight - 8;
+    const tailWithinPill = tailMinX <= tailMaxX && pawnX >= tailMinX && pawnX <= tailMaxX;
+    const tailFitsBottom = y + pillH + 4 <= safeRect.safeBottom;
+    const showTail = tailWithinPill && tailFitsBottom && Math.abs(y - preferredY) <= 18;
+    const tailX = tailWithinPill ? pawnX : x;
+
+    return {
+      x,
+      y,
+      w,
+      h: pillH,
+      pillLeft,
+      pillRight,
+      text: fitted.text,
+      truncated: fitted.truncated,
+      glyphSlot: fitted.glyphSlot,
+      showTail,
+      tailX,
+      reservedRect: { left: candLeft, right: candRight, top: y, bottom: y + stackH },
+    };
+  }
+
+  return null;
+}
+
+// ============================================================================
 // 2-Pass Screen-Space Crowd Label Anti-Overlap + Zoom LOD
 // ============================================================================
 
@@ -6167,7 +6446,8 @@ function drawScreenPawnLabels(
   selectedPawnIds: string[],
   shakeX: number,
   shakeY: number,
-  watching: boolean
+  watching: boolean,
+  showMinimap = false
 ) {
   const zoom = camera.zoom;
   const showNames = zoom >= 0.72;
@@ -6267,12 +6547,25 @@ function drawScreenPawnLabels(
     {left:0,right:338,top:0,bottom:60},
     {left:width-340,right:width,top:height-115,bottom:height}
   );
-  function fit(x:number, preferred:number, w:number, h:number, direction:1|-1) {
-    const left=x-w/2-2, right=x+w/2+2;
-    if (left<0 || right>width) return;
+  function fit(
+    x: number,
+    preferred: number,
+    w: number,
+    h: number,
+    direction: 1 | -1,
+    minY = top,
+    maxY = bottom,
+    minX = 2,
+    maxX = width - 2
+  ) {
+    const boxLeft = x - w / 2;
+    const boxRight = x + w / 2;
+    if (boxLeft < minX || boxRight > maxX) return;
+    const left = boxLeft - 2;
+    const right = boxRight + 2;
     for (let attempt=0;attempt<6;attempt++) {
       const y=preferred+attempt*(h+2)*direction;
-      if(y<top || y+h>bottom)continue;
+      if(y<minY || y+h>maxY)continue;
       if(occupied.some(r=>left<r.right && right>r.left && y<r.bottom+1 && y+h+1>r.top)) continue;
       occupied.push({left,right,top:y,bottom:y+h});
       return y;
@@ -6379,6 +6672,30 @@ function drawScreenPawnLabels(
     }
   }
 
+  // Wave 59 Track 3: Compute HUD-safe canvas bounds for floating speech bubbles & floatingTexts
+  // so bubbles never render behind top Resource Bar, left portrait cards, Hostiles badge, or bottom dock.
+  const hasHostiles = state.pawns.some(
+    (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && isAtCamp(p)
+  );
+  const baseSpeechSafeRect = computeSpeechBubbleHudSafeRect(width, height, hasHostiles);
+  const speechSafeRect: SpeechBubbleHudSafeRect = watching
+    ? {
+        ...baseSpeechSafeRect,
+        safeTop: Math.max(baseSpeechSafeRect.safeTop, top),
+        safeBottom: Math.min(baseSpeechSafeRect.safeBottom, bottom),
+      }
+    : baseSpeechSafeRect;
+
+  if (showMinimap) {
+    const mm = getMinimapRect(width, height);
+    occupied.push({
+      left: mm.mx - 6,
+      right: mm.mx + mm.mw + 6,
+      top: mm.my - 6,
+      bottom: mm.my + mm.mh + 6,
+    });
+  }
+
   // Speech has priority over incidental gains and damage. Keep text at a
   // legible CSS size independent of the camera zoom, just like the names.
   // Wave 21: Crisp geometric canvas mini-glyphs & color-coded semantic borders
@@ -6407,14 +6724,24 @@ function drawScreenPawnLabels(
     );
     const text =
       words.length > 0 ? (nearby && speech !== hello ? e.pawn.name + ' · ' + words : words) : '';
-    const glyphSlot = hasGlyph ? (text.length > 0 ? 11 : 10) : 0;
-    const measuredW = text.length > 0 ? ctx.measureText(text).width : 0;
-    const w = Math.min(Math.max(22, width - 12), measuredW + 12 + glyphSlot);
-    const x = Math.max(w / 2 + 4, Math.min(width - 4 - w / 2, e.sx));
-    const y = fit(x, e.sy - 24 * zoom - 19, w, 19, -1);
-    if (y === undefined) continue;
 
-    const pillLeft = x - w / 2;
+    const placed = placeSpeechBubbleInHudSafeZone({
+      pawnX: e.sx,
+      pawnY: e.sy,
+      preferredY: e.sy - 24 * zoom - 19,
+      text,
+      hasGlyph,
+      safeRect: speechSafeRect,
+      measureTextWidth: (sample) => ctx.measureText(sample).width,
+      occupied,
+      pillHeight: 18,
+      stackHeight: 19,
+      maxStackAttempts: 6,
+    });
+    if (!placed) continue;
+    occupied.push(placed.reservedRect);
+
+    const { x, y, w, pillLeft, glyphSlot, text: finalText } = placed;
     ctx.beginPath();
     ctx.roundRect(pillLeft, y, w, 18, 6);
     ctx.fillStyle = 'rgba(248,243,233,0.97)';
@@ -6431,25 +6758,26 @@ function drawScreenPawnLabels(
       ctx.fill();
     }
 
-    if (!nearby && y + 19 > e.sy - 24 * zoom - 2) {
+    if (!nearby && placed.showTail && y + 19 > e.sy - 24 * zoom - 2) {
+      const tx = placed.tailX;
       ctx.fillStyle = 'rgba(248,243,233,0.97)';
       ctx.beginPath();
-      ctx.moveTo(x - 4, y + 17);
-      ctx.lineTo(x + 4, y + 17);
-      ctx.lineTo(x, y + 22);
+      ctx.moveTo(tx - 4, y + 17);
+      ctx.lineTo(tx + 4, y + 17);
+      ctx.lineTo(tx, y + 22);
       ctx.closePath();
       ctx.fill();
       ctx.strokeStyle = badge.borderColor;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(x - 3.6, y + 17.6);
-      ctx.lineTo(x, y + 22);
-      ctx.lineTo(x + 3.6, y + 17.6);
+      ctx.moveTo(tx - 3.6, y + 17.6);
+      ctx.lineTo(tx, y + 22);
+      ctx.lineTo(tx + 3.6, y + 17.6);
       ctx.stroke();
     }
 
     if (hasGlyph) {
-      const glyphCx = text.length > 0 ? pillLeft + 9.8 : x;
+      const glyphCx = finalText.length > 0 ? pillLeft + 9.8 : x;
       drawSemanticSpeechGlyph(
         ctx,
         badge.glyphKind,
@@ -6460,27 +6788,63 @@ function drawScreenPawnLabels(
       );
     }
 
-    if (text.length > 0) {
+    if (finalText.length > 0) {
       ctx.fillStyle = '#0f172a';
       ctx.textAlign = 'center';
-      ctx.fillText(text, x + (hasGlyph ? glyphSlot * 0.45 : 0), y + 13);
+      ctx.fillText(finalText, x + (hasGlyph ? glyphSlot * 0.45 : 0), y + 13);
     }
   }
   ctx.font='bold 12px Inter, sans-serif';
-  for(const ft of state.floatingTexts) {
-    const x=(ft.x*TILE_SIZE-camera.x)*zoom+width/2+shakeX;
-    const projected=(ft.y*TILE_SIZE-camera.y)*zoom+height/2+shakeY;
-    if(x<0 || x>width || projected<0 || projected>height) continue;
-    const w=ctx.measureText(ft.text).width+4;
-    const y=fit(x,projected-12,w,16,-1);
-    if(y===undefined)continue;
-    ctx.globalAlpha=Math.max(0,ft.life/ft.maxLife);
-    ctx.lineWidth=2.8;
-    ctx.lineJoin='round';
-    ctx.strokeStyle='rgba(10,18,25,.92)';
-    ctx.strokeText(ft.text,x,y+12);
-    ctx.fillStyle=ft.color;
-    ctx.fillText(ft.text,x,y+12);
+  ctx.textAlign='center';
+  const floatMinX = 8;
+  const floatMaxX = Math.max(floatMinX + 16, width - 8);
+  const floatSafeHeight = speechSafeRect.safeBottom - speechSafeRect.safeTop;
+  if (floatSafeHeight >= 16) {
+    for (const ft of state.floatingTexts) {
+      const rawX = (ft.x * TILE_SIZE - camera.x) * zoom + width / 2 + shakeX;
+      const projected = (ft.y * TILE_SIZE - camera.y) * zoom + height / 2 + shakeY;
+      if (!Number.isFinite(rawX) || !Number.isFinite(projected)) continue;
+      if (
+        rawX < floatMinX ||
+        rawX > floatMaxX ||
+        projected < speechSafeRect.safeTop ||
+        projected > speechSafeRect.safeBottom
+      ) {
+        continue;
+      }
+      const measuredW = ctx.measureText(ft.text).width + 4;
+      const maxFloatW = Math.max(16, floatMaxX - floatMinX);
+      const w = Math.min(maxFloatW, Number.isFinite(measuredW) && measuredW > 0 ? measuredW : 24);
+      const minCenterX = floatMinX + w / 2;
+      const maxCenterX = floatMaxX - w / 2;
+      const x =
+        minCenterX <= maxCenterX
+          ? Math.max(minCenterX, Math.min(maxCenterX, rawX))
+          : (floatMinX + floatMaxX) / 2;
+      const preferredFloatY = Math.max(
+        speechSafeRect.safeTop,
+        Math.min(speechSafeRect.safeBottom - 16, projected - 12)
+      );
+      const y = fit(
+        x,
+        preferredFloatY,
+        w,
+        16,
+        -1,
+        speechSafeRect.safeTop,
+        speechSafeRect.safeBottom,
+        floatMinX,
+        floatMaxX
+      );
+      if (y === undefined) continue;
+      ctx.globalAlpha = ft.maxLife > 0 ? Math.max(0, Math.min(1, ft.life / ft.maxLife)) : 1;
+      ctx.lineWidth = 2.8;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = 'rgba(10,18,25,.92)';
+      ctx.strokeText(ft.text, x, y + 12);
+      ctx.fillStyle = ft.color;
+      ctx.fillText(ft.text, x, y + 12);
+    }
   }
   ctx.restore();
 }
@@ -10210,7 +10574,7 @@ export function renderGame(
   );
 
   // Pass 2: 2-Pass Anti-Overlapping Crowd Pawn Labels + Zoom LOD
-  drawScreenPawnLabels(ctx, width, height, state, camera, selectedPawnIds, shakeX, shakeY, watching);
+  drawScreenPawnLabels(ctx, width, height, state, camera, selectedPawnIds, shakeX, shakeY, watching, showMinimap);
 
   // Clustered Off-Screen Threat Edge Pills & Cached Tactical Minimap
   drawOffscreenHostileArrows(ctx, width, height, state, camera, showMinimap, animTime, reducedMotion);

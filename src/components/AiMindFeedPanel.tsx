@@ -2213,22 +2213,22 @@ export function AiMindFeedPanel({
       className={`w-full max-w-full overflow-x-hidden rounded-2xl bg-slate-950/95 border border-slate-700/70 text-slate-100 shadow-2xl flex flex-col ${className}`}
     >
       {/* Header */}
-      <header className="px-3 py-2.5 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-2 min-w-0">
-        <div className="min-w-0 flex items-center gap-2">
+      <header className="px-3 py-2.5 bg-slate-900/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <div className="min-w-0 flex-1 flex items-center gap-2">
           <div className="h-9 w-9 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center shrink-0">
             <Brain size={18} className="text-emerald-300" aria-hidden />
           </div>
-          <div className="min-w-0">
-            <h2 className="text-sm font-bold text-slate-100 leading-tight truncate">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-sm font-bold text-slate-100 leading-tight break-words min-w-0">
               AI Mind &amp; Council Dialogue
             </h2>
-            <p className="text-xs text-slate-300 leading-snug truncate">
+            <p className="text-xs text-slate-300 leading-snug break-words min-w-0">
               {vm.summary.totalThoughts} decisions · {vm.summary.totalDialogues} messages
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
           <button
             type="button"
             data-testid="ai-mind-copy-digest-btn"
@@ -2255,7 +2255,7 @@ export function AiMindFeedPanel({
         </div>
       </header>
 
-      {/* Primary 3-Tab Switcher (390px zero-overflow grid) */}
+      {/* Primary 3-Tab Switcher (390px zero-truncation grid) */}
       <nav
         aria-label="AI Mind views"
         className="px-2.5 py-2 bg-slate-900/80 border-b border-slate-800 grid grid-cols-3 gap-1.5 min-w-0"
@@ -2275,14 +2275,14 @@ export function AiMindFeedPanel({
               data-testid={testId}
               aria-pressed={isActive}
               onClick={() => setActiveTab(tab.id)}
-              className={`min-h-[44px] min-w-0 px-2 py-1.5 rounded-xl border text-xs font-bold flex items-center justify-center gap-1 transition ${
+              className={`min-h-[44px] min-w-0 px-1.5 sm:px-2 py-1.5 rounded-xl border text-[11px] sm:text-xs font-bold leading-tight text-center flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 transition ${
                 isActive
                   ? 'bg-emerald-500/20 border-emerald-400/65 text-emerald-100 shadow-sm'
                   : 'bg-slate-900 border-slate-700/80 text-slate-300 hover:text-slate-100 hover:border-slate-600'
               }`}
             >
-              <span className="truncate">{tab.label}</span>
-              <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-slate-950/70 text-[10px] tabular-nums text-slate-200">
+              <span className="leading-tight break-words min-w-0">{tab.label}</span>
+              <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-slate-950/70 text-[10px] leading-none tabular-nums text-slate-200">
                 {tab.count}
               </span>
             </button>
@@ -2428,7 +2428,7 @@ export function AiMindFeedPanel({
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <Sparkles size={13} className="text-indigo-300 shrink-0" aria-hidden />
-              <h3 className="text-xs font-bold text-slate-100 truncate">
+              <h3 className="text-xs font-bold text-slate-100 leading-snug break-words min-w-0">
                 Innovation &amp; Dynasty Stream
               </h3>
             </div>
@@ -2561,7 +2561,7 @@ export function AiMindFeedPanel({
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <Globe size={13} className="text-emerald-300 shrink-0" aria-hidden />
-              <h3 className="text-xs font-bold text-slate-100 truncate">
+              <h3 className="text-xs font-bold text-slate-100 leading-snug break-words min-w-0">
                 Living-World AI Clarity Stream
               </h3>
             </div>

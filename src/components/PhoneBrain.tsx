@@ -1398,14 +1398,14 @@ export function PhoneBrain({s,reset,update,startPilot,initialTab='ai_mind'}:{s:G
         aria-selected={activeTab==='ai_mind'}
         aria-pressed={activeTab==='ai_mind'}
         onClick={()=>setActiveTab('ai_mind')}
-        className={'min-h-[44px] min-w-0 rounded-xl border px-2 py-2 text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:text-slate-400 '+(
+        className={'min-h-[44px] min-w-0 rounded-xl border px-1.5 sm:px-2 py-1.5 text-[11px] sm:text-xs font-bold leading-tight text-center flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 transition disabled:text-slate-400 '+(
           activeTab==='ai_mind'
             ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-100 shadow-sm'
             : 'bg-[#17272d] border-[#42555c] text-[#d6e7e5] hover:border-emerald-400/50'
         )}
       >
-        <span className="truncate">Live AI Mind &amp; Chat</span>
-        <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-slate-950/75 text-[10px] tabular-nums text-emerald-200">
+        <span className="leading-tight break-words min-w-0">Live AI Mind &amp; Chat</span>
+        <span className="shrink-0 px-1.5 py-0.5 rounded-full bg-slate-950/75 text-[10px] leading-none tabular-nums text-emerald-200">
           {mindEntryCount}
         </span>
       </button>
@@ -1416,14 +1416,14 @@ export function PhoneBrain({s,reset,update,startPilot,initialTab='ai_mind'}:{s:G
         aria-selected={activeTab==='setup'}
         aria-pressed={activeTab==='setup'}
         onClick={()=>setActiveTab('setup')}
-        className={'min-h-[44px] min-w-0 rounded-xl border px-2 py-2 text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:text-slate-400 '+(
+        className={'min-h-[44px] min-w-0 rounded-xl border px-1.5 sm:px-2 py-1.5 text-[11px] sm:text-xs font-bold leading-tight text-center flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 transition disabled:text-slate-400 '+(
           activeTab==='setup'
             ? 'bg-amber-500/20 border-amber-400/70 text-[#fde5b4] shadow-sm'
             : 'bg-[#17272d] border-[#42555c] text-[#d6e7e5] hover:border-amber-400/50'
         )}
       >
-        <span className="truncate">AI Setup &amp; Keys</span>
-        <span className={'shrink-0 px-1.5 py-0.5 rounded-full text-[10px] font-bold '+(
+        <span className="leading-tight break-words min-w-0">AI Setup &amp; Keys</span>
+        <span className={'shrink-0 px-1.5 py-0.5 rounded-full text-[10px] leading-none font-bold '+(
           link||savedProfileKeyVm.hasSavedKey
             ? 'bg-emerald-900/80 text-emerald-200'
             : 'bg-slate-900/80 text-slate-300'
@@ -1436,7 +1436,7 @@ export function PhoneBrain({s,reset,update,startPilot,initialTab='ai_mind'}:{s:G
       <div data-testid="phone-brain-mind-view" className="space-y-2 min-w-0">
         <div data-testid="phone-brain-mind-status" className="rounded-xl bg-[#132227] border border-[#3a5258] px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs min-w-0">
           <div className="min-w-0 space-y-0.5">
-            <p className="font-bold text-emerald-200 truncate">
+            <p className="font-bold text-emerald-200 break-words min-w-0">
               {link?`Live LLM · ${link.leader}`:'Colony Brain · Real-Time Reasoning'}
             </p>
             <p className="text-[11px] text-[#bfcdcd] break-words">

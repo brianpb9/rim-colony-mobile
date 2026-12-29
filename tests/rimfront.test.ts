@@ -314,6 +314,9 @@ import { runWave57SmoothKidsBridgeTests } from './wave57SmoothKidsBridge.test';
 import { runWave57SmoothKidsRendererTests } from './wave57SmoothKidsRenderer.test';
 import { runWave57ZeroGabutGatheringTests } from './wave57ZeroGabutGathering.test';
 import { runWave57CompAlienClassicFixTests } from './wave57CompAlienClassicFix.test';
+import { runWave59MobileHudZeroOverlapTests } from './wave59MobileHudZeroOverlap.test';
+import { runWave59AiMindZeroTruncationTests } from './wave59AiMindZeroTruncation.test';
+import { runWave59SpeechHudClampTests } from './wave59SpeechHudClamp.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6216,6 +6219,9 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 362 (Wave 57 Zero-Teleport 2.5D Live Child Tracking & Smooth Dawn/Dusk Transition in renderer.ts — <=0.14*TILE_SIZE, 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave57SmoothKidsRendererTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 363 (Wave 57 Zero-Gabut Day 4+ Proactive Woodcutting/Mining, 3-Tier Indoor Schoolhouse & Unblocked Physical Alien Facilities in neighborhood.ts & proactiveColonySteward.ts)',fn:async()=>{const r=await runWave57ZeroGabutGatheringTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 364 (Wave 57 Day 12+ 8-Component Alien Supply Target & Classic Desert/Tundra Early Survival Arming in autoIndustry.ts — 0 Freebies & Suite 61/110 Clean)',fn:async()=>{const r=await runWave57CompAlienClassicFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 365 (Wave 59 Mobile HUD Zero-Overlap, Offline Zero-Error Fonts & Build Drawer 44px Quick-Filter Guide in App.tsx, index.css, CombatOrders.tsx & index.html)',fn:async()=>{const r=await runWave59MobileHudZeroOverlapTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 366 (Wave 59 AI Mind Feed & PhoneBrain Zero-Truncation 390x844 Mobile Polish — SSR Verified, >=44px & 0 Raw snake_case)',fn:async()=>{const r=await runWave59AiMindZeroTruncationTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 367 (Wave 59 2.5D Canvas Speech Bubble & Floating Text HUD Safe-Zone Clamping across 390x844 & 844x390 in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave59SpeechHudClampTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {
