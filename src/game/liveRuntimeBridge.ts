@@ -36,7 +36,7 @@ import {
   type RaiderCommanderTactic,
   type TacticalMedicine17State,
 } from './combat/tacticalMedicine17';
-import { TRADE_OFFERS } from './constants';
+import { TECH_TREE, TRADE_OFFERS } from './constants';
 import {
   addAlert,
   executeTrade,
@@ -44,6 +44,7 @@ import {
   getAmbientTemperature,
   getCachedRoomThermalMap,
   getColonyPower,
+  getModularShipChecklist,
   getPawnImplants,
   getPawnPowerArmorLoadout,
   isWithdrawingUnderTruce,
@@ -128,6 +129,7 @@ import type {
   FactionId,
   GameState,
   Pawn,
+  TechId,
   Tile,
 } from './types';
 import { announce, type NewsCategory } from './world/campNews';
@@ -329,6 +331,51 @@ import {
   type StorytellerResourcePool,
   type SurpriseEventArchetypeId,
 } from './systems/dynamicStoryteller';
+import {
+  DAUGHTER_COLONY_CATALOG,
+  EXOPLANET_CATALOG,
+  EXOPLANET_IDS,
+  OFFWORLD_RESOURCE_LABELS,
+  buildOffworldMigrationAiMindDigest,
+  createColonySupplyPool,
+  createOffworldMigrationState,
+  deserializeOffworldMigration,
+  evaluateOffworldLaunchReadiness,
+  executeOffworldPlanetMigration,
+  formatOffworldChronicleDigest,
+  formatPlainAlienBlueprintName,
+  foundDaughterColony,
+  getOffworldMigrationSummary,
+  reinforceDaughterColonyDefense,
+  serializeOffworldMigration,
+  stepOffworldMigrationDaily,
+  upgradeDaughterColony,
+  type AlienTechLaunchContext,
+  type CivilizationEraLabel,
+  type ColonySupplyPool,
+  type DailyRaidEventRecord,
+  type DaughterColonyRecord,
+  type DaughterColonySpecialization,
+  type DaughterFounderInput,
+  type ExecuteOffworldMigrationResult,
+  type ExoplanetId,
+  type FoundDaughterColonyResult,
+  type InterstellarLegacyRecord,
+  type LaunchVesselMode,
+  type ModularStarshipStatus,
+  type OffworldAndroidManifestEntry,
+  type OffworldChronicleEntry,
+  type OffworldFounderManifestEntry,
+  type OffworldKnowledgeBookEntry,
+  type OffworldLaunchManifest,
+  type OffworldLaunchReadiness,
+  type OffworldMigrationState,
+  type OffworldMigrationSummary,
+  type ReinforceDaughterColonyResult,
+  type SupplyCostManifest,
+  type TributeDeliveryRecord,
+  type UpgradeDaughterColonyResult,
+} from './systems/offworldMigration';
 import {
   assignColonyCleaner,
   computeColonyCivicPride,
@@ -823,6 +870,8 @@ export interface LivingExpansionStorage {
   alienAscension?: CompactLiveAlienAscensionSave;
   /** Compact Live Dynamic Storyteller & Surprise Events save (strictly Day 4+, < 1.2 KB). */
   storyteller?: CompactLiveDynamicStorytellerSave;
+  /** Compact Live Frontier Daughter Colonies & Off-World Planet Migration save (strictly Day 12+, < 1.4 KB). */
+  offworld?: CompactLiveOffworldSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -1064,6 +1113,7 @@ type BridgeAugmentedState = GameState & {
   wave45MaritimePolitics?: CompactLiveMaritimePoliticsSave;
   wave46AlienAscension?: CompactLiveAlienAscensionSave;
   wave47Storyteller?: CompactLiveDynamicStorytellerSave;
+  wave50Offworld?: CompactLiveOffworldSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -4217,6 +4267,12 @@ export function compactLivingExpansionMetadata(
     const decoded = decodeCompactStorytellerFromSave(exp.storyteller);
     if (decoded) {
       out.storyteller = encodeCompactStorytellerForSave(decoded, aggressivePrune);
+    }
+  }
+  if (exp.offworld) {
+    const decoded = decodeCompactOffworldFromSave(exp.offworld);
+    if (decoded) {
+      out.offworld = encodeCompactOffworldForSave(decoded, aggressivePrune);
     }
   }
 
@@ -17140,6 +17196,1504 @@ export function getColonyPhysicalFacilitySynergies(
 }
 
 // ============================================================================
+// Wave 50 Track 1 — Live Territory Expansion, Daughter Colonies & Off-World
+// Planet Migration Bridge
+//
+// Strictly untouched on Day 1-11 (0 bytes written, 0 state/resource mutations).
+// Deterministic 30Hz === 60Hz parity, zero unseeded randomness, compact
+// < 1.4 KB save under livingExpansion.offworld (+ wave50Offworld mirror
+// deduplicated in storage.ts).
+// CRITICAL ESM RULE: All top-level constants use literal numbers (never
+// imported constants) to guarantee zero Rollup circular TDZ issues.
+// ============================================================================
+
+export const LIVE_OFFWORLD_START_DAY = 12;
+export const LIVE_OFFWORLD_SAVE_VERSION = 1;
+export const LIVE_OFFWORLD_MAX_SAVE_BYTES = 1380;
+export const LIVE_OFFWORLD_MAX_DAUGHTER_COLONIES = 3;
+
+export interface CompactLiveOffworldSave {
+  v: 1;
+  /** Last integer day evaluated by the live off-world migration bridge. */
+  d: number;
+  /** Compact serialized OffworldMigrationState payload object (strictly < 1.4 KB). */
+  p: Record<string, unknown>;
+}
+
+export interface LiveFoundDaughterColonyOptions {
+  colonyName?: string;
+  regionName?: string;
+}
+
+export interface LiveFoundDaughterColonyResult extends FoundDaughterColonyResult {
+  saveBytes: number;
+}
+
+export interface LiveUpgradeDaughterColonyResult extends UpgradeDaughterColonyResult {
+  saveBytes: number;
+}
+
+export interface LiveReinforceDaughterColonyResult extends ReinforceDaughterColonyResult {
+  saveBytes: number;
+}
+
+export interface LiveOffworldLaunchOptions {
+  founderIds?: readonly string[];
+  androidIds?: readonly string[];
+  knowledgeBooks?: readonly OffworldKnowledgeBookEntry[];
+  alienBlueprints?: readonly string[];
+  dynastyName?: string;
+  eraReached?: CivilizationEraLabel;
+}
+
+export interface LiveOffworldLaunchResult extends ExecuteOffworldMigrationResult {
+  worldNumber: number;
+  worldsAscended: number;
+  saveBytes: number;
+}
+
+export interface LiveOffworldStepOptions {
+  forceRaidColonyId?: string;
+}
+
+export interface LiveOffworldStepResult {
+  day: number;
+  initializedNow: boolean;
+  steppedSimulation: boolean;
+  logisticsAccelerated: boolean;
+  tributeDeliveries: TributeDeliveryRecord[];
+  raidEvents: DailyRaidEventRecord[];
+  totalResearchCredited: number;
+  researchTechId: TechId | null;
+  researchTechUnlocked: boolean;
+  totalAlienSignalIntel: number;
+  activeColonyCount: number;
+  activeRaidCount: number;
+  worldNumber: number;
+  worldsAscended: number;
+  saveBytes: number;
+}
+
+export interface LiveOffworldMigrationSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  worldNumber: number;
+  worldsAscended: number;
+  currentPlanetName: string;
+  currentExoplanetId: ExoplanetId | null;
+  daughterColonies: DaughterColonyRecord[];
+  activeDaughterColonies: number;
+  maxDaughterColonies: number;
+  activeFrontierRaids: number;
+  totalTributeShipments: number;
+  accumulatedResearchPoints: number;
+  accumulatedAlienSignalIntel: number;
+  alliedStarFederationPartners: number;
+  totalLegacyPrestige: number;
+  chartedExoplanets: ExoplanetId[];
+  legacyArchive: InterstellarLegacyRecord[];
+  chronicle: OffworldChronicleEntry[];
+  chronicleDigest: string;
+  aiMindDigest: string;
+  summary: OffworldMigrationSummary;
+  logisticsAccelerated: boolean;
+  starshipStatus: ModularStarshipStatus;
+  alienTechContext: AlienTechLaunchContext;
+  launchManifestPreview: OffworldLaunchManifest;
+  exoplanetReadiness: Record<ExoplanetId, OffworldLaunchReadiness>;
+  anyExoplanetLaunchReady: boolean;
+  saveBytes: number;
+}
+
+function toPlainOffworldEnglish(text: string, maxLen = 180): string {
+  return sanitizePlainLabel(text.replace(/_/g, ' '), maxLen);
+}
+
+function getOffworldUtf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function deriveOffworldSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x50e7a93d) >>> 0) || 5001;
+}
+
+function formatPlainOffworldVesselLabel(mode: LaunchVesselMode): string {
+  if (mode === 'dual_fleet') return 'Modular Starship and Xeno-Drive Gravship Fleet';
+  if (mode === 'xeno_drive_gravship') return 'Xeno-Drive Gravship';
+  if (mode === 'modular_starship') return 'Modular Starship';
+  return 'No Interstellar Vessel';
+}
+
+function formatPlainOffworldEraLabel(era: CivilizationEraLabel): string {
+  if (era === 'alien') return 'Alien Ascension Era';
+  if (era === 'spacer') return 'Spacer Era';
+  if (era === 'industrial') return 'Industrial Era';
+  return 'Primitive Era';
+}
+
+function formatPlainOffworldSupplyCost(manifest: Readonly<SupplyCostManifest>): string {
+  const parts: string[] = [];
+  const keys = [
+    'wood',
+    'steel',
+    'stone',
+    'raw_food',
+    'meal',
+    'cloth',
+    'silver',
+    'component',
+    'chemfuel',
+  ] as const;
+  for (const key of keys) {
+    const qty = Math.max(0, Math.floor(manifest[key] ?? 0));
+    if (qty > 0) {
+      parts.push(`${qty} ${OFFWORLD_RESOURCE_LABELS[key]}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(', ') : 'no supplies';
+}
+
+function readLiveOffworldSupplyPool(s: GameState): Required<ColonySupplyPool> {
+  const extRes = s.resources as unknown as Record<string, number | undefined>;
+  const wardrobeCloth =
+    s.wardrobe && typeof s.wardrobe.cloth === 'number' && Number.isFinite(s.wardrobe.cloth)
+      ? Math.max(0, Math.floor(s.wardrobe.cloth))
+      : 0;
+  const fallbackResCloth =
+    typeof extRes.cloth === 'number' && Number.isFinite(extRes.cloth)
+      ? Math.max(0, Math.floor(extRes.cloth))
+      : 0;
+  return createColonySupplyPool({
+    wood: s.resources?.wood ?? 0,
+    steel: s.resources?.steel ?? 0,
+    stone: s.resources?.stone ?? 0,
+    raw_food: s.resources?.raw_food ?? 0,
+    meal: s.resources?.meal ?? 0,
+    cloth: wardrobeCloth > 0 ? wardrobeCloth : fallbackResCloth,
+    silver: s.resources?.silver ?? 0,
+    component: s.resources?.component ?? 0,
+    chemfuel: s.resources?.chemfuel ?? 0,
+  });
+}
+
+function applyLiveOffworldSupplyDelta(
+  s: GameState,
+  before: Required<ColonySupplyPool>,
+  after: Required<ColonySupplyPool>
+): void {
+  const applyCore = (
+    key: 'wood' | 'steel' | 'stone' | 'raw_food' | 'meal' | 'silver' | 'component' | 'chemfuel'
+  ): void => {
+    const delta = Math.trunc((after[key] ?? 0) - (before[key] ?? 0));
+    if (delta === 0) return;
+    const cur = typeof s.resources[key] === 'number' && Number.isFinite(s.resources[key])
+      ? (s.resources[key] as number)
+      : 0;
+    s.resources[key] = Math.max(0, Math.floor(cur + delta));
+  };
+
+  applyCore('wood');
+  applyCore('steel');
+  applyCore('stone');
+  applyCore('raw_food');
+  applyCore('meal');
+  applyCore('silver');
+  applyCore('component');
+  applyCore('chemfuel');
+
+  const clothDelta = Math.trunc((after.cloth ?? 0) - (before.cloth ?? 0));
+  if (clothDelta !== 0) {
+    if (!s.wardrobe) {
+      s.wardrobe = { version: 1, fiber: 0, cloth: 0, serial: 0, shelf: [] };
+    }
+    const curCloth = Number.isFinite(s.wardrobe.cloth) ? s.wardrobe.cloth : 0;
+    s.wardrobe.cloth = Math.max(0, Math.floor(curCloth + clothDelta));
+  }
+}
+
+function creditLiveOffworldResearchPoints(
+  s: GameState,
+  points: number
+): { credited: number; techId: TechId | null; techUnlocked: boolean } {
+  const cleanPts = Math.max(0, Math.floor(points));
+  if (cleanPts <= 0 || !s.research) {
+    return { credited: 0, techId: null, techUnlocked: false };
+  }
+
+  let targetDef = s.research.activeTech
+    ? TECH_TREE.find((t) => t.id === s.research.activeTech && !s.research.unlocked[t.id])
+    : undefined;
+
+  if (!targetDef) {
+    targetDef = TECH_TREE.find(
+      (t) =>
+        !s.research.unlocked[t.id] &&
+        (t.requires ?? []).every((req) => Boolean(s.research.unlocked[req]))
+    );
+  }
+
+  if (targetDef) {
+    const prev = Math.max(0, Number(s.research.progress[targetDef.id] ?? 0));
+    const next = Math.min(targetDef.cost, prev + cleanPts);
+    s.research.progress[targetDef.id] = next;
+    let techUnlocked = false;
+    if (next >= targetDef.cost && !s.research.unlocked[targetDef.id]) {
+      s.research.unlocked[targetDef.id] = true;
+      techUnlocked = true;
+      if (s.research.activeTech === targetDef.id) {
+        s.research.activeTech = null;
+      }
+    }
+    return { credited: cleanPts, techId: targetDef.id, techUnlocked };
+  }
+
+  // Fallback once every base tech is unlocked: credit lead researcher's accumulated points
+  const researchers = (s.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead)
+    .sort((a, b) => (b.skills?.intellectual ?? 0) - (a.skills?.intellectual ?? 0) || a.id.localeCompare(b.id));
+  const lead = researchers[0];
+  if (lead) {
+    const stats =
+      lead.lifeStats ??
+      (lead.lifeStats = {
+        joinedDay: Math.max(1, Math.floor(s.day ?? 1)),
+        structuresBuilt: 0,
+        mealsCooked: 0,
+        raidersDowned: 0,
+        alliesRescued: 0,
+        patientsTended: 0,
+        cropsHarvested: 0,
+        tilesMined: 0,
+        researchPoints: 0,
+        expeditionsReturned: 0,
+      });
+    stats.researchPoints = Math.round(((stats.researchPoints ?? 0) + cleanPts) * 100) / 100;
+    return { credited: cleanPts, techId: null, techUnlocked: false };
+  }
+
+  return { credited: 0, techId: null, techUnlocked: false };
+}
+
+function encodeCompactOffworldForSave(
+  st: OffworldMigrationState,
+  aggressivePrune = false
+): CompactLiveOffworldSave {
+  const maxChronicle = aggressivePrune ? 1 : 2;
+  const maxLegacy = aggressivePrune ? 2 : 4;
+  const maxTextLen = aggressivePrune ? 68 : 88;
+  const byteLimit = aggressivePrune ? 1240 : LIVE_OFFWORLD_MAX_SAVE_BYTES;
+
+  const trimmed: OffworldMigrationState = {
+    ...st,
+    currentPlanetName: toPlainOffworldEnglish(st.currentPlanetName, 22),
+    daughterColonies: st.daughterColonies.slice(0, LIVE_OFFWORLD_MAX_DAUGHTER_COLONIES).map((c) => ({
+      ...c,
+      name: toPlainOffworldEnglish(c.name, 20),
+      regionName: toPlainOffworldEnglish(c.regionName, 20),
+      founders: c.founders.slice(0, aggressivePrune ? 1 : 2).map((f) => ({
+        id: f.id.slice(0, 14),
+        name: toPlainOffworldEnglish(f.name, 16),
+      })),
+      activeRaid: c.activeRaid
+        ? {
+            ...c.activeRaid,
+            raiderFaction: toPlainOffworldEnglish(c.activeRaid.raiderFaction, 20),
+          }
+        : null,
+    })),
+    legacyArchive: st.legacyArchive.slice(-maxLegacy).map((rec) => ({
+      ...rec,
+      colonyName: toPlainOffworldEnglish(rec.colonyName, 18),
+      originPlanetName: toPlainOffworldEnglish(rec.originPlanetName, 18),
+      foundingDynastyName: toPlainOffworldEnglish(rec.foundingDynastyName, 18),
+      departedFounderNames: rec.departedFounderNames
+        .slice(0, aggressivePrune ? 2 : 4)
+        .map((n) => toPlainOffworldEnglish(n, 14)),
+      alliedPartnerNames: rec.alliedPartnerNames
+        .slice(0, aggressivePrune ? 2 : 3)
+        .map((n) => toPlainOffworldEnglish(n, 16)),
+      alienBlueprintsCarried: rec.alienBlueprintsCarried.slice(0, 14),
+    })),
+    chronicle: st.chronicle.slice(-maxChronicle).map((entry) => ({
+      day: entry.day,
+      kind: entry.kind,
+      text: toPlainOffworldEnglish(entry.text, maxTextLen),
+    })),
+  };
+
+  const payloadObj = JSON.parse(serializeOffworldMigration(trimmed)) as Record<string, unknown>;
+  const wrapped: CompactLiveOffworldSave = {
+    v: LIVE_OFFWORLD_SAVE_VERSION,
+    d: Math.max(1, Math.floor(st.day)),
+    p: payloadObj,
+  };
+
+  let bytes = getOffworldUtf8Bytes(JSON.stringify(wrapped));
+
+  if (bytes >= byteLimit && Array.isArray(payloadObj.ch)) {
+    while (bytes >= byteLimit && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = getOffworldUtf8Bytes(JSON.stringify(wrapped));
+    }
+  }
+
+  if (bytes >= byteLimit && Array.isArray(payloadObj.la)) {
+    while (bytes >= byteLimit && payloadObj.la.length > 2) {
+      payloadObj.la.shift();
+      bytes = getOffworldUtf8Bytes(JSON.stringify(wrapped));
+    }
+    if (bytes >= byteLimit) {
+      for (const row of payloadObj.la) {
+        if (Array.isArray(row) && row.length >= 15) {
+          if (Array.isArray(row[8]) && row[8].length > 2) row[8] = row[8].slice(0, 2);
+          if (Array.isArray(row[13]) && row[13].length > 2) row[13] = row[13].slice(0, 2);
+        }
+      }
+      bytes = getOffworldUtf8Bytes(JSON.stringify(wrapped));
+    }
+    while (bytes >= byteLimit && payloadObj.la.length > 1) {
+      payloadObj.la.shift();
+      bytes = getOffworldUtf8Bytes(JSON.stringify(wrapped));
+    }
+  }
+
+  if (bytes >= byteLimit && Array.isArray(payloadObj.dc)) {
+    for (const row of payloadObj.dc) {
+      if (Array.isArray(row) && row.length >= 18) {
+        if (typeof row[1] === 'string' && row[1].length > 14) row[1] = row[1].slice(0, 14);
+        if (typeof row[2] === 'string' && row[2].length > 14) row[2] = row[2].slice(0, 14);
+        if (Array.isArray(row[16]) && row[16].length > 1) row[16] = row[16].slice(0, 1);
+      }
+    }
+    bytes = getOffworldUtf8Bytes(JSON.stringify(wrapped));
+  }
+
+  if (bytes >= byteLimit && Array.isArray(payloadObj.la) && payloadObj.la.length > 0) {
+    for (const row of payloadObj.la) {
+      if (Array.isArray(row) && row.length >= 15) {
+        if (Array.isArray(row[8]) && row[8].length > 1) row[8] = row[8].slice(0, 1);
+        if (Array.isArray(row[13])) row[13] = [];
+      }
+    }
+  }
+
+  return wrapped;
+}
+
+function decodeCompactOffworldFromSave(
+  saved: CompactLiveOffworldSave | unknown | undefined
+): OffworldMigrationState | null {
+  if (!saved) return null;
+  try {
+    if (typeof saved === 'string') {
+      return saved.trim().startsWith('{') ? deserializeOffworldMigration(saved) : null;
+    }
+    if (typeof saved !== 'object' || Array.isArray(saved)) return null;
+    const obj = saved as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const rawStr = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeOffworldMigration(rawStr);
+    }
+    if (Array.isArray(obj.dc) && Array.isArray(obj.st)) {
+      return deserializeOffworldMigration(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.daughterColonies) && typeof obj.worldNumber === 'number') {
+      return deserializeOffworldMigration(
+        serializeOffworldMigration(obj as unknown as OffworldMigrationState)
+      );
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getPersistedOffworldDay(
+  saved: CompactLiveOffworldSave | unknown | undefined,
+  decoded: OffworldMigrationState | null
+): number {
+  if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+    const d = (saved as { d?: unknown }).d;
+    if (typeof d === 'number' && Number.isFinite(d) && d >= 1) {
+      return Math.floor(d);
+    }
+  }
+  return decoded ? decoded.day : 0;
+}
+
+function setLiveOffworldMigrationState(
+  s: GameState,
+  st: OffworldMigrationState
+): CompactLiveOffworldSave {
+  const compact = encodeCompactOffworldForSave(st, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.offworld = compact;
+  (s as BridgeAugmentedState).wave50Offworld = compact;
+  return compact;
+}
+
+function buildLiveModularStarshipStatus(s: GameState): ModularStarshipStatus {
+  const chk = getModularShipChecklist(s);
+  return {
+    hasReactor: chk.hasReactor,
+    connectedBeams: chk.connectedBeams,
+    requiredBeams: chk.requiredBeams,
+    connectedEngines: chk.connectedEngines,
+    requiredEngines: chk.requiredEngines,
+    connectedAiCores: chk.connectedAiCores,
+    requiredAiCores: chk.requiredAiCores,
+    connectedCaskets: chk.connectedCaskets,
+    requiredCaskets: chk.requiredCaskets,
+    hullComplete: chk.hullComplete,
+  };
+}
+
+function readLiveAlienStateReadOnly(s: GameState): AlienTechAscensionState | null {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+  return decodeCompactAlienAscensionFromSave(persisted);
+}
+
+function buildLiveAlienTechLaunchContext(
+  alienSt: AlienTechAscensionState | null
+): AlienTechLaunchContext {
+  if (!alienSt) {
+    return {
+      xenoDriveGravshipBuilt: 0,
+      decodedAlienBlueprints: [],
+      ascendedAndroidCount: 0,
+    };
+  }
+  return {
+    xenoDriveGravshipBuilt: Math.max(0, Math.floor(alienSt.builtTransports.xeno_drive_gravship ?? 0)),
+    decodedAlienBlueprints: [...alienSt.unlockedTechs],
+    ascendedAndroidCount: alienSt.androids.length,
+  };
+}
+
+function resolveLiveOffworldEra(
+  s: GameState,
+  alienSt: AlienTechAscensionState | null,
+  day: number
+): CivilizationEraLabel {
+  if (alienSt && alienSt.unlockedTechs.length > 0) {
+    return 'alien';
+  }
+  if (s.research?.unlocked?.starship || s.research?.unlocked?.precision_turrets) {
+    return 'spacer';
+  }
+  if (s.research?.unlocked?.electricity || s.research?.unlocked?.armory || day >= 12) {
+    return 'industrial';
+  }
+  return 'primitive';
+}
+
+function resolvePawnPrimarySpecialty(p: Pawn): string {
+  const skills = p.skills;
+  const pairs: Array<[number, string]> = [
+    [skills?.intellectual ?? 0, 'Scholar'],
+    [skills?.construction ?? 0, 'Architect'],
+    [skills?.shooting ?? 0, 'Marksman'],
+    [skills?.melee ?? 0, 'Vanguard'],
+    [skills?.medical ?? 0, 'Medic'],
+    [skills?.cooking ?? 0, 'Chef'],
+    [skills?.growing ?? 0, 'Agronomist'],
+    [skills?.mining ?? 0, 'Prospector'],
+  ];
+  pairs.sort((a, b) => b[0] - a[0] || a[1].localeCompare(b[1]));
+  return pairs[0]?.[1] ?? 'Pioneer';
+}
+
+function gatherLiveKnowledgeBooksReadOnly(s: GameState): OffworldKnowledgeBookEntry[] {
+  const aug = s as BridgeAugmentedState;
+  const books: OffworldKnowledgeBookEntry[] = [];
+  const seen = new Set<string>();
+
+  const ncRaw = aug.livingExpansion?.norlandCourt ?? aug.wave39NorlandCourt;
+  if (ncRaw) {
+    try {
+      const nc = decodeCompactNorlandCourtSave(ncRaw);
+      for (const b of nc.books) {
+        if (b.copies <= 0 || seen.has(b.id)) continue;
+        seen.add(b.id);
+        books.push({
+          id: b.id,
+          title: toPlainOffworldEnglish(b.title, 30),
+          doctrineId: b.doctrineId,
+        });
+      }
+    } catch {
+      // ignore unreadable court archive in read-only scan
+    }
+  }
+
+  const manuals = s.wardrobe?.manuals ?? [];
+  for (const m of manuals) {
+    if (!m || m.usesLeft <= 0 || seen.has(m.id)) continue;
+    seen.add(m.id);
+    books.push({
+      id: m.id,
+      title: toPlainOffworldEnglish(m.title, 30),
+      doctrineId: m.skill,
+    });
+  }
+
+  books.sort((a, b) => a.id.localeCompare(b.id));
+  return books.slice(0, 8);
+}
+
+function buildLiveOffworldLaunchManifest(
+  s: GameState,
+  alienSt: AlienTechAscensionState | null,
+  starship: ModularStarshipStatus,
+  opts?: LiveOffworldLaunchOptions
+): OffworldLaunchManifest {
+  const aug = s as BridgeAugmentedState;
+  const allAndroids: OffworldAndroidManifestEntry[] = (alienSt?.androids ?? []).map((a) => ({
+    id: a.colonistId,
+    name: toPlainOffworldEnglish(a.colonistName, 20),
+    chassisTier: 'Xeno-Android',
+  }));
+  const androids = opts?.androidIds
+    ? allAndroids
+        .filter((a) => opts.androidIds!.includes(a.id))
+        .slice(0, 6)
+    : allAndroids.slice(0, 6);
+  const androidIdSet = new Set(androids.map((a) => a.id));
+
+  const marriedIds = new Set<string>();
+  const dynastyRaw = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+  if (dynastyRaw && Array.isArray(dynastyRaw.m)) {
+    for (const pair of dynastyRaw.m) {
+      if (pair?.a) marriedIds.add(pair.a);
+      if (pair?.b) marriedIds.add(pair.b);
+    }
+  }
+  const childIdSet = new Set<string>();
+  if (dynastyRaw && Array.isArray(dynastyRaw.c)) {
+    for (const child of dynastyRaw.c) {
+      if (child?.id) childIdSet.add(child.id);
+    }
+  }
+
+  const livingNonAndroid = (s.pawns ?? []).filter(
+    (p) => p.faction === 'colony' && !p.dead && !androidIdSet.has(p.id)
+  );
+
+  const toFounderEntry = (p: Pawn): OffworldFounderManifestEntry => {
+    const isMayor = p.id === s.mayorId || Boolean(p.isMayor);
+    const isChild = Boolean(p.isYouth) || childIdSet.has(p.id);
+    const dynastyRole = isMayor
+      ? 'Colony Leader'
+      : isChild
+        ? 'Dynasty Heir'
+        : marriedIds.has(p.id)
+          ? 'Dynasty Founder'
+          : 'Pioneer Founder';
+    return {
+      id: p.id,
+      name: toPlainOffworldEnglish(p.name, 18),
+      dynastyRole,
+      generation: isChild ? 2 : 1,
+      specialty: resolvePawnPrimarySpecialty(p),
+    };
+  };
+
+  let founders: OffworldFounderManifestEntry[];
+  if (opts?.founderIds) {
+    const picked: OffworldFounderManifestEntry[] = [];
+    const seen = new Set<string>();
+    for (const fid of opts.founderIds) {
+      if (seen.has(fid)) continue;
+      const pawn = livingNonAndroid.find((p) => p.id === fid);
+      if (pawn) {
+        seen.add(fid);
+        picked.push(toFounderEntry(pawn));
+      }
+    }
+    founders = picked;
+  } else {
+    const sorted = [...livingNonAndroid].sort((a, b) => {
+      const aMayor = a.id === s.mayorId || a.isMayor ? 1 : 0;
+      const bMayor = b.id === s.mayorId || b.isMayor ? 1 : 0;
+      if (aMayor !== bMayor) return bMayor - aMayor;
+      const aAdult = a.isYouth ? 0 : 1;
+      const bAdult = b.isYouth ? 0 : 1;
+      if (aAdult !== bAdult) return bAdult - aAdult;
+      const aDyn = marriedIds.has(a.id) ? 1 : 0;
+      const bDyn = marriedIds.has(b.id) ? 1 : 0;
+      if (aDyn !== bDyn) return bDyn - aDyn;
+      const aScore =
+        (a.skills?.intellectual ?? 0) +
+        (a.skills?.construction ?? 0) +
+        (a.skills?.shooting ?? 0) +
+        (a.skills?.medical ?? 0);
+      const bScore =
+        (b.skills?.intellectual ?? 0) +
+        (b.skills?.construction ?? 0) +
+        (b.skills?.shooting ?? 0) +
+        (b.skills?.medical ?? 0);
+      return bScore - aScore || a.id.localeCompare(b.id);
+    });
+    const hasGravship = (alienSt?.builtTransports.xeno_drive_gravship ?? 0) >= 1;
+    const founderCap = hasGravship
+      ? 6
+      : starship.connectedCaskets > 0
+        ? Math.min(6, Math.max(1, starship.connectedCaskets))
+        : 6;
+    founders = sorted.slice(0, founderCap).map(toFounderEntry);
+  }
+
+  const knowledgeBooks = opts?.knowledgeBooks
+    ? opts.knowledgeBooks.slice(0, 8).map((b) => ({
+        id: b.id,
+        title: toPlainOffworldEnglish(b.title, 30),
+        doctrineId: b.doctrineId,
+      }))
+    : gatherLiveKnowledgeBooksReadOnly(s);
+
+  const decodedAlienBlueprints = opts?.alienBlueprints
+    ? [...opts.alienBlueprints]
+    : (alienSt?.unlockedTechs ?? []).slice(0, 14);
+
+  return {
+    founders,
+    androids,
+    knowledgeBooks,
+    decodedAlienBlueprints,
+  };
+}
+
+function recordOffworldThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    day?: number;
+    hour?: number;
+    aiCategory: AiThoughtCategory;
+    newsCategory: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(opts.day ?? s.day ?? 1));
+  const hour = Math.max(
+    0,
+    Math.min(23, Math.floor(Number.isFinite(opts.hour ?? s.hour) ? (opts.hour ?? s.hour) : 10))
+  );
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainOffworldEnglish(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainOffworldEnglish(opts.title, 96);
+  const cleanHeadline = toPlainOffworldEnglish(opts.headline, 190);
+  const cleanSituation = toPlainOffworldEnglish(opts.situation, 170);
+  const cleanDecision = toPlainOffworldEnglish(opts.decision, 130);
+  const cleanOutcome = toPlainOffworldEnglish(opts.outcome, 170);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'frontier-expansion-director',
+    actorName: 'Frontier Expansion Director AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 95, chosen: true },
+      {
+        label: 'Hold current frontier borders without launching expansion logistics',
+        score: 26,
+        rejectedReason: 'Active regional outposts and interstellar readiness strengthen multi-world survival',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'frontier-expansion-director',
+    speakerName: 'Frontier Expansion Director AI',
+    speakerRole: 'Interstellar Navigator AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: mayor.id ?? 'colony-steward',
+    speakerName: leaderName,
+    speakerRole: 'Leader AI',
+    targetName: 'Frontier Expansion Director AI',
+    intent: 'approval',
+    message: cleanOutcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, cleanTitle, cleanHeadline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only snapshot of Wave 50 Live Frontier Daughter Colonies &
+ * Off-World Planet Migration state. Strictly never mutates `s` on any day.
+ */
+export function getLiveOffworldMigrationSnapshot(
+  s: GameState
+): LiveOffworldMigrationSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+  const decoded = decodeCompactOffworldFromSave(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const st = decoded ?? createOffworldMigrationState(deriveOffworldSeed(s), day);
+  const summary = getOffworldMigrationSummary(st);
+
+  const starshipStatus = buildLiveModularStarshipStatus(s);
+  const alienSt = readLiveAlienStateReadOnly(s);
+  const alienTechContext = buildLiveAlienTechLaunchContext(alienSt);
+  const supplies = readLiveOffworldSupplyPool(s);
+  const launchManifestPreview = buildLiveOffworldLaunchManifest(s, alienSt, starshipStatus);
+
+  const exoplanetReadiness = {} as Record<ExoplanetId, OffworldLaunchReadiness>;
+  let anyExoplanetLaunchReady = false;
+  for (const exoId of EXOPLANET_IDS) {
+    const evalRes = evaluateOffworldLaunchReadiness(st, {
+      exoplanetId: exoId,
+      starship: starshipStatus,
+      alienTech: alienTechContext,
+      supplies,
+      manifest: launchManifestPreview,
+    });
+    exoplanetReadiness[exoId] = evalRes;
+    if (evalRes.ready) anyExoplanetLaunchReady = true;
+  }
+
+  const saveBytes =
+    decoded && persisted
+      ? getOffworldUtf8Bytes(JSON.stringify(encodeCompactOffworldForSave(decoded, false)))
+      : 0;
+
+  return {
+    initialized: Boolean(decoded),
+    unlocked: Boolean(decoded) || day >= LIVE_OFFWORLD_START_DAY,
+    unlockDay: LIVE_OFFWORLD_START_DAY,
+    day,
+    lastEvaluatedDay: decoded ? getPersistedOffworldDay(persisted, decoded) : 0,
+    worldNumber: st.worldNumber,
+    worldsAscended: st.totalMigrationsCompleted,
+    currentPlanetName: st.currentPlanetName,
+    currentExoplanetId: st.currentExoplanetId,
+    daughterColonies: st.daughterColonies.map((c) => ({
+      ...c,
+      founders: c.founders.map((f) => ({ ...f })),
+      activeRaid: c.activeRaid
+        ? { ...c.activeRaid, reinforceCost: { ...c.activeRaid.reinforceCost } }
+        : null,
+    })),
+    activeDaughterColonies: summary.activeDaughterColonies,
+    maxDaughterColonies: summary.maxDaughterColonies,
+    activeFrontierRaids: summary.activeFrontierRaids,
+    totalTributeShipments: summary.totalTributeShipments,
+    accumulatedResearchPoints: summary.accumulatedResearchPoints,
+    accumulatedAlienSignalIntel: summary.accumulatedAlienSignalIntel,
+    alliedStarFederationPartners: summary.alliedStarFederationPartners,
+    totalLegacyPrestige: summary.totalLegacyPrestige,
+    chartedExoplanets: [...st.chartedExoplanets],
+    legacyArchive: st.legacyArchive.map((rec) => ({
+      ...rec,
+      departedFounderNames: [...rec.departedFounderNames],
+      alienBlueprintsCarried: [...rec.alienBlueprintsCarried],
+      alliedPartnerNames: [...rec.alliedPartnerNames],
+    })),
+    chronicle: st.chronicle.map((e) => ({ ...e })),
+    chronicleDigest: formatOffworldChronicleDigest(st, 5),
+    aiMindDigest: buildOffworldMigrationAiMindDigest(st),
+    summary,
+    logisticsAccelerated: hasPoweredGravOrPhaseLogistics(s),
+    starshipStatus,
+    alienTechContext,
+    launchManifestPreview,
+    exoplanetReadiness,
+    anyExoplanetLaunchReady,
+    saveBytes,
+  };
+}
+
+/**
+ * Live atomic paid action to charter a specialized Frontier Daughter Colony.
+ * Strictly untouched on Day 1-11; rejects shortfalls with 0 resource or state mutation.
+ */
+export function foundLiveDaughterColony(
+  s: GameState,
+  specialization: DaughterColonySpecialization,
+  founderId?: string,
+  opts?: LiveFoundDaughterColonyOptions
+): LiveFoundDaughterColonyResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+
+  if (day < LIVE_OFFWORLD_START_DAY && !persisted) {
+    return {
+      ok: false,
+      colony: null,
+      costPaid: {},
+      missingSupplies: {},
+      reason: `Frontier Daughter Colonies unlock on Day ${LIVE_OFFWORLD_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactOffworldFromSave(persisted);
+  const existingBytes =
+    decoded && persisted
+      ? getOffworldUtf8Bytes(JSON.stringify(encodeCompactOffworldForSave(decoded, false)))
+      : 0;
+  const st = decoded ?? createOffworldMigrationState(deriveOffworldSeed(s), day);
+
+  const stationedIds = new Set<string>();
+  for (const existing of st.daughterColonies) {
+    for (const f of existing.founders) {
+      stationedIds.add(f.id);
+    }
+  }
+
+  const livingCrew = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  let founders: DaughterFounderInput[] = [];
+
+  if (founderId !== undefined && founderId !== '') {
+    const chosen = livingCrew.find((p) => p.id === founderId && !p.downed);
+    if (!chosen) {
+      return {
+        ok: false,
+        colony: null,
+        costPaid: {},
+        missingSupplies: {},
+        reason: 'Selected founder colonist is unavailable to charter a Daughter Colony.',
+        saveBytes: existingBytes,
+      };
+    }
+    founders = [
+      {
+        id: chosen.id,
+        name: toPlainOffworldEnglish(chosen.name, 20),
+        isAdult: !chosen.isYouth,
+        role: resolvePawnPrimarySpecialty(chosen),
+      },
+    ];
+  } else {
+    const candidates = livingCrew
+      .filter((p) => !p.downed && !p.isYouth && !stationedIds.has(p.id))
+      .sort((a, b) => {
+        const aScore =
+          (a.skills?.construction ?? 0) +
+          (a.skills?.shooting ?? 0) +
+          (a.skills?.intellectual ?? 0);
+        const bScore =
+          (b.skills?.construction ?? 0) +
+          (b.skills?.shooting ?? 0) +
+          (b.skills?.intellectual ?? 0);
+        return bScore - aScore || a.id.localeCompare(b.id);
+      });
+    if (candidates[0]) {
+      founders = [
+        {
+          id: candidates[0].id,
+          name: toPlainOffworldEnglish(candidates[0].name, 20),
+          isAdult: true,
+          role: resolvePawnPrimarySpecialty(candidates[0]),
+        },
+      ];
+    }
+  }
+
+  const poolBefore = readLiveOffworldSupplyPool(s);
+  const poolAfter: Required<ColonySupplyPool> = { ...poolBefore };
+
+  const res = foundDaughterColony(st, {
+    day,
+    specialization,
+    colonyName: opts?.colonyName,
+    regionName: opts?.regionName,
+    founders,
+    supplies: poolAfter,
+  });
+
+  if (!res.ok || !res.colony) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+    };
+  }
+
+  applyLiveOffworldSupplyDelta(s, poolBefore, poolAfter);
+  const saved = setLiveOffworldMigrationState(s, st);
+  const saveBytes = getOffworldUtf8Bytes(JSON.stringify(saved));
+  const spec = DAUGHTER_COLONY_CATALOG[res.colony.specialization];
+  const leadFounder = res.colony.founders[0]?.name ?? 'Frontier Pioneer';
+  const costText = formatPlainOffworldSupplyCost(res.costPaid);
+
+  recordOffworldThoughtAndChronicle(s, {
+    aiCategory: 'economy',
+    newsCategory: 'ring',
+    title: `Daughter Colony Chartered: ${res.colony.name}`,
+    headline: `${leadFounder} chartered ${res.colony.name}, a ${spec.name} in ${res.colony.regionName}, committing ${costText}.`,
+    plan: `w50-found-${res.colony.id}-d${day}`,
+    situation: `Day ${day} colony reserves supported frontier territory expansion into ${res.colony.regionName}.`,
+    decision: `Charter ${res.colony.name} as a Tier 1 ${spec.shortLabel}`,
+    outcome: buildOffworldMigrationAiMindDigest(st),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+  };
+}
+
+/**
+ * Live atomic paid action to upgrade a Frontier Daughter Colony from Tier 1 to 2 or 3.
+ * Strictly untouched on Day 1-11; rejects shortfalls or raided/damaged colonies with 0 mutation.
+ */
+export function upgradeLiveDaughterColony(
+  s: GameState,
+  colonyId: string
+): LiveUpgradeDaughterColonyResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+
+  if (day < LIVE_OFFWORLD_START_DAY && !persisted) {
+    return {
+      ok: false,
+      colony: null,
+      previousTier: null,
+      newTier: null,
+      costPaid: {},
+      missingSupplies: {},
+      reason: `Frontier Daughter Colonies unlock on Day ${LIVE_OFFWORLD_START_DAY}.`,
+      saveBytes: 0,
+    };
+  }
+
+  const st = decodeCompactOffworldFromSave(persisted);
+  if (!st) {
+    return {
+      ok: false,
+      colony: null,
+      previousTier: null,
+      newTier: null,
+      costPaid: {},
+      missingSupplies: {},
+      reason: 'No active Frontier Daughter Colonies exist yet.',
+      saveBytes: 0,
+    };
+  }
+
+  const existingBytes = getOffworldUtf8Bytes(JSON.stringify(encodeCompactOffworldForSave(st, false)));
+  const poolBefore = readLiveOffworldSupplyPool(s);
+  const poolAfter: Required<ColonySupplyPool> = { ...poolBefore };
+
+  const res = upgradeDaughterColony(st, colonyId, {
+    day,
+    supplies: poolAfter,
+  });
+
+  if (!res.ok || !res.colony || !res.newTier) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+    };
+  }
+
+  applyLiveOffworldSupplyDelta(s, poolBefore, poolAfter);
+  const saved = setLiveOffworldMigrationState(s, st);
+  const saveBytes = getOffworldUtf8Bytes(JSON.stringify(saved));
+  const spec = DAUGHTER_COLONY_CATALOG[res.colony.specialization];
+  const costText = formatPlainOffworldSupplyCost(res.costPaid);
+
+  recordOffworldThoughtAndChronicle(s, {
+    aiCategory: 'economy',
+    newsCategory: 'ring',
+    title: `Outpost Expanded: ${res.colony.name} Tier ${res.newTier}`,
+    headline: `${res.colony.name} expanded to Tier ${res.newTier} ${spec.shortLabel} using ${costText}, lifting regional tribute capacity.`,
+    plan: `w50-upgrade-${res.colony.id}-t${res.newTier}-d${day}`,
+    situation: `Day ${day} surplus supplies enabled frontier infrastructure expansion at ${res.colony.name}.`,
+    decision: `Upgrade ${res.colony.name} to Tier ${res.newTier} ${spec.shortLabel}`,
+    outcome: buildOffworldMigrationAiMindDigest(st),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+  };
+}
+
+/**
+ * Live atomic paid action to dispatch defense relief to a Daughter Colony (repelling
+ * an active frontier raid or bolstering perimeter garrison). Rejects shortfalls with 0 mutation.
+ */
+export function reinforceLiveDaughterColony(
+  s: GameState,
+  colonyId: string
+): LiveReinforceDaughterColonyResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+
+  if (day < LIVE_OFFWORLD_START_DAY && !persisted) {
+    return {
+      ok: false,
+      colony: null,
+      repelledActiveRaid: false,
+      costPaid: {},
+      missingSupplies: {},
+      newGarrisonStrength: 0,
+      newIntegrity: 0,
+      reason: `Frontier Daughter Colonies unlock on Day ${LIVE_OFFWORLD_START_DAY}.`,
+      saveBytes: 0,
+    };
+  }
+
+  const st = decodeCompactOffworldFromSave(persisted);
+  if (!st) {
+    return {
+      ok: false,
+      colony: null,
+      repelledActiveRaid: false,
+      costPaid: {},
+      missingSupplies: {},
+      newGarrisonStrength: 0,
+      newIntegrity: 0,
+      reason: 'No active Frontier Daughter Colonies exist yet.',
+      saveBytes: 0,
+    };
+  }
+
+  const existingBytes = getOffworldUtf8Bytes(JSON.stringify(encodeCompactOffworldForSave(st, false)));
+  const targetBefore = st.daughterColonies.find((c) => c.id === colonyId) ?? null;
+  const raiderBefore = targetBefore?.activeRaid?.raiderFaction ?? null;
+  const poolBefore = readLiveOffworldSupplyPool(s);
+  const poolAfter: Required<ColonySupplyPool> = { ...poolBefore };
+
+  const res = reinforceDaughterColonyDefense(st, colonyId, {
+    day,
+    supplies: poolAfter,
+  });
+
+  if (!res.ok || !res.colony) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+    };
+  }
+
+  applyLiveOffworldSupplyDelta(s, poolBefore, poolAfter);
+  const saved = setLiveOffworldMigrationState(s, st);
+  const saveBytes = getOffworldUtf8Bytes(JSON.stringify(saved));
+  const costText = formatPlainOffworldSupplyCost(res.costPaid);
+
+  const title = res.repelledActiveRaid
+    ? `Frontier Raid Repelled: ${res.colony.name}`
+    : `Frontier Garrison Bolstered: ${res.colony.name}`;
+  const headline = res.repelledActiveRaid
+    ? `Relief squad reinforced ${res.colony.name} (${costText}) and drove back ${raiderBefore ?? 'frontier raiders'}, lifting garrison to ${res.newGarrisonStrength}.`
+    : `Colony dispatch bolstered ${res.colony.name} perimeter defenses (${costText}), reaching ${res.newGarrisonStrength} garrison strength and ${res.newIntegrity}% integrity.`;
+
+  recordOffworldThoughtAndChronicle(s, {
+    aiCategory: 'defense',
+    newsCategory: 'ring',
+    title,
+    headline,
+    plan: `w50-reinforce-${res.colony.id}-d${day}-${res.colony.raidsRepelled}`,
+    situation: res.repelledActiveRaid
+      ? `${res.colony.name} faced an active siege by ${raiderBefore ?? 'hostile raiders'} requiring paid defense relief.`
+      : `Day ${day} defense review prioritized fortifying ${res.colony.name} along the frontier.`,
+    decision: res.repelledActiveRaid
+      ? `Dispatch armed relief column to break the siege at ${res.colony.name}`
+      : `Reinforce ${res.colony.name} frontier perimeter garrison`,
+    outcome: buildOffworldMigrationAiMindDigest(st),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+  };
+}
+
+/**
+ * Live atomic paid action to launch an Off-World Planet Migration to a target Exoplanet.
+ * Verifies real Modular Starship (`getModularShipChecklist`) OR Xeno-Drive Gravship
+ * (`alienTechAscension`), enforces Archon Prime Alien Tech gate, deducts real Chemfuel
+ * & Meals from `s.resources`, gathers Dynasty Founders, Ascended Xeno-Androids, Knowledge
+ * Books & Decoded Alien Blueprints, archives the Interstellar Legacy (`World #N -> #N+1`),
+ * and logs an unforgettable plain-English Chronicle & AI Mind milestone.
+ */
+export function launchLiveOffworldPlanetMigration(
+  s: GameState,
+  exoplanetId: ExoplanetId,
+  opts?: LiveOffworldLaunchOptions
+): LiveOffworldLaunchResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+
+  const decoded = decodeCompactOffworldFromSave(persisted);
+  const existingBytes =
+    decoded && persisted
+      ? getOffworldUtf8Bytes(JSON.stringify(encodeCompactOffworldForSave(decoded, false)))
+      : 0;
+  const st = decoded ?? createOffworldMigrationState(deriveOffworldSeed(s), day);
+
+  const starship = buildLiveModularStarshipStatus(s);
+  const alienSt = readLiveAlienStateReadOnly(s);
+  const alienTech = buildLiveAlienTechLaunchContext(alienSt);
+  const poolBefore = readLiveOffworldSupplyPool(s);
+  const poolAfter: Required<ColonySupplyPool> = { ...poolBefore };
+  const manifest = buildLiveOffworldLaunchManifest(s, alienSt, starship, opts);
+
+  if (day < LIVE_OFFWORLD_START_DAY && !persisted) {
+    const readiness = evaluateOffworldLaunchReadiness(st, {
+      exoplanetId,
+      starship,
+      alienTech,
+      supplies: poolBefore,
+      manifest,
+    });
+    const earlyReason = `Off-World Exoplanet Migration unlocks on Day ${LIVE_OFFWORLD_START_DAY} (currently Day ${day}).`;
+    return {
+      ok: false,
+      readiness: {
+        ...readiness,
+        ready: false,
+        blockers: [earlyReason, ...readiness.blockers],
+        summary: earlyReason,
+      },
+      costPaid: { chemfuel: 0, meal: 0 },
+      legacyRecord: null,
+      seedManifest: null,
+      reason: earlyReason,
+      worldNumber: st.worldNumber,
+      worldsAscended: st.totalMigrationsCompleted,
+      saveBytes: 0,
+    };
+  }
+
+  const tree = getFamilyTreeSummary(s);
+  const firstHouseName =
+    tree.heirlooms.length > 0 ? tree.heirlooms[tree.heirlooms.length - 1].houseName : undefined;
+  const dynastyName = opts?.dynastyName ?? firstHouseName;
+  const eraReached = opts?.eraReached ?? resolveLiveOffworldEra(s, alienSt, day);
+  const colonyName = toPlainOffworldEnglish(s.colonyName || 'New Horizon', 22);
+
+  const res = executeOffworldPlanetMigration(st, {
+    day,
+    colonyName,
+    dynastyName,
+    eraReached,
+    exoplanetId,
+    starship,
+    alienTech,
+    supplies: poolAfter,
+    manifest,
+  });
+
+  if (!res.ok || !res.legacyRecord || !res.seedManifest) {
+    return {
+      ...res,
+      worldNumber: st.worldNumber,
+      worldsAscended: st.totalMigrationsCompleted,
+      saveBytes: existingBytes,
+    };
+  }
+
+  applyLiveOffworldSupplyDelta(s, poolBefore, poolAfter);
+  const saved = setLiveOffworldMigrationState(s, st);
+  const saveBytes = getOffworldUtf8Bytes(JSON.stringify(saved));
+
+  const exo = EXOPLANET_CATALOG[exoplanetId];
+  const vesselLabel = formatPlainOffworldVesselLabel(res.legacyRecord.vesselMode);
+  const eraLabel = formatPlainOffworldEraLabel(res.legacyRecord.eraReached);
+  const bpSample = res.seedManifest.decodedAlienBlueprints
+    .slice(0, 3)
+    .map((bp) => formatPlainAlienBlueprintName(bp))
+    .join(', ');
+  const manifestNoteParts: string[] = [];
+  if (res.seedManifest.heirloomFounders.length > 0) {
+    manifestNoteParts.push(
+      `${res.seedManifest.heirloomFounders.length} Dynasty Founder${res.seedManifest.heirloomFounders.length === 1 ? '' : 's'}`
+    );
+  }
+  if (res.seedManifest.xenoAndroids.length > 0) {
+    manifestNoteParts.push(
+      `${res.seedManifest.xenoAndroids.length} Ascended Xeno-Android${res.seedManifest.xenoAndroids.length === 1 ? '' : 's'}`
+    );
+  }
+  if (res.seedManifest.knowledgeBooks.length > 0) {
+    manifestNoteParts.push(
+      `${res.seedManifest.knowledgeBooks.length} Knowledge Book${res.seedManifest.knowledgeBooks.length === 1 ? '' : 's'}`
+    );
+  }
+  if (res.seedManifest.decodedAlienBlueprints.length > 0) {
+    manifestNoteParts.push(
+      `${res.seedManifest.decodedAlienBlueprints.length} Alien Blueprint${res.seedManifest.decodedAlienBlueprints.length === 1 ? '' : 's'}${bpSample ? ` (${bpSample})` : ''}`
+    );
+  }
+  const manifestSummary =
+    manifestNoteParts.length > 0 ? manifestNoteParts.join(', ') : 'pioneer charter manifest';
+
+  const milestoneHeadline =
+    `Interstellar Ascension! World #${res.legacyRecord.worldNumber} (${res.legacyRecord.colonyName}) lifted off aboard ${vesselLabel} for ${exo.name} (World #${res.seedManifest.worldNumber}, ${eraLabel}), carrying ${manifestSummary} with ${res.costPaid.chemfuel} Chemfuel and ${res.costPaid.meal} Meals.`;
+
+  recordOffworldThoughtAndChronicle(s, {
+    aiCategory: 'diplomacy',
+    newsCategory: 'ring',
+    title: `Interstellar Migration: World #${res.legacyRecord.worldNumber} to ${exo.name}`,
+    headline: milestoneHeadline,
+    plan: `w50-migrate-w${res.seedManifest.worldNumber}-${exo.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-d${day}`,
+    situation: `Day ${day} launch control verified ${vesselLabel}, orbital fuel reserves, and dynasty carryover cargo for ${exo.name}.`,
+    decision: `Authorize World #${res.seedManifest.worldNumber} exoplanet migration to ${exo.name}`,
+    outcome: `Interstellar Legacy archived (+${res.legacyRecord.legacyPrestigeAwarded} Legacy Prestige; ${st.alliedStarFederationPartners} Allied Star-Federation partner${st.alliedStarFederationPartners === 1 ? '' : 's'}).`,
+  });
+
+  return {
+    ...res,
+    worldNumber: st.worldNumber,
+    worldsAscended: st.totalMigrationsCompleted,
+    saveBytes,
+  };
+}
+
+/**
+ * Daily deterministic live stepper for Wave 50 Frontier Daughter Colonies &
+ * Off-World Planet Migration.
+ * - Strictly untouched on Day 1-11 (0 bytes written, 0 mutations).
+ * - Respects `s.care?.active` silence and idempotency per integer day (30Hz === 60Hz).
+ * - Steps `stepOffworldMigrationDaily` ONLY when `daughterColonies.length > 0` or
+ *   `worldsAscended > 0` so colonies without outposts suffer 0 resource mutations.
+ * - Credits bounded tribute shipments cleanly to `s.resources`, `s.wardrobe.cloth`,
+ *   and active `s.research`, honoring powered `grav_pad` / `phase_gate` logistics.
+ */
+export function stepLiveOffworldMigrationDaily(
+  s: GameState,
+  opts?: LiveOffworldStepOptions
+): LiveOffworldStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+
+  // Strictly untouched on Day 1-11 (0 bytes written, 0 mutations)
+  if (day < LIVE_OFFWORLD_START_DAY && !persisted) {
+    return null;
+  }
+
+  // Preserve Suite 61 trader-care / active care silence
+  if (s.care?.active && !opts?.forceRaidColonyId) {
+    return null;
+  }
+
+  const decoded = decodeCompactOffworldFromSave(persisted);
+  const lastEvalDay = getPersistedOffworldDay(persisted, decoded);
+
+  // O(1) idempotency guard for exact 30Hz === 60Hz parity
+  if (decoded && day <= lastEvalDay && !opts?.forceRaidColonyId) {
+    return null;
+  }
+
+  const logisticsAccelerated = hasPoweredGravOrPhaseLogistics(s);
+
+  // Clean first-time Day 12+ initialization with 0 resource/chronicle changes
+  if (!decoded) {
+    const fresh = createOffworldMigrationState(deriveOffworldSeed(s), day);
+    const saved = setLiveOffworldMigrationState(s, fresh);
+    return {
+      day,
+      initializedNow: true,
+      steppedSimulation: false,
+      logisticsAccelerated,
+      tributeDeliveries: [],
+      raidEvents: [],
+      totalResearchCredited: 0,
+      researchTechId: null,
+      researchTechUnlocked: false,
+      totalAlienSignalIntel: 0,
+      activeColonyCount: 0,
+      activeRaidCount: 0,
+      worldNumber: fresh.worldNumber,
+      worldsAscended: fresh.totalMigrationsCompleted,
+      saveBytes: getOffworldUtf8Bytes(JSON.stringify(saved)),
+    };
+  }
+
+  // Only step off-world daily simulation when daughter colonies exist or worlds have ascended
+  const shouldStep =
+    decoded.daughterColonies.length > 0 ||
+    decoded.totalMigrationsCompleted > 0 ||
+    Boolean(opts?.forceRaidColonyId);
+
+  if (!shouldStep) {
+    decoded.day = day;
+    const saved = setLiveOffworldMigrationState(s, decoded);
+    return {
+      day,
+      initializedNow: false,
+      steppedSimulation: false,
+      logisticsAccelerated,
+      tributeDeliveries: [],
+      raidEvents: [],
+      totalResearchCredited: 0,
+      researchTechId: null,
+      researchTechUnlocked: false,
+      totalAlienSignalIntel: 0,
+      activeColonyCount: 0,
+      activeRaidCount: 0,
+      worldNumber: decoded.worldNumber,
+      worldsAscended: decoded.totalMigrationsCompleted,
+      saveBytes: getOffworldUtf8Bytes(JSON.stringify(saved)),
+    };
+  }
+
+  const startDay =
+    opts?.forceRaidColonyId && day <= lastEvalDay
+      ? day
+      : Math.max(Math.max(decoded.day + 1, lastEvalDay + 1), day - 13);
+
+  const allTributes: TributeDeliveryRecord[] = [];
+  const allRaids: DailyRaidEventRecord[] = [];
+  let totalResearchCredited = 0;
+  let lastResearchTechId: TechId | null = null;
+  let anyTechUnlocked = false;
+  let totalAlienSignalIntel = 0;
+
+  for (let d = startDay; d <= day; d += 1) {
+    // Honor powered grav_pad / phase_gate logistics acceleration (1-day faster tribute relay per cycle)
+    if (logisticsAccelerated) {
+      for (const colony of decoded.daughterColonies) {
+        const spec = DAUGHTER_COLONY_CATALOG[colony.specialization];
+        if (
+          colony.status === 'active' &&
+          !colony.activeRaid &&
+          colony.daysUntilNextTribute === spec.tributeIntervalDays &&
+          spec.tributeIntervalDays > 2
+        ) {
+          colony.daysUntilNextTribute = Math.max(2, colony.daysUntilNextTribute - 1);
+        }
+      }
+    }
+
+    const poolBefore = readLiveOffworldSupplyPool(s);
+    const poolAfter: Required<ColonySupplyPool> = { ...poolBefore };
+    const stepRes = stepOffworldMigrationDaily(decoded, {
+      day: d,
+      supplies: poolAfter,
+      forceRaidColonyId: d === day ? opts?.forceRaidColonyId : undefined,
+    });
+
+    applyLiveOffworldSupplyDelta(s, poolBefore, poolAfter);
+
+    if (stepRes.totalResearchYield > 0) {
+      const researchRes = creditLiveOffworldResearchPoints(s, stepRes.totalResearchYield);
+      totalResearchCredited += researchRes.credited;
+      if (researchRes.techId) lastResearchTechId = researchRes.techId;
+      if (researchRes.techUnlocked) anyTechUnlocked = true;
+    }
+
+    totalAlienSignalIntel += stepRes.totalAlienSignalIntel;
+    allTributes.push(...stepRes.tributeDeliveries);
+    allRaids.push(...stepRes.raidEvents);
+
+    const logHour = d === day
+      ? Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 8)))
+      : 8;
+
+    for (const delivery of stepRes.tributeDeliveries) {
+      const yieldParts: string[] = [];
+      const resText = formatPlainOffworldSupplyCost(delivery.resources);
+      if (resText !== 'no supplies') yieldParts.push(resText);
+      if (delivery.researchPoints > 0) {
+        yieldParts.push(`${delivery.researchPoints} Research Points`);
+      }
+      if (delivery.alienSignalIntel > 0) {
+        yieldParts.push(`${delivery.alienSignalIntel} Alien Signal Intel`);
+      }
+      const relayNote = logisticsAccelerated
+        ? ' via powered Grav-Pad and Phase-Gate relay'
+        : '';
+      const spec = DAUGHTER_COLONY_CATALOG[delivery.specialization];
+      recordOffworldThoughtAndChronicle(s, {
+        day: d,
+        hour: logHour,
+        aiCategory: delivery.researchPoints > 0 ? 'research' : 'economy',
+        newsCategory: 'ring',
+        title: `Tribute Shipment: ${delivery.colonyName}`,
+        headline: `${delivery.colonyName} (Tier ${delivery.tier} ${spec.shortLabel}) delivered ${yieldParts.join(', ')}${relayNote}.`,
+        plan: `w50-tribute-${delivery.colonyId}-d${d}`,
+        situation: `Day ${d} regional supply convoy arrived from ${delivery.colonyName}.`,
+        decision: `Receive and store Tier ${delivery.tier} tribute shipment from ${delivery.colonyName}`,
+        outcome: buildOffworldMigrationAiMindDigest(decoded),
+      });
+    }
+
+    for (const raidEv of stepRes.raidEvents) {
+      const raidTitle =
+        raidEv.outcome === 'alert_raised'
+          ? `Frontier Raid Alert: ${raidEv.colonyName}`
+          : raidEv.outcome === 'garrison_held'
+            ? `Frontier Garrison Held: ${raidEv.colonyName}`
+            : `Frontier Raid Breach: ${raidEv.colonyName}`;
+      const raidDecision =
+        raidEv.outcome === 'alert_raised'
+          ? `Mobilize paid defense relief for ${raidEv.colonyName} before the raid deadline`
+          : raidEv.outcome === 'garrison_held'
+            ? `Record victorious frontier defense at ${raidEv.colonyName}`
+            : `Assess damage and schedule paid repairs for ${raidEv.colonyName}`;
+      recordOffworldThoughtAndChronicle(s, {
+        day: d,
+        hour: logHour,
+        aiCategory: 'defense',
+        newsCategory: 'ring',
+        title: raidTitle,
+        headline: raidEv.summary,
+        plan: `w50-raid-${raidEv.colonyId}-${raidEv.outcome}-d${d}`,
+        situation: `Day ${d} frontier telemetry reported ${raidEv.raiderFaction} engaging ${raidEv.colonyName} (threat ${raidEv.threatStrength}).`,
+        decision: raidDecision,
+        outcome: buildOffworldMigrationAiMindDigest(decoded),
+      });
+    }
+  }
+
+  const saved = setLiveOffworldMigrationState(s, decoded);
+  const saveBytes = getOffworldUtf8Bytes(JSON.stringify(saved));
+
+  return {
+    day,
+    initializedNow: false,
+    steppedSimulation: true,
+    logisticsAccelerated,
+    tributeDeliveries: allTributes,
+    raidEvents: allRaids,
+    totalResearchCredited,
+    researchTechId: lastResearchTechId,
+    researchTechUnlocked: anyTechUnlocked,
+    totalAlienSignalIntel,
+    activeColonyCount: decoded.daughterColonies.length,
+    activeRaidCount: decoded.daughterColonies.filter((c) => c.activeRaid !== null).length,
+    worldNumber: decoded.worldNumber,
+    worldsAscended: decoded.totalMigrationsCompleted,
+    saveBytes,
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -17294,6 +18848,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5p. Wave 47 Track 2: Day-4+ Live Dynamic Storyteller & Surprise Events Bridge
   //     (strictly untouched on Day 1-3; auto-resolves cleanly in Autopilot with 0 popups)
   stepLiveDynamicStorytellerDaily(s);
+
+  // 5q. Wave 50 Track 1: Day-12+ Live Frontier Daughter Colonies & Off-World Planet Migration Bridge
+  //     (strictly untouched on Day 1-11; steps tributes/raids only once daughter colonies or ascended worlds exist)
+  stepLiveOffworldMigrationDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

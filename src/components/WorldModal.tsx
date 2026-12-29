@@ -58,7 +58,9 @@ import { handsFreeActive } from '../game/ai/living';
 import {
   chooseExpeditionOption,
   enactColonyEdict,
+  getAlienPhysicalGridSummary,
   getColonyPower,
+  getModularShipChecklist,
   resolveColonistSuggestion,
   resolveOwedLifeOffer,
   sendWorldExpedition,
@@ -343,6 +345,63 @@ import {
   type SpeculationAlertLevel,
   type VikingParleyChoice,
 } from '../game/systems/maritimeTradePolitics';
+import {
+  computeProactiveReinforceCost,
+  createColonySupplyPool,
+  createOffworldMigrationState,
+  DAUGHTER_COLONY_CATALOG,
+  DAUGHTER_COLONY_SPECIALIZATIONS,
+  DEFAULT_HOME_PLANET_NAME,
+  deserializeOffworldMigration,
+  evaluateOffworldLaunchReadiness,
+  executeOffworldPlanetMigration,
+  EXOPLANET_CATALOG,
+  EXOPLANET_IDS,
+  formatPlainAlienBlueprintName,
+  foundDaughterColony,
+  getOffworldMigrationSummary,
+  MAX_ACTIVE_DAUGHTER_COLONIES,
+  MAX_CARRYOVER_ANDROIDS,
+  MAX_CARRYOVER_BLUEPRINTS,
+  MAX_CARRYOVER_BOOKS,
+  MAX_CARRYOVER_FOUNDERS,
+  MAX_DAUGHTER_COLONY_TIER,
+  MIN_DAUGHTER_COLONY_FOUND_DAY,
+  OFFWORLD_MIGRATION_SAVE_VERSION,
+  OFFWORLD_RESOURCE_KEYS,
+  OFFWORLD_RESOURCE_LABELS,
+  reinforceDaughterColonyDefense,
+  serializeOffworldMigration,
+  upgradeDaughterColony,
+  type AlienTechLaunchContext,
+  type CivilizationEraLabel,
+  type ColonySupplyPool,
+  type DaughterColonyRecord,
+  type DaughterColonySpecialization,
+  type DaughterColonyStatus,
+  type DaughterColonyTier,
+  type DaughterFounderInput,
+  type ExoplanetId,
+  type InterstellarLegacyRecord,
+  type LaunchVesselMode,
+  type ModularStarshipStatus,
+  type NewWorldSeedManifest,
+  type OffworldAndroidManifestEntry,
+  type OffworldFounderManifestEntry,
+  type OffworldKnowledgeBookEntry,
+  type OffworldLaunchManifest,
+  type OffworldLaunchReadiness,
+  type OffworldMigrationState,
+  type OffworldResourceKey,
+  type SupplyCostManifest,
+} from '../game/systems/offworldMigration';
+import {
+  ALIEN_BLUEPRINT_CATALOG,
+  createAlienTechAscensionState,
+  deserializeAlienTechAscension,
+  type AlienBlueprintId,
+  type AlienTechAscensionState,
+} from '../game/systems/alienTechAscension';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -8612,6 +8671,1514 @@ export function resolveWave45VikingParleyAction(
   };
 }
 
+// ============================================================================
+// Wave 50 Track 2: Mobile Frontier Daughter Colonies & Off-World Exoplanet Ascension
+// Pure zero-mutation view-model + atomic paid zero-freebie UI action helpers
+// with compact (< 1.4 KB) persistence into livingExpansion.offworld.
+// ============================================================================
+
+const WAVE50_OFFWORLD_MAX_COMPACT_BYTES = 1380;
+
+interface CompactWave50OffworldWrapper {
+  v: number;
+  d: number;
+  p: Record<string, unknown>;
+}
+
+type StateWithLivingOffworld = GameState & {
+  livingExpansion?: {
+    offworld?: unknown;
+    alienAscension?: unknown;
+    norlandCourt?: unknown;
+    dynastyInnov?: unknown;
+    maritimePolitics?: unknown;
+    [key: string]: unknown;
+  };
+  wave50Offworld?: unknown;
+  wave46AlienAscension?: unknown;
+  wave45AlienAscension?: unknown;
+  wave39NorlandCourt?: unknown;
+  wave43DynastyInnov?: unknown;
+};
+
+export interface Wave50CostItemVm {
+  key: OffworldResourceKey;
+  label: string;
+  required: number;
+  available: number;
+  shortfall: number;
+}
+
+export interface Wave50DaughterSpecOptionVm {
+  specialization: DaughterColonySpecialization;
+  name: string;
+  shortLabel: string;
+  summary: string;
+  tributeIntervalDays: number;
+  tributeScheduleLabel: string;
+  costItems: Wave50CostItemVm[];
+  costLabel: string;
+  canFound: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave50DaughterColonyCardVm {
+  id: string;
+  name: string;
+  regionName: string;
+  specialization: DaughterColonySpecialization;
+  specializationLabel: string;
+  shortLabel: string;
+  tier: DaughterColonyTier;
+  maxTier: number;
+  status: DaughterColonyStatus;
+  statusLabel: string;
+  foundedDay: number;
+  ageDays: number;
+  population: number;
+  garrisonStrength: number;
+  integrity: number;
+  daysUntilNextTribute: number;
+  tributeCountdownLabel: string;
+  tributeSummary: string;
+  totalTributeShipments: number;
+  raidsRepelled: number;
+  founderNames: string[];
+  raidAlert: {
+    active: boolean;
+    raiderFaction: string;
+    threatStrength: number;
+    startedDay: number;
+    deadlineDay: number;
+    daysRemaining: number;
+    headline: string;
+  };
+  upgrade: {
+    isMaxTier: boolean;
+    nextTier: 2 | 3 | null;
+    costItems: Wave50CostItemVm[];
+    costLabel: string;
+    canUpgrade: boolean;
+    disabledReason: string | null;
+  };
+  reinforce: {
+    isUrgentRaidRelief: boolean;
+    actionLabel: string;
+    costItems: Wave50CostItemVm[];
+    costLabel: string;
+    canReinforce: boolean;
+    disabledReason: string | null;
+  };
+}
+
+export interface Wave50ExoplanetCardVm {
+  id: ExoplanetId;
+  name: string;
+  tagline: string;
+  description: string;
+  recommendedBiomeLabel: string;
+  threatRating: 1 | 2 | 3 | 4 | 5;
+  threatLabel: string;
+  legacyPrestige: number;
+  requiresAlienTech: boolean;
+  alienTechGateMet: boolean;
+  alienTechGateLabel: string | null;
+  charted: boolean;
+  isCurrentPlanet: boolean;
+  launchCost: { chemfuel: number; meal: number };
+  launchCostLabel: string;
+  fuelReady: boolean;
+  vesselReady: boolean;
+  manifestReady: boolean;
+  ready: boolean;
+  vesselMode: LaunchVesselMode;
+  vesselLabel: string;
+  modifierChips: string[];
+  blockers: string[];
+  disabledReason: string | null;
+  summary: string;
+}
+
+export interface Wave50CarryoverManifestVm {
+  foundersCount: number;
+  maxFounders: number;
+  founderNames: string[];
+  androidsCount: number;
+  maxAndroids: number;
+  androidNames: string[];
+  booksCount: number;
+  maxBooks: number;
+  bookTitles: string[];
+  blueprintsCount: number;
+  maxBlueprints: number;
+  blueprintNames: string[];
+  totalEntities: number;
+  manifestReady: boolean;
+}
+
+export interface Wave50VesselReadinessVm {
+  vesselMode: LaunchVesselMode;
+  vesselLabel: string;
+  anyVesselReady: boolean;
+  modularStarshipReady: boolean;
+  xenoDriveGravshipReady: boolean;
+  gravshipCount: number;
+  gravPadOperational: number;
+  decodedBlueprintCount: number;
+  starship: {
+    hasReactor: boolean;
+    connectedBeams: number;
+    requiredBeams: number;
+    connectedEngines: number;
+    requiredEngines: number;
+    connectedAiCores: number;
+    requiredAiCores: number;
+    connectedCaskets: number;
+    requiredCaskets: number;
+    hullComplete: boolean;
+    statusLabel: string;
+  };
+  fuelPool: {
+    chemfuel: number;
+    meal: number;
+  };
+}
+
+export interface Wave50LegacyArchiveItemVm {
+  worldNumber: number;
+  colonyName: string;
+  originPlanetName: string;
+  destinationPlanetName: string;
+  launchDay: number;
+  eraLabel: string;
+  vesselLabel: string;
+  dynastyName: string;
+  alliedPartnersLeft: number;
+  legacyPrestigeAwarded: number;
+}
+
+export interface Wave50OffworldViewModel {
+  isLiveState: boolean;
+  day: number;
+  minFoundDay: number;
+  unlocked: boolean;
+  daysUntilUnlock: number;
+  lockedNotice: string | null;
+  availableFounderCount: number;
+  activeColonyCount: number;
+  maxColonyCount: number;
+  activeRaidCount: number;
+  totalTributeShipments: number;
+  canFoundAny: boolean;
+  supplies: {
+    wood: number;
+    steel: number;
+    stone: number;
+    rawFood: number;
+    meal: number;
+    cloth: number;
+    silver: number;
+    component: number;
+    chemfuel: number;
+  };
+  daughterColonies: Wave50DaughterColonyCardVm[];
+  foundingOptions: Wave50DaughterSpecOptionVm[];
+  vessel: Wave50VesselReadinessVm;
+  carryoverManifest: Wave50CarryoverManifestVm;
+  exoplanets: Wave50ExoplanetCardVm[];
+  anyExoplanetReady: boolean;
+  readyExoplanetCount: number;
+  legacy: {
+    worldNumber: number;
+    currentPlanetName: string;
+    worldsAscended: number;
+    totalLegacyPrestige: number;
+    alliedStarFederationPartners: number;
+    chartedExoplanetsCount: number;
+    accumulatedResearchPoints: number;
+    accumulatedAlienSignalIntel: number;
+    recentWorlds: Wave50LegacyArchiveItemVm[];
+  };
+  chronicleLines: string[];
+}
+
+export interface Wave50FoundDaughterColonyActionResult {
+  ok: boolean;
+  specialization: DaughterColonySpecialization;
+  colony: DaughterColonyRecord | null;
+  costPaid: SupplyCostManifest;
+  missingSupplies: SupplyCostManifest;
+  persistedBytes: number;
+  summary: string;
+  reason?: string;
+}
+
+export interface Wave50UpgradeDaughterColonyActionResult {
+  ok: boolean;
+  colonyId: string;
+  colony: DaughterColonyRecord | null;
+  previousTier: DaughterColonyTier | null;
+  newTier: DaughterColonyTier | null;
+  costPaid: SupplyCostManifest;
+  missingSupplies: SupplyCostManifest;
+  persistedBytes: number;
+  summary: string;
+  reason?: string;
+}
+
+export interface Wave50ReinforceDaughterColonyActionResult {
+  ok: boolean;
+  colonyId: string;
+  colony: DaughterColonyRecord | null;
+  repelledActiveRaid: boolean;
+  costPaid: SupplyCostManifest;
+  missingSupplies: SupplyCostManifest;
+  newGarrisonStrength: number;
+  newIntegrity: number;
+  persistedBytes: number;
+  summary: string;
+  reason?: string;
+}
+
+export interface Wave50LaunchPlanetMigrationActionResult {
+  ok: boolean;
+  exoplanetId: ExoplanetId;
+  readiness: OffworldLaunchReadiness;
+  costPaid: { chemfuel: number; meal: number };
+  legacyRecord: InterstellarLegacyRecord | null;
+  seedManifest: NewWorldSeedManifest | null;
+  worldNumberAfter: number;
+  worldsAscendedAfter: number;
+  totalLegacyPrestigeAfter: number;
+  persistedBytes: number;
+  summary: string;
+  reason?: string;
+}
+
+const WAVE50_VESSEL_LABELS: Readonly<Record<LaunchVesselMode, string>> = {
+  none: 'Vessel Pending',
+  modular_starship: 'Modular Starship',
+  xeno_drive_gravship: 'Xeno-Drive Gravship',
+  dual_fleet: 'Starship & Gravship Fleet',
+};
+
+const WAVE50_ERA_LABELS: Readonly<Record<CivilizationEraLabel, string>> = {
+  primitive: 'Primitive Era',
+  industrial: 'Industrial Era',
+  spacer: 'Spacer Era',
+  alien: 'Alien Ascension Era',
+};
+
+const WAVE50_STATUS_LABELS: Readonly<Record<DaughterColonyStatus, string>> = {
+  active: 'Operational',
+  under_raid: 'Under Frontier Raid',
+  damaged: 'Damaged (Needs Repair)',
+};
+
+const WAVE50_BIOME_LABELS: Readonly<Record<'temperate' | 'desert' | 'tundra', string>> = {
+  temperate: 'Temperate Valley',
+  desert: 'Volcanic Mesa',
+  tundra: 'Frozen Frontier',
+};
+
+const WAVE50_THREAT_LABELS: Readonly<Record<1 | 2 | 3 | 4 | 5, string>> = {
+  1: 'Low Threat',
+  2: 'Moderate Threat',
+  3: 'Elevated Threat',
+  4: 'High Xeno Threat',
+  5: 'Extreme Veteran Threat',
+};
+
+function wave50SafeNum(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function wave50SanitizePlainEnglish(text: string): string {
+  return String(text ?? '')
+    .replace(/\bmining_outpost\b/g, 'Deep-Vein Mining Outpost')
+    .replace(/\bagrarian_breadbasket\b/g, 'River-Valley Breadbasket')
+    .replace(/\bxeno_research_citadel\b/g, 'Xeno-Research Outpost')
+    .replace(/\bverdant_gaia\b/g, 'Verdant Gaia-IV')
+    .replace(/\bcrystalline_forge\b/g, 'Crystalline Forge-IX')
+    .replace(/\barchon_relic_world\b/g, 'Archon Prime')
+    .replace(/\bcrimson_frontier\b/g, 'Crimson Frontier')
+    .replace(/\bmodular_starship\b/g, 'Modular Starship')
+    .replace(/\bxeno_drive_gravship\b/g, 'Xeno-Drive Gravship')
+    .replace(/\bdual_fleet\b/g, 'Starship & Gravship Fleet')
+    .replace(/\bunder_raid\b/g, 'Under Frontier Raid')
+    .replace(/\braw_food\b/g, 'Raw Food')
+    .replace(/\bcolony_founded\b/g, 'Colony Founded')
+    .replace(/\bcolony_upgraded\b/g, 'Colony Upgraded')
+    .replace(/\btribute_delivered\b/g, 'Tribute Delivered')
+    .replace(/\bfrontier_raid\b/g, 'Frontier Raid')
+    .replace(/\bdefense_reinforced\b/g, 'Defense Reinforced')
+    .replace(/\braid_breach\b/g, 'Raid Breach')
+    .replace(/\bplanet_migration\b/g, 'Planet Migration')
+    .replace(/\bphase_lance_rifle\b/g, 'Phase-Lance Rifle')
+    .replace(/\bsingularity_arc_cannon\b/g, 'Singularity Arc Cannon')
+    .replace(/\bplasma_edge_glaive\b/g, 'Plasma-Edge Glaive')
+    .replace(/\badaptive_phase_exo_armor\b/g, 'Adaptive Phase Exo-Armor')
+    .replace(/\bxeno_android_chassis\b/g, 'Xeno-Android Chassis')
+    .replace(/\banti_grav_skimmer\b/g, 'Anti-Grav Skimmer')
+    .replace(/\bphase_gate_teleporter\b/g, 'Phase-Gate Teleporter')
+    .replace(/\bholographic_dream_dome\b/g, 'Holographic Dream Dome')
+    .replace(/\bzero_g_arena\b/g, 'Zero-G Arena')
+    .replace(/\bempathic_resonance_spire\b/g, 'Empathic Resonance Spire')
+    .replace(/\bzero_point_generator\b/g, 'Zero-Point Generator')
+    .replace(/\bbio_alloy_wall\b/g, 'Bio-Alloy Wall')
+    .replace(/\bmolecular_synth_kitchen\b/g, 'Molecular Synth-Kitchen')
+    .replace(/\b([a-z]+)_([a-z0-9_]+)\b/g, (_m, a: string, b: string) => {
+      const words = `${a}_${b}`.split('_');
+      return words.map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join(' ');
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function wave50DeriveSeed(state: GameState): number {
+  const raw =
+    wave50SafeNum((state as unknown as { mapSeed?: number }).mapSeed, 0) ||
+    wave50SafeNum((state as unknown as { seed?: number }).seed, 0) ||
+    5002;
+  return Math.max(1, Math.trunc(raw) >>> 0);
+}
+
+function readExistingWave50OffworldState(
+  state: GameState
+): OffworldMigrationState | null {
+  const host = state as StateWithLivingOffworld;
+  const candidate: unknown = host.livingExpansion?.offworld ?? host.wave50Offworld;
+  if (!candidate) return null;
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeOffworldMigration(trimmed);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      try {
+        const rawStr = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+        return deserializeOffworldMigration(rawStr);
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.dc) && Array.isArray(obj.st)) {
+      try {
+        return deserializeOffworldMigration(JSON.stringify(obj));
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.daughterColonies) && Array.isArray(obj.legacyArchive)) {
+      try {
+        return deserializeOffworldMigration(
+          serializeOffworldMigration(obj as unknown as OffworldMigrationState)
+        );
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
+function buildWave50FallbackOffworldState(state: GameState): OffworldMigrationState {
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, 1)));
+  return createOffworldMigrationState(wave50DeriveSeed(state), day);
+}
+
+function persistWave50OffworldCompact(
+  state: GameState,
+  next: OffworldMigrationState
+): number {
+  const trimmed: OffworldMigrationState = {
+    ...next,
+    legacyArchive: next.legacyArchive.slice(-3).map((rec) => ({
+      ...rec,
+      colonyName: wave50SanitizePlainEnglish(rec.colonyName).slice(0, 20) || 'Frontier Colony',
+      originPlanetName:
+        wave50SanitizePlainEnglish(rec.originPlanetName).slice(0, 20) || DEFAULT_HOME_PLANET_NAME,
+      foundingDynastyName:
+        wave50SanitizePlainEnglish(rec.foundingDynastyName).slice(0, 20) || 'Vanguard House',
+      departedFounderNames: rec.departedFounderNames
+        .slice(0, 3)
+        .map((n) => wave50SanitizePlainEnglish(n).slice(0, 14)),
+      alliedPartnerNames: rec.alliedPartnerNames
+        .slice(0, 3)
+        .map((n) => wave50SanitizePlainEnglish(n).slice(0, 16)),
+      alienBlueprintsCarried: rec.alienBlueprintsCarried.slice(0, 8),
+    })),
+    chronicle: next.chronicle.slice(-2).map((c) => ({
+      ...c,
+      text: wave50SanitizePlainEnglish(c.text).slice(0, 76),
+    })),
+  };
+
+  const payloadObj = JSON.parse(serializeOffworldMigration(trimmed)) as Record<string, unknown>;
+  const wrapped: CompactWave50OffworldWrapper = {
+    v: OFFWORLD_MIGRATION_SAVE_VERSION,
+    d: Math.max(1, Math.floor(next.day)),
+    p: payloadObj,
+  };
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+
+  while (
+    bytes >= WAVE50_OFFWORLD_MAX_COMPACT_BYTES &&
+    Array.isArray(payloadObj.ch) &&
+    payloadObj.ch.length > 0
+  ) {
+    payloadObj.ch.shift();
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+
+  while (
+    bytes >= WAVE50_OFFWORLD_MAX_COMPACT_BYTES &&
+    Array.isArray(payloadObj.la) &&
+    payloadObj.la.length > 1
+  ) {
+    payloadObj.la.shift();
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+
+  if (bytes >= WAVE50_OFFWORLD_MAX_COMPACT_BYTES && Array.isArray(payloadObj.la)) {
+    for (const row of payloadObj.la) {
+      if (Array.isArray(row)) {
+        if (Array.isArray(row[8]) && row[8].length > 1) row[8] = row[8].slice(0, 1);
+        if (Array.isArray(row[11]) && row[11].length > 4) row[11] = row[11].slice(0, 4);
+        if (Array.isArray(row[13]) && row[13].length > 1) row[13] = row[13].slice(0, 1);
+      }
+    }
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+
+  const host = state as StateWithLivingOffworld;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.offworld = wrapped;
+  if ('wave50Offworld' in host) {
+    host.wave50Offworld = undefined;
+  }
+  return bytes;
+}
+
+function readWave50AlienAscensionState(state: GameState): AlienTechAscensionState {
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, 1)));
+  const seed = wave50DeriveSeed(state);
+  const host = state as StateWithLivingOffworld;
+  const raw: unknown =
+    host.livingExpansion?.alienAscension ??
+    host.wave46AlienAscension ??
+    host.wave45AlienAscension;
+
+  if (!raw) return createAlienTechAscensionState(seed, day);
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      return deserializeAlienTechAscension(raw);
+    } catch {
+      return createAlienTechAscensionState(seed, day);
+    }
+  }
+
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      try {
+        const str = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+        return deserializeAlienTechAscension(str);
+      } catch {
+        return createAlienTechAscensionState(seed, day);
+      }
+    }
+    if (Array.isArray(obj.sv) && Array.isArray(obj.eq)) {
+      try {
+        return deserializeAlienTechAscension(JSON.stringify(obj));
+      } catch {
+        return createAlienTechAscensionState(seed, day);
+      }
+    }
+    if (obj.salvage && typeof obj.salvage === 'object' && Array.isArray(obj.unlockedTechs)) {
+      const full = obj as Partial<AlienTechAscensionState>;
+      const clone = createAlienTechAscensionState(
+        typeof full.seed === 'number' && Number.isFinite(full.seed) ? full.seed >>> 0 : seed,
+        typeof full.day === 'number' && Number.isFinite(full.day)
+          ? Math.max(1, Math.floor(full.day))
+          : day
+      );
+      const seen = new Set<string>();
+      for (const bp of full.unlockedTechs ?? []) {
+        if (typeof bp === 'string' && bp in ALIEN_BLUEPRINT_CATALOG && !seen.has(bp)) {
+          seen.add(bp);
+          clone.unlockedTechs.push(bp as AlienBlueprintId);
+        }
+      }
+      if (full.builtTransports && typeof full.builtTransports === 'object') {
+        clone.builtTransports.anti_grav_skimmer = Math.max(
+          0,
+          Math.floor(wave50SafeNum(full.builtTransports.anti_grav_skimmer, 0))
+        );
+        clone.builtTransports.phase_gate_teleporter = Math.max(
+          0,
+          Math.floor(wave50SafeNum(full.builtTransports.phase_gate_teleporter, 0))
+        );
+        clone.builtTransports.xeno_drive_gravship = Math.max(
+          0,
+          Math.floor(wave50SafeNum(full.builtTransports.xeno_drive_gravship, 0))
+        );
+      }
+      if (Array.isArray(full.androids)) {
+        clone.androids = full.androids.slice(0, MAX_CARRYOVER_ANDROIDS).map((a) => ({
+          ...a,
+          colonistId: String(a.colonistId ?? 'android'),
+          colonistName: wave50SanitizePlainEnglish(String(a.colonistName ?? 'Xeno-Android')),
+        }));
+      }
+      return clone;
+    }
+  }
+
+  return createAlienTechAscensionState(seed, day);
+}
+
+function readWave50SupplyPool(state: GameState): Required<ColonySupplyPool> {
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  return createColonySupplyPool({
+    wood: wave50SafeNum(res.wood, 0),
+    steel: wave50SafeNum(res.steel, 0),
+    stone: wave50SafeNum(res.stone, 0),
+    raw_food: wave50SafeNum(res.raw_food, 0),
+    meal: wave50SafeNum(res.meal, 0),
+    cloth: wave50SafeNum(res.cloth, 0),
+    silver: wave50SafeNum(res.silver, 0),
+    component: wave50SafeNum(res.component, 0),
+    chemfuel: wave50SafeNum(res.chemfuel, 0),
+  });
+}
+
+function writeWave50SupplyPoolDeductions(
+  state: GameState,
+  pool: Readonly<Required<ColonySupplyPool>>,
+  paid: Readonly<SupplyCostManifest>
+): void {
+  const res = state.resources as unknown as Record<string, number>;
+  for (const key of OFFWORLD_RESOURCE_KEYS) {
+    if ((paid[key] ?? 0) > 0) {
+      res[key] = Math.max(0, Math.floor(pool[key]));
+    }
+  }
+}
+
+function readWave50ChildIds(state: GameState): Set<string> {
+  const childIds = new Set<string>();
+  const host = state as StateWithLivingOffworld;
+  const dyn = host.livingExpansion?.dynastyInnov ?? host.wave43DynastyInnov;
+  if (dyn && typeof dyn === 'object' && !Array.isArray(dyn)) {
+    const obj = dyn as Record<string, unknown>;
+    const list = Array.isArray(obj.c) ? obj.c : Array.isArray(obj.children) ? obj.children : [];
+    for (const item of list) {
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const id = typeof rec.i === 'string' ? rec.i : typeof rec.id === 'string' ? rec.id : '';
+        const age = wave50SafeNum(rec.a ?? rec.ageYears, 18);
+        if (id && age < 16) childIds.add(id);
+      }
+    }
+  }
+  return childIds;
+}
+
+function wave50PrimaryPawnRole(p: Pawn): string {
+  if (p.roles && typeof p.roles === 'object') {
+    for (const [roleKey, active] of Object.entries(p.roles)) {
+      if (active) {
+        return wave50SanitizePlainEnglish(roleKey);
+      }
+    }
+  }
+  return 'Pioneer';
+}
+
+function readWave50AvailableDaughterFounders(
+  state: GameState,
+  offworld: Readonly<OffworldMigrationState>
+): DaughterFounderInput[] {
+  const assignedIds = new Set<string>();
+  for (const col of offworld.daughterColonies) {
+    for (const f of col.founders) {
+      assignedIds.add(f.id);
+    }
+  }
+  const childIds = readWave50ChildIds(state);
+
+  const candidates = (state?.pawns ?? [])
+    .filter((p) => {
+      if (!p || p.faction !== 'colony' || p.dead || p.downed || p.isYouth) return false;
+      if (assignedIds.has(p.id) || childIds.has(p.id)) return false;
+      if (typeof p.age === 'number' && Number.isFinite(p.age) && p.age < 16) return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      const aMayor = a.id === state.mayorId || a.isMayor ? 1 : 0;
+      const bMayor = b.id === state.mayorId || b.isMayor ? 1 : 0;
+      if (aMayor !== bMayor) return aMayor - bMayor;
+      return a.id.localeCompare(b.id);
+    });
+
+  return candidates.map((p) => ({
+    id: p.id,
+    name: wave50SanitizePlainEnglish(p.name || 'Pioneer'),
+    isAdult: true,
+    role: wave50PrimaryPawnRole(p),
+  }));
+}
+
+function readWave50KnowledgeBooks(state: GameState): OffworldKnowledgeBookEntry[] {
+  const host = state as StateWithLivingOffworld;
+  const courtRaw = host.livingExpansion?.norlandCourt ?? host.wave39NorlandCourt;
+  const entries: OffworldKnowledgeBookEntry[] = [];
+  const seen = new Set<string>();
+
+  if (courtRaw && typeof courtRaw === 'object' && !Array.isArray(courtRaw)) {
+    const obj = courtRaw as Record<string, unknown>;
+    const rawBooks = Array.isArray(obj.books)
+      ? obj.books
+      : Array.isArray(obj.b)
+        ? obj.b
+        : [];
+    for (let i = 0; i < rawBooks.length && entries.length < MAX_CARRYOVER_BOOKS; i += 1) {
+      const item = rawBooks[i];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const copies = Math.floor(wave50SafeNum(rec.copies ?? rec.c, 1));
+      if (copies <= 0) continue;
+      const id = String(rec.id ?? rec.i ?? `book-${i + 1}`);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const rawTitle = String(rec.title ?? rec.t ?? `Frontier Codex ${entries.length + 1}`);
+      const doctrineId = String(rec.doctrineId ?? rec.d ?? 'frontier');
+      entries.push({
+        id,
+        title: wave50SanitizePlainEnglish(rawTitle) || `Frontier Codex ${entries.length + 1}`,
+        doctrineId,
+      });
+    }
+  }
+
+  if (entries.length === 0) {
+    const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+    const maritime = host.livingExpansion?.maritimePolitics as Record<string, unknown> | undefined;
+    const stockBooks = Math.max(
+      Math.floor(wave50SafeNum(res.books, 0)),
+      Math.floor(wave50SafeNum(maritime?.bk, 0))
+    );
+    const count = Math.min(MAX_CARRYOVER_BOOKS, Math.max(0, stockBooks));
+    const romans = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
+    for (let i = 0; i < count; i += 1) {
+      entries.push({
+        id: `codex-${i + 1}`,
+        title: `Frontier Codex ${romans[i] ?? i + 1}`,
+        doctrineId: 'frontier',
+      });
+    }
+  }
+
+  return entries;
+}
+
+function readWave50LaunchContext(
+  state: GameState,
+  alienState: Readonly<AlienTechAscensionState>
+): {
+  starship: ModularStarshipStatus;
+  alienTech: AlienTechLaunchContext;
+  manifest: OffworldLaunchManifest;
+  eraReached: CivilizationEraLabel;
+  dynastyName: string;
+  gravPadOperational: number;
+} {
+  const hasMapTiles = Array.isArray(state?.tiles) && state.tiles.length > 0;
+  const checklist = hasMapTiles
+    ? getModularShipChecklist(state)
+    : {
+        hasReactor: false,
+        connectedReactors: 0,
+        connectedBeams: 0,
+        requiredBeams: 2,
+        connectedEngines: 0,
+        requiredEngines: 2,
+        connectedAiCores: 0,
+        requiredAiCores: 1,
+        connectedCaskets: 0,
+        requiredCaskets: 1,
+        totalBuiltModules: 0,
+        connectedModules: 0,
+        detachedModules: 0,
+        hullComplete: false,
+        missingReasons: ['Build a Ship Reactor core (0/1)'],
+        reactorTile: null,
+      };
+  const alienGrid = hasMapTiles ? getAlienPhysicalGridSummary(state) : null;
+
+  const starship: ModularStarshipStatus = {
+    hasReactor: checklist.hasReactor,
+    connectedBeams: checklist.connectedBeams,
+    requiredBeams: checklist.requiredBeams,
+    connectedEngines: checklist.connectedEngines,
+    requiredEngines: checklist.requiredEngines,
+    connectedAiCores: checklist.connectedAiCores,
+    requiredAiCores: checklist.requiredAiCores,
+    connectedCaskets: checklist.connectedCaskets,
+    requiredCaskets: checklist.requiredCaskets,
+    hullComplete: checklist.hullComplete,
+  };
+
+  const decodedAlienBlueprints = alienState.unlockedTechs.slice(0, MAX_CARRYOVER_BLUEPRINTS);
+  const xenoDriveGravshipBuilt = Math.max(
+    0,
+    Math.floor(wave50SafeNum(alienState.builtTransports.xeno_drive_gravship, 0))
+  );
+
+  const androids: OffworldAndroidManifestEntry[] = alienState.androids
+    .slice(0, MAX_CARRYOVER_ANDROIDS)
+    .map((a) => ({
+      id: a.colonistId,
+      name: wave50SanitizePlainEnglish(a.colonistName || 'Xeno-Android'),
+      chassisTier: 'Xeno-Android',
+    }));
+  const androidIdSet = new Set(androids.map((a) => a.id));
+  const childIds = readWave50ChildIds(state);
+
+  const livingFounders = (state?.pawns ?? [])
+    .filter((p) => {
+      if (!p || p.faction !== 'colony' || p.dead || p.isYouth) return false;
+      if (androidIdSet.has(p.id) || childIds.has(p.id)) return false;
+      if (typeof p.age === 'number' && Number.isFinite(p.age) && p.age < 16) return false;
+      return true;
+    })
+    .slice()
+    .sort((a, b) => {
+      const aMayor = a.id === state.mayorId || a.isMayor ? 1 : 0;
+      const bMayor = b.id === state.mayorId || b.isMayor ? 1 : 0;
+      if (aMayor !== bMayor) return bMayor - aMayor;
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, MAX_CARRYOVER_FOUNDERS);
+
+  const founders: OffworldFounderManifestEntry[] = livingFounders.map((p) => ({
+    id: p.id,
+    name: wave50SanitizePlainEnglish(p.name || 'Frontier Founder'),
+    dynastyRole: p.id === state.mayorId || p.isMayor ? 'Colony Mayor' : 'Dynasty Founder',
+    generation: 1,
+    specialty: wave50PrimaryPawnRole(p),
+  }));
+
+  const knowledgeBooks = readWave50KnowledgeBooks(state);
+
+  const alienTech: AlienTechLaunchContext = {
+    xenoDriveGravshipBuilt,
+    decodedAlienBlueprints,
+    ascendedAndroidCount: alienState.androids.length,
+  };
+
+  const manifest: OffworldLaunchManifest = {
+    founders,
+    androids,
+    knowledgeBooks,
+    decodedAlienBlueprints,
+  };
+
+  const unlockedTech = state?.research?.unlocked ?? {};
+  const eraReached: CivilizationEraLabel =
+    decodedAlienBlueprints.length > 0 || androids.length > 0 || xenoDriveGravshipBuilt > 0
+      ? 'alien'
+      : unlockedTech.starship || unlockedTech.precision_turrets
+        ? 'spacer'
+        : unlockedTech.electricity || unlockedTech.armory || unlockedTech.metallurgy
+          ? 'industrial'
+          : 'primitive';
+
+  const leadFounderName = founders[0]?.name ?? androids[0]?.name ?? '';
+  const leadToken = leadFounderName.split(' ').pop() || '';
+  const dynastyName = wave50SanitizePlainEnglish(
+    leadToken ? `House ${leadToken}` : `${state.colonyName || 'Frontier'} Vanguard`
+  );
+
+  return {
+    starship,
+    alienTech,
+    manifest,
+    eraReached,
+    dynastyName,
+    gravPadOperational: alienGrid?.gravPad.operational ?? 0,
+  };
+}
+
+function buildWave50CostBreakdown(
+  cost: Readonly<SupplyCostManifest>,
+  supplies: Readonly<Required<ColonySupplyPool>>
+): {
+  items: Wave50CostItemVm[];
+  costLabel: string;
+  missingLabel: string | null;
+} {
+  const items: Wave50CostItemVm[] = [];
+  const costParts: string[] = [];
+  const missingParts: string[] = [];
+
+  for (const key of OFFWORLD_RESOURCE_KEYS) {
+    const req = Math.max(0, Math.floor(cost[key] ?? 0));
+    if (req <= 0) continue;
+    const avail = Math.max(0, Math.floor(supplies[key] ?? 0));
+    const shortfall = Math.max(0, req - avail);
+    const label = OFFWORLD_RESOURCE_LABELS[key];
+    items.push({ key, label, required: req, available: avail, shortfall });
+    costParts.push(`${req} ${label}`);
+    if (shortfall > 0) {
+      missingParts.push(`${shortfall} ${label}`);
+    }
+  }
+
+  return {
+    items,
+    costLabel: costParts.length > 0 ? costParts.join(', ') : 'No supplies required',
+    missingLabel: missingParts.length > 0 ? `Need ${missingParts.join(', ')}` : null,
+  };
+}
+
+function formatWave50TributeYield(
+  specialization: DaughterColonySpecialization,
+  tier: DaughterColonyTier
+): string {
+  const spec = DAUGHTER_COLONY_CATALOG[specialization];
+  const yieldDef = spec.tributeByTier[tier];
+  const parts: string[] = [];
+  for (const key of OFFWORLD_RESOURCE_KEYS) {
+    const qty = Math.max(0, Math.floor(yieldDef.resources[key] ?? 0));
+    if (qty > 0) {
+      parts.push(`${qty} ${OFFWORLD_RESOURCE_LABELS[key]}`);
+    }
+  }
+  if (yieldDef.researchPoints > 0) {
+    parts.push(`${yieldDef.researchPoints} Research Points`);
+  }
+  if (yieldDef.alienSignalIntel > 0) {
+    parts.push(`${yieldDef.alienSignalIntel} Alien Signal Intel`);
+  }
+  return parts.join(', ');
+}
+
+function buildWave50ExoplanetModifierChips(exoId: ExoplanetId): string[] {
+  const mod = EXOPLANET_CATALOG[exoId].worldModifiers;
+  const chips: string[] = [];
+  if (mod.richSoilMultiplier !== 1.0) {
+    chips.push(`Rich Soil ${mod.richSoilMultiplier.toFixed(2)}x`);
+  }
+  if (mod.mineralMultiplier !== 1.0) {
+    chips.push(`Minerals ${mod.mineralMultiplier.toFixed(2)}x`);
+  }
+  if (mod.geothermalBonus > 0) {
+    chips.push(`+${mod.geothermalBonus} Geothermal`);
+  }
+  if (mod.alienRuinDensity >= 1.0) {
+    chips.push(`Alien Ruins ${mod.alienRuinDensity.toFixed(1)}x`);
+  }
+  if (mod.wildlifeDensity >= 1.3) {
+    chips.push(`Wild Beasts ${mod.wildlifeDensity.toFixed(2)}x`);
+  }
+  if (mod.threatScale >= 1.3) {
+    chips.push(`Threat Scale ${mod.threatScale.toFixed(2)}x`);
+  }
+  return chips.slice(0, 3);
+}
+
+export function buildWave50OffworldViewModel(
+  state: GameState
+): Wave50OffworldViewModel {
+  const existing = readExistingWave50OffworldState(state);
+  const isLiveState = existing !== null;
+  const offworld = existing ?? buildWave50FallbackOffworldState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, offworld.day)));
+  const unlocked = day >= MIN_DAUGHTER_COLONY_FOUND_DAY;
+  const daysUntilUnlock = unlocked ? 0 : Math.max(1, MIN_DAUGHTER_COLONY_FOUND_DAY - day);
+  const lockedNotice = unlocked
+    ? null
+    : `Frontier Daughter Colonies unlock on Day ${MIN_DAUGHTER_COLONY_FOUND_DAY} (${daysUntilUnlock} day${daysUntilUnlock === 1 ? '' : 's'} remaining). Strengthen home reserves of Wood, Steel, Meals, and Silver before chartering your first outpost.`;
+
+  const supplies = readWave50SupplyPool(state);
+  const availableFounders = readWave50AvailableDaughterFounders(state, offworld);
+  const alienState = readWave50AlienAscensionState(state);
+  const launchCtx = readWave50LaunchContext(state, alienState);
+  const summary = getOffworldMigrationSummary(offworld);
+
+  const foundingOptions: Wave50DaughterSpecOptionVm[] = DAUGHTER_COLONY_SPECIALIZATIONS.map(
+    (specId) => {
+      const spec = DAUGHTER_COLONY_CATALOG[specId];
+      const costBreakdown = buildWave50CostBreakdown(spec.foundingCost, supplies);
+      const tier1Yield = formatWave50TributeYield(specId, 1);
+
+      let disabledReason: string | null = null;
+      if (!unlocked) {
+        disabledReason = `Unlocks Day ${MIN_DAUGHTER_COLONY_FOUND_DAY} (${daysUntilUnlock}d left)`;
+      } else if (offworld.daughterColonies.length >= MAX_ACTIVE_DAUGHTER_COLONIES) {
+        disabledReason = `Max ${MAX_ACTIVE_DAUGHTER_COLONIES} active outposts reached`;
+      } else if (availableFounders.length === 0) {
+        disabledReason = 'Need 1 available adult founder';
+      } else if (costBreakdown.missingLabel) {
+        disabledReason = costBreakdown.missingLabel;
+      }
+
+      return {
+        specialization: specId,
+        name: spec.name,
+        shortLabel: spec.shortLabel,
+        summary: wave50SanitizePlainEnglish(spec.summary),
+        tributeIntervalDays: spec.tributeIntervalDays,
+        tributeScheduleLabel: `Every ${spec.tributeIntervalDays}d: ${tier1Yield}`,
+        costItems: costBreakdown.items,
+        costLabel: costBreakdown.costLabel,
+        canFound: disabledReason === null,
+        disabledReason,
+      };
+    }
+  );
+
+  const daughterColonies: Wave50DaughterColonyCardVm[] = offworld.daughterColonies.map((col) => {
+    const spec = DAUGHTER_COLONY_CATALOG[col.specialization];
+    const raid = col.activeRaid;
+    const raidActive = Boolean(raid);
+    const daysRemaining = raid ? Math.max(0, raid.deadlineDay - day) : 0;
+
+    const isMaxTier = col.tier >= MAX_DAUGHTER_COLONY_TIER;
+    const nextTier: 2 | 3 | null = isMaxTier ? null : ((col.tier + 1) as 2 | 3);
+    const upgradeCostManifest = nextTier ? spec.upgradeCosts[nextTier] : {};
+    const upgradeBreakdown = buildWave50CostBreakdown(upgradeCostManifest, supplies);
+
+    let upgradeDisabledReason: string | null = null;
+    if (isMaxTier) {
+      upgradeDisabledReason = `Max Tier ${MAX_DAUGHTER_COLONY_TIER} reached`;
+    } else if (raidActive || col.status === 'under_raid') {
+      upgradeDisabledReason = 'Repel frontier raid first';
+    } else if (col.status === 'damaged' || col.integrity < 35) {
+      upgradeDisabledReason = 'Repair outpost before upgrading';
+    } else if (upgradeBreakdown.missingLabel) {
+      upgradeDisabledReason = upgradeBreakdown.missingLabel;
+    }
+
+    const reinforceManifest = raid
+      ? raid.reinforceCost
+      : computeProactiveReinforceCost(col.tier);
+    const reinforceBreakdown = buildWave50CostBreakdown(reinforceManifest, supplies);
+    const reinforceDisabledReason = reinforceBreakdown.missingLabel;
+
+    const tributeCountdownLabel = raidActive
+      ? 'Paused (Under Raid)'
+      : col.status === 'damaged' || col.integrity < 35
+        ? 'Paused (Needs Repair)'
+        : `${col.daysUntilNextTribute}d until shipment`;
+
+    return {
+      id: col.id,
+      name: wave50SanitizePlainEnglish(col.name),
+      regionName: wave50SanitizePlainEnglish(col.regionName),
+      specialization: col.specialization,
+      specializationLabel: spec.name,
+      shortLabel: spec.shortLabel,
+      tier: col.tier,
+      maxTier: MAX_DAUGHTER_COLONY_TIER,
+      status: col.status,
+      statusLabel: WAVE50_STATUS_LABELS[col.status],
+      foundedDay: col.foundedDay,
+      ageDays: col.ageDays,
+      population: col.population,
+      garrisonStrength: col.garrisonStrength,
+      integrity: col.integrity,
+      daysUntilNextTribute: col.daysUntilNextTribute,
+      tributeCountdownLabel,
+      tributeSummary: formatWave50TributeYield(col.specialization, col.tier),
+      totalTributeShipments: col.totalTributeShipments,
+      raidsRepelled: col.raidsRepelled,
+      founderNames: col.founders.map((f) => wave50SanitizePlainEnglish(f.name)),
+      raidAlert: {
+        active: raidActive,
+        raiderFaction: raid ? wave50SanitizePlainEnglish(raid.raiderFaction) : '',
+        threatStrength: raid?.threatStrength ?? 0,
+        startedDay: raid?.startedDay ?? 0,
+        deadlineDay: raid?.deadlineDay ?? 0,
+        daysRemaining,
+        headline: raid
+          ? `${wave50SanitizePlainEnglish(raid.raiderFaction)} attacking (Threat ${raid.threatStrength} vs Garrison ${col.garrisonStrength}) • Relief due Day ${raid.deadlineDay}`
+          : 'Perimeter calm',
+      },
+      upgrade: {
+        isMaxTier,
+        nextTier,
+        costItems: upgradeBreakdown.items,
+        costLabel: isMaxTier ? 'Maximum tier' : upgradeBreakdown.costLabel,
+        canUpgrade: upgradeDisabledReason === null,
+        disabledReason: upgradeDisabledReason,
+      },
+      reinforce: {
+        isUrgentRaidRelief: raidActive,
+        actionLabel: raidActive
+          ? 'Dispatch Frontier Raid Relief'
+          : col.status === 'damaged' || col.integrity < 35
+            ? 'Repair & Reinforce Outpost'
+            : 'Bolster Garrison',
+        costItems: reinforceBreakdown.items,
+        costLabel: reinforceBreakdown.costLabel,
+        canReinforce: reinforceDisabledReason === null,
+        disabledReason: reinforceDisabledReason,
+      },
+    };
+  });
+
+  const exoplanets: Wave50ExoplanetCardVm[] = EXOPLANET_IDS.map((exoId) => {
+    const spec = EXOPLANET_CATALOG[exoId];
+    const readiness = evaluateOffworldLaunchReadiness(offworld, {
+      exoplanetId: exoId,
+      starship: launchCtx.starship,
+      alienTech: launchCtx.alienTech,
+      supplies,
+      manifest: launchCtx.manifest,
+    });
+
+    const cleanBlockers = readiness.blockers.map((b) => wave50SanitizePlainEnglish(b));
+    let disabledReason: string | null = null;
+    if (!readiness.ready) {
+      if (readiness.vesselMode === 'none') {
+        disabledReason = 'Build Modular Starship or Xeno-Drive Gravship';
+      } else if (!readiness.alienTechGateMet) {
+        disabledReason = 'Requires Xeno-Drive Gravship or decoded Alien Tech';
+      } else if (!readiness.fuelReady) {
+        const missingFuelParts: string[] = [];
+        if ((readiness.missingSupplies.chemfuel ?? 0) > 0) {
+          missingFuelParts.push(`${readiness.missingSupplies.chemfuel} Chemfuel`);
+        }
+        if ((readiness.missingSupplies.meal ?? 0) > 0) {
+          missingFuelParts.push(`${readiness.missingSupplies.meal} Meals`);
+        }
+        disabledReason = `Need ${missingFuelParts.join(', ')}`;
+      } else if (!readiness.manifestReady) {
+        disabledReason = cleanBlockers[0] ?? 'Departure manifest incomplete';
+      } else {
+        disabledReason = cleanBlockers[0] ?? 'Launch requirements pending';
+      }
+    }
+
+    const alienTechGateLabel = spec.requiresAlienTech
+      ? readiness.alienTechGateMet
+        ? 'Alien Tech Gate Verified'
+        : 'Alien Tech Required (Gravship or Decoded Blueprint)'
+      : null;
+
+    return {
+      id: exoId,
+      name: spec.name,
+      tagline: wave50SanitizePlainEnglish(spec.tagline),
+      description: wave50SanitizePlainEnglish(spec.description),
+      recommendedBiomeLabel: WAVE50_BIOME_LABELS[spec.recommendedBiome],
+      threatRating: spec.threatRating,
+      threatLabel: WAVE50_THREAT_LABELS[spec.threatRating],
+      legacyPrestige: spec.legacyPrestige,
+      requiresAlienTech: spec.requiresAlienTech,
+      alienTechGateMet: readiness.alienTechGateMet,
+      alienTechGateLabel,
+      charted: offworld.chartedExoplanets.includes(exoId),
+      isCurrentPlanet: offworld.currentExoplanetId === exoId,
+      launchCost: { chemfuel: spec.launchCost.chemfuel, meal: spec.launchCost.meal },
+      launchCostLabel: `${spec.launchCost.chemfuel} Chemfuel, ${spec.launchCost.meal} Meals`,
+      fuelReady: readiness.fuelReady,
+      vesselReady: readiness.vesselMode !== 'none',
+      manifestReady: readiness.manifestReady,
+      ready: readiness.ready,
+      vesselMode: readiness.vesselMode,
+      vesselLabel: WAVE50_VESSEL_LABELS[readiness.vesselMode],
+      modifierChips: buildWave50ExoplanetModifierChips(exoId),
+      blockers: cleanBlockers,
+      disabledReason,
+      summary: wave50SanitizePlainEnglish(readiness.summary),
+    };
+  });
+
+  const referenceEval = evaluateOffworldLaunchReadiness(offworld, {
+    exoplanetId: 'verdant_gaia',
+    starship: launchCtx.starship,
+    alienTech: launchCtx.alienTech,
+    supplies,
+    manifest: launchCtx.manifest,
+  });
+
+  const reqBeams = launchCtx.starship.requiredBeams ?? 2;
+  const reqEngines = launchCtx.starship.requiredEngines ?? 2;
+  const reqAiCores = launchCtx.starship.requiredAiCores ?? 1;
+  const reqCaskets = launchCtx.starship.requiredCaskets ?? 1;
+
+  const starshipStatusLabel = referenceEval.modularStarshipReady
+    ? 'Hull Launch-Ready'
+    : !launchCtx.starship.hasReactor
+      ? 'No Ship Reactor Built'
+      : `Reactor Linked (${launchCtx.starship.connectedBeams}/${reqBeams} Beams, ${launchCtx.starship.connectedEngines}/${reqEngines} Engines, ${launchCtx.starship.connectedAiCores}/${reqAiCores} AI, ${launchCtx.starship.connectedCaskets}/${reqCaskets} Caskets)`;
+
+  const vessel: Wave50VesselReadinessVm = {
+    vesselMode: referenceEval.vesselMode,
+    vesselLabel: WAVE50_VESSEL_LABELS[referenceEval.vesselMode],
+    anyVesselReady: referenceEval.vesselMode !== 'none',
+    modularStarshipReady: referenceEval.modularStarshipReady,
+    xenoDriveGravshipReady: referenceEval.xenoDriveGravshipReady,
+    gravshipCount: launchCtx.alienTech.xenoDriveGravshipBuilt,
+    gravPadOperational: launchCtx.gravPadOperational,
+    decodedBlueprintCount: launchCtx.alienTech.decodedAlienBlueprints.length,
+    starship: {
+      hasReactor: launchCtx.starship.hasReactor,
+      connectedBeams: launchCtx.starship.connectedBeams,
+      requiredBeams: reqBeams,
+      connectedEngines: launchCtx.starship.connectedEngines,
+      requiredEngines: reqEngines,
+      connectedAiCores: launchCtx.starship.connectedAiCores,
+      requiredAiCores: reqAiCores,
+      connectedCaskets: launchCtx.starship.connectedCaskets,
+      requiredCaskets: reqCaskets,
+      hullComplete: Boolean(launchCtx.starship.hullComplete),
+      statusLabel: starshipStatusLabel,
+    },
+    fuelPool: {
+      chemfuel: supplies.chemfuel,
+      meal: supplies.meal,
+    },
+  };
+
+  const carryoverManifest: Wave50CarryoverManifestVm = {
+    foundersCount: launchCtx.manifest.founders.length,
+    maxFounders: MAX_CARRYOVER_FOUNDERS,
+    founderNames: launchCtx.manifest.founders.map((f) => wave50SanitizePlainEnglish(f.name)),
+    androidsCount: launchCtx.manifest.androids.length,
+    maxAndroids: MAX_CARRYOVER_ANDROIDS,
+    androidNames: launchCtx.manifest.androids.map((a) => wave50SanitizePlainEnglish(a.name)),
+    booksCount: launchCtx.manifest.knowledgeBooks.length,
+    maxBooks: MAX_CARRYOVER_BOOKS,
+    bookTitles: launchCtx.manifest.knowledgeBooks.map((b) => wave50SanitizePlainEnglish(b.title)),
+    blueprintsCount: launchCtx.manifest.decodedAlienBlueprints.length,
+    maxBlueprints: MAX_CARRYOVER_BLUEPRINTS,
+    blueprintNames: launchCtx.manifest.decodedAlienBlueprints.map((bp) =>
+      formatPlainAlienBlueprintName(bp)
+    ),
+    totalEntities: launchCtx.manifest.founders.length + launchCtx.manifest.androids.length,
+    manifestReady: referenceEval.manifestReady,
+  };
+
+  const recentWorlds: Wave50LegacyArchiveItemVm[] = offworld.legacyArchive
+    .slice(-4)
+    .reverse()
+    .map((rec) => ({
+      worldNumber: rec.worldNumber,
+      colonyName: wave50SanitizePlainEnglish(rec.colonyName),
+      originPlanetName: wave50SanitizePlainEnglish(rec.originPlanetName),
+      destinationPlanetName: wave50SanitizePlainEnglish(rec.destinationPlanetName),
+      launchDay: rec.launchDay,
+      eraLabel: WAVE50_ERA_LABELS[rec.eraReached],
+      vesselLabel: WAVE50_VESSEL_LABELS[rec.vesselMode],
+      dynastyName: wave50SanitizePlainEnglish(rec.foundingDynastyName),
+      alliedPartnersLeft: rec.alliedDaughterColoniesLeftBehind,
+      legacyPrestigeAwarded: rec.legacyPrestigeAwarded,
+    }));
+
+  const readyExoplanetCount = exoplanets.filter((e) => e.ready).length;
+
+  return {
+    isLiveState,
+    day,
+    minFoundDay: MIN_DAUGHTER_COLONY_FOUND_DAY,
+    unlocked,
+    daysUntilUnlock,
+    lockedNotice,
+    availableFounderCount: availableFounders.length,
+    activeColonyCount: summary.activeDaughterColonies,
+    maxColonyCount: summary.maxDaughterColonies,
+    activeRaidCount: summary.activeFrontierRaids,
+    totalTributeShipments: summary.totalTributeShipments,
+    canFoundAny: foundingOptions.some((o) => o.canFound),
+    supplies: {
+      wood: supplies.wood,
+      steel: supplies.steel,
+      stone: supplies.stone,
+      rawFood: supplies.raw_food,
+      meal: supplies.meal,
+      cloth: supplies.cloth,
+      silver: supplies.silver,
+      component: supplies.component,
+      chemfuel: supplies.chemfuel,
+    },
+    daughterColonies,
+    foundingOptions,
+    vessel,
+    carryoverManifest,
+    exoplanets,
+    anyExoplanetReady: readyExoplanetCount > 0,
+    readyExoplanetCount,
+    legacy: {
+      worldNumber: summary.worldNumber,
+      currentPlanetName: wave50SanitizePlainEnglish(summary.currentPlanetName),
+      worldsAscended: summary.totalMigrationsCompleted,
+      totalLegacyPrestige: summary.totalLegacyPrestige,
+      alliedStarFederationPartners: summary.alliedStarFederationPartners,
+      chartedExoplanetsCount: summary.chartedExoplanetsCount,
+      accumulatedResearchPoints: summary.accumulatedResearchPoints,
+      accumulatedAlienSignalIntel: summary.accumulatedAlienSignalIntel,
+      recentWorlds,
+    },
+    chronicleLines: offworld.chronicle
+      .slice(-3)
+      .reverse()
+      .map((entry) => wave50SanitizePlainEnglish(entry.text)),
+  };
+}
+
+export function executeWave50FoundDaughterColony(
+  state: GameState,
+  specialization: DaughterColonySpecialization
+): Wave50FoundDaughterColonyActionResult {
+  const existing = readExistingWave50OffworldState(state);
+  const working = existing ?? buildWave50FallbackOffworldState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  const supplies = readWave50SupplyPool(state);
+  const availableFounders = readWave50AvailableDaughterFounders(state, working);
+  const chosenFounders = availableFounders.slice(0, 1);
+
+  const res = foundDaughterColony(working, {
+    day,
+    specialization,
+    founders: chosenFounders,
+    supplies,
+  });
+
+  const cleanReason = wave50SanitizePlainEnglish(res.reason);
+  if (!res.ok || !res.colony) {
+    return {
+      ok: false,
+      specialization,
+      colony: null,
+      costPaid: {},
+      missingSupplies: res.missingSupplies,
+      persistedBytes: 0,
+      summary: cleanReason,
+      reason: cleanReason,
+    };
+  }
+
+  writeWave50SupplyPoolDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave50OffworldCompact(state, working);
+
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    'Daughter Colony Chartered',
+    cleanReason,
+    'good'
+  );
+
+  return {
+    ok: true,
+    specialization,
+    colony: res.colony,
+    costPaid: res.costPaid,
+    missingSupplies: {},
+    persistedBytes,
+    summary: cleanReason,
+  };
+}
+
+export function executeWave50UpgradeDaughterColony(
+  state: GameState,
+  colonyId: string
+): Wave50UpgradeDaughterColonyActionResult {
+  const existing = readExistingWave50OffworldState(state);
+  const working = existing ?? buildWave50FallbackOffworldState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  const supplies = readWave50SupplyPool(state);
+
+  const res = upgradeDaughterColony(working, colonyId, {
+    day,
+    supplies,
+  });
+
+  const cleanReason = wave50SanitizePlainEnglish(res.reason);
+  if (!res.ok || !res.colony) {
+    return {
+      ok: false,
+      colonyId,
+      colony: res.colony,
+      previousTier: res.previousTier,
+      newTier: res.newTier,
+      costPaid: {},
+      missingSupplies: res.missingSupplies,
+      persistedBytes: 0,
+      summary: cleanReason,
+      reason: cleanReason,
+    };
+  }
+
+  writeWave50SupplyPoolDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave50OffworldCompact(state, working);
+
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    'Daughter Colony Expanded',
+    cleanReason,
+    'good'
+  );
+
+  return {
+    ok: true,
+    colonyId,
+    colony: res.colony,
+    previousTier: res.previousTier,
+    newTier: res.newTier,
+    costPaid: res.costPaid,
+    missingSupplies: {},
+    persistedBytes,
+    summary: cleanReason,
+  };
+}
+
+export function executeWave50ReinforceDaughterColony(
+  state: GameState,
+  colonyId: string
+): Wave50ReinforceDaughterColonyActionResult {
+  const existing = readExistingWave50OffworldState(state);
+  const working = existing ?? buildWave50FallbackOffworldState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  const supplies = readWave50SupplyPool(state);
+
+  const res = reinforceDaughterColonyDefense(working, colonyId, {
+    day,
+    supplies,
+  });
+
+  const cleanReason = wave50SanitizePlainEnglish(res.reason);
+  if (!res.ok || !res.colony) {
+    return {
+      ok: false,
+      colonyId,
+      colony: res.colony,
+      repelledActiveRaid: false,
+      costPaid: {},
+      missingSupplies: res.missingSupplies,
+      newGarrisonStrength: res.newGarrisonStrength,
+      newIntegrity: res.newIntegrity,
+      persistedBytes: 0,
+      summary: cleanReason,
+      reason: cleanReason,
+    };
+  }
+
+  writeWave50SupplyPoolDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave50OffworldCompact(state, working);
+
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    res.repelledActiveRaid
+      ? 'Frontier Raid Repelled'
+      : 'Outpost Garrison Reinforced',
+    cleanReason,
+    'good'
+  );
+
+  return {
+    ok: true,
+    colonyId,
+    colony: res.colony,
+    repelledActiveRaid: res.repelledActiveRaid,
+    costPaid: res.costPaid,
+    missingSupplies: {},
+    newGarrisonStrength: res.newGarrisonStrength,
+    newIntegrity: res.newIntegrity,
+    persistedBytes,
+    summary: cleanReason,
+  };
+}
+
+export function executeWave50LaunchPlanetMigration(
+  state: GameState,
+  exoplanetId: ExoplanetId
+): Wave50LaunchPlanetMigrationActionResult {
+  const existing = readExistingWave50OffworldState(state);
+  const working = existing ?? buildWave50FallbackOffworldState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  const supplies = readWave50SupplyPool(state);
+  const alienState = readWave50AlienAscensionState(state);
+  const launchCtx = readWave50LaunchContext(state, alienState);
+
+  const res = executeOffworldPlanetMigration(working, {
+    day,
+    colonyName: wave50SanitizePlainEnglish(state.colonyName || 'Frontier Colony'),
+    dynastyName: launchCtx.dynastyName,
+    eraReached: launchCtx.eraReached,
+    exoplanetId,
+    starship: launchCtx.starship,
+    alienTech: launchCtx.alienTech,
+    supplies,
+    manifest: launchCtx.manifest,
+  });
+
+  const cleanReason = wave50SanitizePlainEnglish(res.reason);
+  if (!res.ok || !res.legacyRecord || !res.seedManifest) {
+    return {
+      ok: false,
+      exoplanetId,
+      readiness: res.readiness,
+      costPaid: { chemfuel: 0, meal: 0 },
+      legacyRecord: null,
+      seedManifest: null,
+      worldNumberAfter: working.worldNumber,
+      worldsAscendedAfter: working.totalMigrationsCompleted,
+      totalLegacyPrestigeAfter: working.totalLegacyPrestige,
+      persistedBytes: 0,
+      summary: cleanReason,
+      reason: cleanReason,
+    };
+  }
+
+  writeWave50SupplyPoolDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave50OffworldCompact(state, working);
+
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    `Exoplanet Launch: ${EXOPLANET_CATALOG[exoplanetId].name}`,
+    cleanReason,
+    'good'
+  );
+
+  return {
+    ok: true,
+    exoplanetId,
+    readiness: res.readiness,
+    costPaid: res.costPaid,
+    legacyRecord: res.legacyRecord,
+    seedManifest: res.seedManifest,
+    worldNumberAfter: working.worldNumber,
+    worldsAscendedAfter: working.totalMigrationsCompleted,
+    totalLegacyPrestigeAfter: working.totalLegacyPrestige,
+    persistedBytes,
+    summary: cleanReason,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -9413,6 +10980,60 @@ export const WorldModal: React.FC<WorldModalProps> = ({
           : res.outcome === 'tribute_paid'
             ? 'info'
             : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const [offworldFeedback, setOffworldFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const offworldVm = useMemo(
+    () => buildWave50OffworldViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleFoundDaughterColony = (specialization: DaughterColonySpecialization) => {
+    const res = executeWave50FoundDaughterColony(state, specialization);
+    setOffworldFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleUpgradeDaughterColony = (colonyId: string) => {
+    const res = executeWave50UpgradeDaughterColony(state, colonyId);
+    setOffworldFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleReinforceDaughterColony = (colonyId: string) => {
+    const res = executeWave50ReinforceDaughterColony(state, colonyId);
+    setOffworldFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleLaunchPlanetMigration = (exoplanetId: ExoplanetId) => {
+    const res = executeWave50LaunchPlanetMigration(state, exoplanetId);
+    setOffworldFeedback({
+      tone: res.ok ? 'good' : 'warn',
       text: res.summary,
     });
     setAtlasTick((t) => t + 1);
@@ -11831,6 +13452,562 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                       <span className="text-[11px] font-bold text-slate-300 shrink-0">
                         Fair Zero-Arbitrage Spread
                       </span>
+                    </div>
+                  </section>
+
+                  {/* ============================================================== */}
+                  {/* WAVE 50 TRACK 2: FRONTIER DAUGHTER COLONIES & OFF-WORLD LAUNCH */}
+                  {/* ============================================================== */}
+                  <section
+                    data-testid="wave50-offworld-colonies-panel"
+                    className="rounded-2xl bg-[#101824] border border-indigo-400/45 p-3.5 space-y-3 min-w-0"
+                  >
+                    {/* Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-indigo-300">
+                          <Rocket className="w-3.5 h-3.5 shrink-0" />
+                          <span>Frontier Daughter Colonies &amp; Off-World Ascension</span>
+                        </div>
+                        <h3 className="rim-display text-base sm:text-lg font-bold text-[#F1EDE2] break-words">
+                          Territory Expansion &amp; Exoplanet Star-Launch
+                        </h3>
+                        <p className="text-xs text-[#9FB4C2] break-words mt-0.5">
+                          World #{offworldVm.legacy.worldNumber} · {offworldVm.legacy.currentPlanetName}
+                          {offworldVm.legacy.worldsAscended > 0
+                            ? ` · ${offworldVm.legacy.worldsAscended} World${offworldVm.legacy.worldsAscended === 1 ? '' : 's'} Ascended`
+                            : ''}
+                          {offworldVm.legacy.alliedStarFederationPartners > 0
+                            ? ` · ${offworldVm.legacy.alliedStarFederationPartners} Allied Star-Federation Partner${offworldVm.legacy.alliedStarFederationPartners === 1 ? '' : 's'}`
+                            : ''}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          data-testid="wave50-daughter-count-badge"
+                          className={`px-2.5 py-1 rounded-full text-xs font-extrabold border ${
+                            offworldVm.activeRaidCount > 0
+                              ? 'bg-rose-950/85 text-rose-200 border-rose-400/60'
+                              : offworldVm.activeColonyCount > 0
+                                ? 'bg-emerald-950/80 text-emerald-200 border-emerald-400/55'
+                                : 'bg-slate-800/80 text-slate-200 border-slate-600/60'
+                          }`}
+                        >
+                          {offworldVm.activeColonyCount}/{offworldVm.maxColonyCount} Daughter Colonies
+                        </span>
+                        <span
+                          data-testid="wave50-legacy-world-badge"
+                          className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-indigo-950/80 text-indigo-200 border border-indigo-400/55"
+                        >
+                          World #{offworldVm.legacy.worldNumber} · {offworldVm.legacy.totalLegacyPrestige} Prestige
+                        </span>
+                        {offworldVm.activeRaidCount > 0 && (
+                          <span
+                            data-testid="wave50-frontier-raid-badge"
+                            role="alert"
+                            className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-gradient-to-r from-rose-900/90 to-amber-900/90 text-amber-100 border border-amber-400/65"
+                          >
+                            {offworldVm.activeRaidCount} Frontier Raid{offworldVm.activeRaidCount === 1 ? '' : 's'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Action Feedback Banner */}
+                    {offworldFeedback && (
+                      <div
+                        data-testid="wave50-offworld-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+                          offworldFeedback.tone === 'good'
+                            ? 'bg-emerald-950/75 border-emerald-500/55 text-emerald-100'
+                            : offworldFeedback.tone === 'info'
+                              ? 'bg-sky-950/75 border-sky-500/55 text-sky-100'
+                              : 'bg-amber-950/75 border-amber-500/55 text-amber-100'
+                        }`}
+                      >
+                        {offworldFeedback.text}
+                      </div>
+                    )}
+
+                    {/* PART 1: DAUGHTER COLONIES ROSTER & FOUNDING DECK */}
+                    <div
+                      data-testid="wave50-daughter-colonies-section"
+                      className="rounded-xl bg-[#0F1724] border border-slate-700/75 p-3 space-y-3 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                            <Flag className="w-3.5 h-3.5 shrink-0" />
+                            <span>Daughter Colonies Roster &amp; Founding Deck</span>
+                          </div>
+                          <p className="text-[11px] text-[#A9BAC7] break-words mt-0.5">
+                            Charter up to {offworldVm.maxColonyCount} specialized outposts on {offworldVm.legacy.currentPlanetName} for steady frontier tribute shipments.
+                          </p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-slate-900/80 text-slate-200 border border-slate-600/60 self-start sm:self-center shrink-0">
+                          {offworldVm.unlocked
+                            ? `Founders Ready: ${offworldVm.availableFounderCount}`
+                            : `Unlocks Day ${offworldVm.minFoundDay} (${offworldVm.daysUntilUnlock}d left)`}
+                        </span>
+                      </div>
+
+                      {/* Day 1-11 Locked Notice */}
+                      {!offworldVm.unlocked && offworldVm.lockedNotice && (
+                        <div
+                          data-testid="wave50-daughter-locked-notice"
+                          className="rounded-xl bg-slate-900/85 border border-amber-500/40 px-3 py-2.5 flex items-start gap-2 min-w-0"
+                        >
+                          <Lock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                          <p className="text-xs text-amber-100/95 break-words">
+                            {offworldVm.lockedNotice}
+                          </p>
+                        </div>
+                      )}
+
+                      {/* Active Daughter Colonies Roster */}
+                      {offworldVm.daughterColonies.length > 0 && (
+                        <div
+                          data-testid="wave50-active-colonies-roster"
+                          className="grid grid-cols-1 gap-2.5 min-w-0"
+                        >
+                          {offworldVm.daughterColonies.map((col) => (
+                            <div
+                              key={col.id}
+                              data-testid={`wave50-colony-card-${col.id}`}
+                              className={`rounded-xl border p-3 space-y-2.5 min-w-0 ${
+                                col.raidAlert.active
+                                  ? 'bg-rose-950/45 border-rose-400/65'
+                                  : col.status === 'damaged'
+                                    ? 'bg-amber-950/35 border-amber-400/55'
+                                    : 'bg-[#141F2E] border-emerald-500/35'
+                              }`}
+                            >
+                              {col.raidAlert.active && (
+                                <div
+                                  data-testid={`wave50-colony-raid-alert-${col.id}`}
+                                  role="alert"
+                                  className="rounded-lg bg-gradient-to-r from-rose-950/90 to-amber-950/85 border border-amber-400/65 px-2.5 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0"
+                                >
+                                  <div className="flex items-start gap-1.5 min-w-0">
+                                    <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                                    <span className="text-xs font-extrabold text-amber-100 break-words">
+                                      Frontier Raid Alert: {col.raidAlert.headline}
+                                    </span>
+                                  </div>
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-900/90 text-rose-100 border border-rose-400/60 self-start sm:self-center shrink-0">
+                                    {col.raidAlert.daysRemaining}d window
+                                  </span>
+                                </div>
+                              )}
+
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                                      {col.name}
+                                    </span>
+                                    <span className="text-[11px] font-semibold text-indigo-200 break-words">
+                                      • {col.specializationLabel}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-[#9EB2C0] break-words">
+                                    {col.regionName} · Founded Day {col.foundedDay} · Founders:{' '}
+                                    {col.founderNames.length > 0 ? col.founderNames.join(', ') : 'Garrison Crew'}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-indigo-950/80 text-indigo-200 border border-indigo-400/50">
+                                    Tier {col.tier}/{col.maxTier}
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[11px] font-extrabold border ${
+                                      col.raidAlert.active
+                                        ? 'bg-rose-950/85 text-rose-200 border-rose-400/60'
+                                        : col.status === 'damaged'
+                                          ? 'bg-amber-950/80 text-amber-200 border-amber-400/55'
+                                          : 'bg-emerald-950/75 text-emerald-200 border-emerald-400/50'
+                                    }`}
+                                  >
+                                    {col.statusLabel}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs min-w-0">
+                                <div className="rounded-lg bg-[#101824] border border-slate-700/70 px-2.5 py-1.5 min-w-0">
+                                  <div className="text-[10px] text-slate-300">Garrison</div>
+                                  <div className="font-extrabold text-sky-200">{col.garrisonStrength}</div>
+                                </div>
+                                <div className="rounded-lg bg-[#101824] border border-slate-700/70 px-2.5 py-1.5 min-w-0">
+                                  <div className="text-[10px] text-slate-300">Integrity</div>
+                                  <div className="font-extrabold text-emerald-200">{col.integrity}%</div>
+                                </div>
+                                <div className="rounded-lg bg-[#101824] border border-slate-700/70 px-2.5 py-1.5 min-w-0">
+                                  <div className="text-[10px] text-slate-300">Tribute Countdown</div>
+                                  <div className="font-extrabold text-amber-200 break-words">
+                                    {col.tributeCountdownLabel}
+                                  </div>
+                                </div>
+                                <div className="rounded-lg bg-[#101824] border border-slate-700/70 px-2.5 py-1.5 min-w-0">
+                                  <div className="text-[10px] text-slate-300">Tribute Yield</div>
+                                  <div className="font-extrabold text-[#F1EDE2] break-words">
+                                    {col.tributeSummary}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                                <button
+                                  type="button"
+                                  data-testid={`wave50-upgrade-colony-${col.id}`}
+                                  disabled={!col.upgrade.canUpgrade}
+                                  title={
+                                    col.upgrade.disabledReason ??
+                                    `Upgrade ${col.name} to Tier ${col.upgrade.nextTier} (${col.upgrade.costLabel})`
+                                  }
+                                  onClick={() => handleUpgradeDaughterColony(col.id)}
+                                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-indigo-900/80 hover:bg-indigo-800/90 border border-indigo-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>
+                                    {col.upgrade.isMaxTier
+                                      ? `Max Tier ${col.maxTier} Reached`
+                                      : `Upgrade to Tier ${col.upgrade.nextTier}`}
+                                  </span>
+                                  <span className="text-[10px] font-semibold break-words">
+                                    {col.upgrade.disabledReason ?? col.upgrade.costLabel}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`wave50-reinforce-colony-${col.id}`}
+                                  disabled={!col.reinforce.canReinforce}
+                                  title={
+                                    col.reinforce.disabledReason ??
+                                    `${col.reinforce.actionLabel} (${col.reinforce.costLabel})`
+                                  }
+                                  onClick={() => handleReinforceDaughterColony(col.id)}
+                                  className={`min-h-[44px] w-full px-3 py-2 rounded-xl border text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 ${
+                                    col.reinforce.isUrgentRaidRelief
+                                      ? 'bg-gradient-to-r from-rose-800/95 to-amber-800/95 hover:from-rose-700 hover:to-amber-700 border-amber-400/75'
+                                      : 'bg-sky-900/80 hover:bg-sky-800/90 border-sky-400/55'
+                                  }`}
+                                >
+                                  <span>{col.reinforce.actionLabel}</span>
+                                  <span className="text-[10px] font-semibold break-words">
+                                    {col.reinforce.disabledReason ?? col.reinforce.costLabel}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* 3-Specialization Founding Deck */}
+                      <div
+                        data-testid="wave50-founding-deck"
+                        className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0"
+                      >
+                        {offworldVm.foundingOptions.map((opt) => (
+                          <div
+                            key={opt.specialization}
+                            data-testid={`wave50-spec-card-${opt.specialization}`}
+                            className="rounded-xl bg-[#141F2E] border border-slate-700/75 p-2.5 flex flex-col justify-between gap-2 min-w-0"
+                          >
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                                <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                  {opt.name}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-900/85 text-amber-200 border border-amber-400/40 self-start sm:self-center shrink-0">
+                                  Every {opt.tributeIntervalDays}d
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-[#9FB4C2] break-words">
+                                {opt.summary}
+                              </p>
+                              <div className="text-[11px] text-emerald-200 font-semibold break-words">
+                                Tribute: {opt.tributeScheduleLabel}
+                              </div>
+                              <div className="text-[11px] text-amber-200/95 break-words">
+                                Cost: {opt.costLabel}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              data-testid={`wave50-found-${opt.specialization}`}
+                              disabled={!opt.canFound}
+                              title={
+                                opt.disabledReason ??
+                                `Charter ${opt.name} (${opt.costLabel})`
+                              }
+                              onClick={() => handleFoundDaughterColony(opt.specialization)}
+                              className="min-h-[44px] w-full px-2.5 py-2 rounded-xl bg-emerald-900/80 hover:bg-emerald-800/90 border border-emerald-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>Charter {opt.shortLabel}</span>
+                              <span className="text-[10px] font-semibold break-words">
+                                {opt.disabledReason ?? '1-Tap Founding Dispatch'}
+                              </span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* PART 2: OFF-WORLD EXOPLANET MIGRATION DECK */}
+                    <div
+                      data-testid="wave50-exoplanet-migration-section"
+                      className="rounded-xl bg-[#0F1724] border border-cyan-500/35 p-3 space-y-3 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-cyan-200">
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                            <span>Off-World Exoplanet Migration Deck</span>
+                          </div>
+                          <p className="text-[11px] text-[#A9BAC7] break-words mt-0.5">
+                            Ascend to 4 charted exoplanets aboard your Modular Starship or Xeno-Drive Gravship, carrying heirlooms into World #{offworldVm.legacy.worldNumber + 1}.
+                          </p>
+                        </div>
+                        <span
+                          data-testid="wave50-vessel-readiness-badge"
+                          className={`px-2.5 py-1 rounded-full text-xs font-extrabold border self-start sm:self-center shrink-0 ${
+                            offworldVm.vessel.anyVesselReady
+                              ? 'bg-cyan-950/85 text-cyan-200 border-cyan-400/60'
+                              : 'bg-slate-800/85 text-slate-300 border-slate-600/60'
+                          }`}
+                        >
+                          {offworldVm.vessel.vesselLabel}
+                        </span>
+                      </div>
+
+                      {/* Starship / Gravship Hull & Fuel Readiness Strip */}
+                      <div
+                        data-testid="wave50-vessel-fuel-strip"
+                        className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs min-w-0"
+                      >
+                        <div className="rounded-lg bg-[#141F2E] border border-slate-700/75 px-2.5 py-2 min-w-0">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                            Modular Starship Hull
+                          </div>
+                          <div
+                            className={`font-extrabold break-words mt-0.5 ${
+                              offworldVm.vessel.modularStarshipReady
+                                ? 'text-emerald-200'
+                                : 'text-amber-200'
+                            }`}
+                          >
+                            {offworldVm.vessel.starship.statusLabel}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#141F2E] border border-slate-700/75 px-2.5 py-2 min-w-0">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                            Xeno-Drive Gravship &amp; Alien Tech
+                          </div>
+                          <div
+                            className={`font-extrabold break-words mt-0.5 ${
+                              offworldVm.vessel.xenoDriveGravshipReady
+                                ? 'text-cyan-200'
+                                : 'text-slate-200'
+                            }`}
+                          >
+                            {offworldVm.vessel.gravshipCount} Built · {offworldVm.vessel.decodedBlueprintCount} Decoded Blueprints
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#141F2E] border border-slate-700/75 px-2.5 py-2 min-w-0">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                            Launch Fuel &amp; Provisions
+                          </div>
+                          <div className="font-extrabold text-[#F1EDE2] break-words mt-0.5">
+                            {offworldVm.vessel.fuelPool.chemfuel} Chemfuel · {offworldVm.vessel.fuelPool.meal} Meals
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Heirloom Carryover Manifest Chips */}
+                      <div
+                        data-testid="wave50-carryover-manifest"
+                        className="rounded-xl bg-[#141F2E] border border-indigo-400/35 p-2.5 space-y-2 min-w-0"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                          <span className="text-xs font-extrabold text-indigo-200">
+                            Heirloom Carryover Manifest
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-300 break-words">
+                            Interstellar Legacy: {offworldVm.legacy.worldsAscended} Ascended · {offworldVm.legacy.chartedExoplanetsCount}/4 Charted
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 min-w-0">
+                          <span
+                            data-testid="wave50-manifest-founders"
+                            className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-900/85 text-amber-200 border border-amber-400/40"
+                          >
+                            Dynasty Founders: {offworldVm.carryoverManifest.foundersCount}/{offworldVm.carryoverManifest.maxFounders}
+                          </span>
+                          <span
+                            data-testid="wave50-manifest-androids"
+                            className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-900/85 text-cyan-200 border border-cyan-400/40"
+                          >
+                            Xeno-Androids: {offworldVm.carryoverManifest.androidsCount}/{offworldVm.carryoverManifest.maxAndroids}
+                          </span>
+                          <span
+                            data-testid="wave50-manifest-books"
+                            className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-900/85 text-emerald-200 border border-emerald-400/40"
+                          >
+                            Knowledge Books: {offworldVm.carryoverManifest.booksCount}/{offworldVm.carryoverManifest.maxBooks}
+                          </span>
+                          <span
+                            data-testid="wave50-manifest-blueprints"
+                            className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-900/85 text-violet-200 border border-violet-400/45"
+                          >
+                            Decoded Alien Blueprints: {offworldVm.carryoverManifest.blueprintsCount}/{offworldVm.carryoverManifest.maxBlueprints}
+                          </span>
+                          <span
+                            data-testid="wave50-manifest-legacy"
+                            className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-900/85 text-indigo-200 border border-indigo-400/45"
+                          >
+                            World Legacy: World #{offworldVm.legacy.worldNumber} ({offworldVm.legacy.worldsAscended} Ascended)
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* 4 Exoplanets Grid */}
+                      <div
+                        data-testid="wave50-exoplanet-grid"
+                        className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0"
+                      >
+                        {offworldVm.exoplanets.map((exo) => (
+                          <div
+                            key={exo.id}
+                            data-testid={`wave50-exoplanet-card-${exo.id}`}
+                            className={`rounded-xl border p-3 flex flex-col justify-between gap-2.5 min-w-0 ${
+                              exo.ready
+                                ? 'bg-[#132234] border-cyan-400/60'
+                                : 'bg-[#141E2B] border-slate-700/75'
+                            }`}
+                          >
+                            <div className="space-y-1.5 min-w-0">
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                                <div className="min-w-0">
+                                  <div className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                                    {exo.name}
+                                  </div>
+                                  <div className="text-[11px] text-slate-300 break-words">
+                                    {exo.recommendedBiomeLabel} · {exo.threatLabel} ({exo.threatRating}/5)
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1 shrink-0">
+                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-950/85 text-amber-200 border border-amber-400/50">
+                                    +{exo.legacyPrestige} Prestige
+                                  </span>
+                                  {exo.charted && (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-950/80 text-emerald-200 border border-emerald-400/50">
+                                      Charted
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              {exo.requiresAlienTech && exo.alienTechGateLabel && (
+                                <div
+                                  data-testid={`wave50-alien-gate-${exo.id}`}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                                    exo.alienTechGateMet
+                                      ? 'bg-cyan-950/80 text-cyan-200 border-cyan-400/55'
+                                      : 'bg-violet-950/85 text-violet-200 border-violet-400/55'
+                                  }`}
+                                >
+                                  {exo.alienTechGateMet ? (
+                                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                                  ) : (
+                                    <Lock className="w-3 h-3 shrink-0" />
+                                  )}
+                                  <span>{exo.alienTechGateLabel}</span>
+                                </div>
+                              )}
+
+                              <p className="text-[11px] text-[#B3C4D0] break-words">
+                                {exo.tagline}
+                              </p>
+
+                              <div className="flex flex-wrap gap-1 min-w-0">
+                                {exo.modifierChips.map((chip) => (
+                                  <span
+                                    key={chip}
+                                    className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-900/80 text-slate-200 border border-slate-700/70"
+                                  >
+                                    {chip}
+                                  </span>
+                                ))}
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                                <span className="text-amber-200 font-bold">
+                                  Launch Fuel: {exo.launchCostLabel}
+                                </span>
+                                <span
+                                  className={`font-bold ${
+                                    exo.fuelReady ? 'text-emerald-200' : 'text-rose-200'
+                                  }`}
+                                >
+                                  {exo.fuelReady ? 'Fuel Ready' : 'Fuel Short'}
+                                </span>
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              data-testid={`wave50-launch-exoplanet-${exo.id}`}
+                              disabled={!exo.ready}
+                              title={
+                                exo.disabledReason ??
+                                `Launch to ${exo.name} aboard ${exo.vesselLabel} (${exo.launchCostLabel})`
+                              }
+                              onClick={() => handleLaunchPlanetMigration(exo.id)}
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-cyan-900/85 hover:bg-cyan-800/90 border border-cyan-400/60 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>Launch to {exo.name}</span>
+                              <span className="text-[10px] font-semibold break-words">
+                                {exo.ready
+                                  ? `Ascend to World #${offworldVm.legacy.worldNumber + 1} · ${exo.vesselLabel}`
+                                  : exo.disabledReason}
+                              </span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Interstellar Legacy Archive */}
+                      {offworldVm.legacy.recentWorlds.length > 0 && (
+                        <div
+                          data-testid="wave50-legacy-archive"
+                          className="rounded-xl bg-[#141F2E] border border-slate-700/75 p-2.5 space-y-1.5 min-w-0"
+                        >
+                          <div className="text-xs font-extrabold text-amber-200">
+                            Interstellar Legacy Archive
+                          </div>
+                          <div className="space-y-1">
+                            {offworldVm.legacy.recentWorlds.map((rec) => (
+                              <div
+                                key={`${rec.worldNumber}-${rec.launchDay}-${rec.destinationPlanetName}`}
+                                className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px] text-[#CBD8D9] border-t border-slate-700/50 pt-1 first:border-t-0 first:pt-0 min-w-0"
+                              >
+                                <span className="break-words">
+                                  <strong className="text-[#F1EDE2]">
+                                    World #{rec.worldNumber} ({rec.colonyName})
+                                  </strong>{' '}
+                                  → {rec.destinationPlanetName} · Day {rec.launchDay} ({rec.vesselLabel})
+                                </span>
+                                <span className="text-amber-200 font-bold shrink-0">
+                                  +{rec.legacyPrestigeAwarded} Prestige
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </section>
                 </>

@@ -198,6 +198,23 @@ import {
   type ColonyMaterialPool,
 } from '../systems/alienTechAscension';
 import {
+  DAUGHTER_COLONY_CATALOG,
+  DAUGHTER_COLONY_SPECIALIZATIONS,
+  MAX_ACTIVE_DAUGHTER_COLONIES,
+  MIN_DAUGHTER_COLONY_FOUND_DAY,
+  OFFWORLD_MIGRATION_SAVE_VERSION,
+  createColonySupplyPool,
+  createOffworldMigrationState,
+  deserializeOffworldMigration,
+  evaluateOffworldLaunchReadiness,
+  foundDaughterColony,
+  getOffworldMigrationSummary,
+  reinforceDaughterColonyDefense,
+  serializeOffworldMigration,
+  type DaughterColonySpecialization,
+  type OffworldMigrationState,
+} from '../systems/offworldMigration';
+import {
   DIPLOMATIC_ENVOY_MEAL_COST,
   DIPLOMATIC_ENVOY_SILVER_COST,
   FEDERATION_RESOURCE_IDS,
@@ -2187,6 +2204,25 @@ export interface SponsorSchoolhouseFestDirective {
   childId?: string;
 }
 
+export const LEADER_FOUND_DAUGHTER_MIN_DAY = 12;
+export const LEADER_FOUND_DAUGHTER_MAX_ACTIVE = 3;
+export const LEADER_FOUND_DAUGHTER_MIN_ADULTS = 4;
+export const LEADER_FOUND_DAUGHTER_MIN_WOOD = 180;
+export const LEADER_FOUND_DAUGHTER_MIN_STEEL = 120;
+export const LEADER_FOUND_DAUGHTER_MIN_MEAL = 40;
+export const LEADER_FOUND_DAUGHTER_MIN_SILVER = 180;
+export const LEADER_REINFORCE_DAUGHTER_MIN_STEEL = 60;
+export const LEADER_REINFORCE_DAUGHTER_MIN_SILVER = 80;
+export const LEADER_REINFORCE_DAUGHTER_MIN_MEAL = 15;
+
+export interface FoundDaughterColonyDirective {
+  specialization?: DaughterColonySpecialization;
+}
+
+export interface ReinforceDaughterColonyDirective {
+  colonyId?: string;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -2236,6 +2272,8 @@ export interface LeaderCivDirectives {
   commission_alien_forge?: boolean | AlienEquipmentId | CommissionAlienForgeDirective;
   expand_city_avenues?: boolean | ExpandCityAvenuesDirective;
   sponsor_schoolhouse_fest?: boolean | SponsorSchoolhouseFestDirective;
+  found_daughter_colony?: boolean | DaughterColonySpecialization | FoundDaughterColonyDirective;
+  reinforce_daughter_colony?: boolean | string | ReinforceDaughterColonyDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2456,6 +2494,7 @@ export interface CivilizationContext {
   civStage?: CivStageSnapshot;
   cityGrid?: CivCityGridSnapshot;
   alienGrid?: CivAlienGridSnapshot;
+  expansion?: CivExpansionSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2476,6 +2515,13 @@ export interface CivCityGridSnapshot {
 export interface CivAlienGridSnapshot {
   operational: number;
   zeroPointW: number;
+}
+
+export interface CivExpansionSnapshot {
+  daughters: number;
+  raided: number;
+  worlds: number;
+  offworldReady: boolean;
 }
 
 export interface CivFrontierTransportSnapshot {
@@ -2560,6 +2606,8 @@ export interface ActiveCivDirectivesView {
   lastAlienForgeOutcome?: string;
   lastCityAvenuesOutcome?: string;
   lastSchoolhouseFestOutcome?: string;
+  lastDaughterColonyFoundedOutcome?: string;
+  lastDaughterColonyReinforcedOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2616,6 +2664,8 @@ type StoredCivDirector = {
   lastAlienForgeOutcome?: string;
   lastCityAvenuesOutcome?: string;
   lastSchoolhouseFestOutcome?: string;
+  lastDaughterColonyFoundedOutcome?: string;
+  lastDaughterColonyReinforcedOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -3431,6 +3481,23 @@ function readWave49AlienAscensionReadOnly(s: GameState): AlienTechAscensionState
       for (const eqId of ALIEN_EQUIPMENT_IDS) {
         clone.craftedEquipment[eqId] = Math.max(0, Math.floor(Number(full.craftedEquipment?.[eqId]) || 0));
       }
+      if (full.builtTransports && typeof full.builtTransports === 'object') {
+        clone.builtTransports.anti_grav_skimmer = Math.max(
+          0,
+          Math.floor(Number(full.builtTransports.anti_grav_skimmer) || 0),
+        );
+        clone.builtTransports.phase_gate_teleporter = Math.max(
+          0,
+          Math.floor(Number(full.builtTransports.phase_gate_teleporter) || 0),
+        );
+        clone.builtTransports.xeno_drive_gravship = Math.max(
+          0,
+          Math.floor(Number(full.builtTransports.xeno_drive_gravship) || 0),
+        );
+      }
+      if (Array.isArray(full.androids)) {
+        clone.androids = full.androids.slice(0, 6).map(a => ({ ...a }));
+      }
       if (Array.isArray(full.provenance)) {
         clone.provenance = full.provenance.map(p => ({
           raidDay: Math.max(1, Math.floor(p.raidDay || day)),
@@ -3542,6 +3609,240 @@ function readWave49TelemetryReadOnly(s: GameState): {
     ...(civStage ? { civStage } : {}),
     ...(cityGrid ? { cityGrid } : {}),
     ...(alienGrid ? { alienGrid } : {}),
+  };
+}
+
+const WAVE50_OFFWORLD_MAX_SAVE_BYTES = 1350;
+
+type Wave50OffworldWireFormat = 'none' | 'string' | 'wrapped_obj' | 'wrapped_str' | 'compact_obj' | 'full_obj';
+
+function isValidDaughterSpecialization(value: unknown): value is DaughterColonySpecialization {
+  return (
+    typeof value === 'string' &&
+    (DAUGHTER_COLONY_SPECIALIZATIONS as readonly string[]).includes(value)
+  );
+}
+
+function isValidDaughterColonyId(value: unknown, secretToBlock?: string): value is string {
+  if (!isSafeCouncilString(value, 2, 24, secretToBlock)) return false;
+  return /^[a-z0-9_-]+$/i.test(value.trim());
+}
+
+/** Pure read-only decoder of persisted livingExpansion.offworld (zero mutation, safe for Suite 108). */
+function readWave50OffworldReadOnly(s: GameState): {
+  state: OffworldMigrationState;
+  persisted: boolean;
+  rawFormat: Wave50OffworldWireFormat;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 5004));
+  const aug = s as GameState & {
+    livingExpansion?: { offworld?: unknown };
+    wave50Offworld?: unknown;
+  };
+  const raw = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeOffworldMigration(raw),
+      persisted: true,
+      rawFormat: 'string',
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      if (typeof obj.p === 'string') {
+        return {
+          state: deserializeOffworldMigration(obj.p),
+          persisted: true,
+          rawFormat: 'wrapped_str',
+        };
+      }
+      if (obj.p && typeof obj.p === 'object') {
+        return {
+          state: deserializeOffworldMigration(JSON.stringify(obj.p)),
+          persisted: true,
+          rawFormat: 'wrapped_obj',
+        };
+      }
+    }
+    if (Array.isArray(obj.dc) && Array.isArray(obj.st)) {
+      return {
+        state: deserializeOffworldMigration(JSON.stringify(obj)),
+        persisted: true,
+        rawFormat: 'compact_obj',
+      };
+    }
+    if (Array.isArray(obj.daughterColonies)) {
+      const base = createOffworldMigrationState(
+        typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        typeof obj.day === 'number' && Number.isFinite(obj.day)
+          ? Math.max(1, Math.floor(obj.day))
+          : fallbackDay,
+      );
+      const merged: OffworldMigrationState = {
+        ...base,
+        ...(obj as Partial<OffworldMigrationState>),
+        chartedExoplanets: Array.isArray(obj.chartedExoplanets)
+          ? [...(obj.chartedExoplanets as OffworldMigrationState['chartedExoplanets'])]
+          : [],
+        daughterColonies: [...(obj.daughterColonies as OffworldMigrationState['daughterColonies'])],
+        legacyArchive: Array.isArray(obj.legacyArchive)
+          ? [...(obj.legacyArchive as OffworldMigrationState['legacyArchive'])]
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? [...(obj.chronicle as OffworldMigrationState['chronicle'])]
+          : [],
+      };
+      return {
+        state: deserializeOffworldMigration(serializeOffworldMigration(merged)),
+        persisted: true,
+        rawFormat: 'full_obj',
+      };
+    }
+  }
+  return {
+    state: createOffworldMigrationState(fallbackSeed, fallbackDay),
+    persisted: false,
+    rawFormat: 'none',
+  };
+}
+
+function persistWave50OffworldCompact(
+  s: GameState,
+  nextSt: OffworldMigrationState,
+  rawFormat: Wave50OffworldWireFormat,
+): void {
+  const trimmed: OffworldMigrationState = {
+    ...nextSt,
+    chronicle: nextSt.chronicle.slice(-4).map(c => ({
+      ...c,
+      text: sanitizeCouncilText(c.text.replace(/_/g, ' '), 72) || 'Frontier update.',
+    })),
+  };
+  const payloadObj = JSON.parse(serializeOffworldMigration(trimmed)) as Record<string, unknown>;
+  const day = Math.max(1, Math.floor(nextSt.day));
+  const encoder = new TextEncoder();
+
+  const buildEncoded = (): unknown => {
+    if (rawFormat === 'string') return JSON.stringify(payloadObj);
+    if (rawFormat === 'wrapped_str') {
+      return { v: OFFWORLD_MIGRATION_SAVE_VERSION, d: day, p: JSON.stringify(payloadObj) };
+    }
+    if (rawFormat === 'compact_obj') return payloadObj;
+    return { v: OFFWORLD_MIGRATION_SAVE_VERSION, d: day, p: payloadObj };
+  };
+
+  let encoded = buildEncoded();
+  let bytes = encoder.encode(typeof encoded === 'string' ? encoded : JSON.stringify(encoded)).length;
+  while (bytes > WAVE50_OFFWORLD_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    encoded = buildEncoded();
+    bytes = encoder.encode(typeof encoded === 'string' ? encoded : JSON.stringify(encoded)).length;
+  }
+  while (bytes > WAVE50_OFFWORLD_MAX_SAVE_BYTES && Array.isArray(payloadObj.la) && payloadObj.la.length > 1) {
+    payloadObj.la.shift();
+    encoded = buildEncoded();
+    bytes = encoder.encode(typeof encoded === 'string' ? encoded : JSON.stringify(encoded)).length;
+  }
+
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave50Offworld?: unknown;
+  };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.offworld = encoded;
+  if (aug.wave50Offworld !== undefined) {
+    aug.wave50Offworld = encoded;
+  }
+}
+
+/** Pure read-only Wave 50 Territory Expansion & Off-World telemetry (omitted on Day 1-11 or when all zero). */
+function readWave50ExpansionTelemetryReadOnly(s: GameState): CivExpansionSnapshot | undefined {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < MIN_DAUGHTER_COLONY_FOUND_DAY) return undefined;
+
+  const { state: offworld } = readWave50OffworldReadOnly(s);
+  const summary = getOffworldMigrationSummary(offworld);
+
+  const shipChecklist = getModularShipChecklist(s);
+  const alien = readWave49AlienAscensionReadOnly(s);
+  const xenoGravshipBuilt = Math.max(
+    0,
+    Math.floor(alien.builtTransports?.xeno_drive_gravship ?? 0),
+  );
+  const livingAdults = s.pawns.filter(
+    p => local(p) && p.isYouth !== true && !(typeof p.age === 'number' && p.age < 18),
+  );
+  const founderCap =
+    shipChecklist.connectedCaskets > 0
+      ? Math.min(6, shipChecklist.connectedCaskets)
+      : 6;
+  const foundersManifest = livingAdults.slice(0, founderCap).map(p => ({
+    id: p.id,
+    name: p.name,
+  }));
+  const androidManifest = (alien.androids ?? []).slice(0, 6).map(a => ({
+    id: a.colonistId,
+    name: a.colonistName,
+  }));
+  const supplies = createColonySupplyPool({
+    wood: s.resources.wood,
+    steel: s.resources.steel,
+    stone: s.resources.stone,
+    raw_food: s.resources.raw_food,
+    meal: s.resources.meal,
+    cloth: 0,
+    silver: s.resources.silver,
+    component: s.resources.component,
+    chemfuel: s.resources.chemfuel,
+  });
+
+  const readiness = evaluateOffworldLaunchReadiness(offworld, {
+    exoplanetId: 'verdant_gaia',
+    starship: {
+      hasReactor: shipChecklist.hasReactor,
+      connectedBeams: shipChecklist.connectedBeams,
+      requiredBeams: shipChecklist.requiredBeams,
+      connectedEngines: shipChecklist.connectedEngines,
+      requiredEngines: shipChecklist.requiredEngines,
+      connectedAiCores: shipChecklist.connectedAiCores,
+      requiredAiCores: shipChecklist.requiredAiCores,
+      connectedCaskets: shipChecklist.connectedCaskets,
+      requiredCaskets: Math.max(1, foundersManifest.length),
+      hullComplete: shipChecklist.hullComplete,
+    },
+    alienTech: {
+      xenoDriveGravshipBuilt: xenoGravshipBuilt,
+      decodedAlienBlueprints: alien.unlockedTechs,
+      ascendedAndroidCount: alien.androids.length,
+    },
+    supplies,
+    manifest: {
+      founders: foundersManifest,
+      androids: androidManifest,
+      knowledgeBooks: [],
+      decodedAlienBlueprints: [],
+    },
+  });
+
+  const daughters = bounded(summary.activeDaughterColonies, MAX_ACTIVE_DAUGHTER_COLONIES, 0);
+  const raided = bounded(summary.activeFrontierRaids, MAX_ACTIVE_DAUGHTER_COLONIES, 0);
+  const worlds = bounded(summary.totalMigrationsCompleted, 99, 0);
+  const offworldReady = readiness.ready === true;
+
+  if (daughters === 0 && raided === 0 && worlds === 0 && !offworldReady) {
+    return undefined;
+  }
+
+  return {
+    daughters,
+    raided,
+    worlds,
+    offworldReady,
   };
 }
 
@@ -3912,6 +4213,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastAlienForgeOutcome ? { lastAlienForgeOutcome: d.lastAlienForgeOutcome } : {}),
     ...(d.lastCityAvenuesOutcome ? { lastCityAvenuesOutcome: d.lastCityAvenuesOutcome } : {}),
     ...(d.lastSchoolhouseFestOutcome ? { lastSchoolhouseFestOutcome: d.lastSchoolhouseFestOutcome } : {}),
+    ...(d.lastDaughterColonyFoundedOutcome ? { lastDaughterColonyFoundedOutcome: d.lastDaughterColonyFoundedOutcome } : {}),
+    ...(d.lastDaughterColonyReinforcedOutcome ? { lastDaughterColonyReinforcedOutcome: d.lastDaughterColonyReinforcedOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -4004,6 +4307,8 @@ export interface CivDirectiveOutcome {
   alienForgeCommissioned?: string;
   cityAvenuesExpanded?: string;
   schoolhouseFestSponsored?: string;
+  daughterColonyFounded?: string;
+  daughterColonyReinforced?: string;
 }
 
 function applyCallAlliesDirective(
@@ -8499,6 +8804,427 @@ export function applyCivDirectives(
     }
   }
 
+  let daughterColonyFounded: string | undefined;
+  let daughterColonyReinforced: string | undefined;
+
+  // Wave 50A: Leader-only reinforce_daughter_colony directive (requires an actively raided Daughter Colony & safe reserves steel >= 60, silver >= 80, meal >= 15; pays real defense relief via reinforceDaughterColonyDefense with 100% atomic rollback).
+  if (directives.reinforce_daughter_colony !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Reinforcing a Daughter Colony requires living colonists.');
+    } else {
+      const rawReinforce = directives.reinforce_daughter_colony;
+      let targetColonyId: string | undefined;
+      let validReinforcePayload = false;
+      if (rawReinforce === true) {
+        validReinforcePayload = true;
+      } else if (isValidDaughterColonyId(rawReinforce, meta?.secrets?.[0])) {
+        validReinforcePayload = true;
+        targetColonyId = rawReinforce.trim();
+      } else if (isPlainObject(rawReinforce)) {
+        const keysOk = Object.keys(rawReinforce).every(k => k === 'colonyId');
+        const idOk =
+          rawReinforce.colonyId === undefined ||
+          isValidDaughterColonyId(rawReinforce.colonyId, meta?.secrets?.[0]);
+        if (keysOk && idOk) {
+          validReinforcePayload = true;
+          targetColonyId =
+            typeof rawReinforce.colonyId === 'string' ? rawReinforce.colonyId.trim() : undefined;
+        }
+      }
+
+      if (!validReinforcePayload) {
+        rejected.push('Invalid reinforce_daughter_colony payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        const readRes = readWave50OffworldReadOnly(s);
+        const offworld = readRes.state;
+        const raidedColonies = offworld.daughterColonies
+          .filter(c => Boolean(c.activeRaid))
+          .sort(
+            (a, b) =>
+              (a.activeRaid?.deadlineDay ?? 9999) - (b.activeRaid?.deadlineDay ?? 9999) ||
+              (b.activeRaid?.threatStrength ?? 0) - (a.activeRaid?.threatStrength ?? 0) ||
+              a.id.localeCompare(b.id),
+          );
+        const targetColony = targetColonyId
+          ? raidedColonies.find(c => c.id === targetColonyId) ?? null
+          : raidedColonies[0] ?? null;
+
+        if (!targetColony || !targetColony.activeRaid) {
+          rejected.push(
+            targetColonyId
+              ? `Daughter Colony "${sanitizeCouncilText(targetColonyId, 24, meta?.secrets) || 'outpost'}" is not currently under a frontier raid.`
+              : 'No Daughter Colony is currently under a frontier raid.',
+          );
+        } else {
+          const steelBefore = Number(s.resources.steel ?? 0);
+          const silverBefore = Number(s.resources.silver ?? 0);
+          const mealBefore = Number(s.resources.meal ?? 0);
+          const woodBefore = Number(s.resources.wood ?? 0);
+          const stoneBefore = Number(s.resources.stone ?? 0);
+          const rawFoodBefore = Number(s.resources.raw_food ?? 0);
+          const compBefore = Number(s.resources.component ?? 0);
+          const chemfuelBefore = Number(s.resources.chemfuel ?? 0);
+
+          const haveSteel = Math.max(0, Math.floor(steelBefore));
+          const haveSilver = Math.max(0, Math.floor(silverBefore));
+          const haveMeal = Math.max(0, Math.floor(mealBefore));
+
+          if (
+            haveSteel < LEADER_REINFORCE_DAUGHTER_MIN_STEEL ||
+            haveSilver < LEADER_REINFORCE_DAUGHTER_MIN_SILVER ||
+            haveMeal < LEADER_REINFORCE_DAUGHTER_MIN_MEAL
+          ) {
+            rejected.push(
+              `Insufficient safe reserves to reinforce ${targetColony.name} (need Steel >= ${LEADER_REINFORCE_DAUGHTER_MIN_STEEL}, Silver >= ${LEADER_REINFORCE_DAUGHTER_MIN_SILVER}, Meals >= ${LEADER_REINFORCE_DAUGHTER_MIN_MEAL}).`,
+            );
+          } else {
+            const aug = s as GameState & {
+              livingExpansion?: Record<string, unknown>;
+              wave50Offworld?: unknown;
+            };
+            const prevLivingExisted = Boolean(aug.livingExpansion);
+            const prevOffworldEntry = aug.livingExpansion?.offworld;
+            const prevWave50Entry = aug.wave50Offworld;
+            const raiderFaction = targetColony.activeRaid.raiderFaction;
+
+            const rollbackReinforce = () => {
+              s.resources.steel = steelBefore;
+              s.resources.silver = silverBefore;
+              s.resources.meal = mealBefore;
+              s.resources.wood = woodBefore;
+              s.resources.stone = stoneBefore;
+              s.resources.raw_food = rawFoodBefore;
+              s.resources.component = compBefore;
+              s.resources.chemfuel = chemfuelBefore;
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevOffworldEntry === undefined) {
+                  delete aug.livingExpansion.offworld;
+                } else {
+                  aug.livingExpansion.offworld = prevOffworldEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                delete aug.livingExpansion;
+              }
+              if (prevWave50Entry === undefined) {
+                delete aug.wave50Offworld;
+              } else {
+                aug.wave50Offworld = prevWave50Entry;
+              }
+            };
+
+            try {
+              const supplies = createColonySupplyPool({
+                wood: Math.floor(woodBefore),
+                steel: haveSteel,
+                stone: Math.floor(stoneBefore),
+                raw_food: Math.floor(rawFoodBefore),
+                meal: haveMeal,
+                cloth: 0,
+                silver: haveSilver,
+                component: Math.floor(compBefore),
+                chemfuel: Math.floor(chemfuelBefore),
+              });
+              const reinforceRes = reinforceDaughterColonyDefense(offworld, targetColony.id, {
+                day: currentDay,
+                supplies,
+              });
+              if (!reinforceRes.ok || !reinforceRes.colony) {
+                rollbackReinforce();
+                const safeReason =
+                  sanitizeCouncilText(reinforceRes.reason || 'Insufficient relief supplies', 96, meta?.secrets) ||
+                  'Insufficient relief supplies';
+                rejected.push(`Daughter Colony reinforcement rejected: ${safeReason}`);
+              } else {
+                const steelCost = Math.max(0, Math.floor(reinforceRes.costPaid.steel ?? 0));
+                const silverCost = Math.max(0, Math.floor(reinforceRes.costPaid.silver ?? 0));
+                const mealCost = Math.max(0, Math.floor(reinforceRes.costPaid.meal ?? 0));
+                const woodCost = Math.max(0, Math.floor(reinforceRes.costPaid.wood ?? 0));
+                const stoneCost = Math.max(0, Math.floor(reinforceRes.costPaid.stone ?? 0));
+                const compCost = Math.max(0, Math.floor(reinforceRes.costPaid.component ?? 0));
+
+                s.resources.steel = Math.max(0, Math.round((steelBefore - steelCost) * 100) / 100);
+                s.resources.silver = Math.max(0, Math.round((silverBefore - silverCost) * 100) / 100);
+                s.resources.meal = Math.max(0, Math.round((mealBefore - mealCost) * 100) / 100);
+                if (woodCost > 0) {
+                  s.resources.wood = Math.max(0, Math.round((woodBefore - woodCost) * 100) / 100);
+                }
+                if (stoneCost > 0) {
+                  s.resources.stone = Math.max(0, Math.round((stoneBefore - stoneCost) * 100) / 100);
+                }
+                if (compCost > 0) {
+                  s.resources.component = Math.max(0, Math.round((compBefore - compCost) * 100) / 100);
+                }
+
+                persistWave50OffworldCompact(s, offworld, readRes.rawFormat);
+
+                const safeColonyName =
+                  sanitizeCouncilText(reinforceRes.colony.name.replace(/_/g, ' '), 28, meta?.secrets) ||
+                  'Frontier Outpost';
+                const safeFaction =
+                  sanitizeCouncilText(raiderFaction.replace(/_/g, ' '), 28, meta?.secrets) ||
+                  'Frontier Raiders';
+                const label = `Reinforced ${safeColonyName} and repelled ${safeFaction} (-${steelCost} Steel, -${silverCost} Silver, -${mealCost} Meals)`;
+                daughterColonyReinforced = label;
+                next.lastDaughterColonyReinforcedOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                applied.push(`Daughter Relief: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-reinforce-daughter-${reinforceRes.colony.id}-d${currentDay}`,
+                  `Leader Defense Relief: ${safeColonyName}`,
+                  `Dispatched defense relief to ${safeColonyName} and drove back ${safeFaction}!`,
+                  label,
+                );
+              }
+            } catch {
+              rollbackReinforce();
+              rejected.push('Daughter Colony reinforcement failed and was atomically rolled back.');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 50B: Leader-only found_daughter_colony directive (Day >= 12, Autopilot/delegated mode, < 3 daughters, >= 4 awake adults, wood >= 180, steel >= 120, meal >= 40, silver >= 180; pays exact real costs via foundDaughterColony with 100% atomic rollback).
+  if (directives.found_daughter_colony !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Chartering a Daughter Colony requires living colonists.');
+    } else {
+      const rawFound = directives.found_daughter_colony;
+      let requestedSpec: DaughterColonySpecialization | undefined;
+      let validFoundPayload = false;
+      if (rawFound === true) {
+        validFoundPayload = true;
+      } else if (isValidDaughterSpecialization(rawFound)) {
+        validFoundPayload = true;
+        requestedSpec = rawFound;
+      } else if (isPlainObject(rawFound)) {
+        const keysOk = Object.keys(rawFound).every(k => k === 'specialization');
+        const specOk =
+          rawFound.specialization === undefined ||
+          isValidDaughterSpecialization(rawFound.specialization);
+        if (keysOk && specOk) {
+          validFoundPayload = true;
+          requestedSpec = rawFound.specialization as DaughterColonySpecialization | undefined;
+        }
+      }
+
+      if (!validFoundPayload) {
+        rejected.push('Invalid found_daughter_colony payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        const delegatedMode =
+          handsFreeActive(s) &&
+          (s.autopilot?.enabled === true || s.autonomy?.policy?.mode === 'delegate') &&
+          s.autonomy?.policy?.mode !== 'manual';
+
+        if (currentDay < LEADER_FOUND_DAUGHTER_MIN_DAY) {
+          rejected.push(
+            `Frontier Daughter Colonies unlock on Day ${LEADER_FOUND_DAUGHTER_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else if (!delegatedMode) {
+          rejected.push('Founding a Daughter Colony requires Autopilot or delegated mode.');
+        } else {
+          const readRes = readWave50OffworldReadOnly(s);
+          const offworld = readRes.state;
+          const awakeAdults = s.pawns
+            .filter(
+              p =>
+                local(p) &&
+                !p.downed &&
+                !p.drafted &&
+                p.mentalBreakUntil <= s.gameTime &&
+                p.isYouth !== true &&
+                !(typeof p.age === 'number' && p.age < 18) &&
+                p.job.type !== 'sleep',
+            )
+            .sort((a, b) => a.id.localeCompare(b.id));
+
+          if (offworld.daughterColonies.length >= LEADER_FOUND_DAUGHTER_MAX_ACTIVE) {
+            rejected.push(
+              `Maximum of ${LEADER_FOUND_DAUGHTER_MAX_ACTIVE} active Daughter Colonies already established.`,
+            );
+          } else if (awakeAdults.length < LEADER_FOUND_DAUGHTER_MIN_ADULTS) {
+            rejected.push(
+              `Founding a Daughter Colony requires at least ${LEADER_FOUND_DAUGHTER_MIN_ADULTS} awake adult colonists (${awakeAdults.length} ready).`,
+            );
+          } else {
+            const activeFounderIds = new Set<string>();
+            for (const c of offworld.daughterColonies) {
+              for (const f of c.founders) activeFounderIds.add(f.id);
+            }
+            const availableFounders = awakeAdults.filter(p => !activeFounderIds.has(p.id));
+            if (availableFounders.length === 0) {
+              rejected.push('All awake adult colonists are already assigned as Daughter Colony founders.');
+            } else {
+              const woodBefore = Number(s.resources.wood ?? 0);
+              const steelBefore = Number(s.resources.steel ?? 0);
+              const mealBefore = Number(s.resources.meal ?? 0);
+              const silverBefore = Number(s.resources.silver ?? 0);
+              const rawFoodBefore = Number(s.resources.raw_food ?? 0);
+              const stoneBefore = Number(s.resources.stone ?? 0);
+              const compBefore = Number(s.resources.component ?? 0);
+              const chemfuelBefore = Number(s.resources.chemfuel ?? 0);
+
+              const haveWood = Math.max(0, Math.floor(woodBefore));
+              const haveSteel = Math.max(0, Math.floor(steelBefore));
+              const haveMeal = Math.max(0, Math.floor(mealBefore));
+              const haveSilver = Math.max(0, Math.floor(silverBefore));
+              const haveRawFood = Math.max(0, Math.floor(rawFoodBefore));
+
+              if (
+                haveWood < LEADER_FOUND_DAUGHTER_MIN_WOOD ||
+                haveSteel < LEADER_FOUND_DAUGHTER_MIN_STEEL ||
+                haveMeal < LEADER_FOUND_DAUGHTER_MIN_MEAL ||
+                haveSilver < LEADER_FOUND_DAUGHTER_MIN_SILVER
+              ) {
+                rejected.push(
+                  `Insufficient safe reserves to charter a Daughter Colony (need Wood >= ${LEADER_FOUND_DAUGHTER_MIN_WOOD}, Steel >= ${LEADER_FOUND_DAUGHTER_MIN_STEEL}, Meals >= ${LEADER_FOUND_DAUGHTER_MIN_MEAL}, Silver >= ${LEADER_FOUND_DAUGHTER_MIN_SILVER}).`,
+                );
+              } else {
+                const canAffordSpec = (specId: DaughterColonySpecialization): boolean => {
+                  const cost = DAUGHTER_COLONY_CATALOG[specId].foundingCost;
+                  return (
+                    haveWood >= (cost.wood ?? 0) &&
+                    haveSteel >= (cost.steel ?? 0) &&
+                    haveMeal >= (cost.meal ?? 0) &&
+                    haveSilver >= (cost.silver ?? 0)
+                  );
+                };
+                const hasElectricityOrAlien =
+                  Boolean(s.research?.unlocked?.electricity) ||
+                  readWave49AlienAscensionReadOnly(s).unlockedTechs.length > 0 ||
+                  getAlienPhysicalGridSummary(s).totalAlienMachinesBuilt > 0;
+                const existingSpecs = new Set(offworld.daughterColonies.map(c => c.specialization));
+
+                let chosenSpec: DaughterColonySpecialization;
+                if (requestedSpec) {
+                  chosenSpec = requestedSpec;
+                } else if (haveSteel < 180) {
+                  chosenSpec = 'mining_outpost';
+                } else if (haveRawFood < 35) {
+                  chosenSpec = 'agrarian_breadbasket';
+                } else if (hasElectricityOrAlien && canAffordSpec('xeno_research_citadel')) {
+                  chosenSpec = 'xeno_research_citadel';
+                } else if (!existingSpecs.has('mining_outpost') && canAffordSpec('mining_outpost')) {
+                  chosenSpec = 'mining_outpost';
+                } else if (!existingSpecs.has('agrarian_breadbasket') && canAffordSpec('agrarian_breadbasket')) {
+                  chosenSpec = 'agrarian_breadbasket';
+                } else {
+                  chosenSpec = 'mining_outpost';
+                }
+
+                const aug = s as GameState & {
+                  livingExpansion?: Record<string, unknown>;
+                  wave50Offworld?: unknown;
+                };
+                const prevLivingExisted = Boolean(aug.livingExpansion);
+                const prevOffworldEntry = aug.livingExpansion?.offworld;
+                const prevWave50Entry = aug.wave50Offworld;
+
+                const rollbackFound = () => {
+                  s.resources.wood = woodBefore;
+                  s.resources.steel = steelBefore;
+                  s.resources.meal = mealBefore;
+                  s.resources.silver = silverBefore;
+                  s.resources.raw_food = rawFoodBefore;
+                  s.resources.stone = stoneBefore;
+                  s.resources.component = compBefore;
+                  s.resources.chemfuel = chemfuelBefore;
+                  if (prevLivingExisted && aug.livingExpansion) {
+                    if (prevOffworldEntry === undefined) {
+                      delete aug.livingExpansion.offworld;
+                    } else {
+                      aug.livingExpansion.offworld = prevOffworldEntry;
+                    }
+                  } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                    delete aug.livingExpansion;
+                  }
+                  if (prevWave50Entry === undefined) {
+                    delete aug.wave50Offworld;
+                  } else {
+                    aug.wave50Offworld = prevWave50Entry;
+                  }
+                };
+
+                try {
+                  const supplies = createColonySupplyPool({
+                    wood: haveWood,
+                    steel: haveSteel,
+                    stone: Math.floor(stoneBefore),
+                    raw_food: haveRawFood,
+                    meal: haveMeal,
+                    cloth: 0,
+                    silver: haveSilver,
+                    component: Math.floor(compBefore),
+                    chemfuel: Math.floor(chemfuelBefore),
+                  });
+                  const leadFounder = availableFounders[0];
+                  const foundRes = foundDaughterColony(offworld, {
+                    day: currentDay,
+                    specialization: chosenSpec,
+                    founders: [
+                      {
+                        id: leadFounder.id,
+                        name: leadFounder.name,
+                        isAdult: true,
+                      },
+                    ],
+                    supplies,
+                  });
+
+                  if (!foundRes.ok || !foundRes.colony) {
+                    rollbackFound();
+                    const safeReason =
+                      sanitizeCouncilText(foundRes.reason || 'Insufficient founding supplies', 96, meta?.secrets) ||
+                      'Insufficient founding supplies';
+                    rejected.push(`Daughter Colony charter rejected: ${safeReason}`);
+                  } else {
+                    const woodCost = Math.max(0, Math.floor(foundRes.costPaid.wood ?? 0));
+                    const steelCost = Math.max(0, Math.floor(foundRes.costPaid.steel ?? 0));
+                    const mealCost = Math.max(0, Math.floor(foundRes.costPaid.meal ?? 0));
+                    const silverCost = Math.max(0, Math.floor(foundRes.costPaid.silver ?? 0));
+                    const compCost = Math.max(0, Math.floor(foundRes.costPaid.component ?? 0));
+
+                    s.resources.wood = Math.max(0, Math.round((woodBefore - woodCost) * 100) / 100);
+                    s.resources.steel = Math.max(0, Math.round((steelBefore - steelCost) * 100) / 100);
+                    s.resources.meal = Math.max(0, Math.round((mealBefore - mealCost) * 100) / 100);
+                    s.resources.silver = Math.max(0, Math.round((silverBefore - silverCost) * 100) / 100);
+                    if (compCost > 0) {
+                      s.resources.component = Math.max(0, Math.round((compBefore - compCost) * 100) / 100);
+                    }
+
+                    persistWave50OffworldCompact(s, offworld, readRes.rawFormat);
+
+                    const specName = DAUGHTER_COLONY_CATALOG[foundRes.colony.specialization].name;
+                    const safeColonyName =
+                      sanitizeCouncilText(foundRes.colony.name.replace(/_/g, ' '), 28, meta?.secrets) ||
+                      specName;
+                    const label = `Chartered ${safeColonyName} (${specName}, -${woodCost} Wood, -${steelCost} Steel, -${mealCost} Meals, -${silverCost} Silver)`;
+                    daughterColonyFounded = label;
+                    next.lastDaughterColonyFoundedOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                    applied.push(`Daughter Colony: ${label}`);
+                    changed = true;
+                    emitLeaderOrder(
+                      `council-found-daughter-${foundRes.colony.id}-d${currentDay}`,
+                      `Leader Frontier Charter: ${safeColonyName}`,
+                      `Chartered ${safeColonyName} as our new ${specName}!`,
+                      label,
+                    );
+                  }
+                } catch {
+                  rollbackFound();
+                  rejected.push('Daughter Colony charter failed and was atomically rolled back.');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -8553,6 +9279,8 @@ export function applyCivDirectives(
     ...(alienForgeCommissioned ? { alienForgeCommissioned } : {}),
     ...(cityAvenuesExpanded ? { cityAvenuesExpanded } : {}),
     ...(schoolhouseFestSponsored ? { schoolhouseFestSponsored } : {}),
+    ...(daughterColonyFounded ? { daughterColonyFounded } : {}),
+    ...(daughterColonyReinforced ? { daughterColonyReinforced } : {}),
   };
 }
 
@@ -9380,6 +10108,9 @@ export function adviserContext(s: GameState): CivilizationContext {
   // 19. Wave 49 Civilization Mission, Master City Grid & Physical Alien Grid Telemetry (strictly read-only, zero PII, zero mutations)
   const w49Tel = readWave49TelemetryReadOnly(s);
 
+  // 20. Wave 50 Territory Expansion & Off-World Launch Telemetry (strictly read-only, omitted Day 1-11 / when all zero)
+  const w50Expansion = readWave50ExpansionTelemetryReadOnly(s);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -9466,6 +10197,7 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(w49Tel.civStage ? { civStage: w49Tel.civStage } : {}),
     ...(w49Tel.cityGrid ? { cityGrid: w49Tel.cityGrid } : {}),
     ...(w49Tel.alienGrid ? { alienGrid: w49Tel.alienGrid } : {}),
+    ...(w50Expansion ? { expansion: w50Expansion } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -9532,7 +10264,8 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     (brief.civ.marriages ?? 0) > 0 ||
     (brief.civ.schoolKids ?? 0) > 0 ||
     Boolean(brief.civ.alienGrid) ||
-    (brief.civ.cityGrid?.schoolDesks ?? 0) > 0
+    (brief.civ.cityGrid?.schoolDesks ?? 0) > 0 ||
+    Boolean(brief.civ.expansion)
       ? 1650
       : 1600;
 
@@ -10078,6 +10811,9 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.alienGrid !== undefined) {
       delete brief.civ.alienGrid;
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.expansion !== undefined) {
+      delete brief.civ.expansion;
+    }
   }
 
   return brief;
@@ -10514,6 +11250,32 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     }
   }
 
+  const rawExpansion = civ.expansion;
+  let safeExpansion: CivExpansionSnapshot | undefined;
+  if (rawExpansion && typeof rawExpansion === 'object') {
+    const safeDaughters =
+      typeof rawExpansion.daughters === 'number' && Number.isFinite(rawExpansion.daughters)
+        ? bounded(rawExpansion.daughters, MAX_ACTIVE_DAUGHTER_COLONIES, 0)
+        : 0;
+    const safeRaided =
+      typeof rawExpansion.raided === 'number' && Number.isFinite(rawExpansion.raided)
+        ? bounded(rawExpansion.raided, MAX_ACTIVE_DAUGHTER_COLONIES, 0)
+        : 0;
+    const safeWorlds =
+      typeof rawExpansion.worlds === 'number' && Number.isFinite(rawExpansion.worlds)
+        ? bounded(rawExpansion.worlds, 99, 0)
+        : 0;
+    const safeOffworldReady = rawExpansion.offworldReady === true;
+    if (safeDaughters > 0 || safeRaided > 0 || safeWorlds > 0 || safeOffworldReady) {
+      safeExpansion = {
+        daughters: safeDaughters,
+        raided: safeRaided,
+        worlds: safeWorlds,
+        offworldReady: safeOffworldReady,
+      };
+    }
+  }
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -10654,6 +11416,7 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeCivStage ? { civStage: safeCivStage } : {}),
     ...(safeCityGrid ? { cityGrid: safeCityGrid } : {}),
     ...(safeAlienGrid ? { alienGrid: safeAlienGrid } : {}),
+    ...(safeExpansion ? { expansion: safeExpansion } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -10771,6 +11534,8 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'commission_alien_forge',
   'expand_city_avenues',
   'sponsor_schoolhouse_fest',
+  'found_daughter_colony',
+  'reinforce_daughter_colony',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -11913,6 +12678,51 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 50 strictly validated Leader-only Frontier Daughter Colony directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.found_daughter_colony !== undefined && parsed.found_daughter_colony !== null) {
+    const fdc = parsed.found_daughter_colony;
+    if (fdc === true) {
+      directives.found_daughter_colony = true;
+      hasAny = true;
+    } else if (isValidDaughterSpecialization(fdc)) {
+      directives.found_daughter_colony = fdc;
+      hasAny = true;
+    } else if (isPlainObject(fdc)) {
+      const validKeysOnly = Object.keys(fdc).every(k => k === 'specialization');
+      const validSpec =
+        fdc.specialization === undefined || isValidDaughterSpecialization(fdc.specialization);
+      if (validKeysOnly && validSpec) {
+        directives.found_daughter_colony = {
+          ...(fdc.specialization !== undefined
+            ? { specialization: fdc.specialization as DaughterColonySpecialization }
+            : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.reinforce_daughter_colony !== undefined && parsed.reinforce_daughter_colony !== null) {
+    const rdc = parsed.reinforce_daughter_colony;
+    if (rdc === true) {
+      directives.reinforce_daughter_colony = true;
+      hasAny = true;
+    } else if (isValidDaughterColonyId(rdc, secretToBlock)) {
+      directives.reinforce_daughter_colony = rdc.trim();
+      hasAny = true;
+    } else if (isPlainObject(rdc)) {
+      const validKeysOnly = Object.keys(rdc).every(k => k === 'colonyId');
+      const validId =
+        rdc.colonyId === undefined || isValidDaughterColonyId(rdc.colonyId, secretToBlock);
+      if (validKeysOnly && validId) {
+        directives.reinforce_daughter_colony = {
+          ...(typeof rdc.colonyId === 'string' ? { colonyId: rdc.colonyId.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -12096,6 +12906,8 @@ export async function requestCouncilAdvice(
     '"commission_alien_forge":true (or Alien equipment id when civ.alienGrid.operational>0 with steel>=70, silver>=60; crafts decoded Alien gear for full real materials & salvage), ' +
     '"expand_city_avenues":true (Day>=10 delegated mode with wood>=85 or stone>=45; paves up to 4 real-cost Masterplan avenue tiles), ' +
     '"sponsor_schoolhouse_fest":true (only when civ.cityGrid.schoolDesks>0 with silver>=45, meal>=12 & active children; spends real 20 Silver & 4 Meals for +20% schooling & +4 mood), ' +
+    '"found_daughter_colony":true (or "mining_outpost"|"agrarian_breadbasket"|"xeno_research_citadel" on Day>=12 delegated mode with <3 daughters, >=4 awake adults, wood>=180, steel>=120, meal>=40, silver>=180; pays full real founding supplies), ' +
+    '"reinforce_daughter_colony":true (only when civ.expansion.raided>0 with steel>=60, silver>=80, meal>=15; pays real defense relief to repel a Daughter Colony frontier raid), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

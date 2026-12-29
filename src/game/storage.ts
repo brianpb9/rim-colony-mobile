@@ -888,6 +888,30 @@ function compactRuntimeBridgeMetadata(
         }
       }
     }
+    if (le.offworld && typeof le.offworld === 'object' && !Array.isArray(le.offworld)) {
+      const ow = le.offworld as Record<string, unknown>;
+      const owPayload = ow.p as Record<string, unknown> | undefined;
+      if (aggressivePrune && owPayload && typeof owPayload === 'object' && !Array.isArray(owPayload)) {
+        compactedLe.offworld = {
+          ...ow,
+          p: {
+            ...owPayload,
+            ...(Array.isArray(owPayload.ch) ? { ch: tailCap(owPayload.ch, 1) } : {}),
+            ...(Array.isArray(owPayload.la) ? { la: tailCap(owPayload.la, 3) } : {}),
+          },
+        };
+      } else if (aggressivePrune && (Array.isArray(ow.ch) || Array.isArray(ow.la))) {
+        compactedLe.offworld = {
+          ...ow,
+          ...(Array.isArray(ow.ch) ? { ch: tailCap(ow.ch, 1) } : {}),
+          ...(Array.isArray(ow.la) ? { la: tailCap(ow.la, 3) } : {}),
+        };
+      } else {
+        compactedLe.offworld = ow;
+      }
+    } else if (typeof le.offworld === 'string') {
+      compactedLe.offworld = le.offworld;
+    }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -906,6 +930,7 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.maritimePolitics) out.wave45MaritimePolitics = undefined;
     if (compactedLe.alienAscension) out.wave46AlienAscension = undefined;
     if (compactedLe.storyteller) out.wave47Storyteller = undefined;
+    if (compactedLe.offworld) out.wave50Offworld = undefined;
   }
 
   return out;

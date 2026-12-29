@@ -9845,6 +9845,16 @@ export function renderGame(
   // Wave 45: Passive 2.5D Maritime Merchant Galleons, Viking Longships & Coastal Trade Wind FX hook (0 draw calls when inactive)
   drawLiveMaritimeShipsFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
 
+  // Wave 50: Passive 2.5D Daughter Colony Supply Convoys, Orbital Star-Launch Beacon & Interstellar Legacy Star Crest FX hook (0 draw calls when inactive)
+  drawLiveOffworldExpansionFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -37112,4 +37122,1699 @@ export function drawPhysicalAlienStructure25d(
       return;
   }
 }
+
+// ============================================================================
+// Wave 50 Track 3: 2.5D Daughter Colony Supply Convoys, Orbital Star-Launch
+// Beacon & Multi-World Interstellar Legacy Star Crest
+// Pure read-only visual extractor + volumetric 2.5D sprites + passive FX hook.
+// 100% deterministic, zero runtime-bridge imports, zero Suite 203 guarded hex,
+// 0 NaN, balanced save/restore, camera-culled, lowPerf & reducedMotion aware.
+// ============================================================================
+
+export type Wave50DaughterSpecialization =
+  | 'mining_outpost'
+  | 'agrarian_breadbasket'
+  | 'xeno_research_citadel';
+
+export const WAVE50_DAUGHTER_SPECIALIZATIONS: readonly Wave50DaughterSpecialization[] = [
+  'mining_outpost',
+  'agrarian_breadbasket',
+  'xeno_research_citadel',
+] as const;
+
+export type Wave50LaunchVesselKind =
+  | 'none'
+  | 'modular_starship'
+  | 'xeno_drive_gravship'
+  | 'dual_fleet';
+
+export interface Wave50DaughterColonyVisualEntry {
+  id: string;
+  name: string;
+  specialization: Wave50DaughterSpecialization;
+  tier: 1 | 2 | 3;
+  status: 'active' | 'under_raid' | 'damaged';
+  daysUntilNextTribute: number;
+  totalTributeShipments: number;
+  underRaid: boolean;
+  isAntiGravSkimmer: boolean;
+  arrivingProgress: number;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave50LaunchBeaconVisualEntry {
+  ready: boolean;
+  recentlyAscended: boolean;
+  activeCountdown: boolean;
+  vesselMode: Wave50LaunchVesselKind;
+  targetExoplanetName: string;
+  anchorKind: 'ship_reactor' | 'grav_pad' | 'plaza';
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave50LegacyCrestVisualEntry {
+  worldsAscended: number;
+  worldNumber: number;
+  currentPlanetName: string;
+  totalLegacyPrestige: number;
+  alliedStarFederationPartners: number;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave50ResolvedOffworldVisual {
+  day: number;
+  worldsAscended: number;
+  worldNumber: number;
+  currentPlanetName: string;
+  daughterColonies: Wave50DaughterColonyVisualEntry[];
+  convoys: Wave50DaughterColonyVisualEntry[];
+  launchBeacon: Wave50LaunchBeaconVisualEntry | null;
+  legacyCrest: Wave50LegacyCrestVisualEntry | null;
+}
+
+export interface Wave50CameraCullBounds {
+  minX?: number;
+  maxX?: number;
+  minY?: number;
+  maxY?: number;
+  x?: number;
+  y?: number;
+  zoom?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface Wave50DaughterConvoyOptions {
+  specialization?: Wave50DaughterSpecialization;
+  tier?: 1 | 2 | 3;
+  vehicleMode?: 'wagon' | 'skimmer';
+  facing?: 1 | -1;
+  time?: number;
+  phaseOffset?: number;
+  underRaid?: boolean;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave50StarLaunchBeaconOptions {
+  ready?: boolean;
+  recentlyAscended?: boolean;
+  activeCountdown?: boolean;
+  vesselMode?: Wave50LaunchVesselKind;
+  time?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave50LegacyCrestOptions {
+  worldsAscended?: number;
+  alliedPartners?: number;
+  prestige?: number;
+  time?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+const WAVE50_EXOPLANET_DISPLAY_NAMES: Readonly<Record<string, string>> = Object.freeze({
+  verdant_gaia: 'Verdant Gaia-IV',
+  crystalline_forge: 'Crystalline Forge-IX',
+  archon_relic_world: 'Archon Prime',
+  crimson_frontier: 'Crimson Frontier',
+});
+
+const WAVE50_EXOPLANET_ORDER: readonly string[] = [
+  'verdant_gaia',
+  'crystalline_forge',
+  'archon_relic_world',
+  'crimson_frontier',
+] as const;
+
+function unwrapOffworldPayloadW50(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 3; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (typeof obj.serialized === 'string' && obj.serialized.indexOf('{') >= 0) {
+      current = obj.serialized;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    if (obj.state && typeof obj.state === 'object' && !Array.isArray(obj.state)) {
+      current = obj.state;
+      continue;
+    }
+    if (obj.snapshot && typeof obj.snapshot === 'object' && !Array.isArray(obj.snapshot)) {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+function normalizeDaughterSpecW50(raw: unknown): Wave50DaughterSpecialization {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    if (idx === 1) return 'agrarian_breadbasket';
+    if (idx === 2) return 'xeno_research_citadel';
+    return 'mining_outpost';
+  }
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (s === 'agrarian_breadbasket' || s.includes('agrar') || s.includes('bread') || s.includes('farm')) {
+    return 'agrarian_breadbasket';
+  }
+  if (s === 'xeno_research_citadel' || s.includes('xeno') || s.includes('research') || s.includes('citadel')) {
+    return 'xeno_research_citadel';
+  }
+  return 'mining_outpost';
+}
+
+function normalizeDaughterStatusW50(
+  raw: unknown,
+  hasActiveRaid: boolean
+): 'active' | 'under_raid' | 'damaged' {
+  if (hasActiveRaid) return 'under_raid';
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    if (idx === 1) return 'under_raid';
+    if (idx === 2) return 'damaged';
+    return 'active';
+  }
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (s === 'under_raid' || s === 'raided' || s === 'raid') return 'under_raid';
+  if (s === 'damaged') return 'damaged';
+  return 'active';
+}
+
+function normalizeExoplanetNameW50(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const id = WAVE50_EXOPLANET_ORDER[Math.floor(raw)];
+    if (id && WAVE50_EXOPLANET_DISPLAY_NAMES[id]) {
+      return WAVE50_EXOPLANET_DISPLAY_NAMES[id];
+    }
+  }
+  const s = String(raw ?? '').trim();
+  if (!s) return 'Verdant Gaia-IV';
+  const key = s.toLowerCase();
+  if (WAVE50_EXOPLANET_DISPLAY_NAMES[key]) {
+    return WAVE50_EXOPLANET_DISPLAY_NAMES[key];
+  }
+  return s.replace(/_/g, ' ').slice(0, 28);
+}
+
+function extractPointW50(item: Record<string, unknown>): { x: number; y: number } | null {
+  const rawAnchor = item.anchor ?? item.a ?? item.pos ?? item.tile;
+  if (Array.isArray(rawAnchor) && rawAnchor.length >= 2) {
+    const ax = Number(rawAnchor[0]);
+    const ay = Number(rawAnchor[1]);
+    if (Number.isFinite(ax) && Number.isFinite(ay)) return { x: ax, y: ay };
+  } else if (rawAnchor && typeof rawAnchor === 'object') {
+    const pt = rawAnchor as Record<string, unknown>;
+    const ax = Number(pt.x);
+    const ay = Number(pt.y);
+    if (Number.isFinite(ax) && Number.isFinite(ay)) return { x: ax, y: ay };
+  }
+  const dx = Number(item.anchorX ?? item.ax ?? item.x);
+  const dy = Number(item.anchorY ?? item.ay ?? item.y);
+  if (Number.isFinite(dx) && Number.isFinite(dy)) return { x: dx, y: dy };
+  return null;
+}
+
+function clampCoordW50(v: number, min: number, max: number): number {
+  const safe = finiteOr(v, min);
+  return Math.max(min, Math.min(max, safe));
+}
+
+function readAlienTransportsReadOnlyW50(state: GameState): {
+  antiGravSkimmerBuilt: number;
+  xenoDriveGravshipBuilt: number;
+} {
+  const rec = state as unknown as {
+    livingExpansion?: { alienAscension?: unknown };
+    wave46AlienAscension?: unknown;
+    alienAscension?: unknown;
+  };
+  const raw =
+    rec.livingExpansion?.alienAscension ?? rec.wave46AlienAscension ?? rec.alienAscension;
+  if (!raw) return { antiGravSkimmerBuilt: 0, xenoDriveGravshipBuilt: 0 };
+  const obj = unwrapOffworldPayloadW50(raw);
+  if (!obj) return { antiGravSkimmerBuilt: 0, xenoDriveGravshipBuilt: 0 };
+
+  if (Array.isArray(obj.tr) && obj.tr.length >= 3) {
+    return {
+      antiGravSkimmerBuilt: Math.max(0, Math.floor(finiteOr(Number(obj.tr[0]), 0))),
+      xenoDriveGravshipBuilt: Math.max(0, Math.floor(finiteOr(Number(obj.tr[2]), 0))),
+    };
+  }
+  const built = obj.builtTransports as Record<string, unknown> | undefined;
+  if (built && typeof built === 'object') {
+    return {
+      antiGravSkimmerBuilt: Math.max(0, Math.floor(finiteOr(Number(built.anti_grav_skimmer), 0))),
+      xenoDriveGravshipBuilt: Math.max(
+        0,
+        Math.floor(finiteOr(Number(built.xeno_drive_gravship), 0))
+      ),
+    };
+  }
+  return { antiGravSkimmerBuilt: 0, xenoDriveGravshipBuilt: 0 };
+}
+
+interface Wave50PassiveMapAnchors {
+  shipReactor: { x: number; y: number } | null;
+  gravPad: { x: number; y: number } | null;
+  civicPlaza: { x: number; y: number } | null;
+  convoyHub: { x: number; y: number } | null;
+  modularStarshipComplete: boolean;
+}
+
+function scanOffworldAnchorsReadOnlyW50(state: GameState): Wave50PassiveMapAnchors {
+  let shipReactor: { x: number; y: number } | null = null;
+  let gravPad: { x: number; y: number } | null = null;
+  let civicPlaza: { x: number; y: number } | null = null;
+  let civicPriority = 99;
+  let convoyHub: { x: number; y: number } | null = null;
+  let convoyPriority = 99;
+
+  let shipBeams = 0;
+  let shipEngines = 0;
+  let shipAiCores = 0;
+  let shipCaskets = 0;
+
+  const tiles = state.tiles;
+  if (Array.isArray(tiles)) {
+    for (let y = 0; y < tiles.length; y++) {
+      const row = tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x++) {
+        const tile = row[x];
+        if (!tile) continue;
+        const rawSt = tile.structure;
+        if (rawSt) {
+          const stType = typeof rawSt === 'string' ? rawSt : rawSt.type;
+          const intact = typeof rawSt === 'string' || (rawSt.hp ?? 1) > 0;
+          if (intact) {
+            if (stType === 'ship_reactor' && !shipReactor) {
+              shipReactor = { x, y };
+            } else if (stType === 'grav_pad' && !gravPad) {
+              gravPad = { x, y };
+            } else if (stType === 'ship_beam') {
+              shipBeams++;
+            } else if (stType === 'ship_engine') {
+              shipEngines++;
+            } else if (stType === 'ship_ai_core') {
+              shipAiCores++;
+            } else if (stType === 'ship_casket') {
+              shipCaskets++;
+            }
+
+            const cPrio =
+              stType === 'dream_dome'
+                ? 0
+                : stType === 'hearth_cafe'
+                  ? 1
+                  : stType === 'art_bench'
+                    ? 2
+                    : stType === 'school_desk'
+                      ? 3
+                      : stType === 'table'
+                        ? 4
+                        : stType === 'campfire'
+                          ? 5
+                          : 99;
+            if (cPrio < civicPriority) {
+              civicPriority = cPrio;
+              civicPlaza = { x, y };
+            }
+
+            const hPrio =
+              stType === 'grav_pad'
+                ? 0
+                : stType === 'shelf'
+                  ? 1
+                  : stType === 'campfire'
+                    ? 2
+                    : 99;
+            if (hPrio < convoyPriority) {
+              convoyPriority = hPrio;
+              convoyHub = { x, y };
+            }
+          }
+        }
+        if (tile.zone === 'stockpile' && convoyPriority > 3) {
+          convoyPriority = 3;
+          convoyHub = { x, y };
+        }
+      }
+    }
+  }
+
+  const modularStarshipComplete =
+    Boolean(shipReactor) &&
+    shipBeams >= 2 &&
+    shipEngines >= 2 &&
+    shipAiCores >= 1 &&
+    shipCaskets >= 1;
+
+  return {
+    shipReactor,
+    gravPad,
+    civicPlaza,
+    convoyHub,
+    modularStarshipComplete,
+  };
+}
+
+/**
+ * Pure Read-Only Visual State Extractor for Wave 50 Territory Expansion
+ * (Daughter Colonies) & Off-World Planet Migration.
+ *
+ * Strictly zero state mutation, reads `state.livingExpansion?.offworld` or
+ * legacy mirrors (`wave50Offworld`, `offworldMigration`, `offworld`) safely.
+ * Returns `null` immediately on Day 1 / inactive colonies (0 draw calls).
+ */
+export function resolveLiveOffworldVisualState(
+  state: GameState
+): Wave50ResolvedOffworldVisual | null {
+  if (!state) return null;
+
+  const rec = state as unknown as {
+    livingExpansion?: { offworld?: unknown; alienAscension?: unknown };
+    wave50Offworld?: unknown;
+    offworldMigration?: unknown;
+    offworld?: unknown;
+  };
+  const rawOffworld =
+    rec.livingExpansion?.offworld ??
+    rec.wave50Offworld ??
+    rec.offworldMigration ??
+    rec.offworld;
+
+  const alienTransports = readAlienTransportsReadOnlyW50(state);
+  const shipLaunchActive = Boolean(state.shipLaunch?.active);
+  const chemfuelQty = Math.max(0, finiteOr(Number(state.resources?.chemfuel ?? 0), 0));
+  const mealQty = Math.max(0, finiteOr(Number(state.resources?.meal ?? 0), 0));
+
+  // O(1) immediate no-op on Day 1 / bare colony with no offworld data, gravship, or starship launch fuel
+  if (
+    !rawOffworld &&
+    !shipLaunchActive &&
+    alienTransports.xenoDriveGravshipBuilt <= 0 &&
+    chemfuelQty < 160
+  ) {
+    return null;
+  }
+
+  const obj = rawOffworld ? unwrapOffworldPayloadW50(rawOffworld) : null;
+  const currentDay = Math.max(1, Math.floor(finiteOr(Number(state.day), 1)));
+
+  const w = Math.max(8, finiteOr(Number(state.width), 32));
+  const h = Math.max(8, finiteOr(Number(state.height), 32));
+  const centerX = clampCoordW50(
+    finiteOr(Number(state.landing?.x), Math.floor(w * 0.5)),
+    3,
+    w - 4
+  );
+  const centerY = clampCoordW50(
+    finiteOr(Number(state.landing?.y), Math.floor(h * 0.5)),
+    3,
+    h - 4
+  );
+
+  // Extract compact stats array `st` if present:
+  // [totalMigrations, totalPrestige, alliedPartners, researchPts, alienIntel, nextColonySeq, nextRaidSeq, lastLaunchDay]
+  const stArr = obj && Array.isArray(obj.st) ? (obj.st as unknown[]) : null;
+  const worldNumber = Math.max(
+    1,
+    Math.floor(finiteOr(Number(obj?.worldNumber ?? obj?.w ?? 1), 1))
+  );
+  const totalMigrationsCompleted = Math.max(
+    0,
+    Math.floor(
+      finiteOr(Number(obj?.totalMigrationsCompleted ?? (stArr ? stArr[0] : 0) ?? 0), 0)
+    )
+  );
+  const totalLegacyPrestige = Math.max(
+    0,
+    Math.floor(
+      finiteOr(Number(obj?.totalLegacyPrestige ?? (stArr ? stArr[1] : 0) ?? 0), 0)
+    )
+  );
+  const alliedStarFederationPartners = Math.max(
+    0,
+    Math.floor(
+      finiteOr(
+        Number(obj?.alliedStarFederationPartners ?? (stArr ? stArr[2] : 0) ?? 0),
+        0
+      )
+    )
+  );
+  const lastLaunchDay = Math.max(
+    0,
+    Math.floor(finiteOr(Number(obj?.lastLaunchDay ?? (stArr ? stArr[7] : 0) ?? 0), 0))
+  );
+  const rawLegacyArr = obj ? obj.legacyArchive ?? obj.la : null;
+  const legacyCount = Array.isArray(rawLegacyArr) ? rawLegacyArr.length : 0;
+  const explicitWorldsAscended = Math.max(
+    0,
+    Math.floor(finiteOr(Number(obj?.worldsAscended ?? 0), 0))
+  );
+
+  const worldsAscended = Math.max(
+    explicitWorldsAscended,
+    totalMigrationsCompleted,
+    Math.max(0, worldNumber - 1),
+    legacyCount
+  );
+
+  const currentPlanetName = String(obj?.currentPlanetName ?? obj?.cp ?? 'RimFront Prime')
+    .replace(/_/g, ' ')
+    .trim()
+    .slice(0, 28) || 'RimFront Prime';
+
+  const rawColonies = obj ? obj.daughterColonies ?? obj.dc : null;
+  const hasRawColonies = Array.isArray(rawColonies) && rawColonies.length > 0;
+  const explicitLaunchReady = Boolean(
+    obj && (obj.launchReady === true || obj.offworldReady === true || obj.beaconActive === true)
+  );
+  const explicitGravshipReady = Boolean(obj && obj.xenoDriveGravshipReady === true);
+  const recentlyAscended = lastLaunchDay > 0 && Math.abs(currentDay - lastLaunchDay) <= 3;
+
+  // Avoid map scan if offworld exists in initialized-empty state with no colonies, no ascensions, no gravship, no fuel
+  if (
+    !hasRawColonies &&
+    worldsAscended <= 0 &&
+    !explicitLaunchReady &&
+    !recentlyAscended &&
+    !shipLaunchActive &&
+    alienTransports.xenoDriveGravshipBuilt <= 0 &&
+    !explicitGravshipReady &&
+    chemfuelQty < 160
+  ) {
+    return null;
+  }
+
+  const anchors = scanOffworldAnchorsReadOnlyW50(state);
+  const hubX = anchors.convoyHub ? anchors.convoyHub.x : centerX;
+  const hubY = anchors.convoyHub ? anchors.convoyHub.y : centerY;
+  const hasSkimmerTech =
+    Boolean(anchors.gravPad) || alienTransports.antiGravSkimmerBuilt > 0;
+
+  // 1. Parse active Daughter Colonies & Supply Convoys (capped <= 3)
+  const slotOffsets: ReadonlyArray<readonly [number, number]> = [
+    [-2.8, 2.1],
+    [2.8, 2.1],
+    [0.0, 3.3],
+  ];
+  const daughterColonies: Wave50DaughterColonyVisualEntry[] = [];
+
+  if (Array.isArray(rawColonies)) {
+    for (let i = 0; i < rawColonies.length && daughterColonies.length < 3; i++) {
+      const row = rawColonies[i];
+      if (!row) continue;
+
+      let id = `dc-${i + 1}`;
+      let name = 'Frontier Outpost';
+      let specialization: Wave50DaughterSpecialization = 'mining_outpost';
+      let tier: 1 | 2 | 3 = 1;
+      let status: 'active' | 'under_raid' | 'damaged' = 'active';
+      let daysUntilNextTribute = 2;
+      let totalTributeShipments = 0;
+      let underRaid = false;
+      let customAnchor: { x: number; y: number } | null = null;
+
+      if (Array.isArray(row) && row.length >= 6) {
+        id = String(row[0] ?? id);
+        name = String(row[1] ?? name).replace(/_/g, ' ').slice(0, 26);
+        specialization = normalizeDaughterSpecW50(row[3]);
+        const tierNum = Math.floor(finiteOr(Number(row[4]), 1));
+        tier = tierNum >= 3 ? 3 : tierNum === 2 ? 2 : 1;
+        const hasRaidTuple = Array.isArray(row[17]) && row[17].length >= 4;
+        status = normalizeDaughterStatusW50(row[5], hasRaidTuple);
+        underRaid = status === 'under_raid';
+        daysUntilNextTribute = Math.max(
+          0,
+          Math.floor(finiteOr(Number(row[12] ?? 2), 2))
+        );
+        totalTributeShipments = Math.max(
+          0,
+          Math.floor(finiteOr(Number(row[13] ?? 0), 0))
+        );
+      } else if (typeof row === 'object') {
+        const cObj = row as Record<string, unknown>;
+        if (cObj.abandoned === true || cObj.active === false) continue;
+        id = String(cObj.id ?? id);
+        name = String(cObj.name ?? name).replace(/_/g, ' ').slice(0, 26);
+        specialization = normalizeDaughterSpecW50(
+          cObj.specialization ?? cObj.spec ?? cObj.kind
+        );
+        const tierNum = Math.floor(finiteOr(Number(cObj.tier ?? 1), 1));
+        tier = tierNum >= 3 ? 3 : tierNum === 2 ? 2 : 1;
+        const hasRaidObj = Boolean(cObj.activeRaid || cObj.underRaid === true);
+        status = normalizeDaughterStatusW50(cObj.status, hasRaidObj);
+        underRaid = status === 'under_raid';
+        daysUntilNextTribute = Math.max(
+          0,
+          Math.floor(
+            finiteOr(
+              Number(cObj.daysUntilNextTribute ?? cObj.nextTributeDays ?? cObj.tributeDays ?? 2),
+              2
+            )
+          )
+        );
+        totalTributeShipments = Math.max(
+          0,
+          Math.floor(
+            finiteOr(Number(cObj.totalTributeShipments ?? cObj.shipments ?? 0), 0)
+          )
+        );
+        customAnchor = extractPointW50(cObj);
+      } else {
+        continue;
+      }
+
+      const [ox, oy] = slotOffsets[daughterColonies.length] ?? [0, 2.5];
+      const anchorX = clampCoordW50(
+        customAnchor ? customAnchor.x : hubX + ox,
+        2.5,
+        w - 3.5
+      );
+      const anchorY = clampCoordW50(
+        customAnchor ? customAnchor.y : hubY + oy,
+        2.5,
+        h - 3.5
+      );
+      const isAntiGravSkimmer =
+        specialization === 'xeno_research_citadel' || tier >= 3 || hasSkimmerTech;
+      const arrivingProgress =
+        daysUntilNextTribute <= 1
+          ? 0.86
+          : daysUntilNextTribute === 2
+            ? 0.58
+            : daysUntilNextTribute === 3
+              ? 0.36
+              : 0.2;
+
+      daughterColonies.push({
+        id,
+        name,
+        specialization,
+        tier,
+        status,
+        daysUntilNextTribute,
+        totalTributeShipments,
+        underRaid,
+        isAntiGravSkimmer,
+        arrivingProgress,
+        anchorX,
+        anchorY,
+      });
+    }
+  }
+
+  // 2. Resolve Orbital Exoplanet Star-Launch Beacon
+  const hasGravshipVessel =
+    alienTransports.xenoDriveGravshipBuilt > 0 || explicitGravshipReady;
+  const hasStarshipVessel = anchors.modularStarshipComplete || shipLaunchActive;
+  const vesselMode: Wave50LaunchVesselKind =
+    hasStarshipVessel && hasGravshipVessel
+      ? 'dual_fleet'
+      : hasGravshipVessel
+        ? 'xeno_drive_gravship'
+        : hasStarshipVessel
+          ? 'modular_starship'
+          : explicitLaunchReady
+            ? anchors.gravPad && !anchors.shipReactor
+              ? 'xeno_drive_gravship'
+              : 'modular_starship'
+            : 'none';
+
+  const fuelReady = chemfuelQty >= 160 && mealQty >= 45;
+  const beaconReady =
+    explicitLaunchReady ||
+    shipLaunchActive ||
+    (vesselMode !== 'none' && fuelReady);
+
+  let launchBeacon: Wave50LaunchBeaconVisualEntry | null = null;
+  if (beaconReady || recentlyAscended) {
+    const anchorKind: 'ship_reactor' | 'grav_pad' | 'plaza' = anchors.shipReactor
+      ? 'ship_reactor'
+      : anchors.gravPad
+        ? 'grav_pad'
+        : 'plaza';
+    const rawBeaconAnchor = anchors.shipReactor ?? anchors.gravPad ?? {
+      x: centerX,
+      y: clampCoordW50(centerY - 2.0, 2.5, h - 3.5),
+    };
+
+    let targetExoplanetName = 'Verdant Gaia-IV';
+    if (obj?.targetExoplanet || obj?.selectedExoplanet || obj?.destinationExoplanetId) {
+      targetExoplanetName = normalizeExoplanetNameW50(
+        obj.targetExoplanet ?? obj.selectedExoplanet ?? obj.destinationExoplanetId
+      );
+    } else if (Array.isArray(rawLegacyArr) && rawLegacyArr.length > 0) {
+      const latest = rawLegacyArr[rawLegacyArr.length - 1];
+      if (Array.isArray(latest) && latest.length >= 4) {
+        targetExoplanetName = normalizeExoplanetNameW50(latest[3]);
+      } else if (latest && typeof latest === 'object') {
+        const lObj = latest as Record<string, unknown>;
+        targetExoplanetName = normalizeExoplanetNameW50(
+          lObj.destinationPlanetName ?? lObj.destinationExoplanetId
+        );
+      }
+    } else if (obj && Array.isArray(obj.cx) && obj.cx.length > 0) {
+      targetExoplanetName = normalizeExoplanetNameW50(obj.cx[0]);
+    } else if (obj && Array.isArray(obj.chartedExoplanets) && obj.chartedExoplanets.length > 0) {
+      targetExoplanetName = normalizeExoplanetNameW50(obj.chartedExoplanets[0]);
+    }
+
+    launchBeacon = {
+      ready: beaconReady,
+      recentlyAscended,
+      activeCountdown: shipLaunchActive,
+      vesselMode: vesselMode === 'none' ? 'modular_starship' : vesselMode,
+      targetExoplanetName,
+      anchorKind,
+      anchorX: clampCoordW50(rawBeaconAnchor.x, 2, w - 3),
+      anchorY: clampCoordW50(rawBeaconAnchor.y, 2, h - 3),
+    };
+  }
+
+  // 3. Resolve Interstellar Multi-World Legacy Star Crest in the Civic Plaza
+  let legacyCrest: Wave50LegacyCrestVisualEntry | null = null;
+  if (worldsAscended >= 1) {
+    let lx = anchors.civicPlaza ? anchors.civicPlaza.x + 1.35 : centerX;
+    let ly = anchors.civicPlaza ? anchors.civicPlaza.y - 0.55 : centerY - 1.5;
+    if (
+      launchBeacon &&
+      Math.abs(lx - launchBeacon.anchorX) < 1.5 &&
+      Math.abs(ly - launchBeacon.anchorY) < 1.5
+    ) {
+      lx = launchBeacon.anchorX - 2.4;
+      ly = launchBeacon.anchorY + 0.85;
+    }
+    legacyCrest = {
+      worldsAscended,
+      worldNumber,
+      currentPlanetName,
+      totalLegacyPrestige,
+      alliedStarFederationPartners,
+      anchorX: clampCoordW50(lx, 2.5, w - 3.5),
+      anchorY: clampCoordW50(ly, 2.5, h - 3.5),
+    };
+  }
+
+  if (daughterColonies.length === 0 && !launchBeacon && !legacyCrest) {
+    return null;
+  }
+
+  return {
+    day: currentDay,
+    worldsAscended,
+    worldNumber,
+    currentPlanetName,
+    daughterColonies,
+    convoys: daughterColonies,
+    launchBeacon,
+    legacyCrest,
+  };
+}
+
+interface Wave50ConvoyPalette {
+  bannerMain: string;
+  bannerAccent: string;
+  bannerTrim: string;
+  hullBody: string;
+  hullTop: string;
+  hullEdge: string;
+  crateTop: string;
+  crateFront: string;
+  crateDetail: string;
+  glowRgb: string;
+}
+
+function getDaughterConvoyPaletteW50(
+  spec: Wave50DaughterSpecialization
+): Wave50ConvoyPalette {
+  if (spec === 'agrarian_breadbasket') {
+    // Emerald-gold agrarian palette
+    return {
+      bannerMain: '#10b981',
+      bannerAccent: '#facc15',
+      bannerTrim: '#6ee7b7',
+      hullBody: '#78350f',
+      hullTop: '#b45309',
+      hullEdge: '#facc15',
+      crateTop: '#fde047',
+      crateFront: '#ca8a04',
+      crateDetail: '#34d399',
+      glowRgb: '16, 185, 129',
+    };
+  }
+  if (spec === 'xeno_research_citadel') {
+    // Cyan-violet xeno-research palette
+    return {
+      bannerMain: '#22d3ee',
+      bannerAccent: '#8b5cf6',
+      bannerTrim: '#a5f3fc',
+      hullBody: '#1e293b',
+      hullTop: '#334155',
+      hullEdge: '#67e8f9',
+      crateTop: '#a78bfa',
+      crateFront: '#312e81',
+      crateDetail: '#22d3ee',
+      glowRgb: '34, 211, 238',
+    };
+  }
+  // Mining Outpost — amber-steel palette
+  return {
+    bannerMain: '#f59e0b',
+    bannerAccent: '#94a3b8',
+    bannerTrim: '#fde68a',
+    hullBody: '#334155',
+    hullTop: '#64748b',
+    hullEdge: '#f59e0b',
+    crateTop: '#94a3b8',
+    crateFront: '#475569',
+    crateDetail: '#f59e0b',
+    glowRgb: '245, 158, 11',
+  };
+}
+
+/**
+ * Volumetric 2.5D Daughter Colony arriving supply wagon / anti-grav cargo skimmer
+ * with shaded supply crates, glowing specialization banner (Mining Outpost amber-steel,
+ * Agrarian Breadbasket emerald-gold, Xeno-Research Outpost cyan-violet),
+ * gentle wheel/hover motion, and soft ground drop shadow.
+ */
+export function drawDaughterColonyConvoy25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave50DaughterConvoyOptions = {}
+): void {
+  if (!ctx || !Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const spec = normalizeDaughterSpecW50(opts.specialization ?? 'mining_outpost');
+  const tierRaw = Math.floor(finiteOr(opts.tier ?? 1, 1));
+  const tier: 1 | 2 | 3 = tierRaw >= 3 ? 3 : tierRaw === 2 ? 2 : 1;
+  const isSkimmer =
+    opts.vehicleMode === 'skimmer' ||
+    (opts.vehicleMode !== 'wagon' && (spec === 'xeno_research_citadel' || tier >= 3));
+  const facing: 1 | -1 = opts.facing === -1 ? -1 : 1;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const scale = Math.max(0.35, Math.min(2.5, finiteOr(opts.scale ?? 1, 1)));
+  const underRaid = Boolean(opts.underRaid);
+
+  const pal = getDaughterConvoyPaletteW50(spec);
+  const hoverLift = isSkimmer
+    ? reducedMotion
+      ? 3.0
+      : 3.0 + Math.sin(safeTime * 2.9 + phase) * 1.8
+    : reducedMotion
+      ? 0
+      : Math.abs(Math.sin(safeTime * 4.8 + phase)) * 0.85;
+  const wheelAngle = reducedMotion ? 0.35 : safeTime * 2.7 + phase;
+  const bannerWave = reducedMotion ? 0.8 : Math.sin(safeTime * 4.2 + phase) * 2.4;
+  const pulse = reducedMotion ? 0.82 : 0.72 + Math.sin(safeTime * 3.1 + phase) * 0.22;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale * facing, scale);
+
+  // 1. Soft 2.5D ground drop shadow
+  ctx.fillStyle = isSkimmer ? 'rgba(11, 17, 32, 0.26)' : 'rgba(11, 17, 32, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(0.5, 11.2, isSkimmer ? 21.5 : 19.5, isSkimmer ? 6.6 : 5.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Anti-grav ground repulsion halo (skimmer only)
+  if (isSkimmer) {
+    if (!lowPerf) {
+      const repulse = ctx.createRadialGradient(0, 10.6, 2.0, 0, 10.6, 18.0);
+      repulse.addColorStop(0, `rgba(${pal.glowRgb}, ${(0.36 * pulse).toFixed(3)})`);
+      repulse.addColorStop(0.6, `rgba(56, 189, 248, ${(0.18 * pulse).toFixed(3)})`);
+      repulse.addColorStop(1, 'rgba(34, 211, 238, 0)');
+      ctx.fillStyle = repulse;
+      ctx.beginPath();
+      ctx.ellipse(0, 10.6, 18.0, 6.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = `rgba(103, 232, 249, ${(0.55 * pulse).toFixed(3)})`;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.ellipse(-9.5, 10.4, 4.6, 1.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(9.5, 10.4, 4.6, 1.8, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Lift body vertically for hover or gentle wagon bounce
+  ctx.translate(0, -hoverLift);
+
+  // 2. Chassis & Locomotion (Anti-Grav Cargo Skimmer vs Volumetric Supply Wagon)
+  if (isSkimmer) {
+    // Lower beveled thruster belly
+    ctx.fillStyle = '#0f172a';
+    ctx.strokeStyle = '#020617';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(-19.5, 3.6);
+    ctx.lineTo(15.5, 3.6);
+    ctx.lineTo(22.0, -0.4);
+    ctx.lineTo(17.5, -5.0);
+    ctx.lineTo(-17.5, -5.0);
+    ctx.lineTo(-21.2, -0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Illuminated anti-grav underside pods
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.ellipse(-10.0, 4.0, 4.8, 1.6, 0, 0, Math.PI * 2);
+    ctx.ellipse(9.0, 4.0, 4.8, 1.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Upper sunlit metallic cargo deck
+    ctx.fillStyle = pal.hullTop;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(-17.0, -1.8);
+    ctx.lineTo(14.5, -1.8);
+    ctx.lineTo(20.6, -5.2);
+    ctx.lineTo(15.2, -8.4);
+    ctx.lineTo(-16.2, -8.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Glowing specialization side trim stripe & forward prow lamp
+    ctx.fillStyle = pal.hullEdge;
+    ctx.fillRect(-14.0, -1.6, 26.5, 1.8);
+    ctx.fillStyle = '#a5f3fc';
+    ctx.beginPath();
+    ctx.arc(19.2, -3.4, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Grounded volumetric supply wagon body (extruded side planks + iron bands)
+    ctx.fillStyle = pal.hullBody;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(-17.5, -5.5, 34.0, 11.2, 2.2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Sunlit upper cargo rim
+    ctx.fillStyle = pal.hullTop;
+    ctx.beginPath();
+    ctx.roundRect(-16.5, -8.2, 32.0, 4.2, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Iron reinforcement slats & front draft hitch
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(-11.5, -5.2, 2.0, 10.6);
+    ctx.fillRect(0.0, -5.2, 2.0, 10.6);
+    ctx.fillRect(10.5, -5.2, 2.0, 10.6);
+
+    // Front brass caravan headlamp & tongue bar
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(16.5, 0.5);
+    ctx.lineTo(22.4, 2.4);
+    ctx.stroke();
+    ctx.fillStyle = '#fde68a';
+    ctx.beginPath();
+    ctx.arc(16.6, -4.6, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Twin spoked rolling wheels (rear & front)
+    const drawWheel = (wx: number, wy: number, radius: number) => {
+      ctx.fillStyle = '#1e293b';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.arc(wx, wy, radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#92400e';
+      ctx.beginPath();
+      ctx.arc(wx, wy, radius - 1.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (!lowPerf) {
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 0.9;
+        for (let k = 0; k < 4; k++) {
+          const a = wheelAngle + (k * Math.PI) / 4;
+          ctx.beginPath();
+          ctx.moveTo(wx - Math.cos(a) * (radius - 1.4), wy - Math.sin(a) * (radius - 1.4));
+          ctx.lineTo(wx + Math.cos(a) * (radius - 1.4), wy + Math.sin(a) * (radius - 1.4));
+          ctx.stroke();
+        }
+      }
+
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.arc(wx, wy, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    };
+    drawWheel(-10.5, 6.2, 5.2);
+    drawWheel(10.0, 6.2, 4.8);
+  }
+
+  // 3. Shaded 2.5D Supply Crates / Grain Sacks / Xeno Containment Pods
+  const drawCrate25d = (cx: number, cy: number, cw: number, ch: number) => {
+    // Front extruded face
+    ctx.fillStyle = pal.crateFront;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.roundRect(cx, cy, cw, ch, 1.3);
+    ctx.fill();
+    ctx.stroke();
+
+    // Sunlit top bevel
+    ctx.fillStyle = pal.crateTop;
+    ctx.beginPath();
+    ctx.roundRect(cx + 0.6, cy - 2.6, cw - 1.2, 3.6, 1.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Specialization cargo strap / ore vein / energy core
+    ctx.fillStyle = pal.crateDetail;
+    ctx.fillRect(cx + 1.5, cy + ch * 0.35, cw - 3.0, 1.8);
+  };
+
+  // Base twin crates always loaded; higher tiers add stacked upper cargo
+  drawCrate25d(-12.2, -12.6, 9.8, 7.2);
+  drawCrate25d(-0.6, -13.2, 10.4, 7.8);
+  if (tier >= 2) {
+    drawCrate25d(-6.8, -19.2, 9.6, 6.4);
+  }
+  if (tier >= 3 && !lowPerf) {
+    drawCrate25d(3.8, -17.8, 7.4, 5.2);
+  }
+
+  // Tier pips on hull sideboard
+  ctx.fillStyle = '#fde68a';
+  for (let t = 0; t < tier; t++) {
+    ctx.fillRect(-13.0 + t * 4.0, 1.2, 2.4, 1.6);
+  }
+
+  // 4. Glowing Specialization Banner Mast & Waving Pennant
+  const mastX = -14.8;
+  const mastBaseY = -7.0;
+  const mastTopY = -30.5;
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(mastX, mastBaseY);
+  ctx.lineTo(mastX, mastTopY);
+  ctx.stroke();
+
+  // Pennant flag cloth with smooth wave
+  ctx.fillStyle = pal.bannerMain;
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 0.95;
+  ctx.beginPath();
+  ctx.moveTo(mastX, mastTopY + 1.0);
+  ctx.quadraticCurveTo(
+    mastX + 8.5,
+    mastTopY + 1.0 + bannerWave * 0.55,
+    mastX + 16.5,
+    mastTopY + 3.4 + bannerWave
+  );
+  ctx.lineTo(mastX + 13.4, mastTopY + 6.4 + bannerWave * 0.7);
+  ctx.lineTo(mastX + 16.2, mastTopY + 9.2 + bannerWave);
+  ctx.quadraticCurveTo(
+    mastX + 8.2,
+    mastTopY + 10.0 + bannerWave * 0.45,
+    mastX,
+    mastTopY + 10.4
+  );
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Banner inner specialization emblem stripe
+  ctx.fillStyle = pal.bannerAccent;
+  ctx.beginPath();
+  ctx.moveTo(mastX + 2.0, mastTopY + 4.4);
+  ctx.lineTo(mastX + 11.4, mastTopY + 5.2 + bannerWave * 0.55);
+  ctx.lineTo(mastX + 11.4, mastTopY + 7.4 + bannerWave * 0.55);
+  ctx.lineTo(mastX + 2.0, mastTopY + 7.0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Glowing banner finial orb
+  ctx.fillStyle = pal.bannerTrim;
+  ctx.beginPath();
+  ctx.arc(mastX, mastTopY - 0.6, 2.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Specialization banner halo bloom (culled in lowPerf)
+  if (!lowPerf) {
+    const halo = ctx.createRadialGradient(
+      mastX + 5.0,
+      mastTopY + 4.5,
+      1.2,
+      mastX + 5.0,
+      mastTopY + 4.5,
+      13.5
+    );
+    halo.addColorStop(0, `rgba(${pal.glowRgb}, ${(0.42 * pulse).toFixed(3)})`);
+    halo.addColorStop(0.6, `rgba(${pal.glowRgb}, ${(0.14 * pulse).toFixed(3)})`);
+    halo.addColorStop(1, `rgba(${pal.glowRgb}, 0)`);
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(mastX + 5.0, mastTopY + 4.5, 13.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Optional active frontier raid distress signal glint (strictly Suite 203 clean)
+  if (underRaid) {
+    const alertR = 5.4 + (reducedMotion ? 1.0 : Math.sin(safeTime * 6.4 + phase) * 1.6);
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(mastX, mastTopY - 1.0, Math.max(2.0, alertR), 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(mastX, mastTopY - 1.0, 2.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Volumetric 2.5D Exoplanet Star-Launch Beacon:
+ * Rising cyan-gold ascension projection rings, orbital telemetry arc,
+ * holographic target exoplanet orb, and harmonic vessel shimmer rising above
+ * the colony's Starship Reactor or Grav-Pad when Off-World Launch is ready
+ * or recently ascended.
+ */
+export function drawExoplanetStarLaunchBeacon25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave50StarLaunchBeaconOptions = {}
+): void {
+  if (!ctx || !Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const ready = opts.ready !== false;
+  const recentlyAscended = Boolean(opts.recentlyAscended);
+  const activeCountdown = Boolean(opts.activeCountdown);
+  const vesselMode: Wave50LaunchVesselKind = opts.vesselMode ?? 'modular_starship';
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const scale = Math.max(0.35, Math.min(2.5, finiteOr(opts.scale ?? 1, 1)));
+
+  const pulse = reducedMotion
+    ? 0.86
+    : 0.74 + Math.sin(safeTime * (activeCountdown ? 5.2 : 2.8) + phase) * 0.22;
+  const isXenoVessel =
+    vesselMode === 'xeno_drive_gravship' || vesselMode === 'dual_fleet';
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // 1. Grounded orbital emitter pad shadow & base telemetry ring
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.28)';
+  ctx.beginPath();
+  ctx.ellipse(0, 7.5, 22.0, 8.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.65;
+  ctx.beginPath();
+  ctx.ellipse(0, 4.2, 19.5, 7.0, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.ellipse(0, 4.2, 13.8, 4.8, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Four cardinal lock emitter pylons on the pad rim
+  const cardinalAngles: readonly number[] = [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5];
+  ctx.fillStyle = '#fde68a';
+  for (let i = 0; i < cardinalAngles.length; i++) {
+    const a = cardinalAngles[i];
+    const px = Math.cos(a) * 19.5;
+    const py = 4.2 + Math.sin(a) * 7.0;
+    ctx.beginPath();
+    ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 2. Rising volumetric cyan-gold ascension beam column
+  const beamHeight = recentlyAscended || activeCountdown ? 62.0 : 52.0;
+  if (!lowPerf) {
+    const beamGrad = ctx.createLinearGradient(0, 4.0, 0, -beamHeight);
+    beamGrad.addColorStop(0, `rgba(34, 211, 238, ${(0.36 * pulse).toFixed(3)})`);
+    beamGrad.addColorStop(0.52, `rgba(251, 191, 36, ${(0.24 * pulse).toFixed(3)})`);
+    beamGrad.addColorStop(1, 'rgba(103, 232, 249, 0)');
+    ctx.fillStyle = beamGrad;
+  } else {
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.22)';
+  }
+  ctx.beginPath();
+  ctx.moveTo(-13.5, 4.0);
+  ctx.lineTo(-5.8, -beamHeight);
+  ctx.lineTo(5.8, -beamHeight);
+  ctx.lineTo(13.5, 4.0);
+  ctx.closePath();
+  ctx.fill();
+
+  // 3. Three shimmering cyan-gold 2.5D ascension projection rings
+  const ringCount = lowPerf ? 2 : 3;
+  for (let r = 0; r < ringCount; r++) {
+    const frac = reducedMotion
+      ? 0.22 + r * 0.3
+      : ((safeTime * 0.42 + phase * 0.15 + r / ringCount) % 1 + 1) % 1;
+    const ry = 2.0 - frac * (beamHeight - 6.0);
+    const radiusX = 16.4 - frac * 6.8;
+    const radiusY = radiusX * 0.36;
+    const alpha = Math.max(0.15, (1 - Math.abs(frac - 0.45) * 1.15) * 0.88);
+    ctx.strokeStyle =
+      r % 2 === 0
+        ? `rgba(103, 232, 249, ${alpha.toFixed(3)})`
+        : `rgba(251, 191, 36, ${alpha.toFixed(3)})`;
+    ctx.lineWidth = r % 2 === 0 ? 1.65 : 1.35;
+    ctx.beginPath();
+    ctx.ellipse(0, ry, Math.max(3.5, radiusX), Math.max(1.5, radiusY), 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 4. Sweeping Volumetric Orbital Telemetry Arc & Gliding Vessel Pip
+  ctx.save();
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.45;
+  ctx.setLineDash([4, 3]);
+  ctx.beginPath();
+  ctx.ellipse(0, -24.0, 26.5, 11.5, -0.34, Math.PI * 1.04, Math.PI * 1.98);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Golden trajectory inner arc
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.ellipse(0, -24.0, 22.8, 9.6, -0.34, Math.PI * 1.1, Math.PI * 1.92);
+  ctx.stroke();
+
+  // Xeno-Drive violet-cyan harmonic secondary orbital arc when Gravship/Dual Fleet
+  if (isXenoVessel) {
+    ctx.strokeStyle = '#a78bfa';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(0, -25.0, 24.5, 10.4, 0.34, Math.PI * 1.05, Math.PI * 1.95);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Gliding telemetry vessel node along the golden orbital arc
+  const arcFrac = reducedMotion ? 0.56 : ((safeTime * 0.45 + phase * 0.2) % 1 + 1) % 1;
+  const arcAngle = Math.PI * 1.1 + arcFrac * (Math.PI * 0.82);
+  const tilt = -0.34;
+  const localAx = Math.cos(arcAngle) * 22.8;
+  const localAy = Math.sin(arcAngle) * 9.6;
+  const probeX = localAx * Math.cos(tilt) - localAy * Math.sin(tilt);
+  const probeY = -24.0 + localAx * Math.sin(tilt) + localAy * Math.cos(tilt);
+
+  ctx.fillStyle = '#fef08a';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.arc(probeX, probeY, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // 5. Zenith Holographic Exoplanet Target Orb (with tilted planetary ring)
+  const orbY = -beamHeight + 4.0;
+  ctx.fillStyle = recentlyAscended ? '#fbbf24' : '#38bdf8';
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.arc(0, orbY, ready || recentlyAscended ? 5.2 : 4.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Planetary ring wrapping target exoplanet
+  ctx.strokeStyle = '#fde68a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.ellipse(0, orbY, 9.6, 2.8, -0.26, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 6. High-detail radial ascension corona & spiraling starlight motes (culled in lowPerf)
+  if (!lowPerf) {
+    const corona = ctx.createRadialGradient(0, orbY, 1.5, 0, orbY, 18.5);
+    corona.addColorStop(0, `rgba(254, 240, 138, ${(0.52 * pulse).toFixed(3)})`);
+    corona.addColorStop(0.5, `rgba(34, 211, 238, ${(0.26 * pulse).toFixed(3)})`);
+    corona.addColorStop(1, 'rgba(34, 211, 238, 0)');
+    ctx.fillStyle = corona;
+    ctx.beginPath();
+    ctx.arc(0, orbY, 18.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Post-ascension golden crown rays
+    if (recentlyAscended || activeCountdown) {
+      ctx.strokeStyle = `rgba(254, 240, 138, ${(0.75 * pulse).toFixed(3)})`;
+      ctx.lineWidth = 1.2;
+      for (let k = 0; k < 6; k++) {
+        const ra = (k * Math.PI) / 3 + (reducedMotion ? 0 : safeTime * 0.6);
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ra) * 6.5, orbY + Math.sin(ra) * 6.5);
+        ctx.lineTo(Math.cos(ra) * 12.8, orbY + Math.sin(ra) * 12.8);
+        ctx.stroke();
+      }
+    }
+
+    // 6 spiraling luminous motes ascending the telemetry beam
+    for (let m = 0; m < 6; m++) {
+      const mFrac = reducedMotion
+        ? 0.14 + m * 0.14
+        : ((safeTime * 0.55 + phase * 0.25 + m / 6) % 1 + 1) % 1;
+      const ma = mFrac * Math.PI * 4 + m * 1.05;
+      const mr = 11.5 - mFrac * 5.2;
+      const mx = Math.cos(ma) * mr;
+      const my = 1.0 - mFrac * (beamHeight - 4.0);
+      ctx.fillStyle = m % 2 === 0 ? '#a5f3fc' : '#fde68a';
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Gleaming 2.5D Interstellar Legacy Star Monument Crest displayed in the
+ * civic plaza once `worldsAscended >= 1`, showing sculpted marble/gold
+ * armillary monument plinth and individual orbital star pips for each
+ * colonized world!
+ */
+export function drawInterstellarLegacyCrest25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave50LegacyCrestOptions = {}
+): void {
+  if (!ctx || !Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const worldsAscended = Math.max(1, Math.floor(finiteOr(opts.worldsAscended ?? 1, 1)));
+  const alliedPartners = Math.max(0, Math.floor(finiteOr(opts.alliedPartners ?? 0, 0)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const scale = Math.max(0.35, Math.min(2.5, finiteOr(opts.scale ?? 1, 1)));
+
+  const hoverY = reducedMotion ? 0 : Math.sin(safeTime * 2.1 + phase) * 1.6;
+  const pulse = reducedMotion ? 0.86 : 0.76 + Math.sin(safeTime * 2.9 + phase) * 0.2;
+  const orbitBase = reducedMotion ? 0.35 : safeTime * 0.85 + phase;
+
+  const traceOctagon = (ox: number, oy: number, rx: number, ry: number) => {
+    const c = 0.44;
+    ctx.beginPath();
+    ctx.moveTo(ox - rx * c, oy - ry);
+    ctx.lineTo(ox + rx * c, oy - ry);
+    ctx.lineTo(ox + rx, oy - ry * c);
+    ctx.lineTo(ox + rx, oy + ry * c);
+    ctx.lineTo(ox + rx * c, oy + ry);
+    ctx.lineTo(ox - rx * c, oy + ry);
+    ctx.lineTo(ox - rx, oy + ry * c);
+    ctx.lineTo(ox - rx, oy - ry * c);
+    ctx.closePath();
+  };
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // 1. Grounded civic plaza shadow & stepped octagonal marble/slate dais
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.35)';
+  traceOctagon(1.0, 12.2, 20.5, 9.0);
+  ctx.fill();
+
+  // Lower dark-slate foundation step
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  traceOctagon(0, 9.4, 19.2, 8.2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Upper beveled pale-marble civic dais with gilded inlay trim
+  ctx.fillStyle = '#cbd5e1';
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 1.0;
+  traceOctagon(0, 5.4, 15.6, 6.4);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.15;
+  traceOctagon(0, 5.2, 12.2, 4.8);
+  ctx.stroke();
+
+  // Optional allied star-federation emerald-cyan apron pips
+  if (alliedPartners > 0 && !lowPerf) {
+    const partnerDots = Math.min(6, alliedPartners);
+    ctx.fillStyle = '#34d399';
+    for (let p = 0; p < partnerDots; p++) {
+      const pa = (p / partnerDots) * Math.PI * 2 + 0.5;
+      ctx.beginPath();
+      ctx.arc(Math.cos(pa) * 13.6, 5.4 + Math.sin(pa) * 5.2, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 2. Fluted Pedestal Column & Gilded Winged Buttresses
+  ctx.fillStyle = '#334155';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.moveTo(-7.2, 5.2);
+  ctx.lineTo(-4.8, -11.4);
+  ctx.lineTo(4.8, -11.4);
+  ctx.lineTo(7.2, 5.2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Sunlit marble flute & gold collar
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(-2.4, -10.2, 4.8, 14.4);
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.roundRect(-6.4, -13.2, 12.8, 3.0, 1.2);
+  ctx.fill();
+  ctx.stroke();
+
+  // 3. Levitating Gilded Armillary Rings & Multi-World Star Crest
+  const crestY = -24.5 + hoverY;
+
+  // Outer celestial azure armillary ring
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.35;
+  ctx.beginPath();
+  ctx.ellipse(0, crestY, 15.8, 6.2, -0.22, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Secondary tilted gold armillary hoop
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.ellipse(0, crestY, 13.4, 5.6, 0.35, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Veteran empire crown ring when > 12 worlds colonized
+  if (worldsAscended > 12) {
+    ctx.strokeStyle = '#fef08a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(0, crestY, 11.4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Central sculpted 8-point golden star crest
+  ctx.fillStyle = '#f59e0b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 0.95;
+  ctx.beginPath();
+  for (let i = 0; i < 16; i++) {
+    const a = (i * Math.PI) / 8 - Math.PI / 2;
+    const r = i % 2 === 0 ? 9.8 : 4.2;
+    const sx = Math.cos(a) * r;
+    const sy = crestY + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner luminous gold facet & celestial azure starlight core
+  ctx.fillStyle = '#fde68a';
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const a = (i * Math.PI) / 4 - Math.PI / 2;
+    const r = i % 2 === 0 ? 6.4 : 2.6;
+    const sx = Math.cos(a) * r;
+    const sy = crestY + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.beginPath();
+  ctx.arc(0, crestY, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#f1f5f9';
+  ctx.beginPath();
+  ctx.arc(-0.7, crestY - 0.7, 0.95, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 4. High-detail celestial aura bloom (culled in lowPerf)
+  if (!lowPerf) {
+    const aura = ctx.createRadialGradient(0, crestY, 1.8, 0, crestY, 18.0);
+    aura.addColorStop(0, `rgba(254, 240, 138, ${(0.46 * pulse).toFixed(3)})`);
+    aura.addColorStop(0.55, `rgba(56, 189, 248, ${(0.22 * pulse).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, crestY, 18.0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 5. Individual Orbital Star Pips — 1 gleaming pip for each colonized world (capped at 12)
+  const pipCount = Math.min(12, worldsAscended);
+  const orbitRx = 16.2;
+  const orbitRy = 6.4;
+  const orbitTilt = -0.22;
+  for (let k = 0; k < pipCount; k++) {
+    const a = orbitBase + (k / pipCount) * Math.PI * 2;
+    const lx = Math.cos(a) * orbitRx;
+    const ly = Math.sin(a) * orbitRy;
+    const px = lx * Math.cos(orbitTilt) - ly * Math.sin(orbitTilt);
+    const py = crestY + lx * Math.sin(orbitTilt) + ly * Math.cos(orbitTilt);
+    const depthScale = 0.82 + (Math.sin(a) + 1) * 0.16;
+
+    if (!lowPerf) {
+      ctx.fillStyle = `rgba(56, 189, 248, ${(0.42 * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, 3.3 * depthScale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = '#fef08a';
+    ctx.strokeStyle = '#0284c7';
+    ctx.lineWidth = 0.75;
+    ctx.beginPath();
+    ctx.arc(px, py, 1.9 * depthScale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function resolveCameraBoundsW50(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null
+): { minX: number; maxX: number; minY: number; maxY: number } {
+  const maxTileX = Math.max(1, finiteOr(Number(state.width), 32) - 1);
+  const maxTileY = Math.max(1, finiteOr(Number(state.height), 32) - 1);
+  if (!cam) {
+    return { minX: 0, maxX: maxTileX, minY: 0, maxY: maxTileY };
+  }
+  const bounds = cam as Wave50CameraCullBounds;
+  if (
+    typeof bounds.minX === 'number' &&
+    Number.isFinite(bounds.minX) &&
+    typeof bounds.maxX === 'number' &&
+    Number.isFinite(bounds.maxX) &&
+    typeof bounds.minY === 'number' &&
+    Number.isFinite(bounds.minY) &&
+    typeof bounds.maxY === 'number' &&
+    Number.isFinite(bounds.maxY)
+  ) {
+    return {
+      minX: bounds.minX,
+      maxX: bounds.maxX,
+      minY: bounds.minY,
+      maxY: bounds.maxY,
+    };
+  }
+  if (
+    typeof bounds.x === 'number' &&
+    Number.isFinite(bounds.x) &&
+    typeof bounds.y === 'number' &&
+    Number.isFinite(bounds.y)
+  ) {
+    const zoom = Math.max(0.1, finiteOr(Number(bounds.zoom ?? 1), 1));
+    const vw = Math.max(64, finiteOr(Number(bounds.width ?? ctx.canvas?.width ?? 960), 960));
+    const vh = Math.max(64, finiteOr(Number(bounds.height ?? ctx.canvas?.height ?? 640), 640));
+    const halfW = vw / 2 / zoom;
+    const halfH = vh / 2 / zoom;
+    return {
+      minX: Math.floor((bounds.x - halfW) / TILE_SIZE) - 1,
+      maxX: Math.ceil((bounds.x + halfW) / TILE_SIZE) + 1,
+      minY: Math.floor((bounds.y - halfH) / TILE_SIZE) - 1,
+      maxY: Math.ceil((bounds.y + halfH) / TILE_SIZE) + 1,
+    };
+  }
+  return { minX: 0, maxX: maxTileX, minY: 0, maxY: maxTileY };
+}
+
+/**
+ * Passive Wave 50 live 2.5D Daughter Colony Supply Convoys, Orbital Star-Launch
+ * Beacon & Multi-World Interstellar Legacy Star Crest FX hook invoked inside
+ * `renderGame`.
+ *
+ * Immediate zero-cost return when no Daughter Colonies / no ascended worlds /
+ * no launch beacon are active. Strictly culled outside camera, deterministic,
+ * 0 NaN, balanced save/restore, lowPerf & reducedMotion aware.
+ */
+export function drawLiveOffworldExpansionFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  animTime = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveOffworldVisualState(state);
+  if (!visual) return;
+
+  const { minX, maxX, minY, maxY } = resolveCameraBoundsW50(ctx, state, cam);
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const margin = 4;
+  const inView = (tx: number, ty: number) =>
+    Number.isFinite(tx) &&
+    Number.isFinite(ty) &&
+    tx >= minX - margin &&
+    tx <= maxX + margin &&
+    ty >= minY - margin &&
+    ty <= maxY + margin;
+
+  // 1. Gleaming 2.5D Interstellar Legacy Star Monument Crest in Civic Plaza (worldsAscended >= 1)
+  if (visual.legacyCrest && inView(visual.legacyCrest.anchorX, visual.legacyCrest.anchorY)) {
+    drawInterstellarLegacyCrest25d(
+      ctx,
+      (visual.legacyCrest.anchorX + 0.5) * TILE_SIZE,
+      (visual.legacyCrest.anchorY + 0.5) * TILE_SIZE,
+      {
+        worldsAscended: visual.legacyCrest.worldsAscended,
+        alliedPartners: visual.legacyCrest.alliedStarFederationPartners,
+        prestige: visual.legacyCrest.totalLegacyPrestige,
+        time: safeAnimT,
+        phaseOffset: visual.legacyCrest.worldNumber * 0.7,
+        lowPerf,
+        reducedMotion,
+      }
+    );
+  }
+
+  // 2. Arriving 2.5D Daughter Colony Supply Convoys / Anti-Grav Cargo Skimmers (max 3)
+  for (let i = 0; i < visual.convoys.length; i++) {
+    const convoy = visual.convoys[i];
+    const phase = i * 1.35 + 0.4;
+    const approachShift =
+      (1 - convoy.arrivingProgress) * (i === 1 ? 0.85 : -0.85) +
+      (reducedMotion ? 0 : Math.sin(safeAnimT * 0.65 + phase) * 0.28);
+    const drawTileX = convoy.anchorX + approachShift;
+    const drawTileY = convoy.anchorY;
+    if (!inView(drawTileX, drawTileY)) continue;
+
+    drawDaughterColonyConvoy25d(
+      ctx,
+      (drawTileX + 0.5) * TILE_SIZE,
+      (drawTileY + 0.5) * TILE_SIZE,
+      {
+        specialization: convoy.specialization,
+        tier: convoy.tier,
+        vehicleMode: convoy.isAntiGravSkimmer ? 'skimmer' : 'wagon',
+        facing: i === 1 ? -1 : 1,
+        time: safeAnimT,
+        phaseOffset: phase,
+        underRaid: convoy.underRaid,
+        lowPerf,
+        reducedMotion,
+      }
+    );
+  }
+
+  // 3. Orbital Exoplanet Star-Launch Beacon rising above Starship Reactor / Grav-Pad
+  if (visual.launchBeacon && inView(visual.launchBeacon.anchorX, visual.launchBeacon.anchorY)) {
+    drawExoplanetStarLaunchBeacon25d(
+      ctx,
+      (visual.launchBeacon.anchorX + 0.5) * TILE_SIZE,
+      (visual.launchBeacon.anchorY + 0.5) * TILE_SIZE,
+      {
+        ready: visual.launchBeacon.ready,
+        recentlyAscended: visual.launchBeacon.recentlyAscended,
+        activeCountdown: visual.launchBeacon.activeCountdown,
+        vesselMode: visual.launchBeacon.vesselMode,
+        time: safeAnimT,
+        phaseOffset: 0.9,
+        lowPerf,
+        reducedMotion,
+      }
+    );
+  }
+}
+
 

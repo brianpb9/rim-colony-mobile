@@ -285,6 +285,10 @@ import { runWave49LlmAlienCityTests } from './wave49LlmAlienCity.test';
 import { runWave49LiveAlienSchoolTests } from './wave49LiveAlienSchool.test';
 import { runWave49OffworldMigrationTests } from './wave49OffworldMigration.test';
 import { runWave49UiCitySchoolHudTests } from './wave49UiCitySchoolHud.test';
+import { runWave50LiveOffworldBridgeTests } from './wave50LiveOffworldBridge.test';
+import { runWave50OffworldColoniesUiTests } from './wave50OffworldColoniesUi.test';
+import { runWave50RendererOffworldFxTests } from './wave50RendererOffworldFx.test';
+import { runWave50LlmAutoExpansionTests } from './wave50LlmAutoExpansion.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6158,6 +6162,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 333 (Wave 49 Live Physical Schoolhouse, Xeno-Lab, Dream-Dome, Grav-Pad & Phase-Gate Synergy Bridge + Save Diet Hardening — <105KB Save & 30Hz===60Hz)',fn:async()=>{const r=runWave49LiveAlienSchoolTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 334 (Wave 49 Frontier Daughter Colonies & Off-World Planet Migration Core — 3 Specializations, 4 Exoplanets, Heirloom Carryover & <2.5KB Save)',fn:async()=>{const r=runWave49OffworldMigrationTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 335 (Wave 49 7-Stage Mission, Master City Grid, Schoolhouse & Physical Alien Facility HUD in EraForgeRoadmapModal & WatchBar — >=44px & Zero Mutation)',fn:async()=>{const r=runWave49UiCitySchoolHudTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 336 (Wave 50 Live Daughter Colonies, Frontier Raid Relief & Off-World Exoplanet Migration Bridge + Save Deduplication — <1.4KB Payload, <105KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave50LiveOffworldBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 337 (Wave 50 Mobile Daughter Colonies Founding/Upgrade/Defense & Off-World Exoplanet Migration Launch UI in WorldModal — >=44px & Zero Mutation)',fn:async()=>{const r=await runWave50OffworldColoniesUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 338 (Wave 50 2.5D Daughter Colony Supply Shuttles, Frontier Raid Distress Beacons & Off-World Warp Launch FX in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=await runWave50RendererOffworldFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 339 (Wave 50 Leader LLM & Autopilot Daughter Colony Defense, Autonomous Outpost Chartering & Off-World Readiness in adviser.ts & autoIndustry.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave50LlmAutoExpansionTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {
