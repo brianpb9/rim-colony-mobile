@@ -29779,6 +29779,8 @@ export interface Wave43ChildSchoolingVisualEntry {
   anchorY: number;
   daysToAdult?: number;
   phaseOffset?: number;
+  hasLivePos?: boolean;
+  liveActivityCode?: 0 | 1 | 2 | 3;
 }
 
 export const WAVE48_CHILD_FRONTIER_NAMES: readonly string[] = [
@@ -30064,10 +30066,22 @@ export function resolveLiveDynastyInnovVisual(
       const jitterX = (((idHash >>> 4) % 5) - 2) * 0.08;
       const jitterY = (((idHash >>> 8) % 5) - 2) * 0.06;
       const phaseOffset = Number((((idHash % 360) / 360) * 8.37).toFixed(4));
-      const anchor = extractAnchorW43(item) ?? {
-        x: schoolBase.x + (slotCol - 1) * 0.85 + jitterX,
-        y: schoolBase.y + slotRow * 0.85 + 0.35 + jitterY,
-      };
+      const hasLivePos =
+        typeof item.x === 'number' &&
+        Number.isFinite(item.x) &&
+        typeof item.y === 'number' &&
+        Number.isFinite(item.y);
+      const rawAc = item.ac ?? item.activityCode;
+      const liveActivityCode: 0 | 1 | 2 | 3 | undefined =
+        typeof rawAc === 'number' && Number.isFinite(rawAc)
+          ? (Math.max(0, Math.min(3, Math.floor(rawAc))) as 0 | 1 | 2 | 3)
+          : undefined;
+      const anchor = hasLivePos
+        ? { x: item.x as number, y: item.y as number }
+        : extractAnchorW43(item) ?? {
+            x: schoolBase.x + (slotCol - 1) * 0.85 + jitterX,
+            y: schoolBase.y + slotRow * 0.85 + 0.35 + jitterY,
+          };
       const rawDaysToAdult = Number(
         item.daysToAdult ?? item.daysRemaining ?? item.dta ?? Number.NaN
       );
@@ -30093,6 +30107,8 @@ export function resolveLiveDynastyInnovVisual(
         anchorY: anchor.y,
         daysToAdult,
         phaseOffset,
+        hasLivePos,
+        liveActivityCode,
       });
     }
   }
@@ -30878,6 +30894,260 @@ export function drawInnovationHologram25d(
   ctx.restore();
 }
 
+interface Wave57LiveChildVisualTrack {
+  worldX: number;
+  worldY: number;
+  targetX: number;
+  targetY: number;
+  facing: 1 | -1;
+  stridePhase: number;
+  strideAmp: number;
+  bob: number;
+  isMoving: boolean;
+  activity: Wave46ChildActivityKind;
+  lastAnimTime: number;
+  lastRawAnimTime: number;
+  lastMoveTime: number;
+  lastReducedMotion: boolean;
+}
+
+const WAVE57_LIVE_CHILD_VISUAL_TRACKERS = new WeakMap<
+  GameState,
+  Map<string, Wave57LiveChildVisualTrack>
+>();
+const WAVE57_MAX_TRACKED_CHILDREN = 24;
+const WAVE57_MAX_VISUAL_STEP_TILES = 0.14;
+const WAVE57_SNAP_RESET_TILES = 12;
+
+/**
+ * Maps compact simulation child activity code (0..3) and movement state to a
+ * 2.5D sprite activity kind without any synthetic patrol override.
+ */
+export function resolveLiveChildActivityW57(
+  liveActivityCode: 0 | 1 | 2 | 3 | undefined,
+  stage: Wave43ChildGrowthStage,
+  schooling: number,
+  isMoving: boolean
+): Wave46ChildActivityKind {
+  if (liveActivityCode === 0) return 'courtyard_play';
+  if (liveActivityCode === 1) return 'mentor_shadow';
+  if (liveActivityCode === 2) return 'light_errands';
+  if (liveActivityCode === 3) return 'study_desk';
+  if (stage === 'infant') return 'courtyard_play';
+  if (isMoving) return 'light_errands';
+  return schooling >= 50 ? 'study_desk' : 'light_errands';
+}
+
+/**
+ * Deterministic, bounded per-child visual tracker/smoother for children carrying
+ * explicit live simulation coordinates (`hasLivePos === true`).
+ * - Renders directly at live continuous coordinates without stacking a synthetic
+ *   patrol loop on top of `(x, y)`.
+ * - First-frame init (or > 12-tile camera/load jump) initializes directly at the
+ *   live coordinates; every subsequent frame clamps visual displacement strictly
+ *   to `<= 0.14 * TILE_SIZE` so even integer legacy saves glide smoothly.
+ * - Zero state mutation (WeakMap keyed by GameState, bounded to 24 children).
+ */
+export function resolveTrackedLiveChildMotion25d(
+  state: GameState,
+  child: Wave43ChildSchoolingVisualEntry,
+  animTime: number,
+  phaseOffset: number,
+  reducedMotion: boolean
+): Wave46LivingChildMotion {
+  const safeAx = finiteOr(child.anchorX, 0);
+  const safeAy = finiteOr(child.anchorY, 0);
+  const safePhase = finiteOr(phaseOffset, 0);
+  const safeSchool = Math.max(0, Math.min(100, finiteOr(child.schooling, 45)));
+  const finiteRawT = finiteOr(animTime, 0);
+  const safeT = reducedMotion ? 0 : finiteRawT;
+
+  const targetX = (safeAx + 0.5) * TILE_SIZE;
+  const targetY = (safeAy + 0.5) * TILE_SIZE;
+  const maxStepPx = WAVE57_MAX_VISUAL_STEP_TILES * TILE_SIZE;
+  const snapResetPx = WAVE57_SNAP_RESET_TILES * TILE_SIZE;
+
+  let stateMap = WAVE57_LIVE_CHILD_VISUAL_TRACKERS.get(state);
+  if (!stateMap) {
+    stateMap = new Map<string, Wave57LiveChildVisualTrack>();
+    WAVE57_LIVE_CHILD_VISUAL_TRACKERS.set(state, stateMap);
+  }
+
+  const key = child.id || 'child-0';
+  let track = stateMap.get(key);
+
+  if (!track && stateMap.size >= WAVE57_MAX_TRACKED_CHILDREN) {
+    const oldestKey = stateMap.keys().next().value;
+    if (oldestKey !== undefined) {
+      stateMap.delete(oldestKey);
+    }
+  }
+
+  if (!track) {
+    const initActivity = resolveLiveChildActivityW57(
+      child.liveActivityCode,
+      child.stage,
+      safeSchool,
+      false
+    );
+    const initBob = reducedMotion ? 0 : Math.sin(safeT * 2.8 + safePhase) * 0.45;
+    track = {
+      worldX: targetX,
+      worldY: targetY,
+      targetX,
+      targetY,
+      facing: 1,
+      stridePhase: reducedMotion ? 0 : safePhase * 2.3,
+      strideAmp: 0,
+      bob: initBob,
+      isMoving: false,
+      activity: initActivity,
+      lastAnimTime: safeT,
+      lastRawAnimTime: finiteRawT,
+      lastMoveTime: safeT - 10,
+      lastReducedMotion: reducedMotion,
+    };
+    stateMap.set(key, track);
+    return {
+      worldX: track.worldX,
+      worldY: track.worldY,
+      facing: track.facing,
+      stridePhase: reducedMotion ? 0 : track.stridePhase,
+      strideAmp: 0,
+      bob: reducedMotion ? 0 : track.bob,
+      activity: track.activity,
+      isMoving: false,
+    };
+  }
+
+  const atTarget =
+    Math.abs(track.worldX - targetX) < 1e-6 && Math.abs(track.worldY - targetY) < 1e-6;
+  const sameFrame =
+    track.lastReducedMotion === reducedMotion &&
+    Math.abs(track.targetX - targetX) < 1e-6 &&
+    Math.abs(track.targetY - targetY) < 1e-6 &&
+    ((reducedMotion && atTarget) || Math.abs(track.lastRawAnimTime - finiteRawT) < 1e-9);
+  if (sameFrame) {
+    const act = resolveLiveChildActivityW57(
+      child.liveActivityCode,
+      child.stage,
+      safeSchool,
+      !reducedMotion && track.isMoving
+    );
+    track.activity = act;
+    return {
+      worldX: track.worldX,
+      worldY: track.worldY,
+      facing: track.facing,
+      stridePhase: reducedMotion ? 0 : track.stridePhase,
+      strideAmp: reducedMotion ? 0 : track.strideAmp,
+      bob: reducedMotion ? 0 : track.bob,
+      activity: track.activity,
+      isMoving: reducedMotion ? false : track.isMoving,
+    };
+  }
+
+  const rawDt = finiteRawT - track.lastRawAnimTime;
+  const dt = rawDt > 0 ? Math.min(rawDt, 0.5) : 0;
+  const dx = targetX - track.worldX;
+  const dy = targetY - track.worldY;
+  const dist = Math.hypot(dx, dy);
+
+  let stepDx = 0;
+  let stepDy = 0;
+  let stepDist = 0;
+  let snappedFar = false;
+
+  if (dist > snapResetPx) {
+    track.worldX = targetX;
+    track.worldY = targetY;
+    snappedFar = true;
+  } else if (dist <= 0.12) {
+    stepDx = dx;
+    stepDy = dy;
+    stepDist = dist;
+    track.worldX = targetX;
+    track.worldY = targetY;
+  } else {
+    const easeAlpha = dt > 0 ? Math.min(1, dt * 12) : 1;
+    const desiredStep = Math.min(dist, Math.max(dist * easeAlpha, Math.min(dist, 0.35)));
+    stepDist = Math.min(desiredStep, maxStepPx);
+    const invDist = 1 / dist;
+    stepDx = dx * invDist * stepDist;
+    stepDy = dy * invDist * stepDist;
+    track.worldX += stepDx;
+    track.worldY += stepDy;
+  }
+
+  if (!snappedFar && Math.abs(stepDx) > 0.25) {
+    track.facing = stepDx >= 0 ? 1 : -1;
+  }
+
+  const remDist = Math.hypot(targetX - track.worldX, targetY - track.worldY);
+  const activelyStepping = !snappedFar && (stepDist > 0.2 || remDist > 0.35);
+  if (activelyStepping) {
+    track.lastMoveTime = safeT;
+  }
+  const withinMoveHold =
+    !snappedFar &&
+    !reducedMotion &&
+    safeT >= track.lastMoveTime &&
+    safeT - track.lastMoveTime < 0.3;
+  const isMoving = !reducedMotion && (activelyStepping || withinMoveHold);
+
+  const activity = resolveLiveChildActivityW57(
+    child.liveActivityCode,
+    child.stage,
+    safeSchool,
+    isMoving
+  );
+
+  const strideFreq =
+    activity === 'courtyard_play' ? 7.6 : activity === 'light_errands' ? 6.4 : 5.8;
+
+  if (reducedMotion || snappedFar) {
+    track.strideAmp = 0;
+    track.isMoving = false;
+    track.bob = 0;
+    if (reducedMotion) track.stridePhase = 0;
+  } else if (isMoving) {
+    const targetAmp = activity === 'courtyard_play' ? 0.96 : 0.86;
+    const ampRate = dt > 0 ? Math.min(1, dt * 10) : 0.6;
+    track.strideAmp = activelyStepping
+      ? track.strideAmp + (targetAmp - track.strideAmp) * ampRate
+      : Math.max(0.25, track.strideAmp * (1 - ampRate * 0.45));
+    const phaseStep = dt > 0 ? dt * strideFreq : stepDist * 0.18;
+    track.stridePhase = (track.stridePhase + phaseStep) % (Math.PI * 200);
+    track.isMoving = true;
+    track.bob =
+      -Math.abs(Math.sin(track.stridePhase)) *
+      track.strideAmp *
+      (activity === 'courtyard_play' ? 1.9 : 1.3);
+  } else {
+    track.strideAmp = 0;
+    track.isMoving = false;
+    track.bob = Math.sin(safeT * 2.8 + safePhase) * 0.45;
+  }
+
+  track.targetX = targetX;
+  track.targetY = targetY;
+  track.activity = activity;
+  track.lastAnimTime = safeT;
+  track.lastRawAnimTime = finiteRawT;
+  track.lastReducedMotion = reducedMotion;
+
+  return {
+    worldX: track.worldX,
+    worldY: track.worldY,
+    facing: track.facing,
+    stridePhase: reducedMotion ? 0 : track.stridePhase,
+    strideAmp: reducedMotion ? 0 : track.strideAmp,
+    bob: reducedMotion ? 0 : track.bob,
+    activity: track.activity,
+    isMoving: reducedMotion ? false : track.isMoving,
+  };
+}
+
 /**
  * Passive Wave 43 live Wedding Pavilion Garlands, Child/Apprentice Schooling &
  * Innovation Hologram FX hook.
@@ -30938,16 +31208,18 @@ export function drawLiveDynastyInnovFx(
       c.phaseOffset !== undefined && Number.isFinite(c.phaseOffset)
         ? c.phaseOffset
         : ((hashChildIdW48(c.id) % 360) / 360) * 8.37;
-    const motion = computeLivingChildMotion25d(
-      c.anchorX,
-      c.anchorY,
-      safeAnimT,
-      phase,
-      c.stage,
-      c.schooling,
-      reducedMotion,
-      childMotionEnv
-    );
+    const motion = c.hasLivePos
+      ? resolveTrackedLiveChildMotion25d(state, c, animTime, phase, reducedMotion)
+      : computeLivingChildMotion25d(
+          c.anchorX,
+          c.anchorY,
+          safeAnimT,
+          phase,
+          c.stage,
+          c.schooling,
+          reducedMotion,
+          childMotionEnv
+        );
     drawChildSchoolingSprite25d(ctx, motion.worldX, motion.worldY, {
       stage: c.stage,
       schooling: c.schooling,
@@ -32172,10 +32444,23 @@ const WAVE48_INFANT_WAYPOINTS_INDOOR: ReadonlyArray<readonly [number, number]> =
   [-0.16, 0.34],
 ];
 
-function resolveIndoorOnlyChildEnvW48(env?: boolean | Wave48LivingChildMotionEnv): boolean {
-  if (env === true) return true;
-  if (!env || typeof env !== 'object') return false;
-  if (env.indoorOnly) return true;
+function smoothstep01W57(u: number): number {
+  const c = u <= 0 ? 0 : u >= 1 ? 1 : u;
+  return c * c * (3 - 2 * c);
+}
+
+/**
+ * Resolves a continuous [0..1] indoor blend weight (0 = outdoor courtyard patrol,
+ * 1 = indoor schoolhouse/playroom patrol).
+ * Preserves exact 0 / 1 behavior for boolean `indoorOnly` and severe weather,
+ * while smoothly blending across a 0.5-hour cubic smoothstep window around dawn
+ * (hour 5.75..6.25) and dusk (hour 19.75..20.25) so crossing 06:00 or 20:00
+ * produces zero visual teleporting.
+ */
+function resolveIndoorBlendWeightW57(env?: boolean | Wave48LivingChildMotionEnv): number {
+  if (env === true) return 1;
+  if (!env || typeof env !== 'object') return 0;
+  if (env.indoorOnly) return 1;
   if (typeof env.weather === 'string') {
     const w = env.weather.trim().toLowerCase();
     if (
@@ -32187,21 +32472,24 @@ function resolveIndoorOnlyChildEnvW48(env?: boolean | Wave48LivingChildMotionEnv
       w.includes('ash') ||
       w.includes('cold')
     ) {
-      return true;
+      return 1;
     }
   }
   if (typeof env.hour === 'number' && Number.isFinite(env.hour)) {
     const h = ((env.hour % 24) + 24) % 24;
-    if (h < 6 || h >= 20) return true;
+    if (h <= 5.75 || h >= 20.25) return 1;
+    if (h < 6.25) return 1 - smoothstep01W57((h - 5.75) / 0.5);
+    if (h > 19.75) return smoothstep01W57((h - 19.75) / 0.5);
   }
-  return false;
+  return 0;
 }
 
 /**
  * Pure deterministic C1-smooth living-motion planner for colony children & apprentices.
  * Uses a closed 36-second 4-waypoint smoothstep patrol loop with gentle dwells:
  * school_desk study -> indoor playroom rug -> outdoor courtyard play -> mentor walk -> school_desk.
- * During rain/storm/night (indoorOnly), children smoothly patrol indoors around the school_desk playroom.
+ * During rain/storm/night (indoorOnly), children smoothly patrol indoors around the school_desk playroom,
+ * blending smoothly across dawn (5.75..6.25) and dusk (19.75..20.25) with zero teleporting.
  * Mathematically C1-continuous across every instant and wrap boundary (0 teleporting).
  */
 export function computeLivingChildMotion25d(
@@ -32238,15 +32526,17 @@ export function computeLivingChildMotion25d(
     };
   }
 
-  const indoorOnly = resolveIndoorOnlyChildEnvW48(indoorOnlyOrEnv);
-  const waypoints =
-    stage === 'infant'
-      ? indoorOnly
-        ? WAVE48_INFANT_WAYPOINTS_INDOOR
-        : WAVE48_INFANT_WAYPOINTS_OUTDOOR
-      : indoorOnly
-        ? WAVE48_CHILD_WAYPOINTS_INDOOR
-        : WAVE48_CHILD_WAYPOINTS_OUTDOOR;
+  const indoorWeight = resolveIndoorBlendWeightW57(indoorOnlyOrEnv);
+  const outdoorWaypoints =
+    stage === 'infant' ? WAVE48_INFANT_WAYPOINTS_OUTDOOR : WAVE48_CHILD_WAYPOINTS_OUTDOOR;
+  const indoorWaypoints =
+    stage === 'infant' ? WAVE48_INFANT_WAYPOINTS_INDOOR : WAVE48_CHILD_WAYPOINTS_INDOOR;
+  const blendWaypoint = (outVal: number, inVal: number): number =>
+    indoorWeight <= 0
+      ? outVal
+      : indoorWeight >= 1
+        ? inVal
+        : outVal + (inVal - outVal) * indoorWeight;
   const stageRadiusScale =
     stage === 'infant'
       ? 1.0
@@ -32276,16 +32566,24 @@ export function computeLivingChildMotion25d(
   const s = u * u * (3 - 2 * u);
   const dsDu = 6 * u * (1 - u);
 
-  const fromX = waypoints[seg][0] * stageRadiusScale;
-  const fromY = waypoints[seg][1] * stageRadiusScale;
-  const toX = waypoints[nextSeg][0] * stageRadiusScale;
-  const toY = waypoints[nextSeg][1] * stageRadiusScale;
+  const fromX = blendWaypoint(outdoorWaypoints[seg][0], indoorWaypoints[seg][0]) * stageRadiusScale;
+  const fromY = blendWaypoint(outdoorWaypoints[seg][1], indoorWaypoints[seg][1]) * stageRadiusScale;
+  const toX =
+    blendWaypoint(outdoorWaypoints[nextSeg][0], indoorWaypoints[nextSeg][0]) * stageRadiusScale;
+  const toY =
+    blendWaypoint(outdoorWaypoints[nextSeg][1], indoorWaypoints[nextSeg][1]) * stageRadiusScale;
   const dx = toX - fromX;
   const dy = toY - fromY;
   const segDist = Math.hypot(dx, dy) || 1;
   const perpX = -dy / segDist;
   const perpY = dx / segDist;
-  const arcAmp = (indoorOnly ? 0.05 : 0.12) * (seg % 2 === 0 ? 1 : -1);
+  const arcBase =
+    indoorWeight <= 0
+      ? 0.12
+      : indoorWeight >= 1
+        ? 0.05
+        : 0.12 + (0.05 - 0.12) * indoorWeight;
+  const arcAmp = arcBase * (seg % 2 === 0 ? 1 : -1);
   const arcWave = Math.sin(Math.PI * s);
   const dArcDs = Math.PI * Math.cos(Math.PI * s);
 

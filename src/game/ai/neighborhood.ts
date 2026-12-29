@@ -15,7 +15,7 @@ import {
 import { availableForAssignment, isAtCamp } from '../character/journey';
 import { canColonyReach, findNearestWalkable, isTileWalkable } from '../pathfinding';
 import { isWorkTileBlacklisted } from '../systems/civilizationMissionDirector';
-import type { GameState, StructureType, Tile } from '../types';
+import type { GameState, Pawn, StructureType, Tile } from '../types';
 import type { Goal, Point } from './planTypes';
 import {
   EXPANSION_SHAPES,
@@ -2233,7 +2233,10 @@ function findIndoorDistrictSite(
       // (which would reclassify the workshop into a tavern/entertainment hall!), and workshops must
       // never clutter dedicated social venues or storage vaults.
       const isSocialCounter =
-        structure === 'tavern_bar' || structure === 'hearth_cafe' || structure === 'game_hall';
+        structure === 'tavern_bar' ||
+        structure === 'hearth_cafe' ||
+        structure === 'game_hall' ||
+        structure === 'school_desk';
       const isWorkshopStation =
         structure === 'forge' ||
         structure === 'mill' ||
@@ -2867,6 +2870,7 @@ function findIndoorShelfSite(
 // ============================================================================
 
 export const STOCKPILE_EXPAND_MIN_DAY = 8;
+export const PROACTIVE_GATHERING_MIN_DAY = 4;
 
 /** Target stockpile tile count scaling smoothly with colony population (`Math.min(42, 16 + pop * 4)`). */
 export function targetColonyStockpileTiles(pop: number): number {
@@ -3321,9 +3325,45 @@ export function buildChildrenSchoolhouseCells(
   return result;
 }
 
+/**
+ * Compact 4x4 Enclosed Indoor Children's Schoolhouse fallback for crowded/rocky terrain:
+ * - South door at (1, 3) aligned with findSpaciousHallPlot doorDx = Math.floor((4 - 1) / 2) = 1
+ * - Interior back row: school_desk + lamp/torch
+ * - Interior front row: 2 open floor tiles keeping doorway & study desk unobstructed
+ */
+export function buildCompactChildrenSchoolhouseCells(
+  site: Point,
+  useStone: boolean,
+  useLamp: boolean
+): Cell[] {
+  const wall: StructureType = useStone ? 'stone_wall' : 'wood_wall';
+  const floor: StructureType = useStone ? 'stone_floor' : 'wood_floor';
+  const light: StructureType = useLamp ? 'lamp' : 'torch';
+  const result: Cell[] = [];
+  for (let dy = 0; dy < 4; dy++) {
+    for (let dx = 0; dx < 4; dx++) {
+      const frame = dx === 0 || dy === 0 || dx === 3 || dy === 3;
+      const isDoor = dy === 3 && dx === 1;
+      let structure: StructureType;
+      if (isDoor) structure = 'door';
+      else if (frame) structure = wall;
+      else if (dy === 1 && dx === 1) structure = 'school_desk';
+      else if (dy === 1 && dx === 2) structure = light;
+      else structure = floor;
+      result.push({ x: site.x + dx, y: site.y + dy, structure });
+    }
+  }
+  return result;
+}
+
 export function hasChildrenSchoolhouse(s: GameState): boolean {
   const ledger = civLedgers.get(s);
-  if (ledger?.completedKeys.has('children_schoolhouse')) return true;
+  if (
+    ledger?.completedKeys.has('children_schoolhouse') ||
+    ledger?.completedKeys.has('children_schoolhouse_desk')
+  ) {
+    return true;
+  }
   const idx = getColonyIndex(s);
   for (const t of idx.structureTiles.school_desk ?? []) {
     if (
@@ -3644,6 +3684,49 @@ function findMasterplanFacilitySite(
     }
   }
 
+  // 4. Paved-courtyard fallback: allow clean non-avenue paved exterior pads (wood_floor/stone_floor)
+  //    nearest the target district when enclosed workshops and unpaved ground are fully occupied.
+  const pavedCandidates: Array<{ x: number; y: number; score: number }> = [];
+  for (let y = Math.max(2, home.y - fallbackR); y <= Math.min(s.height - 3, home.y + fallbackR); y++) {
+    for (let x = Math.max(2, home.x - fallbackR); x <= Math.min(s.width - 3, home.x + fallbackR); x++) {
+      if (isMasterplanAvenueTile(masterplan, x, y)) continue;
+      const t = s.tiles[y]?.[x];
+      if (
+        !t ||
+        !free(t) ||
+        !paved(t) ||
+        isTileEnclosed(s, x, y) ||
+        isBlueprintTileAvoided(s, x, y) ||
+        !withinArea(s, t, radius)
+      ) {
+        continue;
+      }
+      if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+      if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+      const nearBlocker = offsets.some(([dx, dy]) => {
+        const n = s.tiles[y + dy]?.[x + dx];
+        const st = n?.structure?.type ?? n?.blueprint?.structure;
+        return st === 'door' || st === 'table' || st === 'sewing_table';
+      });
+      if (nearBlocker) continue;
+      const inDistrictBonus = isTileInMasterplanDistrict(masterplan, role, x, y) ? -12 : 0;
+      const distToDistrict = Math.hypot(x - district.center.x, y - district.center.y);
+      pavedCandidates.push({ x, y, score: distToDistrict + inDistrictBonus });
+    }
+  }
+  pavedCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const c of pavedCandidates.slice(0, 16)) {
+    if (
+      canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+      hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, {
+        minOpen: solid ? 2 : 1,
+        rejectSolidBlueprintNeighbors: true,
+      })
+    ) {
+      return { x: c.x, y: c.y };
+    }
+  }
+
   return null;
 }
 
@@ -3905,10 +3988,42 @@ export interface ProactiveGatheringResult {
   clearedDeadDesignations?: number;
 }
 
+function isHostileGatheringThreat(p: Pawn): boolean {
+  if (p.dead || p.downed || p.fleeing || !isAtCamp(p)) return false;
+  if (p.faction === 'raider') return true;
+  if (p.faction !== 'animal') return false;
+  const explicitHostile = (p as Pawn & { hostile?: boolean }).hostile;
+  if (explicitHostile !== undefined) return explicitHostile === true;
+  if (p.job?.type === 'attack') return true;
+  const labelLower = (p.job?.label ?? '').toLowerCase();
+  if (labelLower.includes('graz')) return false;
+  const traitLower = (p.trait ?? '').toLowerCase();
+  if (
+    traitLower.includes('manhunter') ||
+    traitLower.includes('hostile') ||
+    traitLower.includes('predator')
+  ) {
+    return true;
+  }
+  const nameLower = (p.name ?? '').toLowerCase();
+  if (
+    nameLower.includes('wolf') ||
+    nameLower.includes('mad ') ||
+    nameLower.includes('predator') ||
+    nameLower.includes('warg')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Day 8+ Proactive Mining & Chopping Designations (Hardened Wave 52 Track 4):
+ * Day 4+ Proactive Mining & Chopping Designations (Hardened Wave 52 Track 4 + Wave 57 Track 3):
+ * - Runs from Day 4+ even while `ledger.active` has pending blueprints or `shelteredBeds < residents.length`
+ *   (curing the shelteredBeds/wood Catch-22 deadlock).
  * - Sweeps dead/unreachable or blacklisted `mine`/`chop` designations so blocked tiles
  *   never clog active caps.
+ * - Ignores peaceful wildlife and non-hostile grazing animals so they never block chopping/mining.
  * - Keeps mining (`steel_ore` & `rock`) and mature timber (`tree`) designations active
  *   within the colony's work radius first, and on Day 10+ expands deterministically across
  *   reachable tiles on `temperate`, `tundra`, and `desert` maps when inner veins/groves are
@@ -3922,7 +4037,7 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
     clearedDeadDesignations: 0,
   };
   if (
-    s.day < STUCK_BLUEPRINT_SWEEP_MIN_DAY ||
+    s.day < PROACTIVE_GATHERING_MIN_DAY ||
     s.gameOver ||
     s.victory ||
     !s.autonomy ||
@@ -3935,12 +4050,16 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
   const idx = getColonyIndex(s);
   const c = idx.structureCounts;
   const residents = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p));
+  const activeHostiles = s.pawns.filter(isHostileGatheringThreat);
+  const raidOrFireEmergency =
+    Boolean(s.defense) ||
+    Boolean(s.pendingRaidNegotiation) ||
+    idx.fireTiles.length > 0 ||
+    activeHostiles.some((h) => h.faction === 'raider');
   if (
-    residents.length < 2 ||
-    idx.shelteredBeds < residents.length ||
-    !(c.table ?? 0) ||
-    !(c.research_bench ?? 0) ||
-    unsafeForCivilization(s)
+    residents.length < 1 ||
+    (s.day < 8 && (!(c.table ?? 0) || !(c.research_bench ?? 0))) ||
+    raidOrFireEmergency
   ) {
     return empty;
   }
@@ -3949,9 +4068,30 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
   const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
   const maxR = Math.min(pol.radius, 24);
   const shipPending = Boolean(s.research.unlocked.starship) && !getModularShipChecklist(s).hullComplete;
-  const steelTarget = shipPending ? 190 : s.day >= 12 ? 140 : 100;
-  const stoneTarget = s.day >= 12 ? 140 : 90;
-  const woodTarget = Math.max(pol.woodTarget, pol.reserve + 85, s.day >= 12 ? 160 : 115);
+  const hasWorkHourIdleAdult =
+    s.hour >= 6 &&
+    s.hour <= 20 &&
+    residents.some((p) => {
+      if (p.isYouth || p.downed || p.drafted || p.mentalBreakUntil > s.gameTime) return false;
+      if (p.hp <= 20 || p.bleeding > 0.2) return false;
+      if (p.job?.type === 'idle') return true;
+      const lbl = (p.job?.label ?? '').toLowerCase();
+      return lbl.includes('taking a breather') || lbl.includes('strolling colony');
+    });
+  const steelTarget = Math.max(
+    shipPending ? 190 : s.day >= 12 ? 140 : 100,
+    s.day >= 8 && hasWorkHourIdleAdult ? 180 : 0
+  );
+  const stoneTarget = Math.max(
+    s.day >= 12 ? 140 : 90,
+    s.day >= 8 && hasWorkHourIdleAdult ? 160 : 0
+  );
+  const woodTarget = Math.max(
+    pol.woodTarget,
+    pol.reserve + 85,
+    s.day >= 12 ? 160 : 115,
+    s.day >= 8 && hasWorkHourIdleAdult ? 220 : 0
+  );
 
   const hasMiner = residents.some(
     (p) => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime && p.roles.miner && p.priorities?.miner !== 0
@@ -3986,14 +4126,6 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
     }
   }
   const freshIdx = clearedDeadDesignations > 0 ? getColonyIndex(s) : idx;
-  const activeHostiles = s.pawns.filter(
-    (p) =>
-      !p.dead &&
-      !p.downed &&
-      !p.fleeing &&
-      isAtCamp(p) &&
-      (p.faction === 'raider' || p.faction === 'animal')
-  );
   const isNearHostile = (x: number, y: number): boolean =>
     activeHostiles.some((h) => Math.hypot(h.x - x, h.y - y) <= 6.5);
 
@@ -4081,22 +4213,14 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
     ).length;
     const needed = 3 - activeChop;
     if (needed > 0) {
-      const trees = safeTrees(s, maxR);
-      for (const pt of trees) {
-        if (chopWood >= needed) break;
-        const t = s.tiles[pt.y]?.[pt.x];
-        if (!t || t.natural !== 'tree' || t.designation !== 'none' || isWorkTileBlacklisted(s, pt.x, pt.y)) continue;
-        if (!hasReachableWalkableCardinalNeighbor(s, pt.x, pt.y, home)) continue;
-        if (applyToolAtTile(s, pt.x, pt.y, { category: 'orders', action: 'chop' }, true)) {
-          chopWood++;
-        }
-      }
-      // Day 10+ anti-stall mature tree fallback across temperate, tundra, and desert maps
-      // whenever inner timber has been harvested or oasis/boreal trees sit beyond inner radius.
-      if (chopWood < needed && s.day >= 10) {
-        const outerTrees: Array<{ t: Tile; dist: number }> = [];
-        for (let y = 1; y <= s.height - 2; y++) {
-          for (let x = 1; x <= s.width - 2; x++) {
+      const collectTrees = (useFullMap: boolean): Array<{ t: Tile; dist: number }> => {
+        const found: Array<{ t: Tile; dist: number }> = [];
+        const yMin = useFullMap ? 1 : Math.max(1, home.y - maxR);
+        const yMax = useFullMap ? s.height - 2 : Math.min(s.height - 2, home.y + maxR);
+        const xMin = useFullMap ? 1 : Math.max(1, home.x - maxR);
+        const xMax = useFullMap ? s.width - 2 : Math.min(s.width - 2, home.x + maxR);
+        for (let y = yMin; y <= yMax; y++) {
+          for (let x = xMin; x <= xMax; x++) {
             const t = s.tiles[y]?.[x];
             if (
               !t ||
@@ -4109,16 +4233,43 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
               (t.fire ?? 0) > 0 ||
               isTileEnclosed(s, x, y) ||
               isWorkTileBlacklisted(s, x, y) ||
+              (!useFullMap && !withinArea(s, t, maxR)) ||
               isNearHostile(x, y)
             ) {
               continue;
             }
             if (!hasReachableWalkableCardinalNeighbor(s, x, y, home)) continue;
-            outerTrees.push({ t, dist: Math.hypot(x - home.x, y - home.y) });
+            found.push({ t, dist: Math.hypot(x - home.x, y - home.y) });
           }
         }
-        outerTrees.sort((a, b) => a.dist - b.dist || a.t.y - b.t.y || a.t.x - b.t.x);
-        for (const cand of outerTrees) {
+        found.sort((a, b) => a.dist - b.dist || a.t.y - b.t.y || a.t.x - b.t.x);
+        return found;
+      };
+
+      const trees = safeTrees(s, maxR);
+      for (const pt of trees) {
+        if (chopWood >= needed) break;
+        const t = s.tiles[pt.y]?.[pt.x];
+        if (!t || t.natural !== 'tree' || t.designation !== 'none' || isWorkTileBlacklisted(s, pt.x, pt.y)) continue;
+        if (isNearHostile(pt.x, pt.y)) continue;
+        if (!hasReachableWalkableCardinalNeighbor(s, pt.x, pt.y, home)) continue;
+        if (applyToolAtTile(s, pt.x, pt.y, { category: 'orders', action: 'chop' }, true)) {
+          chopWood++;
+        }
+      }
+      // Inner-radius direct scan ensures peaceful wildlife/animals never hide inner trees via safeTrees().
+      if (chopWood < needed) {
+        for (const cand of collectTrees(false)) {
+          if (chopWood >= needed) break;
+          if (applyToolAtTile(s, cand.t.x, cand.t.y, { category: 'orders', action: 'chop' }, true)) {
+            chopWood++;
+          }
+        }
+      }
+      // Day 10+ anti-stall mature tree fallback across temperate, tundra, and desert maps
+      // whenever inner timber has been harvested or oasis/boreal trees sit beyond inner radius.
+      if (chopWood < needed && s.day >= 10) {
+        for (const cand of collectTrees(true)) {
           if (chopWood >= needed) break;
           if (applyToolAtTile(s, cand.t.x, cand.t.y, { category: 'orders', action: 'chop' }, true)) {
             chopWood++;
@@ -5732,6 +5883,20 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     sweepStuckUnreachableBlueprints(s);
   }
   const ledger = getCivLedger(s);
+  if (s.gameTime < ledger.nextGatherCheckAt - 12) {
+    ledger.nextGatherCheckAt = 0;
+  }
+  // Wave 57 Track 3 (Day 4+): Non-blocking Proactive Mining/Chopping Designations run BEFORE
+  // `if (ledger.active)` and BEFORE `ledger.nextCheck` so pending blueprints or shelteredBeds
+  // Catch-22 NEVER block woodcutting & mining!
+  if (
+    s.day >= PROACTIVE_GATHERING_MIN_DAY &&
+    s.autopilot?.enabled === true &&
+    s.gameTime >= ledger.nextGatherCheckAt
+  ) {
+    ledger.nextGatherCheckAt = s.gameTime + 12;
+    stepProactiveResourceGathering(s);
+  }
   const idx = getColonyIndex(s);
   const pol = s.autonomy.policy;
   const hostilesPresent =
@@ -6008,15 +6173,11 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
   if (s.day < 2 || unsafeForCivilization(s)) return false;
 
-  // Wave 47 Track 1 (Day 8+): Non-blocking Stockpile Bay Expansion & Proactive Mining/Chopping Designations.
+  // Wave 47 Track 1 (Day 8+): Non-blocking Stockpile Bay Expansion (proactive gathering now runs at Day 4+ before ledger.active).
   if (s.day >= STOCKPILE_EXPAND_MIN_DAY && s.autopilot?.enabled === true) {
     if (s.gameTime >= ledger.nextStockpileExpandAt) {
       ledger.nextStockpileExpandAt = s.gameTime + 15;
       expandColonyStockpiles(s, 6);
-    }
-    if (s.gameTime >= ledger.nextGatherCheckAt) {
-      ledger.nextGatherCheckAt = s.gameTime + 12;
-      stepProactiveResourceGathering(s);
     }
   }
 
@@ -7418,7 +7579,20 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     (hasFirstSocialVenue || (c.game_hall ?? 0) > 0)
   ) {
     const powerBreakdown = getColonyPowerBreakdown(s);
-    if (powerBreakdown.netW < 180 || powerBreakdown.totalGeneratedW === 0) {
+    const zpCost = STRUCTURES.zero_point_gen.cost;
+    const readyForZeroPointReactor =
+      s.day >= ALIEN_FACILITY_AUTO_MIN_DAY &&
+      s.autopilot?.enabled === true &&
+      (c.zero_point_gen ?? 0) === 0 &&
+      !ledger.vetoedKeys.has('alien_zero_point_gen') &&
+      !wqActiveOrders &&
+      !unarmed &&
+      !unarmored &&
+      hasAlienSalvageOrTechUnlocked(s).hasAccess &&
+      (s.resources.component ?? 0) >= (zpCost.component ?? 6) &&
+      s.resources.steel >= (zpCost.steel ?? 140) + Math.min(steelReserve, 12) + readinessSteelShield &&
+      (s.resources.silver ?? 0) >= (zpCost.silver ?? 120) + 10;
+    if (!readyForZeroPointReactor && (powerBreakdown.netW < 180 || powerBreakdown.totalGeneratedW === 0)) {
       const comp = s.resources.component ?? 0;
       const chem = s.resources.chemfuel ?? 0;
 
@@ -8111,7 +8285,26 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       }
 
       // D3. Larger 7x7 Grand Family Estates & 9x7 Great Market Halls
-      if (s.research.unlocked.stonecutting && s.resources.stone >= 160) {
+      //     (Yield when a Day 14+ Alien colony already holds exact materials to build xeno_lab or zero_point_gen!)
+      const alienFacilityReadyNow =
+        alienFacilityCompNeeded &&
+        !unarmed &&
+        !unarmored &&
+        !(s.weaponOrders?.items?.length) &&
+        s.weather.type !== 'solar_flare' &&
+        (((c.xeno_lab ?? 0) === 0 &&
+          (s.resources.component ?? 0) >= (STRUCTURES.xeno_lab.cost.component ?? 4) &&
+          s.resources.steel >=
+            (STRUCTURES.xeno_lab.cost.steel ?? 85) + Math.min(steelReserve, 12) + readinessSteelShield &&
+          (s.resources.silver ?? 0) >= (STRUCTURES.xeno_lab.cost.silver ?? 60) + 10) ||
+          ((c.zero_point_gen ?? 0) === 0 &&
+            (s.resources.component ?? 0) >= (STRUCTURES.zero_point_gen.cost.component ?? 6) &&
+            s.resources.steel >=
+              (STRUCTURES.zero_point_gen.cost.steel ?? 140) +
+                Math.min(steelReserve, 12) +
+                readinessSteelShield &&
+            (s.resources.silver ?? 0) >= (STRUCTURES.zero_point_gen.cost.silver ?? 120) + 10));
+      if (!alienFacilityReadyNow && s.research.unlocked.stonecutting && s.resources.stone >= 160) {
         const estatesBuilt = ledger.archEvoState.builtBlueprints.grand_family_estate ?? 0;
         const marketBuilt = ledger.archEvoState.builtBlueprints.great_market_hall ?? 0;
         const candidateBpId: GrandBlueprintId | null =
@@ -8249,11 +8442,12 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   }
 
   // =========================================================================
-  // WAVE 48 TRACK 2 (48A) — Automated Indoor Children's Nursery, Schoolhouse & Playroom (Day 6+)
-  // Enclosed 5x4 room aligned onto the children_schoolhouse Masterplan block with door facing
-  // the 2-tile avenue, school_desk, play/crafts table, book/toy shelf, and lamp/torch.
-  // 100% real Wood/Stone/Steel costs via placeMulti, strictly Day 6+, Autopilot-gated,
-  // respects all Day 1-5 & Suite 159/61/105/106/110/197/324 shields!
+  // WAVE 48 TRACK 2 (48A) + WAVE 57 TRACK 3 — 3-Tier Indoor Children's Schoolhouse Builder (Day 6+)
+  // Tier 1: Preferred 5x4 enclosed Schoolhouse & Playroom aligned onto children_schoolhouse block.
+  // Tier 2: Compact 4x4 enclosed Schoolhouse (walls, door, school_desk, torch/lamp) if 5x4 doesn't fit.
+  // Tier 3 (Day 10+): Real-cost school_desk (24 wood, 4 steel, 0W) inside an existing enclosed
+  // Dining/Cafe/Tavern/Civic hall via findIndoorDistrictSite so ~100% of colonies get an active Schoolhouse!
+  // 100% real Wood/Stone/Steel costs, strictly Day 6+, Autopilot-gated, respects all shields!
   // =========================================================================
   if (
     s.day >= CHILDREN_SCHOOLHOUSE_MIN_DAY &&
@@ -8270,7 +8464,9 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       0
     );
     const schoolSteelShield = coreReadinessSteelShield + wqSchoolShield;
-    const useStone = s.resources.stone >= 90;
+    const deskOnlySteelShield = wqSchoolShield + (s.day >= 10 ? 0 : coreReadinessSteelShield);
+    const useStone5x4 = s.resources.stone >= 80;
+    const useStone4x4 = s.resources.stone >= 70;
     const pwrSchool = getColonyPowerBreakdown(s);
     const useLamp =
       Boolean(s.research.unlocked.electricity) &&
@@ -8283,20 +8479,74 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           (STRUCTURES.lamp.cost.steel ?? 8) +
           steelReserve +
           schoolSteelShield;
-    const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22, 'children_schoolhouse');
-    if (plot) {
-      const cells = buildChildrenSchoolhouseCells(plot, useStone, useLamp);
+    const effectiveRoomSteelShield = useLamp ? schoolSteelShield : deskOnlySteelShield;
+    const effectiveRoomSteelReserve = useLamp ? steelReserve : Math.min(steelReserve, 12);
+
+    // Tier 1: Preferred 5x4 enclosed Children's Schoolhouse & Playroom
+    const plot5x4 = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22, 'children_schoolhouse');
+    if (plot5x4) {
+      const cells5x4 = buildChildrenSchoolhouseCells(plot5x4, useStone5x4, useLamp);
       if (
         placeMulti(
           'children_schoolhouse',
-          cells,
-          useStone
+          cells5x4,
+          useStone5x4
             ? "Stone Children's Schoolhouse & Playroom"
             : "Children's Schoolhouse & Playroom",
           'Dedicated enclosed indoor nursery, schoolhouse, and playroom with a school desk, craft table, book shelf, and warm lighting facing the avenue.',
-          schoolSteelShield,
-          useLamp ? steelReserve : Math.min(steelReserve, 12),
-          useStone ? 10 : 0
+          effectiveRoomSteelShield,
+          effectiveRoomSteelReserve,
+          useStone5x4 ? 10 : 0
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // Tier 2: Compact 4x4 enclosed Schoolhouse when 5x4 doesn't fit (or on Day 10+ when 5x4 is unaffordable)
+    if (!plot5x4 || s.day >= 10) {
+      const plot4x4 = findSpaciousHallPlot(s, pol.radius, builder, 4, 4, 24, 'children_schoolhouse');
+      if (plot4x4) {
+        const cells4x4 = buildCompactChildrenSchoolhouseCells(plot4x4, useStone4x4, useLamp);
+        if (
+          placeMulti(
+            'children_schoolhouse',
+            cells4x4,
+            useStone4x4
+              ? "Compact Stone Children's Schoolhouse"
+              : "Compact Children's Schoolhouse",
+            'Compact enclosed 4x4 indoor schoolhouse with a school desk and warm lighting fitted into crowded or rocky colony terrain.',
+            effectiveRoomSteelShield,
+            effectiveRoomSteelReserve,
+            useStone4x4 ? 10 : 0
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+
+    // Tier 3 (Day 10+): Indoor Hall Fallback placing a real-cost school_desk (24 wood, 4 steel, 0W)
+    // inside an existing warm enclosed Dining/Cafe/Tavern/Civic hall via findIndoorDistrictSite.
+    if (s.day >= 10 && !ledger.vetoedKeys.has('children_schoolhouse_desk')) {
+      const indoorDeskSite = findIndoorDistrictSite(
+        s,
+        'school_desk',
+        ['dining', 'cafe', 'tavern', 'entertainment'],
+        pol.radius,
+        builder
+      );
+      if (
+        indoorDeskSite &&
+        placeSingle(
+          'children_schoolhouse_desk',
+          'school_desk',
+          indoorDeskSite,
+          "Indoor Schoolhouse Desk",
+          'Install a real-cost Children’s School & Play Desk inside an existing enclosed Dining, Cafe, Tavern, or Civic hall so colony children have a warm Indoor Schoolhouse.',
+          deskOnlySteelShield,
+          Math.min(steelReserve, 12),
+          false
         )
       ) {
         return true;
@@ -8657,7 +8907,8 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         const pwrAlien = getColonyPowerBreakdown(s);
         const effectiveAlienGenW = getEffectiveGridGenerationW(s);
         const headroomW = effectiveAlienGenW - pwrAlien.demandW;
-        const needZeroPointFirst = (c.zero_point_gen ?? 0) === 0 && headroomW < 500;
+        const needZeroPointFirst = (c.zero_point_gen ?? 0) === 0 && headroomW < 300;
+        const alienSteelReserve = Math.min(steelReserve, 12);
 
         type AlienFacilitySpec = {
           key: string;
@@ -8746,22 +8997,33 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           const costSteel = def.cost.steel ?? 0;
           const costSilver = def.cost.silver ?? 0;
           const costComp = def.cost.component ?? 0;
+          const availComp = s.resources.component ?? 0;
+          // Never spend the colony's only 3 components on secondary luxury facilities (synth_kitchen /
+          // dream_dome) before the 4-component Xeno-Decoding Lab is online.
           if (
-            s.resources.steel < costSteel + steelReserve + totalDefenseSteelShield + 20 ||
-            (s.resources.silver ?? 0) < costSilver + 35 ||
-            (s.resources.component ?? 0) < costComp + 2
+            (spec.structure === 'synth_kitchen' || spec.structure === 'dream_dome') &&
+            (c.xeno_lab ?? 0) === 0 &&
+            availComp < 4
+          ) {
+            continue;
+          }
+          if (
+            s.resources.steel < costSteel + alienSteelReserve + totalDefenseSteelShield ||
+            (s.resources.silver ?? 0) < costSilver + 10 ||
+            availComp < costComp
           ) {
             continue;
           }
 
-          const site = findMasterplanFacilitySite(
-            s,
-            spec.structure,
-            spec.role,
-            pol.radius,
-            builder,
-            spec.preferIndoors
-          );
+          const site =
+            findMasterplanFacilitySite(
+              s,
+              spec.structure,
+              spec.role,
+              pol.radius,
+              builder,
+              spec.preferIndoors
+            ) ?? findCivicBuildSite(s, spec.structure, pol.radius, builder);
           if (
             site &&
             placeSingle(
@@ -8770,8 +9032,8 @@ export function stepCivilizationArchitect(s: GameState): boolean {
               site,
               spec.label,
               spec.why,
-              totalDefenseSteelShield + 20,
-              steelReserve,
+              totalDefenseSteelShield,
+              alienSteelReserve,
               false
             )
           ) {

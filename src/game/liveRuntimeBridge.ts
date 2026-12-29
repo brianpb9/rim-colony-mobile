@@ -50,6 +50,7 @@ import {
   isWithdrawingUnderTruce,
   syncPhysicalInnGuests,
 } from './engine';
+import { isTileWalkable } from './pathfinding';
 import {
   collectOnMapSceneCandidates,
   prioritizeSingleMapEvent,
@@ -1362,6 +1363,7 @@ interface BridgeRuntimeClock {
   lastStrategicSiegeBucket: number;
   lastCityQuartersBucket: number;
   lastDynastyInnovBucket: number;
+  lastDynastyChildQuarterBucket: number;
 }
 
 const runtimeClocks = new WeakMap<GameState, BridgeRuntimeClock>();
@@ -1436,6 +1438,7 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastStrategicSiegeBucket: -Infinity,
     lastCityQuartersBucket: -Infinity,
     lastDynastyInnovBucket: -Infinity,
+    lastDynastyChildQuarterBucket: -Infinity,
   };
   runtimeClocks.set(s, clock);
   return clock;
@@ -4924,17 +4927,23 @@ function applyLivingExpansionBudgetDiet(
             ...target.storyteller,
             p: {
               ...target.storyteller.p,
-              ch: target.storyteller.p.ch.slice(-1).map((row) =>
-                Array.isArray(row)
-                  ? [
-                      row[0],
-                      typeof row[1] === 'string' && row[1].length > 20 ? row[1].slice(0, 20).trim() : row[1],
-                      typeof row[2] === 'string' && row[2].length > 28 ? row[2].slice(0, 28).trim() : row[2],
-                    ]
-                  : row
-              ),
+              ch: [],
             },
           };
+        }
+      },
+      () => {
+        // Only if still over budget after all prose chronicles are cleared: prune already-graduated
+        // adult history entries (whose real adult Pawn already lives in s.pawns) while preserving
+        // 100% of active non-graduated children (with exact 2-decimal coords) and all counters.
+        if (target.dynastyInnov && target.dynastyInnov.c.length > 1) {
+          const activeKids = target.dynastyInnov.c.filter((ch) => ch.st < 3 || !ch.ap);
+          if (activeKids.length > 0 && activeKids.length < target.dynastyInnov.c.length) {
+            target.dynastyInnov = {
+              ...target.dynastyInnov,
+              c: activeKids,
+            };
+          }
         }
       },
     ];
@@ -14082,9 +14091,78 @@ const DYNASTY_WEDDING_VENUES: readonly string[] = [
   'Timber Pavilion',
 ];
 
+const DYNASTY_CHILD_SCHEDULE_WINDOW_SEC = 36;
+const DYNASTY_CHILD_MAX_STEP_PER_QUARTER = 0.15;
+const DYNASTY_CHILD_MAX_STEP_CAP = 0.34;
+const DYNASTY_TEXT_ENCODER = new TextEncoder();
+
+function roundChildCoord(v: number): number {
+  return Math.round(Math.max(0, v) * 100) / 100;
+}
+
 function getDynastyInnovTimeBucket(s: GameState): number {
   const t = Number.isFinite(s.gameTime) ? Math.max(0, s.gameTime) : 0;
   return Math.floor(t + 1e-6);
+}
+
+function getDynastyChildQuarterBucket(s: GameState): number {
+  const t = Number.isFinite(s.gameTime) ? Math.max(0, s.gameTime) : 0;
+  return Math.floor(t * 4 + 4e-6);
+}
+
+function computeChildPersonalSeatOffset(childId: string): { dx: number; dy: number } {
+  const seatSeed = hashStringSeed(`kid_seat|${childId}`);
+  const dx = ((seatSeed % 121) - 60) / 100; // stable [-0.60..+0.60]
+  const dy = (((seatSeed >>> 8) % 121) - 60) / 100; // stable [-0.60..+0.60]
+  return { dx, dy };
+}
+
+function findNearestWalkableChildSpawn(
+  s: GameState,
+  rawX: number,
+  rawY: number
+): { x: number; y: number } {
+  const maxX = Math.max(2, (s.width || 40) - 2);
+  const maxY = Math.max(2, (s.height || 40) - 2);
+  const clampedX = Math.max(1, Math.min(maxX, rawX));
+  const clampedY = Math.max(1, Math.min(maxY, rawY));
+  const tiles = s.tiles;
+  if (!Array.isArray(tiles) || tiles.length === 0) {
+    return { x: roundChildCoord(clampedX), y: roundChildCoord(clampedY) };
+  }
+  const baseTx = Math.max(1, Math.min(maxX, Math.floor(clampedX)));
+  const baseTy = Math.max(1, Math.min(maxY, Math.floor(clampedY)));
+  const baseTile = tiles[baseTy]?.[baseTx];
+  if (baseTile && isTileWalkable(baseTile, 'colony')) {
+    return { x: roundChildCoord(clampedX), y: roundChildCoord(clampedY) };
+  }
+  let found = false;
+  let bestX = clampedX;
+  let bestY = clampedY;
+  let bestDistSq = Infinity;
+  for (let r = 1; r <= 6; r++) {
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (Math.abs(dx) !== r && Math.abs(dy) !== r) continue;
+        const tx = baseTx + dx;
+        const ty = baseTy + dy;
+        if (tx < 1 || tx > maxX || ty < 1 || ty > maxY) continue;
+        const tile = tiles[ty]?.[tx];
+        if (!tile || !isTileWalkable(tile, 'colony')) continue;
+        const cx = tx + 0.5;
+        const cy = ty + 0.5;
+        const distSq = (cx - clampedX) * (cx - clampedX) + (cy - clampedY) * (cy - clampedY);
+        if (!found || distSq < bestDistSq - 1e-9) {
+          found = true;
+          bestX = roundChildCoord(cx);
+          bestY = roundChildCoord(cy);
+          bestDistSq = distSq;
+        }
+      }
+    }
+    if (found) return { x: bestX, y: bestY };
+  }
+  return { x: roundChildCoord(clampedX), y: roundChildCoord(clampedY) };
 }
 
 function sanitizePlainLabel(text: string, maxLen: number): string {
@@ -14228,59 +14306,138 @@ function computeDeterministicChildActivityAndPos(
     workshop: { x: number; y: number };
     home: { x: number; y: number };
     schoolhouse?: { x: number; y: number };
-  }
+  },
+  maxStepTiles: number
 ): { ac: 0 | 1 | 2 | 3; x: number; y: number } {
+  const maxX = Math.max(2, (s.width || 40) - 2);
+  const maxY = Math.max(2, (s.height || 40) - 2);
+  const clampX = (v: number): number => Math.max(1, Math.min(maxX, v));
+  const clampY = (v: number): number => Math.max(1, Math.min(maxY, v));
   const ageDays = Math.max(0, day - child.bd);
-  const moveStep = Math.floor(Math.max(0, bucketSec) / 4);
-  const activitySeed = hashStringSeed(
-    `${s.colonyName || 'New Horizon'}|kid_act|${child.id}|${day}|${Math.floor(Math.max(0, bucketSec) / 12)}`
-  );
+
+  const hour = Number.isFinite(s.hour) ? s.hour : 12;
+  const isNight = hour < 6 || hour >= 20;
+  const weatherType = String(s.weather?.type ?? 'clear').toLowerCase();
+  const isBadWeather =
+    weatherType === 'rain' ||
+    weatherType === 'storm' ||
+    weatherType === 'snow' ||
+    weatherType === 'cold_snap';
+  const shelterIndoors = isNight || isBadWeather;
+
+  // Keep each child's activity & destination anchor stable for 36 game-seconds
+  const scheduleBucket = Math.floor(Math.max(0, bucketSec) / DYNASTY_CHILD_SCHEDULE_WINDOW_SEC);
+  const baseSeed = hashStringSeed(`${s.colonyName || 'New Horizon'}|kid_act|${child.id}|${day}`);
 
   let ac: 0 | 1 | 2 | 3 = 0;
-  if (ageDays < 2) {
-    ac = activitySeed % 3 === 0 ? 2 : 0; // playing_courtyard or light_errands near home
+  if (shelterIndoors) {
+    ac = anchors.schoolhouse && ageDays >= 2 ? 3 : 2;
+  } else if (ageDays < 2) {
+    const infantPool: readonly (0 | 2)[] = [0, 2];
+    ac = infantPool[(baseSeed + scheduleBucket) % infantPool.length];
   } else if (ageDays < 5) {
-    const childPool: readonly (0 | 2 | 3)[] = [0, 3, 2];
-    ac = childPool[activitySeed % childPool.length];
+    const childPool: readonly (0 | 2 | 3)[] = [3, 0, 2];
+    ac = childPool[(baseSeed + scheduleBucket) % childPool.length];
   } else {
-    const appPool: readonly (0 | 1 | 2 | 3)[] = [1, 3, 2, 0];
-    ac = appPool[activitySeed % appPool.length];
+    const appPool: readonly (0 | 1 | 2 | 3)[] = [3, 1, 0, 2];
+    ac = appPool[(baseSeed + scheduleBucket) % appPool.length];
   }
 
-  // If graduated to a real working adult pawn, follow the live pawn's tile coordinates
+  const hasValidPos =
+    typeof child.x === 'number' &&
+    Number.isFinite(child.x) &&
+    typeof child.y === 'number' &&
+    Number.isFinite(child.y);
+  const seat = computeChildPersonalSeatOffset(child.id);
+  const stepCap = Math.max(0, Math.min(DYNASTY_CHILD_MAX_STEP_CAP, maxStepTiles));
+
+  // If graduated to a real working adult pawn, follow liveAdult.x/y smoothly without snapping
   if (child.ap) {
     const liveAdult = (s.pawns ?? []).find((p) => p.id === child.ap && !p.dead);
-    if (liveAdult) {
+    if (liveAdult && Number.isFinite(liveAdult.x) && Number.isFinite(liveAdult.y)) {
+      const targetX = roundChildCoord(clampX(liveAdult.x));
+      const targetY = roundChildCoord(clampY(liveAdult.y));
+      if (!hasValidPos) {
+        return { ac, x: targetX, y: targetY };
+      }
+      const curX = clampX(child.x as number);
+      const curY = clampY(child.y as number);
+      const dx = targetX - curX;
+      const dy = targetY - curY;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= 0.01 || stepCap <= 0) {
+        return { ac, x: roundChildCoord(curX), y: roundChildCoord(curY) };
+      }
+      if (dist <= stepCap) {
+        return { ac, x: targetX, y: targetY };
+      }
+      const ratio = stepCap / dist;
       return {
         ac,
-        x: Math.max(1, Math.min((s.width || 40) - 2, Math.round(liveAdult.x))),
-        y: Math.max(1, Math.min((s.height || 40) - 2, Math.round(liveAdult.y))),
+        x: roundChildCoord(clampX(curX + dx * ratio)),
+        y: roundChildCoord(clampY(curY + dy * ratio)),
       };
     }
   }
 
+  // On child birth or missing initial coordinates, place directly at schoolhouse ?? home ?? courtyard
+  if (!hasValidPos) {
+    const initAnchor = anchors.schoolhouse ?? anchors.home ?? anchors.courtyard;
+    return {
+      ac,
+      x: roundChildCoord(clampX(initAnchor.x + seat.dx)),
+      y: roundChildCoord(clampY(initAnchor.y + seat.dy)),
+    };
+  }
+
+  // Resolve continuous walk destination anchor with weather/night & activity awareness
   let anchor = anchors.courtyard;
-  if (ac === 1) {
+  if (shelterIndoors) {
+    anchor = anchors.schoolhouse ?? anchors.home ?? anchors.courtyard;
+  } else if (ac === 3) {
+    anchor = anchors.schoolhouse ?? anchors.workshop;
+  } else if (ac === 0) {
+    anchor = anchors.courtyard;
+  } else if (ac === 1) {
     const mentorPawn = child.m
       ? (s.pawns ?? []).find((p) => p.id === child.m && !p.dead && !p.downed)
       : undefined;
-    anchor = mentorPawn
-      ? { x: Math.round(mentorPawn.x), y: Math.round(mentorPawn.y) }
-      : anchors.workshop;
-  } else if (ac === 3) {
-    anchor = anchors.schoolhouse ?? anchors.workshop;
+    anchor =
+      mentorPawn && Number.isFinite(mentorPawn.x) && Number.isFinite(mentorPawn.y)
+        ? { x: clampX(mentorPawn.x), y: clampY(mentorPawn.y) }
+        : anchors.workshop;
   } else if (ac === 2) {
     anchor = anchors.home;
   }
 
-  const posSeed = hashStringSeed(`${child.id}|roam|${day}|${moveStep}|${ac}`);
-  const dx = (posSeed % 5) - 2; // -2..+2
-  const dy = ((posSeed >>> 3) % 5) - 2; // -2..+2
-  const maxX = Math.max(2, (s.width || 40) - 2);
-  const maxY = Math.max(2, (s.height || 40) - 2);
-  const x = Math.max(1, Math.min(maxX, anchor.x + dx));
-  const y = Math.max(1, Math.min(maxY, anchor.y + dy));
-  return { ac, x, y };
+  const targetX = clampX(anchor.x + seat.dx);
+  const targetY = clampY(anchor.y + seat.dy);
+  const curX = clampX(child.x as number);
+  const curY = clampY(child.y as number);
+  const dx = targetX - curX;
+  const dy = targetY - curY;
+  const dist = Math.hypot(dx, dy);
+
+  if (dist <= 0.01 || stepCap <= 0) {
+    return {
+      ac,
+      x: roundChildCoord(curX),
+      y: roundChildCoord(curY),
+    };
+  }
+  if (dist <= stepCap) {
+    return {
+      ac,
+      x: roundChildCoord(targetX),
+      y: roundChildCoord(targetY),
+    };
+  }
+  const ratio = stepCap / dist;
+  return {
+    ac,
+    x: roundChildCoord(clampX(curX + dx * ratio)),
+    y: roundChildCoord(clampY(curY + dy * ratio)),
+  };
 }
 
 function spawnGraduatedDynastyAdultPawn(
@@ -14328,10 +14485,16 @@ function spawnGraduatedDynastyAdultPawn(
   else if (child.tr === 'Warm Heart') skills.medical = Math.min(14, skills.medical + 2);
   else if (child.tr === 'Iron Will') skills.melee = Math.min(14, skills.melee + 2);
 
-  const cx = Math.floor((s.width || 40) / 2);
-  const cy = Math.floor((s.height || 40) / 2);
-  const spawnX = typeof child.x === 'number' && Number.isFinite(child.x) ? child.x : cx;
-  const spawnY = typeof child.y === 'number' && Number.isFinite(child.y) ? child.y : cy;
+  const fallbackAnchors = findColonyChildAnchors(s);
+  const fallbackAnchor =
+    fallbackAnchors.schoolhouse ?? fallbackAnchors.home ?? fallbackAnchors.courtyard;
+  const rawSpawnX =
+    typeof child.x === 'number' && Number.isFinite(child.x) ? child.x : fallbackAnchor.x;
+  const rawSpawnY =
+    typeof child.y === 'number' && Number.isFinite(child.y) ? child.y : fallbackAnchor.y;
+  const walkableSpawn = findNearestWalkableChildSpawn(s, rawSpawnX, rawSpawnY);
+  const spawnX = walkableSpawn.x;
+  const spawnY = walkableSpawn.y;
 
   const familyIds: string[] = [];
   if (parentA) familyIds.push(parentA.id);
@@ -14465,10 +14628,10 @@ function encodeCompactDynastyInnovForSave(
         item.ac = Math.max(0, Math.min(3, Math.floor(entry.ac))) as 0 | 1 | 2 | 3;
       }
       if (typeof entry.x === 'number' && Number.isFinite(entry.x)) {
-        item.x = Math.max(0, Math.floor(entry.x));
+        item.x = roundChildCoord(entry.x);
       }
       if (typeof entry.y === 'number' && Number.isFinite(entry.y)) {
-        item.y = Math.max(0, Math.floor(entry.y));
+        item.y = roundChildCoord(entry.y);
       }
       if (typeof entry.ap === 'string' && entry.ap.length > 0) {
         item.ap = entry.ap.slice(0, 16);
@@ -14500,8 +14663,7 @@ function encodeCompactDynastyInnovForSave(
     }),
   };
 
-  const encoder = new TextEncoder();
-  while (encoder.encode(JSON.stringify(out)).length >= byteBudget) {
+  while (DYNASTY_TEXT_ENCODER.encode(JSON.stringify(out)).length >= byteBudget) {
     if (out.m.length > (stage2 ? 0 : 1)) {
       out.m.shift();
     } else if (out.i.length > 1) {
@@ -14509,7 +14671,7 @@ function encodeCompactDynastyInnovForSave(
       if (dropInnovIdx >= 0) out.i.splice(dropInnovIdx, 1);
       else out.i.shift();
     } else if (
-      encoder.encode(JSON.stringify(out)).length >= LIVE_DYNASTY_INNOV_MAX_BYTES &&
+      DYNASTY_TEXT_ENCODER.encode(JSON.stringify(out)).length >= LIVE_DYNASTY_INNOV_MAX_BYTES &&
       out.c.length > 1
     ) {
       out.c.shift();
@@ -14913,26 +15075,44 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
     return;
   }
 
-  const bucketSec = getDynastyInnovTimeBucket(s);
+  const quarterSec = getDynastyChildQuarterBucket(s);
+  const bucketSec = Math.floor(quarterSec / 4);
   if (clock.lastDynastyInnovBucket === -Infinity && existing) {
     clock.lastDynastyInnovBucket = existing.lb;
   }
+  if (clock.lastDynastyChildQuarterBucket === -Infinity && existing) {
+    clock.lastDynastyChildQuarterBucket =
+      bucketSec <= existing.lb ? quarterSec : existing.lb * 4 + 3;
+  }
 
+  const hasTrackedChildren = Boolean(existing && existing.c.length > 0);
   const isFirstInit = !existing;
   const isNewDay = Boolean(existing && day > existing.d);
   const isNewSecond = bucketSec > clock.lastDynastyInnovBucket;
+  const isNewQuarter =
+    hasTrackedChildren && quarterSec > clock.lastDynastyChildQuarterBucket;
 
-  if (!isFirstInit && !isNewDay && !isNewSecond) {
+  if (!isFirstInit && !isNewDay && !isNewSecond && !isNewQuarter) {
     return;
   }
 
-  clock.lastDynastyInnovBucket = bucketSec;
+  const prevQuarterBucket =
+    clock.lastDynastyChildQuarterBucket === -Infinity
+      ? quarterSec
+      : clock.lastDynastyChildQuarterBucket;
+  const elapsedQuarters = Math.max(0, quarterSec - prevQuarterBucket);
+  if (bucketSec > clock.lastDynastyInnovBucket || isFirstInit || isNewDay) {
+    clock.lastDynastyInnovBucket = bucketSec;
+  }
+  if (quarterSec > clock.lastDynastyChildQuarterBucket || isFirstInit || isNewDay) {
+    clock.lastDynastyChildQuarterBucket = quarterSec;
+  }
 
   const nextState: CompactLiveDynastyInnovSave = existing
     ? {
         v: LIVE_DYNASTY_INNOV_SAVE_VERSION,
         d: Math.max(existing.d, day),
-        lb: bucketSec,
+        lb: Math.max(existing.lb, bucketSec),
         tw: existing.tw,
         tg: existing.tg,
         tb: existing.tb,
@@ -15259,11 +15439,22 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
     }
   }
 
-  // Wave 46: Deterministic 1s-bucket living & moving child activity + roaming coordinates
+  // Wave 57: Deterministic quarter-second smooth walking for living dynasty children
   if (nextState.c.length > 0) {
     const anchors = findColonyChildAnchors(s);
+    const maxStepTiles =
+      elapsedQuarters > 0
+        ? Math.min(DYNASTY_CHILD_MAX_STEP_CAP, elapsedQuarters * DYNASTY_CHILD_MAX_STEP_PER_QUARTER)
+        : 0;
     for (const child of nextState.c) {
-      const motion = computeDeterministicChildActivityAndPos(s, child, day, bucketSec, anchors);
+      const motion = computeDeterministicChildActivityAndPos(
+        s,
+        child,
+        day,
+        bucketSec,
+        anchors,
+        maxStepTiles
+      );
       child.ac = motion.ac;
       child.x = motion.x;
       child.y = motion.y;

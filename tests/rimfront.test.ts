@@ -310,6 +310,10 @@ import { runWave56ShipSchoolDefenseFixTests } from './wave56ShipSchoolDefenseFix
 import { runWave56AlienRaidSupplyFixTests } from './wave56AlienRaidSupplyFix.test';
 import { runWave56LiveAlienDietFixTests } from './wave56LiveAlienDietFix.test';
 import { runWave56ExoplanetBlueprintCarryFixTests } from './wave56ExoplanetBlueprintCarryFix.test';
+import { runWave57SmoothKidsBridgeTests } from './wave57SmoothKidsBridge.test';
+import { runWave57SmoothKidsRendererTests } from './wave57SmoothKidsRenderer.test';
+import { runWave57ZeroGabutGatheringTests } from './wave57ZeroGabutGathering.test';
+import { runWave57CompAlienClassicFixTests } from './wave57CompAlienClassicFix.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6208,6 +6212,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 358 (Wave 56 Proactive Paid Day 14+ Alien Salvage Raids, Xeno-Decoding, Component Fabrication & Classic/Desert Arming in autoIndustry.ts)',fn:async()=>{const r=await runWave56AlienRaidSupplyFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 359 (Wave 56 Hard <10KB 20-Subsystem livingExpansion Diet, Earned Major Raid Alien Salvage & Lean Non-Colony Pawn Saves in liveRuntimeBridge.ts & storage.ts)',fn:async()=>{const r=await runWave56LiveAlienDietFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 360 (Wave 56 World #2+ Exoplanet decodedAlienBlueprints / carriedAlienBlueprints Hydration into livingExpansion.alienAscension in mapGen.ts)',fn:async()=>{const r=await runWave56ExoplanetBlueprintCarryFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 361 (Wave 57 Zero-Teleport Continuous Smooth Child Walking & 2-Decimal Float Persistence in liveRuntimeBridge.ts — 0 Teleports, 30Hz===60Hz & <9.6KB Diet)',fn:async()=>{const r=await runWave57SmoothKidsBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 362 (Wave 57 Zero-Teleport 2.5D Live Child Tracking & Smooth Dawn/Dusk Transition in renderer.ts — <=0.14*TILE_SIZE, 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave57SmoothKidsRendererTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 363 (Wave 57 Zero-Gabut Day 4+ Proactive Woodcutting/Mining, 3-Tier Indoor Schoolhouse & Unblocked Physical Alien Facilities in neighborhood.ts & proactiveColonySteward.ts)',fn:async()=>{const r=await runWave57ZeroGabutGatheringTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 364 (Wave 57 Day 12+ 8-Component Alien Supply Target & Classic Desert/Tundra Early Survival Arming in autoIndustry.ts — 0 Freebies & Suite 61/110 Clean)',fn:async()=>{const r=await runWave57CompAlienClassicFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

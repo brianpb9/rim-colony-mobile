@@ -39,8 +39,13 @@ export const STEWARD_CHOP_REPAIR_WOOD_THRESHOLD = 40;
 export const STEWARD_CHOP_MAX_ACTIVE = 4;
 export const STEWARD_CHOP_MAX_PER_STEP = 3;
 
-/** Minimum healthy idle adults during work hours to proactively queue gathering. */
+/** Minimum healthy idle adults during work hours to proactively queue gathering when stocks are abundant. */
 export const STEWARD_IDLE_TRIGGER_COUNT = 2;
+/** Effective work-hour idle trigger when wood, steel, or stone are below healthy colony targets. */
+export const STEWARD_LOW_STOCK_IDLE_TRIGGER_COUNT = 1;
+export const STEWARD_HEALTHY_STEEL_TARGET = 180;
+export const STEWARD_HEALTHY_STONE_TARGET = 160;
+export const STEWARD_HEALTHY_WOOD_TARGET = 220;
 
 /** Expanding radial scan rings around colony center (6 -> 16 -> full map). */
 export const STEWARD_SCAN_RADII = [6, 16, Number.POSITIVE_INFINITY] as const;
@@ -281,15 +286,50 @@ function getRolePriority(p: Pawn, role: RoleType): number {
   return prio !== undefined ? prio : 2;
 }
 
+function isIdleOrGabutJob(p: Pawn): boolean {
+  if (p.job?.type === 'idle') return true;
+  const label = (p.job?.label ?? '').toLowerCase();
+  return label.includes('taking a breather') || label.includes('strolling colony');
+}
+
 function countIdleHealthyAdults(s: GameState): number {
   let count = 0;
   for (let i = 0; i < s.pawns.length; i++) {
     const p = s.pawns[i];
-    if (!p.isYouth && isHealthyCapableColonist(s, p) && p.job?.type === 'idle') {
+    if (!p.isYouth && isHealthyCapableColonist(s, p) && isIdleOrGabutJob(p)) {
       count++;
     }
   }
   return count;
+}
+
+function isHostileStewardThreat(p: Pawn): boolean {
+  if (p.dead || p.downed || p.fleeing) return false;
+  if (p.faction === 'raider') return true;
+  if (p.faction !== 'animal') return false;
+  const explicitHostile = (p as Pawn & { hostile?: boolean }).hostile;
+  if (explicitHostile !== undefined) return explicitHostile === true;
+  if (p.job?.type === 'attack') return true;
+  const labelLower = (p.job?.label ?? '').toLowerCase();
+  if (labelLower.includes('graz')) return false;
+  const traitLower = (p.trait ?? '').toLowerCase();
+  if (
+    traitLower.includes('manhunter') ||
+    traitLower.includes('hostile') ||
+    traitLower.includes('predator')
+  ) {
+    return true;
+  }
+  const nameLower = (p.name ?? '').toLowerCase();
+  if (
+    nameLower.includes('wolf') ||
+    nameLower.includes('mad ') ||
+    nameLower.includes('predator') ||
+    nameLower.includes('warg')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function hasWarmCoat(p: Pawn): boolean {
@@ -321,13 +361,7 @@ export function isColonySafeForProactiveSteward(s: GameState): boolean {
   if (s.pendingRaidNegotiation) return false;
   if (s.defense) return false;
   for (let i = 0; i < s.pawns.length; i++) {
-    const p = s.pawns[i];
-    if (
-      (p.faction === 'raider' || p.faction === 'animal') &&
-      !p.dead &&
-      !p.downed &&
-      !p.fleeing
-    ) {
+    if (isHostileStewardThreat(s.pawns[i])) {
       return false;
     }
   }
@@ -608,7 +642,7 @@ function buildScanContext(s: GameState): StewardScanContext {
     if (px >= 0 && py >= 0 && px < w && py < h) {
       occupiedPawnTiles.add(py * w + px);
     }
-    if ((p.faction === 'raider' || p.faction === 'animal') && !p.downed && !p.fleeing) {
+    if (isHostileStewardThreat(p)) {
       hostileCoords.push({ x: p.x, y: p.y });
     }
   }
@@ -738,8 +772,14 @@ function runProactiveMining(s: GameState, ctx: StewardScanContext): ProactiveMin
 
   const needSteel = s.resources.steel < STEWARD_MINE_STEEL_THRESHOLD;
   const needStone = s.resources.stone < STEWARD_MINE_STONE_THRESHOLD;
+  const belowHealthyMineralTargets =
+    s.resources.steel < STEWARD_HEALTHY_STEEL_TARGET ||
+    s.resources.stone < STEWARD_HEALTHY_STONE_TARGET;
+  const effectiveIdleTrigger = belowHealthyMineralTargets
+    ? STEWARD_LOW_STOCK_IDLE_TRIGGER_COUNT
+    : STEWARD_IDLE_TRIGGER_COUNT;
   const idleCount = countIdleHealthyAdults(s);
-  const idleTrigger = idleCount >= STEWARD_IDLE_TRIGGER_COUNT && isStewardWorkHour(s.hour);
+  const idleTrigger = idleCount >= effectiveIdleTrigger && isStewardWorkHour(s.hour);
 
   if (!needSteel && !needStone && !idleTrigger) return empty;
 
@@ -890,8 +930,12 @@ function runProactiveChopping(s: GameState, ctx: StewardScanContext): ProactiveC
   const lowWood = s.resources.wood < STEWARD_CHOP_WOOD_THRESHOLD;
   const repairWoodUrgent =
     ctx.damagedWoodWallsCount > 0 && s.resources.wood < STEWARD_CHOP_REPAIR_WOOD_THRESHOLD;
+  const belowHealthyWoodTarget = s.resources.wood < STEWARD_HEALTHY_WOOD_TARGET;
+  const effectiveIdleTrigger = belowHealthyWoodTarget
+    ? STEWARD_LOW_STOCK_IDLE_TRIGGER_COUNT
+    : STEWARD_IDLE_TRIGGER_COUNT;
   const idleCount = countIdleHealthyAdults(s);
-  const idleTrigger = idleCount >= STEWARD_IDLE_TRIGGER_COUNT && isStewardWorkHour(s.hour);
+  const idleTrigger = idleCount >= effectiveIdleTrigger && isStewardWorkHour(s.hour);
 
   if (!lowWood && !repairWoodUrgent && !idleTrigger) return empty;
 
@@ -1381,7 +1425,7 @@ function runProactiveMaintenanceAndAntiGabut(
     }
   }
 
-  // 7. Wake idle healthy builders/workers with stale long idleWaitUntil when repairs or orders exist
+  // 7. Wake idle healthy builders/workers with stale long idleWaitUntil (or breather/stroll) when repairs or orders exist
   if (
     ctx.damagedStructures.length > 0 ||
     ctx.activeMineOrders > 0 ||
@@ -1389,12 +1433,15 @@ function runProactiveMaintenanceAndAntiGabut(
   ) {
     for (let i = 0; i < s.pawns.length; i++) {
       const p = s.pawns[i];
-      if (
-        isHealthyCapableColonist(s, p) &&
-        p.job?.type === 'idle' &&
-        (p.idleWaitUntil ?? 0) > s.gameTime + 1
-      ) {
+      if (!isHealthyCapableColonist(s, p) || !isIdleOrGabutJob(p)) continue;
+      const lbl = (p.job?.label ?? '').toLowerCase();
+      const isGabutWander = lbl.includes('taking a breather') || lbl.includes('strolling colony');
+      if ((p.idleWaitUntil ?? 0) > s.gameTime + 1 || isGabutWander) {
         p.idleWaitUntil = 0;
+        if (isGabutWander) {
+          p.path = [];
+          p.job = { type: 'idle', label: 'Idle' };
+        }
       }
     }
   }
@@ -1562,14 +1609,21 @@ export function computeColonyInitiativeReport(s: GameState): ColonyInitiativeRep
       );
     }
 
+    const belowHealthyStock =
+      s.resources.wood < STEWARD_HEALTHY_WOOD_TARGET ||
+      s.resources.steel < STEWARD_HEALTHY_STEEL_TARGET ||
+      s.resources.stone < STEWARD_HEALTHY_STONE_TARGET;
+    const effectiveIdleTrigger = belowHealthyStock
+      ? STEWARD_LOW_STOCK_IDLE_TRIGGER_COUNT
+      : STEWARD_IDLE_TRIGGER_COUNT;
     if (
-      idleHealthyAdults >= STEWARD_IDLE_TRIGGER_COUNT &&
+      idleHealthyAdults >= effectiveIdleTrigger &&
       ctx.activeMineOrders === 0 &&
       ctx.activeChopOrders === 0 &&
       ctx.damagedStructures.length === 0
     ) {
       recommendations.push(
-        `${idleHealthyAdults} healthy colonists idle — queue proactive mining or woodcutting orders.`
+        `${idleHealthyAdults} healthy colonist${idleHealthyAdults === 1 ? '' : 's'} idle — queue proactive mining or woodcutting orders.`
       );
     }
 
@@ -1728,16 +1782,19 @@ export function stepProactiveColonySteward(
   // 3. Proactive autonomous woodcutting across safe exterior trees
   const chopping = runProactiveChopping(s, ctx);
 
-  // Wake any idle healthy colonists with stale wait timers now that fresh mine/chop orders exist
+  // Wake any idle/gabut healthy colonists (including Taking a breather / Strolling colony) now that fresh mine/chop orders exist
   if (mining.marked > 0 || chopping.marked > 0) {
     for (let i = 0; i < s.pawns.length; i++) {
       const p = s.pawns[i];
-      if (
-        isHealthyCapableColonist(s, p) &&
-        p.job?.type === 'idle' &&
-        (p.idleWaitUntil ?? 0) > s.gameTime + 1
-      ) {
+      if (!isHealthyCapableColonist(s, p) || !isIdleOrGabutJob(p)) continue;
+      const lbl = (p.job?.label ?? '').toLowerCase();
+      const isGabutWander = lbl.includes('taking a breather') || lbl.includes('strolling colony');
+      if ((p.idleWaitUntil ?? 0) > s.gameTime + 1 || isGabutWander) {
         p.idleWaitUntil = 0;
+        if (isGabutWander) {
+          p.path = [];
+          p.job = { type: 'idle', label: 'Idle' };
+        }
       }
     }
   }

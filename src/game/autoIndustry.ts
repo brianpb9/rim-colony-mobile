@@ -28,6 +28,8 @@ import {
   craftChemfuelAtRefinery,
   craftColonyPowerArmor,
   craftFlakArmor,
+  craftHelmet,
+  equipColonistHelmet,
   equipColonyPowerArmor,
   fabricateComponentAtBench,
   getAmbientTemperature,
@@ -303,14 +305,14 @@ function unsafe(s:GameState) {
       (p.faction==='raider'||p.faction==='animal') && !p.downed&&!p.fleeing));
 }
 /**
- * Wave 52 Track 4 — Cross-Biome Thermal Resilience Safety Gate:
- * Identical to `unsafe(s)` for Days 1-9 and all temperate maps; on Day 10+
- * tundra and desert maps with enclosed shelter (and indoor heat on tundra),
- * harsh seasonal temperatures never stall indoor food, gear, thermal, or
+ * Wave 52 Track 4 / Wave 57 Track 4 — Cross-Biome Thermal Resilience Safety Gate:
+ * Identical to `unsafe(s)` for Days 1-2 and all temperate maps; on Day 3+
+ * tundra and desert maps with enclosed shelter (and indoor heat/campfire on tundra),
+ * harsh ambient temperatures never stall indoor arming, food, gear, thermal, or
  * research autonomy while still strictly halting on raids, fires, or injuries.
  */
 function unsafeForBiomeResilience(s:GameState):boolean {
-  if(s.day<10 || s.biome==='temperate')return Boolean(unsafe(s));
+  if(s.day<3 || s.biome==='temperate')return Boolean(unsafe(s));
   const idx=getColonyIndex(s);
   const nonTempDanger=Boolean(
     s.pendingEvent || s.pendingRaidNegotiation || s.defense || s.shipLaunch.active ||
@@ -321,7 +323,10 @@ function unsafeForBiomeResilience(s:GameState):boolean {
   );
   if(nonTempDanger)return true;
   if(s.biome==='tundra'){
-    const hasIndoorHeat=idx.heatTiles.length>0 || (idx.structureCounts.heater??0)>0;
+    const hasIndoorHeat=
+      idx.heatTiles.length>0 ||
+      (idx.structureCounts.heater??0)>0 ||
+      (s.day<10 && (idx.structureCounts.campfire??0)>0);
     return idx.shelteredBeds<1 || !hasIndoorHeat;
   }
   if(s.biome==='desert'){
@@ -517,19 +522,67 @@ function choose(s:GameState) {
   }
   return offers.sort((a,b)=>b.score-a.score||a.person.id.localeCompare(b.person.id))[0];
 }
-function materials(s:GameState) {
+function isClassicHarshBiome(s:GameState):boolean {
+  return (
+    (s.difficulty==='classic' || s.difficulty==='merciless') &&
+    (s.biome==='desert' || s.biome==='tundra')
+  );
+}
+function hasThermalTailoringMaterials(s:GameState):boolean {
   const heads=s.pawns.filter(local).length;
   const w=clothStock(s);
+  const hasManualWeaponOrder=Boolean(s.weaponOrders?.items?.some(o=>!o.autoQuota));
+  return heads>0 && s.resources.meal-mealHeld(s)>=heads && Number.isSafeInteger(w.fiber) && w.fiber>=0 &&
+    Number.isSafeInteger(w.cloth) && w.cloth>=0 && !pendingSewing(s).length && !hasManualWeaponOrder;
+}
+function getHarshThermalNeed(s:GameState):{
+  needsDesertHeatGear:boolean;
+  needsTundraColdGear:boolean;
+  uncoveredHeatCount:number;
+  uncoveredColdCount:number;
+} {
+  const crew=s.pawns.filter(p=>local(p) && !p.layerLocked);
+  const air=getAmbientTemperature(s);
+  const desertHot=
+    s.biome==='desert' &&
+    (air>=27 || s.season==='summer' || s.season==='spring' || s.weather?.type==='heatwave');
+  const tundraCold=s.biome==='tundra' || (s.season==='winter' && air<=9);
+  const shelf=s.wardrobe?.shelf ?? [];
+  const transit=s.stockDelivery?.items ?? [];
+
+  const shelfWraps=
+    shelf.filter(c=>c.pattern==='wrap' && c.condition>25).length +
+    transit.filter(o=>o.coat?.pattern==='wrap').length;
+  const uncoveredHeatRaw=desertHot
+    ? crew.filter(p=>!p.worn || p.worn.pattern!=='wrap' || p.worn.condition<=25).length
+    : 0;
+  const uncoveredHeatCount=Math.max(0,uncoveredHeatRaw-shelfWraps);
+
+  const wantsParka=s.biome==='tundra' && Boolean(s.research.unlocked.weaving);
+  const shelfWarm=
+    shelf.filter(c=>c.condition>25 && (wantsParka ? c.pattern==='parka' : c.pattern!=='wrap')).length +
+    transit.filter(o=>o.coat && (wantsParka ? o.coat.pattern==='parka' : o.coat.pattern!=='wrap')).length;
+  const uncoveredColdRaw=tundraCold
+    ? crew.filter(
+        p=>!p.worn || p.worn.condition<=25 || p.worn.pattern==='wrap' || (wantsParka && p.worn.pattern!=='parka')
+      ).length
+    : 0;
+  const uncoveredColdCount=Math.max(0,uncoveredColdRaw-shelfWarm);
+
+  return {
+    needsDesertHeatGear:desertHot && uncoveredHeatCount>0,
+    needsTundraColdGear:tundraCold && uncoveredColdCount>0,
+    uncoveredHeatCount,
+    uncoveredColdCount,
+  };
+}
+function materials(s:GameState) {
   const air=getAmbientTemperature(s);
   const coldSeason=air<=9 || s.season==='winter' || s.season==='autumn';
   // Keep straw for winter coats while any unlocked resident still lacks a healthy warm layer.
   const needsWarmCoat=coldSeason && s.pawns.some(p=>local(p) && !p.layerLocked &&
     (!p.worn || p.worn.pattern==='wrap' || p.worn.condition<=25));
-  // Player manual weapon orders still take precedence, while auto-quota weapon orders never block tailoring.
-  const hasManualWeaponOrder=Boolean(s.weaponOrders?.items?.some(o=>!o.autoQuota));
-  return heads>0 && s.resources.meal-mealHeld(s)>=heads && Number.isSafeInteger(w.fiber) && w.fiber>=0 &&
-    Number.isSafeInteger(w.cloth) && w.cloth>=0 && !pendingSewing(s).length &&
-    !needsWarmCoat && !hasManualWeaponOrder;
+  return hasThermalTailoringMaterials(s) && !needsWarmCoat;
 }
 const bench=(s:GameState)=>sewingSpots(s,'gloves').find(t=>t.structure?.type==='sewing_table' &&
   withinArea(s,t,s.autonomy!.policy.radius));
@@ -819,17 +872,29 @@ export function ensureAutoSupplyQuotas(
   // ahead of non-boosted tools/picks so workshop batches never starve Bolt Rifle forging!
   const craftStations=hasWeaponCraftStation(s);
   const wCovInit=countColonyWeaponCoverage(s);
+  const classicHarsh=isClassicHarshBiome(s);
+  const hadQueuedWeaponsAtEntry=weaponQueue(s).length>0;
   const prioritizeSurvivalWeapons=
     craftStations.hasForge &&
     Math.floor(s.resources.steel)>=40 &&
-    (wCovInit.unarmedAdults>0 || wCovInit.rangedNeeded>0);
+    (wCovInit.unarmedAdults>0 || wCovInit.rangedNeeded>0 || (classicHarsh && s.day>=3 && wCovInit.upgradeNeeded>0));
+  const prioritizeSurvivalArmor=
+    craftStations.hasForge &&
+    Boolean(s.research.unlocked.armory) &&
+    Math.floor(s.resources.steel)>=40 &&
+    !s.autoIndustry?.quotas?.armor?.paused &&
+    s.pawns.some(p=>local(p) && (p.age??18)>=18 && !p.downed && !p.gearLocked && !p.hasArmor);
   const standardQuotas=quotas.filter(q=>!q.boosted);
+  const frontIds=new Set<AutoQuotaId>([
+    ...(prioritizeSurvivalWeapons ? (['weapons'] as const) : []),
+    ...(prioritizeSurvivalArmor ? (['armor'] as const) : []),
+  ]);
   const ordered=[
     ...quotas.filter(q=>q.boosted),
-    ...(prioritizeSurvivalWeapons
+    ...(frontIds.size>0
       ? [
-          ...standardQuotas.filter(q=>q.id==='weapons'),
-          ...standardQuotas.filter(q=>q.id!=='weapons'),
+          ...standardQuotas.filter(q=>frontIds.has(q.id)),
+          ...standardQuotas.filter(q=>!frontIds.has(q.id)),
         ]
       : standardQuotas),
   ];
@@ -878,6 +943,13 @@ export function ensureAutoSupplyQuotas(
       Boolean(s.research.unlocked.armory) &&
       spareSteel>=40 &&
       unarmoredFlakAdults.length>0;
+    const allowDesertThermalGear=
+      q.id==='armor' &&
+      s.biome==='desert' &&
+      s.day>=3 &&
+      hasBasicFoodAndShelter(s) &&
+      !hadQueuedWeaponsAtEntry &&
+      livingAdults.some(p=>!p.helmet || (craftStations.any && (s.wardrobe?.cloth??0)>=80));
     const allowStrongSurplusSpareWardrobe=
       q.id==='armor' &&
       craftStations.hasForge &&
@@ -887,7 +959,7 @@ export function ensureAutoSupplyQuotas(
       (wCovLoop?.unarmedAdults ?? 0)===0 &&
       unarmoredFlakAdults.length===0 &&
       ((s.wardrobe?.shelf?.length ?? 0)<1 || Boolean(s.research.unlocked.armory));
-    if(!q.seeking && !q.boosted && !allowIndoorArmorySpare && !allowStrongSurplusSpareRifle && !allowForgeFlakArmor && !allowStrongSurplusSpareWardrobe){
+    if(!q.seeking && !q.boosted && !allowIndoorArmorySpare && !allowStrongSurplusSpareRifle && !allowForgeFlakArmor && !allowDesertThermalGear && !allowStrongSurplusSpareWardrobe){
       const ov=s.autoIndustry?.quotas?.[q.id];
       if(ov?.seeking)delete ov.seeking;
       continue;
@@ -925,8 +997,8 @@ export function ensureAutoSupplyQuotas(
     }
 
     // 2. Fitted Living Heirloom Weapon quota (built forge or Day 3+/surplus bench, above Combat-Readiness Steel Shield;
-    //    plus proactive real survival rifle arming when forge exists & steel >= 40 so Classic/Desert colonies never wipe
-    //    unarmed or at zero ranged weapons, and +1 spare rifle vault stocking once reserves >= 110 steel & 80 wood)
+    //    plus proactive real survival rifle/SMG arming when forge exists & steel >= 40 so Classic/Desert/Tundra colonies
+    //    never wipe unarmed or under-gunned, and +1 spare rifle vault stocking once reserves >= 110 steel & 80 wood)
     if(q.id==='weapons'){
       const wq=weaponQueue(s);
       if(wq.length>=3){skipped.push('weapons:queue_full');continue;}
@@ -964,24 +1036,31 @@ export function ensureAutoSupplyQuotas(
         spareSteel-effectiveSteelFloor,
         { allowStarterFallback: false }
       );
-      // Wave 56 Track 2: Early Classic & Desert Survival Rifle Arming when forge exists & steel >= 40
-      // (covers unarmed recruits #1-#8, zero-ranged Desert colonies, and melee-only recruits when shields are clear,
-      //  while strictly honoring Wave 11 powerShield & armorShield when defenders already hold ranged arms).
+      // Wave 56/57: Early Classic & Desert/Tundra Survival Rifle/SMG Arming when forge exists & steel >= 40.
+      // On Classic Desert/Tundra Day 3+, proactively arms EVERY adult with ranged rifles/SMGs (even upgrading
+      // starter pistols/knives/clubs without stalling behind powerShield/armorShield); on temperate/chill maps,
+      // strictly preserves Wave 11 powerShield & armorShield when defenders already hold ranged arms.
+      const urgentClassicHarshArming=
+        classicHarsh &&
+        s.day>=3 &&
+        (needsUnarmed || needsRanged || needsStarterUpgrade);
       const urgentForgeSurvivalRifle=
         !chosen &&
         stations.hasForge &&
         spareSteel>=40 &&
         hasBasicFoodAndShelter(s) &&
-        (needsUnarmed ||
+        (urgentClassicHarshArming ||
+          needsUnarmed ||
           (needsRanged && (wCov.rangedOrPending===0 || (shield.powerShield===0 && shield.armorShield===0))));
       if(urgentForgeSurvivalRifle){
         const survivalWoodFloor=Math.min(woodFloor,8);
-        const survivalSteelFloor=8; // 40 - 8 = 32 -> affords real Bolt Rifle (32 steel, 12 wood)
+        // Classic Desert/Tundra Day 3+ uses 4-steel floor so steel>=40 affords both Heavy SMG (36s, 0w) and Bolt Rifle (32s, 12w).
+        const survivalSteelFloor=classicHarsh && s.day>=3 ? 4 : 8;
         chosen=selectAutoHeirloomWeapon(
           s,
           spareWood-survivalWoodFloor,
           spareSteel-survivalSteelFloor,
-          { allowStarterFallback: needsUnarmed || wCov.rangedOrPending===0 }
+          { allowStarterFallback: needsUnarmed || wCov.rangedOrPending===0 || (classicHarsh && needsRanged) }
         );
       }
       if(!chosen && (needsUnarmed || surplusIndoorArmory)){
@@ -1025,24 +1104,106 @@ export function ensureAutoSupplyQuotas(
       continue;
     }
 
-    // 2B. Wave 56 Track 2: Real Flak Armor (Composite Vest) for EVERY living adult colonist
-    //     when forge exists, armory unlocked, and steel >= 40; plus +1 spare Coat/Armor Vault
-    //     stockpiling once all living colonists are armed/armored and reserves >= 110 steel & 80 wood.
+    // 2B. Wave 56/57: Real Flak Armor (Composite Vest) for EVERY living adult colonist
+    //     when forge exists, armory unlocked, and steel >= 40 (Day 3+ on Classic Desert/Tundra, Day 4+ elsewhere);
+    //     plus Desert Cloth Duster & Cloth Hood heat/head protection and +1 spare Coat/Armor Vault stockpiling.
     if(q.id==='armor'){
       const autonomyPausedForTest=Boolean(s.autonomy && Number.isFinite(s.autonomy.nextCheck) && s.autonomy.nextCheck>s.gameTime+1000);
-      if(!autonomyPausedForTest && s.day>=4 && weaponQueue(s).length===0 && craftStations.hasForge && s.research.unlocked.armory && spareSteel>=40 && unarmoredFlakAdults.length>0){
+      const minFlakDay=classicHarsh ? 3 : 4;
+      if(!autonomyPausedForTest && s.day>=minFlakDay && weaponQueue(s).length===0 && craftStations.hasForge && s.research.unlocked.armory && spareSteel>=40 && unarmoredFlakAdults.length>0){
         const shield=computeWeaponForgeSteelShield(s);
-        const postArmorFloor=Math.max(25,shield.powerShield);
+        const postArmorFloor=classicHarsh ? 10 : Math.max(25,shield.powerShield);
         const prioritized=[...unarmoredFlakAdults].sort(
           (a,b)=>
             Math.max(b.skills.shooting,b.skills.melee)-Math.max(a.skills.shooting,a.skills.melee) ||
             a.id.localeCompare(b.id)
         );
         for(const target of prioritized){
-          if(spareSteel<40 || spareSteel-15<postArmorFloor)break;
+          if((!classicHarsh && spareSteel<40) || spareSteel-15<postArmorFloor)break;
           if(craftFlakArmor(s,target.id)){
             spareSteel-=15;
             queued.push('armor:flak_vest');
+          }
+        }
+      }
+
+      // Wave 57 Track 4: Desert Heat & Head Protection (Cloth Duster + Reinforced Cloth Hood, 100% real costs!)
+      // Strictly respects !autonomyPausedForTest && !hadQueuedWeaponsAtEntry (Suite 110 & Suite 61 shields),
+      // while wood-fallback hood also requires weaponQueue(s).length === 0 so queued spare weapons keep exact wood budgets.
+      if(
+        !autonomyPausedForTest &&
+        s.biome==='desert' &&
+        s.day>=3 &&
+        !hadQueuedWeaponsAtEntry &&
+        hasBasicFoodAndShelter(s) &&
+        livingAdults.length>0
+      ){
+        const crafter=s.pawns
+          .filter(p=>local(p) && !p.downed && !p.drafted && (p.age??18)>=18)
+          .sort((a,b)=>(b.skills.construction??0)-(a.skills.construction??0) || a.id.localeCompare(b.id))[0];
+        if(crafter){
+          // (a) Cloth Duster (outer layer, 0.22 heatArmor, stacks with Flak Vest, 80 real cloth, smithy tier, no tech!)
+          if(craftStations.any){
+            const armoryState=getColonyPowerArmorState(s);
+            const needOuterDuster=livingAdults
+              .filter(p=>!(armoryState.colonistLoadouts[p.id]?.armor ?? []).some(
+                a=>ARMOR_CATALOG[a.id]?.occupiedLayers.includes('outer')
+              ))
+              .sort(
+                (a,b)=>
+                  Math.max(b.skills.shooting,b.skills.melee)-Math.max(a.skills.shooting,a.skills.melee) ||
+                  a.id.localeCompare(b.id)
+              );
+            for(const target of needOuterDuster){
+              const liveArmory=getColonyPowerArmorState(s);
+              const stockDuster=liveArmory.stockpile.find(
+                (it):it is ArmorInstance=>it.kind==='armor' && it.id==='cloth_duster'
+              );
+              if(stockDuster){
+                if(equipColonyPowerArmor(s,target.id,stockDuster.uid).ok){
+                  queued.push('armor:cloth_duster');
+                }
+                continue;
+              }
+              if((s.wardrobe?.cloth??0)<80)break;
+              const crafted=craftColonyPowerArmor(s,'cloth_duster',crafter.id);
+              if(crafted.ok && crafted.item){
+                equipColonyPowerArmor(s,target.id,crafted.item.uid);
+                queued.push('armor:cloth_duster');
+              } else {
+                break;
+              }
+            }
+          }
+
+          // (b) Reinforced Cloth Hood / Desert Hat (2 cloth preferred, or 4 wood above reserve; +6% armor, -20% headshot)
+          const unhelmeted=livingAdults
+            .filter(p=>!p.helmet)
+            .sort(
+              (a,b)=>
+                Math.max(b.skills.shooting,b.skills.melee)-Math.max(a.skills.shooting,a.skills.melee) ||
+                a.id.localeCompare(b.id)
+            );
+          for(const target of unhelmeted){
+            const stashedHood=(s.helmetStash ?? []).find(h=>h.kind==='cloth_hood' && h.condition>25);
+            if(stashedHood){
+              if(equipColonistHelmet(s,target.id,stashedHood.id,true)){
+                queued.push('helmet:cloth_hood');
+              }
+              continue;
+            }
+            const hasCloth=(s.wardrobe?.cloth??0)>=2;
+            const hasWoodFallback=
+              !hasCloth && weaponQueue(s).length===0 && spareWood-4>=Math.max(baseWoodReserve,30);
+            if(!hasCloth && !hasWoodFallback)break;
+            const craftedHood=craftHelmet(s,'cloth_hood',crafter);
+            if(craftedHood){
+              if(!hasCloth)spareWood-=4;
+              equipColonistHelmet(s,target.id,craftedHood.id,true);
+              queued.push('helmet:cloth_hood');
+            } else {
+              break;
+            }
           }
         }
       }
@@ -1235,17 +1396,21 @@ export function ensureAutoSupplyQuotas(
 
   // 5. Wave 22 Track 2: RimWorld 1.5/1.6 Frontier Skill Manuals (2 wood + 1 cloth)
   //    & Carved Sculptures (8 stone or 8 wood) for indoor shelves & room beauty!
+  //    Wave 57: Yield luxury cloth/wood crafts while Desert heat gear or Tundra cold gear is still needed.
   if(!weaponsOnly && s.day>=2 && hasBasicFoodAndShelter(s)){
     const idx=getColonyIndex(s);
     const crew=s.pawns.filter(local);
     const heads=crew.length;
     const w=clothStock(s);
+    const thermalNeed=getHarshThermalNeed(s);
+    const harshThermalPending=thermalNeed.needsDesertHeatGear || thermalNeed.needsTundraColdGear;
     const manualCap=Math.min(MAX_FRONTIER_MANUALS,Math.max(2,Math.ceil(heads/2)));
     const manualsNow=w.manuals?.length??0;
     if(
       (idx.structureCounts.research_bench??0)>0 &&
       manualsNow<manualCap &&
       w.cloth>=1 &&
+      !harshThermalPending &&
       spareWood>=baseWoodReserve+2 &&
       !s.autoIndustry?.quotas?.manual?.paused
     ){
@@ -1262,9 +1427,15 @@ export function ensureAutoSupplyQuotas(
       }
     }
 
+    const harshCombatPending=
+      (s.biome==='desert' || s.biome==='tundra') &&
+      s.day<=14 &&
+      (countColonyWeaponCoverage(s).rangedNeeded>0 ||
+        (Boolean(s.research.unlocked.armory) &&
+          crew.some(p=>(p.age??18)>=18 && !p.downed && !p.gearLocked && !p.hasArmor)));
     const sculptureCap=Math.min(MAX_CARVED_SCULPTURES,Math.max(2,Math.floor(heads/2)+1));
     const sculpturesNow=w.sculptures?.length??0;
-    if((idx.structureCounts.shelf??0)>0 && sculpturesNow<sculptureCap){
+    if((idx.structureCounts.shelf??0)>0 && sculpturesNow<sculptureCap && !harshThermalPending && !harshCombatPending){
       const useStone=s.resources.stone>=28;
       const useWood=!useStone && spareWood>=baseWoodReserve+30;
       if(useStone || useWood){
@@ -1288,13 +1459,18 @@ export function ensureAutoSupplyQuotas(
 /**
  * Pure planner for proactive spare coats, work gear, and cloth weaving into indoor shelves.
  * Caps spare clothes at `pop + 2` and always verifies real fiber/cloth funding (ZERO freebies).
+ * Wave 57: Prioritizes Desert heat wraps & Tundra parkas/coats strictly ahead of luxury work gear!
  */
 export function planSpareWardrobeOrder(s:GameState):{pattern:Pattern;reason:string}|null {
-  if(!permitted(s) || unsafeForBiomeResilience(s) || !materials(s))return null;
+  const thermalNeed=getHarshThermalNeed(s);
+  const harshThermalActive=thermalNeed.needsDesertHeatGear || thermalNeed.needsTundraColdGear;
+  const matsReady=harshThermalActive ? hasThermalTailoringMaterials(s) : materials(s);
+  if(!permitted(s) || unsafeForBiomeResilience(s) || !matsReady)return null;
   const idx=getColonyIndex(s);
   const hasSewingTable=(idx.structureCounts.sewing_table??0)>0;
   const hasLoom=(idx.structureCounts.loom??0)>0;
-  if(!hasSewingTable && !hasLoom)return null;
+  const hasCoatStation=hasSewingTable || (thermalNeed.needsTundraColdGear && sewingSpots(s,'coat').length>0);
+  if(!hasSewingTable && !hasLoom && !hasCoatStation)return null;
 
   const w=clothStock(s);
   const pop=Math.max(1,s.pawns.filter(local).length);
@@ -1304,19 +1480,40 @@ export function planSpareWardrobeOrder(s:GameState):{pattern:Pattern;reason:stri
   const maxSpareCoats=pop+2;
   const maxSpareGear=Math.max(2,pop);
 
-  if(hasSewingTable && coatsOnShelf<maxSpareCoats){
+  if(hasCoatStation && coatsOnShelf<maxSpareCoats){
+    const air=getAmbientTemperature(s);
+    const desertHeat=s.biome==='desert' && air>=24;
     const preferredLayer:Pattern=
       s.research.unlocked.weaving && (s.biome==='tundra' || s.season==='winter' || s.season==='autumn')
         ? 'parka'
         : s.research.unlocked.weaving && (s.biome==='desert' || s.season==='summer')
           ? 'wrap'
           : 'coat';
-    const layerOrder:Pattern[]=preferredLayer==='coat'?['coat']:[preferredLayer,'coat'];
+    const tundraAllHaveBasicCoat=
+      s.biome==='tundra' &&
+      Boolean(s.research.unlocked.weaving) &&
+      s.pawns.filter(p=>local(p) && !p.layerLocked).every(p=>Boolean(p.worn && p.worn.condition>25 && p.worn.pattern!=='wrap'));
+    const layerOrder:Pattern[]=
+      desertHeat
+        ? (s.research.unlocked.weaving ? ['wrap'] : [])
+        : preferredLayer==='parka' && tundraAllHaveBasicCoat
+          ? ['parka']
+          : preferredLayer==='coat'
+            ? ['coat']
+            : [preferredLayer,'coat'];
     for(const pat of layerOrder){
       if(!stationIssue(s,pat) && !fiberShort(s,pat)){
         return {pattern:pat,reason:`Stocking spare ${pat} (${coatsOnShelf}/${maxSpareCoats}) for indoor wardrobe shelf.`};
       }
     }
+  }
+
+  // While Desert heat gear or Tundra cold gear is urgently needed, weave fiber into cloth before luxury work kits!
+  if(harshThermalActive){
+    if(hasLoom && w.fiber>=2 && !stationIssue(s,'weave')){
+      return {pattern:'weave',reason:'Weaving fiber into cloth for biome thermal protection.'};
+    }
+    return null;
   }
 
   if(hasSewingTable && gearOnShelf<maxSpareGear){
@@ -1351,7 +1548,7 @@ function assignSpareWardrobe(s:GameState,r:Review):boolean {
   if(!plan)return false;
   const station=plan.pattern==='weave'
     ? sewingSpots(s,'weave').find(t=>withinArea(s,t,s.autonomy!.policy.radius))
-    : bench(s);
+    : bench(s) ?? (plan.pattern==='coat' ? sewingSpots(s,'coat').find(t=>withinArea(s,t,s.autonomy!.policy.radius)) : undefined);
   if(!station || !canDispatch(s,station))return false;
   const makers=s.pawns
     .filter(p=>p.job.type==='idle' && ablePawn(s,p) && knowsSewing(p) &&
@@ -1499,6 +1696,7 @@ export function stepAutonomousGearMaintenance(s: GameState): AutoGearMaintenance
 
 export const AUTO_MACHINE_CRAFT_COOLDOWN_SEC = 20;
 export const AUTO_FABRICATE_COMPONENT_TARGET = 4;
+export const AUTO_FABRICATE_ALIEN_COMPONENT_TARGET = 8;
 export const AUTO_FABRICATE_STEEL_MIN = 85;
 export const AUTO_REFINE_CHEMFUEL_TARGET = 12;
 export const AUTO_REFINE_WOOD_MIN = 95;
@@ -1550,7 +1748,7 @@ export interface AutoMachineMaintenanceResult {
 }
 
 /**
- * Wave 27/28/29 Track 3 — Autonomous Machine Maintenance, Power Grid Care & Late-Game Industrial Crafting:
+ * Wave 27/28/29/57 Track 3/4 — Autonomous Machine Maintenance, Power Grid Care & Late-Game Industrial Crafting:
  * Runs ONLY when Hands-Free Autopilot is active (`handsFreeActive(s)` and `s.autopilot?.enabled === true`)
  * and no trader care session is active (`s.care?.active?.kind !== 'trader'`) under safe camp conditions.
  * Spends 100% real costs (ZERO freebies):
@@ -1561,8 +1759,10 @@ export interface AutoMachineMaintenanceResult {
  * 1C. Toggles an operational `power_switch` ON to shed non-essential industrial load during grid
  *     deficits (`netW < -60` and `storedWh < 60`), and flips it back OFF once surplus returns
  *     (`netW >= 250` or `storedWh >= 300`) on a bounded 25s cooldown.
- * 2. Fabricates 1 Component at an operational powered `fabrication_bench` when `component < 4`,
- *    `steel >= 85`, and `weaponQueue(s).length === 0` (preserving Suite 110 steel shield) on bounded 20s cooldown.
+ * 2. Fabricates 1 Component at an operational powered `fabrication_bench` when `component < target`
+ *    (baseline 4, dynamically raised to 8 on Day 12+ with Alien salvage/decoded blueprints/carryover
+ *    or Day 14+ with Electricity unlocked), `steel >= 85`, and `weaponQueue(s).length === 0`
+ *    (preserving Suite 110 steel shield) on bounded 20s cooldown.
  * 3. Refines Chemfuel from wood at an operational powered `biofuel_refinery` when `chemfuel < 12`
  *    and `wood >= 95` on bounded 20s cooldown.
  * 4. Synthesizes Medicine at an operational non-electric `drug_lab` when `medicine < 6`,
@@ -1729,12 +1929,14 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
   const gridPowered = s.weather.type !== 'solar_flare' && getColonyPower(s).powered;
 
   // 2. Autonomous Component Fabrication at operational powered fabrication_bench
+  //    (Baseline 4 components; dynamically raised to 8 on Day 12+ Alien-active / carryover or Day 14+ electrified!)
+  const fabComponentTarget = getAutonomousComponentTarget(s);
   const hasOperationalFabBench =
     gridPowered && (idx.structureTiles.fabrication_bench ?? []).some(isOperationalTile);
   if (
     hasOperationalFabBench &&
     s.gameTime >= (machineFabricateCooldown.get(s) ?? -Infinity) &&
-    (s.resources.component ?? 0) < AUTO_FABRICATE_COMPONENT_TARGET &&
+    (s.resources.component ?? 0) < fabComponentTarget &&
     s.resources.steel >= AUTO_FABRICATE_STEEL_MIN &&
     weaponQueue(s).length === 0
   ) {
@@ -1816,9 +2018,14 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
   }
 
   // 6. Autonomous Frontier Sculpting at operational non-electric art_bench (45s bounded cooldown, Suite 110 shield)
+  //    Wave 57: Yield luxury art sculpting on Desert/Tundra while colonists still lack biome thermal protection.
   const hasOperationalArtBench = (idx.structureTiles.art_bench ?? []).some(isOperationalTile);
+  const harshArtYield =
+    (s.biome === 'desert' || s.biome === 'tundra') &&
+    (getHarshThermalNeed(s).needsDesertHeatGear || getHarshThermalNeed(s).needsTundraColdGear);
   if (
     hasOperationalArtBench &&
+    !harshArtYield &&
     s.gameTime >= (machineArtBenchCooldown.get(s) ?? -Infinity) &&
     (s.sculptures?.length ?? 0) < AUTO_SCULPT_ART_MAX_SCULPTURES &&
     s.resources.stone >= AUTO_SCULPT_ART_STONE_MIN &&
@@ -4177,13 +4384,15 @@ export function stepAutonomousCivilizationMission(
       !(activeDef!.requires ?? []).some((req) => !s.research.unlocked[req]);
     const isFreshAiDiscretionaryStudy =
       needsHardenedDefenseResearchSpine(s) &&
-      Boolean(s.research.unlocked.electricity) &&
       s.research.study?.tech === activeId &&
       activeId !== 'medicine_craft' &&
+      activeId !== 'electricity' &&
       activeId !== 'armory' &&
       activeId !== 'precision_turrets' &&
-      (s.research.progress[activeId] ?? 0) < 15 &&
-      (techRecommendation.techId === 'armory' || techRecommendation.techId === 'precision_turrets');
+      (s.research.progress[activeId] ?? 0) < 25 &&
+      (techRecommendation.techId === 'electricity' ||
+        techRecommendation.techId === 'armory' ||
+        techRecommendation.techId === 'precision_turrets');
     if (activePrereqsMet && !isFreshAiDiscretionaryStudy) {
       return {
         acted: false,
@@ -4229,15 +4438,16 @@ export function stepAutonomousCivilizationMission(
 }
 
 /**
- * Early Day 3-9 Survival Defense Research nudge on `classic` / `merciless` / `desert` / `tundra`:
- * Once `electricity` is unlocked, ensures an idle bench (or freshly auto-picked discretionary study)
- * advances directly into `armory` -> `precision_turrets` without ever overriding player tech choices.
+ * Early Day 2-9 Survival Defense Research Spine on `classic` / `merciless` / `desert` / `tundra`:
+ * Strictly prioritizes `electricity -> armory -> precision_turrets` when the research desk is idle
+ * or running a freshly auto-picked discretionary AI study, while NEVER overriding player-selected
+ * `activeTech` (Suite 106) or violating Suite 61 / Suite 105 / Suite 110 guards.
  */
-function stepEarlySurvivalDefenseResearch(s: GameState): AutoCivilizationMissionResult {
+export function stepEarlySurvivalDefenseResearch(s: GameState): AutoCivilizationMissionResult {
   if (
     s.gameOver ||
     s.victory ||
-    s.day < 3 ||
+    s.day < 2 ||
     s.day >= AUTO_CIV_MISSION_MIN_DAY ||
     !needsHardenedDefenseResearchSpine(s) ||
     !permitted(s) ||
@@ -4245,29 +4455,42 @@ function stepEarlySurvivalDefenseResearch(s: GameState): AutoCivilizationMission
     Boolean(s.care?.active) ||
     weaponQueue(s).length > 0 ||
     s.autonomy?.policy.overrides.desk === 'manual' ||
-    !s.research?.unlocked?.electricity
+    s.autonomy?.projects?.some(
+      (p) => p.goal === 'dorm' && (p.status === 'gathering' || p.status === 'building')
+    )
   ) {
     return { acted: false, reason: 'not_eligible' };
   }
   if ((getColonyIndex(s).structureCounts.research_bench ?? 0) === 0) {
     return { acted: false, reason: 'no_research_bench' };
   }
-  const targetTech: TechId | null = !s.research.unlocked.armory
-    ? 'armory'
-    : !s.research.unlocked.precision_turrets
-      ? 'precision_turrets'
-      : null;
+  const unlocked = s.research?.unlocked;
+  if (!unlocked) return { acted: false, reason: 'missing_research' };
+
+  const targetTech: TechId | null = !unlocked.electricity
+    ? 'electricity'
+    : !unlocked.armory
+      ? 'armory'
+      : !unlocked.precision_turrets
+        ? 'precision_turrets'
+        : null;
   if (!targetTech) {
     return { acted: false, reason: 'defense_techs_unlocked' };
   }
+  const def = TECH_TREE.find((t) => t.id === targetTech);
+  if (!def || (def.requires ?? []).some((req) => !unlocked[req])) {
+    return { acted: false, reason: 'missing_prereq' };
+  }
+
   const activeId = s.research.activeTech;
-  if (activeId && !s.research.unlocked[activeId]) {
+  if (activeId && !unlocked[activeId]) {
     const canPivotAiStudy =
       s.research.study?.tech === activeId &&
       activeId !== 'medicine_craft' &&
+      activeId !== 'electricity' &&
       activeId !== 'armory' &&
       activeId !== 'precision_turrets' &&
-      (s.research.progress[activeId] ?? 0) < 15;
+      (s.research.progress[activeId] ?? 0) < 25;
     if (!canPivotAiStudy) {
       return { acted: false, reason: 'active_tech_in_progress' };
     }
@@ -4275,18 +4498,20 @@ function stepEarlySurvivalDefenseResearch(s: GameState): AutoCivilizationMission
   if (s.gameTime < (civMissionTechCooldown.get(s) ?? -Infinity)) {
     return { acted: false, reason: 'cooldown' };
   }
-  const def = TECH_TREE.find((t) => t.id === targetTech);
-  if (!def) return { acted: false, reason: 'missing_def' };
   if (s.research.study && s.research.study.tech !== targetTech) {
     delete s.research.study;
   }
   s.research.activeTech = targetTech;
   civMissionTechCooldown.set(s, s.gameTime + AUTO_CIV_MISSION_TECH_COOLDOWN_SEC);
+  const note =
+    targetTech === 'electricity'
+      ? `Queued ${def.name} first on the frontier survival research spine.`
+      : `Queued ${def.name} immediately on the frontier defense research spine.`;
   return {
     acted: true,
     kind: 'select_mission_tech',
     selectedTechId: targetTech,
-    note: `Queued ${def.name} immediately after Solar & Batteries for frontier defense.`,
+    note,
   };
 }
 
@@ -5588,6 +5813,9 @@ export function stepAutopilotGeopoliticsAndFestivals(
 
 export const AUTO_COMP_FAB_MIN_DAY = 8;
 export const AUTO_COMP_FAB_TARGET = 4;
+export const AUTO_COMP_FAB_EXPANSION_MIN_DAY = 12;
+export const AUTO_COMP_FAB_ELECTRIC_EXPANSION_MIN_DAY = 14;
+export const AUTO_COMP_FAB_EXPANSION_TARGET = 8;
 export const AUTO_COMP_FAB_ALIEN_TARGET = 10;
 export const AUTO_COMP_FAB_STEEL_COST = 18;
 export const AUTO_COMP_FAB_WOOD_COST = 4;
@@ -5744,8 +5972,12 @@ function readAutoAlienAscensionState(s: GameState): {
   const aug = s as GameState & {
     livingExpansion?: { alienAscension?: unknown };
     wave46AlienAscension?: unknown;
+    wave45AlienAscension?: unknown;
   };
-  const raw = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+  const raw =
+    aug.livingExpansion?.alienAscension ??
+    aug.wave46AlienAscension ??
+    aug.wave45AlienAscension;
 
   if (typeof raw === 'string' && raw.trim().startsWith('{')) {
     const decoded = deserializeAlienTechAscension(raw);
@@ -5830,14 +6062,91 @@ function totalVaultSalvageCount(st: Readonly<AlienTechAscensionState>): number {
 }
 
 /**
- * Wave 56 Track 2 — Autopilot Component Self-Sufficiency:
+ * Wave 57 Track 4 — Pure read-only check for Day 12+ Alien / late-game component expansion demand:
+ * - Strictly `false` on Days 1-11 (keeping early/non-Alien component baseline locked at 4).
+ * - Returns `true` when `s.day >= 12` AND (Alien salvage, active Xeno-Decoding, or decoded blueprints
+ *   exist in `livingExpansion.alienAscension` / `exoplanetCarryover` / `alienTech`, OR `s.research.unlocked.electricity`
+ *   with `s.day >= 14`), enabling physical Alien facilities (`xeno_lab` 4, `xeno_forge` 5, `zero_point_gen` 6).
+ */
+export function hasAutonomousAlienComponentDemand(s: GameState): boolean {
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_COMP_FAB_EXPANSION_MIN_DAY) return false;
+
+  if (
+    dayInt >= AUTO_COMP_FAB_ELECTRIC_EXPANSION_MIN_DAY &&
+    Boolean(s.research?.unlocked?.electricity)
+  ) {
+    return true;
+  }
+
+  const alienPeek = readAutoAlienAscensionState(s);
+  if (
+    alienPeek.persisted &&
+    (totalVaultSalvageCount(alienPeek.state) > 0 ||
+      alienPeek.state.unlockedTechs.length > 0 ||
+      alienPeek.state.activeDecoding !== null)
+  ) {
+    return true;
+  }
+
+  const aug = s as GameState & {
+    livingExpansion?: {
+      exoplanetCarryover?: Record<string, unknown>;
+      alienTech?: Record<string, unknown>;
+    };
+  };
+  const hasCarryoverAlienAssets = (container: unknown): boolean => {
+    if (!container || typeof container !== 'object' || Array.isArray(container)) return false;
+    const obj = container as Record<string, unknown>;
+    for (const field of [
+      'decodedBlueprints',
+      'decodedAlienBlueprints',
+      'carriedAlienBlueprints',
+      'unlockedBlueprints',
+    ]) {
+      const arr = obj[field];
+      if (Array.isArray(arr) && arr.some((item) => typeof item === 'string' && item.trim().length > 0)) {
+        return true;
+      }
+    }
+    const salvageBag = obj.salvage ?? obj.alienSalvage;
+    if (salvageBag && typeof salvageBag === 'object' && !Array.isArray(salvageBag)) {
+      for (const v of Object.values(salvageBag as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) return true;
+      }
+    }
+    return false;
+  };
+
+  return (
+    hasCarryoverAlienAssets(aug.livingExpansion?.exoplanetCarryover) ||
+    hasCarryoverAlienAssets(aug.livingExpansion?.alienTech)
+  );
+}
+
+/**
+ * Returns the active autonomous Component stockpile target:
+ * - `4` baseline (Day 1-11 and non-Alien Day 12-13 colonies without Day 14+ electricity)
+ * - `8` when Day 12+ Alien salvage/blueprints/carryover or Day 14+ electricity demand physical Alien facilities.
+ */
+export function getAutonomousComponentTarget(s: GameState): number {
+  return hasAutonomousAlienComponentDemand(s)
+    ? AUTO_FABRICATE_ALIEN_COMPONENT_TARGET
+    : AUTO_FABRICATE_COMPONENT_TARGET;
+}
+
+/**
+ * Wave 56/57 Track 2/4 — Autopilot Component Self-Sufficiency:
  * Strictly Day 1-7 untouched. On Day 8+, ensures colonies never stall at 0 Components
- * when electric breakdowns, Hydroponics, or Alien facilities need Components:
+ * when electric breakdowns, Hydroponics, or Physical Alien facilities (`xeno_lab` 4,
+ * `xeno_forge` 5, `zero_point_gen` 6) need Components:
  * - Path 1: With operational `fabrication_bench`, `machining_table`, or (`forge` + `electricity`),
- *   `component < 4` (or up to 10/15 on Day 14+ when active Alien Ascension needs components & surplus
- *   is high), `weaponQueue === 0`, `steel >= 65`, `wood >= 45`: crafts `+1 component` for `-18 steel`
- *   and `-4 wood` on a 120s cooldown (cleared in `releaseIndustry`).
- * - Path 2 (Fallback trade purchase): With `silver >= 380`, `component < 3`, and operational
+ *   `component < target` (baseline 4; raised to 8 on Day 12+ with Alien salvage/decoded blueprints/
+ *   `exoplanetCarryover` or Day 14+ with `electricity`, and up to 10/15 on Day 14+ when unlocked
+ *   high-tier Alien gear + huge surplus exist), `weaponQueue === 0`, `steel >= 65`, `wood >= 45`:
+ *   crafts `+1 component` for `-18 steel` and `-4 wood` on a 120s cooldown (cleared in `releaseIndustry`).
+ * - Path 2 (Fallback trade purchase): With `silver >= 380`, `component < tradeTarget` (baseline 3,
+ *   raised to 8 when Day 12+ Alien/carryover or Day 14+ electrified), and operational
  *   `comms_console` or `day >= 12`: buys `+1 component` for `-45 silver` on a 180s cooldown.
  */
 export function stepAutopilotComponentFabrication(s: GameState): AutoComponentFabricationResult {
@@ -5868,14 +6177,17 @@ export function stepAutopilotComponentFabrication(s: GameState): AutoComponentFa
   const availWood = Math.max(0, Math.floor(s.resources.wood ?? 0));
   const availSilver = Math.max(0, Math.floor(s.resources.silver ?? 0));
 
-  // Base target is 4; expand up to 10 (or 15 for unlocked Exo-Armor) on Day 14+ when active Alien Ascension
-  // needs components and steel/wood surplus is high, keeping early/non-alien colonies strictly capped at 4.
-  let craftTarget = AUTO_COMP_FAB_TARGET;
-  if (dayInt >= AUTO_ALIEN_ASCENSION_MIN_DAY && availSteel >= 120 && availWood >= 80) {
+  // Baseline target is 4 (trade fallback 3). When Day 12+ has Alien salvage/decoded blueprints/carryover
+  // OR Day 14+ has electricity unlocked, dynamically raise both targets to 8 components so xeno_lab (4),
+  // xeno_forge (5), and zero_point_gen (6) are reliably funded with 100% real costs!
+  const alienCompDemand = hasAutonomousAlienComponentDemand(s);
+  let craftTarget = alienCompDemand ? AUTO_COMP_FAB_EXPANSION_TARGET : AUTO_COMP_FAB_TARGET;
+  if (alienCompDemand && dayInt >= AUTO_ALIEN_ASCENSION_MIN_DAY && availSteel >= 160 && availWood >= 90) {
     const alienPeek = readAutoAlienAscensionState(s);
     if (
       alienPeek.persisted &&
-      (totalVaultSalvageCount(alienPeek.state) > 0 || alienPeek.state.unlockedTechs.length > 0)
+      (alienPeek.state.unlockedTechs.includes('adaptive_phase_exo_armor') ||
+        alienPeek.state.unlockedTechs.includes('singularity_arc_cannon'))
     ) {
       craftTarget =
         alienPeek.state.unlockedTechs.includes('adaptive_phase_exo_armor') && availSteel >= 200
@@ -5883,6 +6195,7 @@ export function stepAutopilotComponentFabrication(s: GameState): AutoComponentFa
           : AUTO_COMP_FAB_ALIEN_TARGET;
     }
   }
+  const tradeTarget = alienCompDemand ? AUTO_COMP_FAB_EXPANSION_TARGET : AUTO_COMP_FAB_TRADE_TARGET;
 
   const idx = getColonyIndex(s);
   const craftStation: 'fabrication_bench' | 'machining_table' | 'forge' | null =
@@ -5930,9 +6243,10 @@ export function stepAutopilotComponentFabrication(s: GameState): AutoComponentFa
     }
   }
 
-  // Fallback trade purchase: silver >= 380, component < 3, and operational comms_console or day >= 12
+  // Fallback trade purchase: silver >= 380, component < tradeTarget (3 baseline, 8 when Day 12+ Alien/carryover
+  // or Day 14+ electricity), and operational comms_console or day >= 12 (-45 real Silver, zero arbitrage).
   if (
-    curComp < AUTO_COMP_FAB_TRADE_TARGET &&
+    curComp < tradeTarget &&
     availSilver >= AUTO_COMP_FAB_TRADE_MIN_SILVER &&
     (hasOperationalCommsConsole(s) || dayInt >= AUTO_COMP_FAB_TRADE_MIN_DAY)
   ) {
@@ -6427,7 +6741,7 @@ export function stepAutopilotAlienAscension(s: GameState): AutoAlienAscensionRes
 
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
-  stepAutoEquip(s,unsafe);
+  stepAutoEquip(s,unsafeForBiomeResilience);
   const prev=reviews.get(s);
   const elapsed=prev?.lastTime!==undefined ? Math.max(0,s.gameTime-prev.lastTime) : 0;
   if(elapsed>0 && s.passiveBatches?.items?.length){
@@ -6490,9 +6804,14 @@ export function stepAutoIndustry(s:GameState) {
       isElectricMachineStructure(stType as StructureType) &&
       (tiles ?? []).some(t=>Boolean(t.structure?.brokenDown))
   );
+  const effectiveBenchCompTarget=getAutonomousComponentTarget(s);
+  const benchCanCraftSoon=
+    hasPoweredFabBench &&
+    (s.resources.component ?? 0) < effectiveBenchCompTarget &&
+    (s.resources.steel >= AUTO_FABRICATE_STEEL_MIN || !hasAutonomousAlienComponentDemand(s));
   const deferCompFabToBench=
     machineMaint.acted ||
-    (hasPoweredFabBench && (s.resources.component ?? 0) < AUTO_FABRICATE_COMPONENT_TARGET) ||
+    benchCanCraftSoon ||
     (!prev && hasBrokenElectricMachine && (s.resources.component ?? 0) === 0);
   const compFab=deferCompFabToBench
     ? { acted: false, componentsGained: 0, steelSpent: 0, woodSpent: 0, silverSpent: 0 }
@@ -6572,6 +6891,7 @@ export function stepAutoIndustry(s:GameState) {
     hasForgeNow &&
     s.resources.steel>=40 &&
     (wCovStep.rangedNeeded>0 ||
+      (isClassicHarshBiome(s) && s.day>=3 && wCovStep.upgradeNeeded>0) ||
       (Boolean(s.research.unlocked.armory) &&
         !s.autoIndustry?.quotas?.armor?.paused &&
         s.pawns.some(p=>local(p) && (p.age??18)>=18 && !p.downed && !p.gearLocked && !p.hasArmor)));
@@ -6584,9 +6904,26 @@ export function stepAutoIndustry(s:GameState) {
       : {queued:[] as string[],skipped:[] as string[],manualsAuthored:0};
   const task=s.pawns.find(p=>p.job.type==='tailor');
   if(task){r.note=task.name+' · '+task.job.label;return;}
+  const thermalNeedStep=getHarshThermalNeed(s);
+  if(thermalNeedStep.needsDesertHeatGear || thermalNeedStep.needsTundraColdGear){
+    if(assignSpareWardrobe(s,r))return;
+  }
   if(!materials(s)){
     r.note=autoRes.queued.length?'Queued '+autoRes.queued.join(', ')+'.':'Meals, warm clothes and player orders come first.';
     return;
+  }
+  if(
+    (s.biome==='desert' || s.biome==='tundra') &&
+    (thermalNeedStep.needsDesertHeatGear || thermalNeedStep.needsTundraColdGear)
+  ){
+    const wStock=clothStock(s);
+    const clothEquiv=wStock.cloth+Math.floor(wStock.fiber/2);
+    if(clothEquiv<8){
+      r.note=autoRes.queued.length
+        ? 'Standing quotas queued '+autoRes.queued.join(', ')+'.'
+        : 'Saving cloth and fiber for biome thermal protection before work kits.';
+      return;
+    }
   }
   const proposal=choose(s);
   if(!proposal){
