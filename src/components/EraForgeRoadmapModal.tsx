@@ -2,17 +2,22 @@ import { useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
+  Building2,
   CheckCircle2,
   Circle,
   Cog,
   Compass,
+  Cpu,
   Flame,
+  GraduationCap,
   Hammer,
+  Rocket,
   Shield,
   Snowflake,
   Sparkles,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { evaluateCivilizationPhase, type CivilizationPhaseStatus } from '../game/ai/neighborhood';
 import { getBestColonyStorageModifier, type StorageShelfLifeReport } from '../game/ai/roomDynamics';
@@ -27,6 +32,7 @@ import {
   getAvailableProstheticStock,
   type ForgeableProstheticKind,
 } from '../game/combat/tacticalMedicine17';
+import { getAlienPhysicalGridSummary, type AlienPhysicalMachineCounts } from '../game/engine';
 import { listTrackedItems } from '../game/production/itemLineage';
 import {
   getColonyToolQuality,
@@ -42,6 +48,13 @@ import {
   writeExpertManual,
   type ExpertManual,
 } from '../game/production/supplyLogistics15';
+import { getCityMasterplanReport } from '../game/systems/cityMasterplan';
+import {
+  CIVILIZATION_STAGES,
+  evaluateCivilizationMission,
+  type CivilizationStageNumber,
+  type CivilizationStageProgress,
+} from '../game/systems/civilizationMissionDirector';
 import type { GameState, Pawn, SkillKey } from '../game/types';
 
 export type CivilizationEraId =
@@ -704,6 +717,360 @@ export function buildCivilizationEraViewModel(state: GameState): CivilizationEra
   };
 }
 
+export type Wave49SpecializedRoomId =
+  | 'residential'
+  | 'workshop'
+  | 'storage'
+  | 'schoolhouse'
+  | 'civic'
+  | 'xeno';
+
+export interface Wave49SpecializedRoomDisplay {
+  id: Wave49SpecializedRoomId;
+  label: 'Residential' | 'Workshop' | 'Storage' | 'Schoolhouse' | 'Civic' | 'Alien Forge';
+  count: number;
+  active: boolean;
+}
+
+export type Wave49AlienFacilityId =
+  | 'xenoLab'
+  | 'xenoForge'
+  | 'androidCradle'
+  | 'synthKitchen'
+  | 'zeroPointGen'
+  | 'bioAlloyWall';
+
+export interface Wave49AlienFacilityDisplay {
+  id: Wave49AlienFacilityId;
+  label:
+    | 'Xeno-Decoding Lab'
+    | 'Xeno-Forge Foundry'
+    | 'Android Ascension Cradle'
+    | 'Molecular Synth-Kitchen'
+    | 'Zero-Point Reactor'
+    | 'Bio-Alloy Citadel Walls';
+  built: number;
+  operational: number;
+  broken: number;
+  statusLabel: string;
+}
+
+export interface Wave49CivMasterplanViewModel {
+  stage: CivilizationStageNumber;
+  totalStages: 7;
+  stageBadge: string;
+  stageTitle: string;
+  eraLabel: string;
+  stageProgressPct: number;
+  overallProgressPct: number;
+  nextObjective: string;
+  activeBottleneck: string | null;
+  stages: CivilizationStageProgress[];
+  layoutScore: number;
+  avenueCompletionPct: number;
+  pavedAvenueTiles: number;
+  primaryAvenueTiles: number;
+  stoneAvenueTiles: number;
+  avenueEncroachments: number;
+  specializedRooms: Wave49SpecializedRoomDisplay[];
+  activeDistrictCategories: number;
+  totalSpecializedRooms: number;
+  nextPlannedRoomName: string | null;
+  nextPlannedRoomReason: string | null;
+  schoolhouseRoomCount: number;
+  schoolDeskBuilt: number;
+  schoolDeskOperational: number;
+  schoolhouseActive: boolean;
+  schoolhouseStatusLabel: string;
+  alienFacilities: Wave49AlienFacilityDisplay[];
+  totalAlienMachinesBuilt: number;
+  totalAlienMachinesOperational: number;
+  zeroPointReactorsBuilt: number;
+  zeroPointReactorsOperational: number;
+  zeroPointPowerW: number;
+  zeroPointPowerLabel: string;
+  alienElectricDemandW: number;
+  bioAlloyWallCount: number;
+  gridPowered: boolean;
+  solarFlare: boolean;
+  summaryLine: string;
+}
+
+function formatCommaInt(value: number): string {
+  const safe = Number.isFinite(value) ? Math.round(value) : 0;
+  return safe.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function hasValidWave49TileGrid(state: GameState | null | undefined): boolean {
+  return Boolean(
+    state &&
+      Array.isArray(state.tiles) &&
+      state.tiles.length > 0 &&
+      typeof state.width === 'number' &&
+      Number.isFinite(state.width) &&
+      state.width > 0 &&
+      typeof state.height === 'number' &&
+      Number.isFinite(state.height) &&
+      state.height > 0 &&
+      Array.isArray(state.tiles[0]) &&
+      state.tiles[0].length > 0
+  );
+}
+
+function formatAlienMachineStatus(counts: AlienPhysicalMachineCounts): string {
+  if (counts.built <= 0) return 'Not Built';
+  if (counts.broken > 0) {
+    return `${counts.operational}/${counts.built} Online · ${counts.broken} Broken`;
+  }
+  return `${counts.operational}/${counts.built} Online`;
+}
+
+function formatZeroPointStatus(
+  counts: AlienPhysicalMachineCounts,
+  zeroPointPowerW: number,
+  solarFlare: boolean
+): string {
+  if (counts.built <= 0) return '0 Built · +5,000W/Unit';
+  if (solarFlare) return `0/${counts.built} · Solar Flare`;
+  if (counts.operational > 0) {
+    return `${counts.operational}/${counts.built} · +${formatCommaInt(zeroPointPowerW)}W`;
+  }
+  return `0/${counts.built} Online`;
+}
+
+function formatBioAlloyWallStatus(counts: AlienPhysicalMachineCounts): string {
+  if (counts.built <= 0) return '0 Built';
+  return `${counts.operational}/${counts.built} Intact`;
+}
+
+const ZERO_MACHINE_COUNTS: AlienPhysicalMachineCounts = Object.freeze({
+  built: 0,
+  operational: 0,
+  broken: 0,
+});
+
+/**
+ * Pure zero-mutation Wave 49 Civilization Mission, Master City Grid,
+ * Indoor Children's Schoolhouse, and Physical Alien Facility view model.
+ * Reads ONLY pure helpers (`evaluateCivilizationMission`, `getCityMasterplanReport`,
+ * `getAlienPhysicalGridSummary`) with zero `liveRuntimeBridge` imports and zero writes.
+ */
+export function buildWave49CivMasterplanViewModel(state: GameState): Wave49CivMasterplanViewModel {
+  const validGrid = hasValidWave49TileGrid(state);
+  const validMission = Boolean(
+    validGrid &&
+      Array.isArray(state?.pawns) &&
+      state?.resources &&
+      state?.research?.unlocked
+  );
+
+  const mission = validMission
+    ? evaluateCivilizationMission(state)
+    : {
+        stage: 1 as CivilizationStageNumber,
+        stageTitle: CIVILIZATION_STAGES[0].title,
+        eraLabel: CIVILIZATION_STAGES[0].eraLabel,
+        progressPct: 0,
+        stageProgressPct: 0,
+        overallProgressPct: 0,
+        nextObjective: 'Build enclosed shelter walls and beds for every colonist.',
+        activeBottleneck: 'Colonists still need sheltered beds under a roof.',
+        recommendedPriorityJob: 'build' as const,
+        recommendedTechId: null,
+        stages: CIVILIZATION_STAGES.map((s) => ({
+          stage: s.stage,
+          title: s.title,
+          completed: false,
+          progressPct: 0,
+          metCriteria: 0,
+          totalCriteria: s.stage === 7 ? 6 : s.stage === 6 ? 3 : 4,
+        })),
+      };
+
+  const masterplan = validGrid
+    ? getCityMasterplanReport(state)
+    : {
+        layoutScore: 0,
+        avenueCompletionPct: 0,
+        primaryAvenueTiles: 0,
+        pavedAvenueTiles: 0,
+        stoneAvenueTiles: 0,
+        avenueEncroachments: 0,
+        specializedRooms: {
+          residential: 0,
+          workshop: 0,
+          storage: 0,
+          schoolhouse: 0,
+          civic: 0,
+          xeno: 0,
+          total: 0,
+        },
+        xenoFacilitiesBuilt: 0,
+        nextPlannedRoom: {
+          id: 'residential_dorm',
+          name: 'Residential Dormitory',
+          district: 'residential_row' as const,
+          reason: 'Establish enclosed housing in Residential Row facing the Grand Boulevard.',
+        },
+        summary: 'Masterplan Score 0/100 · Avenues 0% paved · 0 specialized rooms (0/6 districts active)',
+      };
+
+  const alienGrid = validGrid
+    ? getAlienPhysicalGridSummary(state)
+    : {
+        xenoLab: ZERO_MACHINE_COUNTS,
+        xenoForge: ZERO_MACHINE_COUNTS,
+        androidCradle: ZERO_MACHINE_COUNTS,
+        synthKitchen: ZERO_MACHINE_COUNTS,
+        zeroPointGen: ZERO_MACHINE_COUNTS,
+        bioAlloyWall: ZERO_MACHINE_COUNTS,
+        dreamDome: ZERO_MACHINE_COUNTS,
+        gravPad: ZERO_MACHINE_COUNTS,
+        phaseGate: ZERO_MACHINE_COUNTS,
+        schoolDesk: ZERO_MACHINE_COUNTS,
+        totalAlienMachinesBuilt: 0,
+        totalAlienMachinesOperational: 0,
+        zeroPointPowerW: 0,
+        alienElectricDemandW: 0,
+        bioAlloyWallCount: 0,
+        schoolDeskCount: 0,
+        gridPowered: false,
+        solarFlare: false,
+      };
+
+  const spec = masterplan.specializedRooms;
+  const specializedRooms: Wave49SpecializedRoomDisplay[] = [
+    { id: 'residential', label: 'Residential', count: spec.residential, active: spec.residential > 0 },
+    { id: 'workshop', label: 'Workshop', count: spec.workshop, active: spec.workshop > 0 },
+    { id: 'storage', label: 'Storage', count: spec.storage, active: spec.storage > 0 },
+    { id: 'schoolhouse', label: 'Schoolhouse', count: spec.schoolhouse, active: spec.schoolhouse > 0 },
+    { id: 'civic', label: 'Civic', count: spec.civic, active: spec.civic > 0 },
+    { id: 'xeno', label: 'Alien Forge', count: spec.xeno, active: spec.xeno > 0 },
+  ];
+  const activeDistrictCategories = specializedRooms.filter((r) => r.active).length;
+
+  const schoolhouseRoomCount = spec.schoolhouse;
+  const schoolDeskBuilt = alienGrid.schoolDesk.built;
+  const schoolDeskOperational = alienGrid.schoolDesk.operational;
+  const schoolhouseActive = schoolhouseRoomCount > 0 && schoolDeskOperational > 0;
+  const schoolhouseStatusLabel = schoolhouseActive
+    ? `Active (${schoolDeskOperational} ${schoolDeskOperational === 1 ? 'Desk' : 'Desks'})`
+    : schoolDeskBuilt > 0 && schoolhouseRoomCount === 0
+      ? 'Desk Outdoors · Enclose Classroom'
+      : schoolDeskBuilt > 0
+        ? 'Desk Needs Repair'
+        : 'Not Built';
+
+  const zeroPointPowerLabel = alienGrid.solarFlare && alienGrid.zeroPointGen.built > 0
+    ? '0W · Solar Flare'
+    : alienGrid.zeroPointPowerW > 0
+      ? `+${formatCommaInt(alienGrid.zeroPointPowerW)}W Clean Power`
+      : '0W · +5,000W per Reactor';
+
+  const alienFacilities: Wave49AlienFacilityDisplay[] = [
+    {
+      id: 'xenoLab',
+      label: 'Xeno-Decoding Lab',
+      built: alienGrid.xenoLab.built,
+      operational: alienGrid.xenoLab.operational,
+      broken: alienGrid.xenoLab.broken,
+      statusLabel: formatAlienMachineStatus(alienGrid.xenoLab),
+    },
+    {
+      id: 'xenoForge',
+      label: 'Xeno-Forge Foundry',
+      built: alienGrid.xenoForge.built,
+      operational: alienGrid.xenoForge.operational,
+      broken: alienGrid.xenoForge.broken,
+      statusLabel: formatAlienMachineStatus(alienGrid.xenoForge),
+    },
+    {
+      id: 'androidCradle',
+      label: 'Android Ascension Cradle',
+      built: alienGrid.androidCradle.built,
+      operational: alienGrid.androidCradle.operational,
+      broken: alienGrid.androidCradle.broken,
+      statusLabel: formatAlienMachineStatus(alienGrid.androidCradle),
+    },
+    {
+      id: 'synthKitchen',
+      label: 'Molecular Synth-Kitchen',
+      built: alienGrid.synthKitchen.built,
+      operational: alienGrid.synthKitchen.operational,
+      broken: alienGrid.synthKitchen.broken,
+      statusLabel: formatAlienMachineStatus(alienGrid.synthKitchen),
+    },
+    {
+      id: 'zeroPointGen',
+      label: 'Zero-Point Reactor',
+      built: alienGrid.zeroPointGen.built,
+      operational: alienGrid.zeroPointGen.operational,
+      broken: alienGrid.zeroPointGen.broken,
+      statusLabel: formatZeroPointStatus(
+        alienGrid.zeroPointGen,
+        alienGrid.zeroPointPowerW,
+        alienGrid.solarFlare
+      ),
+    },
+    {
+      id: 'bioAlloyWall',
+      label: 'Bio-Alloy Citadel Walls',
+      built: alienGrid.bioAlloyWall.built,
+      operational: alienGrid.bioAlloyWall.operational,
+      broken: alienGrid.bioAlloyWall.broken,
+      statusLabel: formatBioAlloyWallStatus(alienGrid.bioAlloyWall),
+    },
+  ];
+
+  const stageBadge = `Stage ${mission.stage}/7`;
+  const summaryLine =
+    `${stageBadge} · ${mission.stageTitle} (${mission.overallProgressPct}%) · ` +
+    `Grid ${masterplan.layoutScore}/100 · Avenues ${masterplan.avenueCompletionPct}% · ` +
+    `Schoolhouse: ${schoolhouseActive ? 'Active' : 'Pending'} · ` +
+    `Zero-Point: ${alienGrid.zeroPointPowerW > 0 ? `+${formatCommaInt(alienGrid.zeroPointPowerW)}W` : '0W'}`;
+
+  return {
+    stage: mission.stage,
+    totalStages: 7,
+    stageBadge,
+    stageTitle: mission.stageTitle,
+    eraLabel: mission.eraLabel,
+    stageProgressPct: mission.stageProgressPct,
+    overallProgressPct: mission.overallProgressPct,
+    nextObjective: mission.nextObjective,
+    activeBottleneck: mission.activeBottleneck,
+    stages: mission.stages,
+    layoutScore: masterplan.layoutScore,
+    avenueCompletionPct: masterplan.avenueCompletionPct,
+    pavedAvenueTiles: masterplan.pavedAvenueTiles,
+    primaryAvenueTiles: masterplan.primaryAvenueTiles,
+    stoneAvenueTiles: masterplan.stoneAvenueTiles,
+    avenueEncroachments: masterplan.avenueEncroachments,
+    specializedRooms,
+    activeDistrictCategories,
+    totalSpecializedRooms: spec.total,
+    nextPlannedRoomName: masterplan.nextPlannedRoom?.name ?? null,
+    nextPlannedRoomReason: masterplan.nextPlannedRoom?.reason ?? null,
+    schoolhouseRoomCount,
+    schoolDeskBuilt,
+    schoolDeskOperational,
+    schoolhouseActive,
+    schoolhouseStatusLabel,
+    alienFacilities,
+    totalAlienMachinesBuilt: alienGrid.totalAlienMachinesBuilt,
+    totalAlienMachinesOperational: alienGrid.totalAlienMachinesOperational,
+    zeroPointReactorsBuilt: alienGrid.zeroPointGen.built,
+    zeroPointReactorsOperational: alienGrid.zeroPointGen.operational,
+    zeroPointPowerW: alienGrid.zeroPointPowerW,
+    zeroPointPowerLabel,
+    alienElectricDemandW: alienGrid.alienElectricDemandW,
+    bioAlloyWallCount: alienGrid.bioAlloyWallCount,
+    gridPowered: alienGrid.gridPowered,
+    solarFlare: alienGrid.solarFlare,
+    summaryLine,
+  };
+}
+
 function tierBadgeClass(tier: ToolQualityTier): string {
   if (tier >= 3) return 'bg-[#E8AD55]/25 text-[#FFD584] border-[#E8AD55]/60';
   if (tier === 2) return 'bg-[#71BD88]/20 text-[#9BE3B2] border-[#71BD88]/50';
@@ -881,7 +1248,7 @@ export function ProstheticsAndManualsPanel({
                       setNotice(res.reason ?? `Cannot forge ${row.shortName}.`);
                     }
                   }}
-                  className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-xs font-bold disabled:opacity-45 disabled:text-slate-400 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5"
                 >
                   <Hammer size={13} aria-hidden="true" />
                   <span>Forge {row.shortName}</span>
@@ -1002,7 +1369,7 @@ export function ProstheticsAndManualsPanel({
                   setNotice(res.reason);
                 }
               }}
-              className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold disabled:opacity-45 shrink-0"
+              className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold disabled:opacity-45 disabled:text-slate-400 shrink-0"
             >
               Write Manual
             </button>
@@ -1036,6 +1403,7 @@ export function EraForgeRoadmapModal({
   if (!open) return null;
 
   const vm = buildCivilizationEraViewModel(state);
+  const civMasterplan = buildWave49CivMasterplanViewModel(state);
 
   return (
     <div
@@ -1096,6 +1464,222 @@ export function EraForgeRoadmapModal({
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
           {tab === 'era' && (
             <>
+              {/* Wave 49: 7-Stage Civilization Mission, Master City Grid, Schoolhouse & Alien Facilities */}
+              <section
+                data-testid="wave49-civ-mission-city-panel"
+                aria-label="Civilization Mission, Master City Grid, Schoolhouse and Alien Production"
+                className="rounded-xl bg-gradient-to-br from-[#192830] via-[#152229] to-[#111B20] border border-[#71BD88]/35 p-3 space-y-3 min-w-0 overflow-hidden"
+              >
+                {/* 1. 7-Stage Civilization Mission Bar */}
+                <div
+                  data-testid="wave49-civ-mission-bar"
+                  className="rounded-lg bg-[#101A1F]/90 border border-[#E8AD55]/30 p-2.5 space-y-2 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E8AD55]/20 border border-[#E8AD55]/55 text-[#FFD584] text-[10px] font-extrabold uppercase tracking-wider whitespace-nowrap shrink-0">
+                        <Rocket size={11} aria-hidden="true" />
+                        <span>{civMasterplan.stageBadge}</span>
+                      </span>
+                      <strong className="text-xs text-[#F5EFE2] truncate">
+                        {civMasterplan.stageTitle}
+                      </strong>
+                    </div>
+                    <span className="rf-nums text-[11px] font-bold text-[#9BE3B2] whitespace-nowrap shrink-0">
+                      {civMasterplan.overallProgressPct}% Overall · Stage {civMasterplan.stageProgressPct}%
+                    </span>
+                  </div>
+
+                  {/* 7-Stage Progress Meter */}
+                  <div
+                    className="grid grid-cols-7 gap-1"
+                    role="progressbar"
+                    aria-label={`Civilization Mission ${civMasterplan.stageBadge} ${civMasterplan.overallProgressPct}%`}
+                    aria-valuenow={civMasterplan.overallProgressPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    {civMasterplan.stages.map((st) => {
+                      const isCurrent = st.stage === civMasterplan.stage && !st.completed;
+                      return (
+                        <div
+                          key={st.stage}
+                          title={`Stage ${st.stage}/7: ${st.title} (${st.progressPct}%)`}
+                          className={`h-2 rounded-full overflow-hidden border ${
+                            st.completed
+                              ? 'bg-[#71BD88] border-[#8EE3A8]/70'
+                              : isCurrent
+                                ? 'bg-[#E8AD55]/25 border-[#E8AD55]/75'
+                                : 'bg-black/45 border-white/10'
+                          }`}
+                        >
+                          {isCurrent && (
+                            <div
+                              className="h-full bg-[#E8AD55]"
+                              style={{ width: `${Math.max(12, st.progressPct)}%` }}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="rounded-md bg-[#18262D]/85 border border-white/10 px-2.5 py-1.5 space-y-0.5 min-w-0">
+                    <div className="text-[11px] text-[#EEF4F4] leading-snug">
+                      <span className="font-bold text-[#FFD584]">Next Objective: </span>
+                      <span>{civMasterplan.nextObjective}</span>
+                    </div>
+                    {civMasterplan.activeBottleneck && (
+                      <div className="text-[10px] text-[#B7C9CB] leading-snug">
+                        Focus: {civMasterplan.activeBottleneck}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 2. Master City Grid & Indoor Children's Schoolhouse Card */}
+                <div
+                  data-testid="wave49-master-city-school-card"
+                  className="rounded-lg bg-[#101A1F]/90 border border-[#65B5CE]/30 p-2.5 space-y-2 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Building2 size={14} aria-hidden="true" className="text-[#8EE1FA] shrink-0" />
+                      <span className="font-bold uppercase tracking-wide text-[#8EE1FA] text-[11px] truncate">
+                        Master City Grid &amp; Schoolhouse
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                      <span
+                        data-testid="wave49-grid-score-badge"
+                        className="px-2 py-0.5 rounded-md bg-[#65B5CE]/20 border border-[#65B5CE]/45 text-[#B4EEFF] text-[10px] font-extrabold rf-nums whitespace-nowrap shrink-0"
+                      >
+                        Grid Score {civMasterplan.layoutScore}/100
+                      </span>
+                      <span
+                        data-testid="wave49-avenue-pct-badge"
+                        className="px-2 py-0.5 rounded-md bg-[#71BD88]/15 border border-[#71BD88]/40 text-[#A7ECC0] text-[10px] font-bold rf-nums whitespace-nowrap shrink-0"
+                      >
+                        2-Tile Avenues {civMasterplan.avenueCompletionPct}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Specialized Rooms Grid */}
+                  <div
+                    data-testid="wave49-specialized-rooms-grid"
+                    className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 min-w-0"
+                  >
+                    {civMasterplan.specializedRooms.map((room) => (
+                      <div
+                        key={room.id}
+                        data-testid={`wave49-room-${room.id}`}
+                        className={`rounded-md px-2 py-1.5 border flex items-center justify-between gap-1.5 min-w-0 ${
+                          room.active
+                            ? 'bg-[#71BD88]/12 border-[#71BD88]/40 text-[#E6F8EC]'
+                            : 'bg-[#152026]/85 border-white/10 text-[#9BB0B2]'
+                        }`}
+                      >
+                        <span className="text-[11px] font-semibold truncate">{room.label}</span>
+                        <span className="rf-nums text-[10px] font-extrabold whitespace-nowrap shrink-0">
+                          {room.count}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Indoor Children's Schoolhouse & Playroom Status */}
+                  <div
+                    data-testid="wave49-schoolhouse-status"
+                    className={`rounded-md px-2.5 py-2 border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0 ${
+                      civMasterplan.schoolhouseActive
+                        ? 'bg-[#163128]/90 border-[#71BD88]/50 text-[#D9F9E6]'
+                        : 'bg-[#18232A]/90 border-white/10 text-[#C3D3D5]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GraduationCap
+                        size={14}
+                        aria-hidden="true"
+                        className={
+                          civMasterplan.schoolhouseActive
+                            ? 'text-[#86E5AA] shrink-0'
+                            : 'text-[#9CB3B5] shrink-0'
+                        }
+                      />
+                      <span className="text-[11px] font-bold truncate">
+                        Indoor Children&apos;s Schoolhouse &amp; Playroom
+                      </span>
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-md border text-[10px] font-bold whitespace-nowrap shrink-0 ${
+                        civMasterplan.schoolhouseActive
+                          ? 'bg-[#71BD88]/25 border-[#71BD88]/60 text-[#A7F3C4]'
+                          : 'bg-black/35 border-white/15 text-[#B8C9CB]'
+                      }`}
+                    >
+                      {civMasterplan.schoolhouseStatusLabel}
+                    </span>
+                  </div>
+
+                  {civMasterplan.nextPlannedRoomName && (
+                    <p className="text-[10px] text-[#9FB5B7] leading-snug">
+                      Next Masterplan Room: <strong className="text-[#E1ECEC]">{civMasterplan.nextPlannedRoomName}</strong>
+                    </p>
+                  )}
+                </div>
+
+                {/* 3. Physical Alien Production & Zero-Point Power Readiness Strip */}
+                <div
+                  data-testid="wave49-alien-production-strip"
+                  className="rounded-lg bg-[#101A1F]/90 border border-[#A882F5]/30 p-2.5 space-y-2 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Cpu size={14} aria-hidden="true" className="text-[#C7B0FF] shrink-0" />
+                      <span className="font-bold uppercase tracking-wide text-[#C7B0FF] text-[11px] truncate">
+                        Physical Alien Production &amp; Power
+                      </span>
+                    </div>
+                    <span
+                      data-testid="wave49-zero-point-power-badge"
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold rf-nums whitespace-nowrap shrink-0 ${
+                        civMasterplan.zeroPointPowerW > 0
+                          ? 'bg-[#22D3EE]/20 border-[#22D3EE]/55 text-[#A5F3FC]'
+                          : 'bg-black/35 border-white/15 text-[#B4C6C8]'
+                      }`}
+                    >
+                      <Zap size={11} aria-hidden="true" className="shrink-0" />
+                      <span>{civMasterplan.zeroPointPowerLabel}</span>
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0">
+                    {civMasterplan.alienFacilities.map((fac) => {
+                      const online = fac.operational > 0 && !(fac.id === 'zeroPointGen' && civMasterplan.solarFlare);
+                      return (
+                        <div
+                          key={fac.id}
+                          data-testid={`wave49-alien-facility-${fac.id}`}
+                          className={`rounded-md px-2.5 py-1.5 border flex items-center justify-between gap-2 min-w-0 ${
+                            online
+                              ? 'bg-[#1D243A]/90 border-[#A882F5]/45 text-[#EFE9FF]'
+                              : fac.built > 0
+                                ? 'bg-[#2A2216]/90 border-[#E8AD55]/40 text-[#FBE1B2]'
+                                : 'bg-[#152026]/85 border-white/10 text-[#9FB3B5]'
+                          }`}
+                        >
+                          <span className="text-[11px] font-semibold truncate">{fac.label}</span>
+                          <span className="rf-nums text-[10px] font-bold whitespace-nowrap shrink-0">
+                            {fac.statusLabel}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </section>
+
               {/* 5-Era Ladder */}
               <div className="rounded-xl bg-[#1A262B] border border-white/10 p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">

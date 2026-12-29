@@ -1,6 +1,6 @@
 import { boostOrderPriority, getAutoSupplyQuotas, setQuotaTarget } from '../autoIndustry';
 import { availableForAssignment, isAtCamp } from '../character/journey';
-import { getColonyIndex } from '../colonyIndex';
+import { getColonyIndex, markGridDirty } from '../colonyIndex';
 import { SECONDS_PER_DAY, STRUCTURES, TECH_TREE, TREE_WOOD } from '../constants';
 import {
   getRaiderCommanderSummary,
@@ -8,8 +8,11 @@ import {
   type RaiderCommanderTactic,
 } from '../combat/tacticalMedicine17';
 import {
+  addThought,
+  applyToolAtTile,
   computePawnCombatArmor,
   fabricateComponentAtBench,
+  getAlienPhysicalGridSummary,
   getAmbientTemperature,
   getColonyPower,
   getColonyPowerArmorState,
@@ -20,6 +23,7 @@ import {
   isElectricMachineStructure,
   refuelPowerGenerator,
   repairBrokenMachine,
+  runXenoForgeCraft,
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
   togglePowerSwitch,
@@ -168,6 +172,31 @@ import {
   type FrontierDomain,
   type InnovationId,
 } from '../systems/experimentalInnovation';
+import {
+  computeCityMasterplan,
+  findMasterplanAvenuePavingTiles,
+  getCityMasterplanReport,
+} from '../systems/cityMasterplan';
+import {
+  evaluateCivilizationMission,
+  type CivilizationStageNumber,
+} from '../systems/civilizationMissionDirector';
+import {
+  ALIEN_ASCENSION_SAVE_VERSION,
+  ALIEN_BLUEPRINT_CATALOG,
+  ALIEN_EQUIPMENT_IDS,
+  ALIEN_SALVAGE_CATALOG,
+  ALIEN_SALVAGE_IDS,
+  craftAlienEquipment,
+  createAlienTechAscensionState,
+  deserializeAlienTechAscension,
+  serializeAlienTechAscension,
+  type AlienBlueprintId,
+  type AlienEquipmentId,
+  type AlienSalvageId,
+  type AlienTechAscensionState,
+  type ColonyMaterialPool,
+} from '../systems/alienTechAscension';
 import {
   DIPLOMATIC_ENVOY_MEAL_COST,
   DIPLOMATIC_ENVOY_SILVER_COST,
@@ -2133,6 +2162,31 @@ export interface ProposeFrontierDoctrineDirective {
   innovationId?: InnovationId;
 }
 
+export const LEADER_ALIEN_FORGE_MIN_STEEL = 70;
+export const LEADER_ALIEN_FORGE_MIN_SILVER = 60;
+export const LEADER_EXPAND_AVENUES_MIN_DAY = 10;
+export const LEADER_EXPAND_AVENUES_MAX_TILES = 4;
+export const LEADER_EXPAND_AVENUES_MIN_WOOD = 85;
+export const LEADER_EXPAND_AVENUES_MIN_STONE = 45;
+export const LEADER_SCHOOLHOUSE_FEST_SILVER_COST = 20;
+export const LEADER_SCHOOLHOUSE_FEST_MEAL_COST = 4;
+export const LEADER_SCHOOLHOUSE_FEST_MIN_SILVER = 45;
+export const LEADER_SCHOOLHOUSE_FEST_MIN_MEAL = 12;
+export const LEADER_SCHOOLHOUSE_FEST_SCHOOL_BOOST_PCT = 20;
+export const LEADER_SCHOOLHOUSE_FEST_MOOD_BONUS = 4;
+
+export interface CommissionAlienForgeDirective {
+  itemId?: AlienEquipmentId;
+}
+
+export interface ExpandCityAvenuesDirective {
+  maxTiles?: number;
+}
+
+export interface SponsorSchoolhouseFestDirective {
+  childId?: string;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -2179,6 +2233,9 @@ export interface LeaderCivDirectives {
   fund_innovation?: boolean | string | FundInnovationDirective;
   sponsor_schooling?: boolean | SponsorSchoolingDirective;
   propose_frontier_doctrine?: boolean | FrontierDomain | InnovationId | ProposeFrontierDoctrineDirective;
+  commission_alien_forge?: boolean | AlienEquipmentId | CommissionAlienForgeDirective;
+  expand_city_avenues?: boolean | ExpandCityAvenuesDirective;
+  sponsor_schoolhouse_fest?: boolean | SponsorSchoolhouseFestDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2396,11 +2453,29 @@ export interface CivilizationContext {
   innovReady?: number;
   marriages?: number;
   schoolKids?: number;
+  civStage?: CivStageSnapshot;
+  cityGrid?: CivCityGridSnapshot;
+  alienGrid?: CivAlienGridSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
     research_focus?: TechId;
   };
+}
+
+export interface CivStageSnapshot {
+  stage: CivilizationStageNumber;
+  next?: string;
+}
+
+export interface CivCityGridSnapshot {
+  score: number;
+  schoolDesks: number;
+}
+
+export interface CivAlienGridSnapshot {
+  operational: number;
+  zeroPointW: number;
 }
 
 export interface CivFrontierTransportSnapshot {
@@ -2482,6 +2557,9 @@ export interface ActiveCivDirectivesView {
   lastInnovationFundedOutcome?: string;
   lastSchoolingSponsoredOutcome?: string;
   lastFrontierDoctrineOutcome?: string;
+  lastAlienForgeOutcome?: string;
+  lastCityAvenuesOutcome?: string;
+  lastSchoolhouseFestOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2535,6 +2613,9 @@ type StoredCivDirector = {
   lastInnovationFundedOutcome?: string;
   lastSchoolingSponsoredOutcome?: string;
   lastFrontierDoctrineOutcome?: string;
+  lastAlienForgeOutcome?: string;
+  lastCityAvenuesOutcome?: string;
+  lastSchoolhouseFestOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -3287,6 +3368,183 @@ function readWave44DynastyInnovTelemetryReadOnly(s: GameState): {
   };
 }
 
+const WAVE49_ALIEN_MAX_SAVE_BYTES = 2048;
+
+function isValidAlienEquipmentId(v: unknown): v is AlienEquipmentId {
+  return typeof v === 'string' && (ALIEN_EQUIPMENT_IDS as readonly string[]).includes(v);
+}
+
+function shortenMissionStep(raw: string, maxLen = 28): string {
+  const clean = sanitizeCouncilText(raw.replace(/_/g, ' '), 80);
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean.replace(/[.,;:!?]+$/, '').trim();
+  const sliced = clean.slice(0, maxLen);
+  const lastSpace = sliced.lastIndexOf(' ');
+  const trimmed = (lastSpace >= 12 ? sliced.slice(0, lastSpace) : sliced).replace(/[.,;:!?]+$/, '').trim();
+  return trimmed;
+}
+
+/** Pure read-only decoder of persisted AlienTechAscensionState (zero mutation, safe for Suite 108). */
+function readWave49AlienAscensionReadOnly(s: GameState): AlienTechAscensionState {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 4901));
+  const aug = s as GameState & {
+    livingExpansion?: { alienAscension?: unknown };
+    wave46AlienAscension?: unknown;
+    wave45AlienAscension?: unknown;
+  };
+  const raw = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension ?? aug.wave45AlienAscension;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return deserializeAlienTechAscension(raw);
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      if (typeof obj.p === 'string') return deserializeAlienTechAscension(obj.p);
+      if (obj.p && typeof obj.p === 'object') {
+        return deserializeAlienTechAscension(JSON.stringify(obj.p));
+      }
+    }
+    if (Array.isArray(obj.sv) && Array.isArray(obj.eq)) {
+      return deserializeAlienTechAscension(JSON.stringify(obj));
+    }
+    if (obj.salvage && typeof obj.salvage === 'object' && Array.isArray(obj.unlockedTechs)) {
+      const full = obj as Partial<AlienTechAscensionState>;
+      const seed =
+        typeof full.seed === 'number' && Number.isFinite(full.seed) ? full.seed >>> 0 : fallbackSeed;
+      const day =
+        typeof full.day === 'number' && Number.isFinite(full.day)
+          ? Math.max(1, Math.floor(full.day))
+          : fallbackDay;
+      const clone = createAlienTechAscensionState(seed, day);
+      for (const sid of ALIEN_SALVAGE_IDS) {
+        clone.salvage[sid] = Math.max(0, Math.floor(Number(full.salvage?.[sid]) || 0));
+      }
+      const seen = new Set<AlienBlueprintId>();
+      for (const id of full.unlockedTechs ?? []) {
+        if (id in ALIEN_BLUEPRINT_CATALOG && !seen.has(id)) {
+          seen.add(id);
+          clone.unlockedTechs.push(id);
+        }
+      }
+      for (const eqId of ALIEN_EQUIPMENT_IDS) {
+        clone.craftedEquipment[eqId] = Math.max(0, Math.floor(Number(full.craftedEquipment?.[eqId]) || 0));
+      }
+      if (Array.isArray(full.provenance)) {
+        clone.provenance = full.provenance.map(p => ({
+          raidDay: Math.max(1, Math.floor(p.raidDay || day)),
+          sourceFaction: sanitizeCouncilText(String(p.sourceFaction ?? 'Rival Stronghold').replace(/_/g, ' '), 24) || 'Rival Stronghold',
+          artifacts: Array.isArray(p.artifacts)
+            ? p.artifacts.filter((sid): sid is AlienSalvageId => sid in ALIEN_SALVAGE_CATALOG)
+            : [],
+          chronicleLine: sanitizeCouncilText(String(p.chronicleLine ?? '').replace(/_/g, ' '), 80),
+        }));
+      }
+      if (Array.isArray(full.chronicle)) {
+        clone.chronicle = full.chronicle.map(c => ({
+          day: Math.max(1, Math.floor(c.day || day)),
+          kind: c.kind ?? 'discovery',
+          text: sanitizeCouncilText(String(c.text ?? '').replace(/_/g, ' '), 80),
+        }));
+      }
+      return clone;
+    }
+  }
+  return createAlienTechAscensionState(fallbackSeed, fallbackDay);
+}
+
+function persistWave49AlienAscensionCompact(s: GameState, nextSt: AlienTechAscensionState): void {
+  const trimmed: AlienTechAscensionState = {
+    ...nextSt,
+    provenance: nextSt.provenance.slice(-4).map(p => ({
+      ...p,
+      sourceFaction: sanitizeCouncilText(p.sourceFaction.replace(/_/g, ' '), 20) || 'Rival Stronghold',
+      chronicleLine: sanitizeCouncilText(p.chronicleLine.replace(/_/g, ' '), 80),
+    })),
+    chronicle: nextSt.chronicle.slice(-4).map(c => ({
+      ...c,
+      text: sanitizeCouncilText(c.text.replace(/_/g, ' '), 80),
+    })),
+  };
+  const payloadObj = JSON.parse(serializeAlienTechAscension(trimmed)) as Record<string, unknown>;
+  const wrapped = {
+    v: ALIEN_ASCENSION_SAVE_VERSION,
+    d: Math.max(1, Math.floor(nextSt.day)),
+    p: payloadObj,
+  };
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  if (bytes > WAVE49_ALIEN_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch)) {
+    while (bytes > WAVE49_ALIEN_MAX_SAVE_BYTES && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > WAVE49_ALIEN_MAX_SAVE_BYTES && Array.isArray(payloadObj.pr)) {
+    while (bytes > WAVE49_ALIEN_MAX_SAVE_BYTES && payloadObj.pr.length > 0) {
+      payloadObj.pr.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave46AlienAscension?: unknown;
+  };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.alienAscension = wrapped;
+  aug.wave46AlienAscension = wrapped;
+}
+
+/** Pure read-only Wave 49 telemetry (Civilization Mission Director, Master City Grid & Physical Alien Grid). */
+function readWave49TelemetryReadOnly(s: GameState): {
+  civStage?: CivStageSnapshot;
+  cityGrid?: CivCityGridSnapshot;
+  alienGrid?: CivAlienGridSnapshot;
+} {
+  const livingCrew = s.pawns.filter(local).length;
+  const mission = evaluateCivilizationMission(s);
+  const shortNext = shortenMissionStep(mission.nextObjective, 28);
+  const civStage: CivStageSnapshot | undefined =
+    livingCrew > 0
+      ? {
+          stage: mission.stage,
+          ...(shortNext ? { next: shortNext } : {}),
+        }
+      : undefined;
+
+  const masterplan = getCityMasterplanReport(s);
+  const alienPhys = getAlienPhysicalGridSummary(s);
+
+  const hasCityGrid =
+    masterplan.specializedRooms.total > 0 ||
+    masterplan.pavedAvenueTiles > 0 ||
+    alienPhys.schoolDeskCount > 0;
+  const cityGrid: CivCityGridSnapshot | undefined = hasCityGrid
+    ? {
+        score: bounded(masterplan.layoutScore, 100, 0),
+        schoolDesks: bounded(alienPhys.schoolDeskCount, 99, 0),
+      }
+    : undefined;
+
+  const hasAlienGrid =
+    alienPhys.totalAlienMachinesOperational > 0 || alienPhys.zeroPointPowerW > 0;
+  const alienGrid: CivAlienGridSnapshot | undefined = hasAlienGrid
+    ? {
+        operational: bounded(alienPhys.totalAlienMachinesOperational, 99, 0),
+        zeroPointW: bounded(alienPhys.zeroPointPowerW, 50000, 0),
+      }
+    : undefined;
+
+  return {
+    ...(civStage ? { civStage } : {}),
+    ...(cityGrid ? { cityGrid } : {}),
+    ...(alienGrid ? { alienGrid } : {}),
+  };
+}
+
 function buildWave41TacticalSnapshotReadOnly(s: GameState): ColonyTacticalSnapshot {
   const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
   const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
@@ -3651,6 +3909,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastInnovationFundedOutcome ? { lastInnovationFundedOutcome: d.lastInnovationFundedOutcome } : {}),
     ...(d.lastSchoolingSponsoredOutcome ? { lastSchoolingSponsoredOutcome: d.lastSchoolingSponsoredOutcome } : {}),
     ...(d.lastFrontierDoctrineOutcome ? { lastFrontierDoctrineOutcome: d.lastFrontierDoctrineOutcome } : {}),
+    ...(d.lastAlienForgeOutcome ? { lastAlienForgeOutcome: d.lastAlienForgeOutcome } : {}),
+    ...(d.lastCityAvenuesOutcome ? { lastCityAvenuesOutcome: d.lastCityAvenuesOutcome } : {}),
+    ...(d.lastSchoolhouseFestOutcome ? { lastSchoolhouseFestOutcome: d.lastSchoolhouseFestOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -3740,6 +4001,9 @@ export interface CivDirectiveOutcome {
   innovationFunded?: string;
   schoolingSponsored?: string;
   frontierDoctrineProposed?: string;
+  alienForgeCommissioned?: string;
+  cityAvenuesExpanded?: string;
+  schoolhouseFestSponsored?: string;
 }
 
 function applyCallAlliesDirective(
@@ -7720,6 +7984,521 @@ export function applyCivDirectives(
     }
   }
 
+  let alienForgeCommissioned: string | undefined;
+  let cityAvenuesExpanded: string | undefined;
+  let schoolhouseFestSponsored: string | undefined;
+
+  // Wave 49A: Leader-only commission_alien_forge directive (requires operational powered xeno_forge or xeno_lab & steel >= 70, silver >= 60; delegates to real paid runXenoForgeCraft / craftAlienEquipment with 100% atomic rollback).
+  if (directives.commission_alien_forge !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Commissioning the Alien Forge requires living colonists.');
+    } else {
+      const rawForge = directives.commission_alien_forge;
+      let requestedItemId: AlienEquipmentId | undefined;
+      let validForgePayload = false;
+      if (rawForge === true) {
+        validForgePayload = true;
+      } else if (isValidAlienEquipmentId(rawForge)) {
+        validForgePayload = true;
+        requestedItemId = rawForge;
+      } else if (isPlainObject(rawForge)) {
+        const keysOk = Object.keys(rawForge).every(k => k === 'itemId');
+        const idOk = rawForge.itemId === undefined || isValidAlienEquipmentId(rawForge.itemId);
+        if (keysOk && idOk) {
+          validForgePayload = true;
+          requestedItemId = rawForge.itemId as AlienEquipmentId | undefined;
+        }
+      }
+
+      if (!validForgePayload) {
+        rejected.push('Invalid commission_alien_forge payload rejected.');
+      } else {
+        const alienPhys = getAlienPhysicalGridSummary(s);
+        const hasForge = alienPhys.xenoForge.operational > 0;
+        const hasLab = alienPhys.xenoLab.operational > 0;
+        if (!hasForge && !hasLab) {
+          rejected.push('No operational Xeno-Forge Foundry or Xeno-Decoding Lab built.');
+        } else if (alienPhys.solarFlare || !alienPhys.gridPowered) {
+          rejected.push('Alien forge facility requires active grid power.');
+        } else {
+          const steelBefore = Number(s.resources.steel ?? 0);
+          const silverBefore = Number(s.resources.silver ?? 0);
+          const compBefore = Number(s.resources.component ?? 0);
+          const haveSteel = Math.max(0, Math.floor(steelBefore));
+          const haveSilver = Math.max(0, Math.floor(silverBefore));
+          const haveComp = Math.max(0, Math.floor(compBefore));
+
+          if (haveSteel < LEADER_ALIEN_FORGE_MIN_STEEL || haveSilver < LEADER_ALIEN_FORGE_MIN_SILVER) {
+            rejected.push(
+              `Insufficient safe reserves for Alien Forge commission (need Steel >= ${LEADER_ALIEN_FORGE_MIN_STEEL} and Silver >= ${LEADER_ALIEN_FORGE_MIN_SILVER}).`,
+            );
+          } else {
+            const alienSnap = readWave49AlienAscensionReadOnly(s);
+            let targetItemId: AlienEquipmentId | undefined = requestedItemId;
+            if (!targetItemId) {
+              const unlockedEq = ALIEN_EQUIPMENT_IDS.filter(id => alienSnap.unlockedTechs.includes(id));
+              if (unlockedEq.length > 0) {
+                const canAffordEq = (id: AlienEquipmentId): boolean => {
+                  const def = ALIEN_BLUEPRINT_CATALOG[id];
+                  if ((def.buildMaterials.steel ?? 0) > haveSteel) return false;
+                  if ((def.buildMaterials.silver ?? 0) > haveSilver) return false;
+                  if ((def.buildMaterials.component ?? 0) > haveComp) return false;
+                  for (const [sid, qty] of Object.entries(def.buildSalvage)) {
+                    if ((alienSnap.salvage[sid as AlienSalvageId] ?? 0) < (qty ?? 0)) return false;
+                  }
+                  return true;
+                };
+                const affordableEq = unlockedEq
+                  .filter(canAffordEq)
+                  .sort(
+                    (a, b) =>
+                      (alienSnap.craftedEquipment[a] ?? 0) - (alienSnap.craftedEquipment[b] ?? 0) ||
+                      ALIEN_EQUIPMENT_IDS.indexOf(a) - ALIEN_EQUIPMENT_IDS.indexOf(b),
+                  );
+                targetItemId = affordableEq[0] ?? unlockedEq[0];
+              }
+            }
+
+            if (!targetItemId) {
+              rejected.push('No decoded Alien weapon or exo-armor blueprint ready to forge.');
+            } else {
+              const aug = s as GameState & {
+                livingExpansion?: Record<string, unknown>;
+                wave46AlienAscension?: unknown;
+              };
+              const prevLivingExisted = Boolean(aug.livingExpansion);
+              const prevAlienEntry = aug.livingExpansion?.alienAscension;
+              const prevWave46Entry = aug.wave46AlienAscension;
+
+              const rollbackAlienForge = () => {
+                s.resources.steel = steelBefore;
+                s.resources.silver = silverBefore;
+                s.resources.component = compBefore;
+                if (prevLivingExisted && aug.livingExpansion) {
+                  if (prevAlienEntry === undefined) {
+                    delete aug.livingExpansion.alienAscension;
+                  } else {
+                    aug.livingExpansion.alienAscension = prevAlienEntry;
+                  }
+                } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                  delete aug.livingExpansion;
+                }
+                if (prevWave46Entry === undefined) {
+                  delete aug.wave46AlienAscension;
+                } else {
+                  aug.wave46AlienAscension = prevWave46Entry;
+                }
+              };
+
+              try {
+                let craftOk = false;
+                let craftItemName = ALIEN_BLUEPRINT_CATALOG[targetItemId].name;
+                let craftReason = '';
+
+                if (hasForge) {
+                  const forgeRes = runXenoForgeCraft(s, targetItemId);
+                  craftOk = forgeRes.ok;
+                  craftItemName = forgeRes.itemName || craftItemName;
+                  craftReason = forgeRes.reason;
+                } else {
+                  const materials: ColonyMaterialPool = {
+                    steel: haveSteel,
+                    silver: haveSilver,
+                    component: haveComp,
+                  };
+                  const crafter = [...s.pawns.filter(local)].sort(
+                    (a, b) =>
+                      (b.skills.construction ?? 0) - (a.skills.construction ?? 0) ||
+                      (b.skills.intellectual ?? 0) - (a.skills.intellectual ?? 0) ||
+                      a.id.localeCompare(b.id),
+                  )[0];
+                  const labRes = craftAlienEquipment(alienSnap, targetItemId, {
+                    day: Math.max(1, Math.floor(s.day ?? 1)),
+                    materials,
+                    builderName: crafter?.name ?? 'Master Armorer',
+                  });
+                  craftOk = labRes.ok;
+                  craftReason = labRes.reason;
+                  if (craftOk) {
+                    s.resources.steel = Math.max(0, Math.floor(materials.steel));
+                    s.resources.silver = Math.max(0, Math.floor(materials.silver));
+                    s.resources.component = Math.max(0, Math.floor(materials.component));
+                    persistWave49AlienAscensionCompact(s, alienSnap);
+                  }
+                }
+
+                if (!craftOk) {
+                  rollbackAlienForge();
+                  const safeReason =
+                    sanitizeCouncilText(craftReason || 'Insufficient materials or salvage', 96, meta?.secrets) ||
+                    'Insufficient materials or salvage';
+                  rejected.push(`Alien Forge commission rejected: ${safeReason}`);
+                } else {
+                  const steelSpent = Math.max(0, Math.round((steelBefore - Number(s.resources.steel ?? 0)) * 100) / 100);
+                  const silverSpent = Math.max(0, Math.round((silverBefore - Number(s.resources.silver ?? 0)) * 100) / 100);
+                  const compSpent = Math.max(0, Math.round((compBefore - Number(s.resources.component ?? 0)) * 100) / 100);
+                  const facilityLabel = hasForge ? 'Xeno-Forge Foundry' : 'Xeno-Decoding Lab';
+                  const label = `Forged ${craftItemName} at ${facilityLabel} (-${steelSpent} Steel, -${silverSpent} Silver, -${compSpent} Component)`;
+                  alienForgeCommissioned = label;
+                  next.lastAlienForgeOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                  applied.push(`Alien Forge: ${label}`);
+                  changed = true;
+                  emitLeaderOrder(
+                    `council-alien-forge-${targetItemId}`,
+                    `Leader Xeno-Forge Order: ${craftItemName}`,
+                    `Commissioned ${craftItemName} at the ${facilityLabel}!`,
+                    label,
+                  );
+                }
+              } catch {
+                rollbackAlienForge();
+                rejected.push('Alien Forge commission failed and was atomically rolled back.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 49B: Leader-only expand_city_avenues directive (Day >= 10, Autopilot/delegated mode, wood >= 85 or stone >= 45; real-cost batch up to 4 tiles via applyToolAtTile with 100% atomic rollback).
+  if (directives.expand_city_avenues !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Expanding city avenues requires living colonists.');
+    } else {
+      const rawAve = directives.expand_city_avenues;
+      let requestedCap = LEADER_EXPAND_AVENUES_MAX_TILES;
+      let validAvePayload = false;
+      if (rawAve === true) {
+        validAvePayload = true;
+      } else if (isPlainObject(rawAve)) {
+        const keysOk = Object.keys(rawAve).every(k => k === 'maxTiles');
+        const capOk =
+          rawAve.maxTiles === undefined ||
+          (typeof rawAve.maxTiles === 'number' &&
+            Number.isInteger(rawAve.maxTiles) &&
+            rawAve.maxTiles >= 1 &&
+            rawAve.maxTiles <= LEADER_EXPAND_AVENUES_MAX_TILES);
+        if (keysOk && capOk) {
+          validAvePayload = true;
+          if (typeof rawAve.maxTiles === 'number') {
+            requestedCap = rawAve.maxTiles;
+          }
+        }
+      }
+
+      if (!validAvePayload) {
+        rejected.push('Invalid expand_city_avenues payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        const delegatedMode =
+          handsFreeActive(s) &&
+          (s.autopilot?.enabled === true || s.autonomy?.policy?.mode === 'delegate') &&
+          s.autonomy?.policy?.mode !== 'manual' &&
+          s.autonomy?.policy?.overrides?.dorm !== 'manual';
+
+        if (currentDay < LEADER_EXPAND_AVENUES_MIN_DAY) {
+          rejected.push(
+            `Masterplan avenue expansion requires Day ${LEADER_EXPAND_AVENUES_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else if (!delegatedMode) {
+          rejected.push('Masterplan avenue expansion requires Autopilot or delegated mode.');
+        } else {
+          const woodBefore = Number(s.resources.wood ?? 0);
+          const stoneBefore = Number(s.resources.stone ?? 0);
+          const haveWood = Math.max(0, Math.floor(woodBefore));
+          const haveStone = Math.max(0, Math.floor(stoneBefore));
+          const canUseWood = haveWood >= LEADER_EXPAND_AVENUES_MIN_WOOD;
+          const canUseStone = haveStone >= LEADER_EXPAND_AVENUES_MIN_STONE;
+
+          if (!canUseWood && !canUseStone) {
+            rejected.push(
+              `Insufficient safe reserves to expand city avenues (need Wood >= ${LEADER_EXPAND_AVENUES_MIN_WOOD} or Stone >= ${LEADER_EXPAND_AVENUES_MIN_STONE}).`,
+            );
+          } else {
+            const masterplan = computeCityMasterplan(s);
+            const rawBatch = findMasterplanAvenuePavingTiles(s, masterplan, requestedCap);
+            const targetBatch: Array<{ x: number; y: number; structure: 'wood_floor' | 'stone_floor' }> = [];
+            for (const pt of rawBatch) {
+              const tile = s.tiles[pt.y]?.[pt.x];
+              if (!tile || tile.blueprint || tile.structure) continue;
+              let structure = pt.structure;
+              if (structure === 'stone_floor' && !canUseStone) {
+                if (tile.terrain === 'wood_floor') continue;
+                structure = 'wood_floor';
+              } else if (structure === 'wood_floor' && !canUseWood) {
+                if (tile.terrain === 'stone_floor') continue;
+                structure = 'stone_floor';
+              }
+              targetBatch.push({ x: pt.x, y: pt.y, structure });
+              if (targetBatch.length >= requestedCap) break;
+            }
+
+            if (targetBatch.length === 0) {
+              rejected.push('No eligible Masterplan avenue tiles available to pave.');
+            } else {
+              const totalWoodCost = targetBatch.reduce(
+                (sum, pt) => sum + (STRUCTURES[pt.structure].cost.wood ?? 0),
+                0,
+              );
+              const totalStoneCost = targetBatch.reduce(
+                (sum, pt) => sum + (STRUCTURES[pt.structure].cost.stone ?? 0),
+                0,
+              );
+              const woodSafe =
+                totalWoodCost === 0 ||
+                (canUseWood && woodBefore - totalWoodCost >= reserveWood);
+              const stoneSafe =
+                totalStoneCost === 0 ||
+                (canUseStone && stoneBefore >= totalStoneCost);
+
+              if (!woodSafe || !stoneSafe) {
+                rejected.push(
+                  'Avenue paving batch exceeds safe post-build Wood/Stone reserves and was skipped.',
+                );
+              } else {
+                const placedTiles: Array<{ x: number; y: number; structure: 'wood_floor' | 'stone_floor' }> = [];
+                const rollbackAvenues = () => {
+                  for (const pt of placedTiles) {
+                    const t = s.tiles[pt.y]?.[pt.x];
+                    if (t && t.blueprint?.structure === pt.structure) {
+                      t.blueprint = null;
+                    }
+                  }
+                  s.resources.wood = woodBefore;
+                  s.resources.stone = stoneBefore;
+                  markGridDirty(s);
+                };
+
+                try {
+                  for (const pt of targetBatch) {
+                    const ok = applyToolAtTile(
+                      s,
+                      pt.x,
+                      pt.y,
+                      { category: 'build', structure: pt.structure },
+                      true,
+                      false,
+                    );
+                    if (ok) {
+                      placedTiles.push(pt);
+                    }
+                  }
+                  if (placedTiles.length === 0) {
+                    rollbackAvenues();
+                    rejected.push('Unable to place Masterplan avenue floor blueprints.');
+                  } else {
+                    const woodSpent = Math.max(
+                      0,
+                      Math.round((woodBefore - Number(s.resources.wood ?? 0)) * 100) / 100,
+                    );
+                    const stoneSpent = Math.max(
+                      0,
+                      Math.round((stoneBefore - Number(s.resources.stone ?? 0)) * 100) / 100,
+                    );
+                    const isStone = placedTiles[0].structure === 'stone_floor';
+                    const matName = isStone ? 'Stone Tile' : 'Wood Floor';
+                    const costStr =
+                      stoneSpent > 0 && woodSpent > 0
+                        ? `-${stoneSpent} Stone, -${woodSpent} Wood`
+                        : stoneSpent > 0
+                          ? `-${stoneSpent} Stone`
+                          : `-${woodSpent} Wood`;
+                    const label = `Planned ${placedTiles.length} ${matName} Masterplan avenue tile${placedTiles.length === 1 ? '' : 's'} (${costStr})`;
+                    cityAvenuesExpanded = label;
+                    next.lastCityAvenuesOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                    applied.push(`City Avenues: ${label}`);
+                    changed = true;
+                    emitLeaderOrder(
+                      `council-expand-avenues-d${currentDay}-${placedTiles.length}`,
+                      'Leader Masterplan Order: City Avenues',
+                      `Expanding our 2-tile Masterplan avenues with ${placedTiles.length} ${matName} tiles!`,
+                      label,
+                    );
+                  }
+                } catch {
+                  rollbackAvenues();
+                  rejected.push('Masterplan avenue expansion failed and was atomically rolled back.');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 49C: Leader-only sponsor_schoolhouse_fest directive (requires built school_desk, silver >= 45, meal >= 12 & active colony children; deducts exact -20 Silver & -4 Meals, boosts schooling +20% & colony mood +4 bounded).
+  if (directives.sponsor_schoolhouse_fest !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Sponsoring a Schoolhouse Festival requires living colonists.');
+    } else {
+      const rawFest = directives.sponsor_schoolhouse_fest;
+      let targetChildId: string | undefined;
+      let validFestPayload = false;
+      if (rawFest === true) {
+        validFestPayload = true;
+      } else if (isPlainObject(rawFest)) {
+        const keysOk = Object.keys(rawFest).every(k => k === 'childId');
+        const idOk = rawFest.childId === undefined || isValidChildSlug(rawFest.childId);
+        if (keysOk && idOk) {
+          validFestPayload = true;
+          targetChildId = typeof rawFest.childId === 'string' ? rawFest.childId.trim() : undefined;
+        }
+      }
+
+      if (!validFestPayload) {
+        rejected.push('Invalid sponsor_schoolhouse_fest payload rejected.');
+      } else {
+        const alienPhys = getAlienPhysicalGridSummary(s);
+        if (alienPhys.schoolDesk.operational <= 0) {
+          rejected.push("Build a Children's School & Play Desk before sponsoring a Schoolhouse Festival.");
+        } else {
+          const silverBefore = Number(s.resources.silver ?? 0);
+          const mealBefore = Number(s.resources.meal ?? 0);
+          const haveSilver = Math.max(0, Math.floor(silverBefore));
+          const haveMeal = Math.max(0, Math.floor(mealBefore));
+
+          if (
+            haveSilver < LEADER_SCHOOLHOUSE_FEST_MIN_SILVER ||
+            haveMeal < LEADER_SCHOOLHOUSE_FEST_MIN_MEAL
+          ) {
+            rejected.push(
+              `Insufficient safe reserves for Schoolhouse Festival (need Silver >= ${LEADER_SCHOOLHOUSE_FEST_MIN_SILVER} and Meals >= ${LEADER_SCHOOLHOUSE_FEST_MIN_MEAL}).`,
+            );
+          } else {
+            const dynRead = resolveWave44DynastyInnovReadOnly(s);
+            const rawKids = Array.isArray(dynRead?.c) ? dynRead.c : [];
+            const activeDynKids = rawKids.filter(child => {
+              if (!child || typeof child !== 'object') return false;
+              const stage = Math.floor(Number(child.st ?? -1));
+              return stage === 1 || stage === 2;
+            });
+            const matchedDynKids = targetChildId
+              ? activeDynKids.filter(k => k.id === targetChildId)
+              : activeDynKids;
+
+            const localCrew = s.pawns.filter(local);
+            const livingYouthPawns = localCrew.filter(
+              p => p.isYouth === true || (typeof p.age === 'number' && p.age < 18),
+            );
+            const matchedYouthPawns = targetChildId
+              ? livingYouthPawns.filter(p => p.id === targetChildId)
+              : livingYouthPawns;
+
+            if (matchedDynKids.length === 0 && matchedYouthPawns.length === 0) {
+              rejected.push(
+                targetChildId
+                  ? `No active colony child "${targetChildId}" found for the Schoolhouse Festival.`
+                  : 'No active colony children available for a Schoolhouse Festival.',
+              );
+            } else {
+              const pawnSnapshots = localCrew.map(p => ({
+                pawn: p,
+                mood: p.mood,
+                joy: p.joy,
+                thoughts: p.thoughts.map(th => ({ ...th })),
+              }));
+              const aug = s as GameState & {
+                livingExpansion?: Record<string, unknown>;
+                wave43DynastyInnov?: unknown;
+              };
+              const prevLivingExisted = Boolean(aug.livingExpansion);
+              const prevDynEntry = aug.livingExpansion?.dynastyInnov;
+              const prevW43Entry = aug.wave43DynastyInnov;
+
+              const rollbackSchoolFest = () => {
+                s.resources.silver = silverBefore;
+                s.resources.meal = mealBefore;
+                for (const snap of pawnSnapshots) {
+                  snap.pawn.mood = snap.mood;
+                  snap.pawn.joy = snap.joy;
+                  snap.pawn.thoughts = snap.thoughts;
+                }
+                if (prevLivingExisted && aug.livingExpansion) {
+                  if (prevDynEntry === undefined) {
+                    delete aug.livingExpansion.dynastyInnov;
+                  } else {
+                    aug.livingExpansion.dynastyInnov = prevDynEntry;
+                  }
+                }
+                if (prevW43Entry === undefined) {
+                  delete aug.wave43DynastyInnov;
+                } else {
+                  aug.wave43DynastyInnov = prevW43Entry;
+                }
+              };
+
+              try {
+                const day = Math.max(1, Math.floor(s.day ?? 1));
+                s.resources.silver = Math.max(
+                  0,
+                  Math.round((silverBefore - LEADER_SCHOOLHOUSE_FEST_SILVER_COST) * 100) / 100,
+                );
+                s.resources.meal = Math.max(
+                  0,
+                  Math.round((mealBefore - LEADER_SCHOOLHOUSE_FEST_MEAL_COST) * 100) / 100,
+                );
+
+                let studentsCelebrated = 0;
+                if (matchedDynKids.length > 0) {
+                  const nextDyn = cloneWave44DynastyInnov(dynRead, day);
+                  const matchedIds = new Set(matchedDynKids.map(k => k.id));
+                  for (const child of nextDyn.c) {
+                    if (!matchedIds.has(child.id)) continue;
+                    const stage = Math.floor(Number(child.st ?? -1));
+                    if (stage !== 1 && stage !== 2) continue;
+                    const prevPct = Math.max(0, Math.min(100, Math.round(Number(child.sc ?? 0))));
+                    child.sc = Math.min(100, prevPct + LEADER_SCHOOLHOUSE_FEST_SCHOOL_BOOST_PCT);
+                    studentsCelebrated += 1;
+                  }
+                  nextDyn.d = Math.max(nextDyn.d, day);
+                  persistWave44DynastyInnov(s, nextDyn);
+                }
+                for (const youth of matchedYouthPawns) {
+                  youth.joy = Math.max(0, Math.min(100, Math.round((youth.joy ?? 75) + 8)));
+                }
+                if (studentsCelebrated === 0) {
+                  studentsCelebrated = matchedYouthPawns.length;
+                }
+
+                for (const member of localCrew) {
+                  member.mood = Math.max(
+                    0,
+                    Math.min(100, Math.round((member.mood ?? 65) + LEADER_SCHOOLHOUSE_FEST_MOOD_BONUS)),
+                  );
+                  addThought(
+                    member,
+                    'schoolhouse_fest',
+                    'Schoolhouse Festival',
+                    LEADER_SCHOOLHOUSE_FEST_MOOD_BONUS,
+                    SECONDS_PER_DAY * 1.5,
+                    s.gameTime,
+                  );
+                }
+
+                const label = `Sponsored Schoolhouse Festival for ${studentsCelebrated} student${studentsCelebrated === 1 ? '' : 's'} (+${LEADER_SCHOOLHOUSE_FEST_SCHOOL_BOOST_PCT}% schooling, +${LEADER_SCHOOLHOUSE_FEST_MOOD_BONUS} mood, -${LEADER_SCHOOLHOUSE_FEST_SILVER_COST} Silver, -${LEADER_SCHOOLHOUSE_FEST_MEAL_COST} Meals)`;
+                schoolhouseFestSponsored = label;
+                next.lastSchoolhouseFestOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                applied.push(`Schoolhouse Festival: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-schoolhouse-fest-d${day}-${studentsCelebrated}`,
+                  'Leader Civic Decree: Schoolhouse Festival',
+                  `Hosted a lively Schoolhouse Festival (+${LEADER_SCHOOLHOUSE_FEST_SCHOOL_BOOST_PCT}% schooling, +${LEADER_SCHOOLHOUSE_FEST_MOOD_BONUS} colony mood)!`,
+                  label,
+                );
+              } catch {
+                rollbackSchoolFest();
+                rejected.push('Schoolhouse Festival failed and was atomically rolled back.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -7771,6 +8550,9 @@ export function applyCivDirectives(
     ...(innovationFunded ? { innovationFunded } : {}),
     ...(schoolingSponsored ? { schoolingSponsored } : {}),
     ...(frontierDoctrineProposed ? { frontierDoctrineProposed } : {}),
+    ...(alienForgeCommissioned ? { alienForgeCommissioned } : {}),
+    ...(cityAvenuesExpanded ? { cityAvenuesExpanded } : {}),
+    ...(schoolhouseFestSponsored ? { schoolhouseFestSponsored } : {}),
   };
 }
 
@@ -8595,6 +9377,9 @@ export function adviserContext(s: GameState): CivilizationContext {
   // 18. Wave 44 Innovation & Dynasty Telemetry (strictly read-only from livingExpansion.dynastyInnov, zero PII, zero mutations)
   const w44DynInnov = readWave44DynastyInnovTelemetryReadOnly(s);
 
+  // 19. Wave 49 Civilization Mission, Master City Grid & Physical Alien Grid Telemetry (strictly read-only, zero PII, zero mutations)
+  const w49Tel = readWave49TelemetryReadOnly(s);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -8678,6 +9463,9 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(w44DynInnov.innovReady > 0 ? { innovReady: w44DynInnov.innovReady } : {}),
     ...(w44DynInnov.marriages > 0 ? { marriages: w44DynInnov.marriages } : {}),
     ...(w44DynInnov.schoolKids > 0 ? { schoolKids: w44DynInnov.schoolKids } : {}),
+    ...(w49Tel.civStage ? { civStage: w49Tel.civStage } : {}),
+    ...(w49Tel.cityGrid ? { cityGrid: w49Tel.cityGrid } : {}),
+    ...(w49Tel.alienGrid ? { alienGrid: w49Tel.alienGrid } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -8742,7 +9530,9 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.siegeMortars) ||
     Boolean(brief.civ.innovActive) ||
     (brief.civ.marriages ?? 0) > 0 ||
-    (brief.civ.schoolKids ?? 0) > 0
+    (brief.civ.schoolKids ?? 0) > 0 ||
+    Boolean(brief.civ.alienGrid) ||
+    (brief.civ.cityGrid?.schoolDesks ?? 0) > 0
       ? 1650
       : 1600;
 
@@ -9106,6 +9896,35 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     ) {
       delete (brief.civ as unknown as Record<string, unknown>).charter_edicts;
     }
+    if (
+      JSON.stringify(brief).length > budget &&
+      brief.civ.civStage?.next &&
+      brief.civ.civStage.next.length > 18
+    ) {
+      brief.civ.civStage = {
+        ...brief.civ.civStage,
+        next: shortenMissionStep(brief.civ.civStage.next, 18),
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.civStage?.next) {
+      brief.civ.civStage = { stage: brief.civ.civStage.stage };
+    }
+    if (
+      JSON.stringify(brief).length > budget &&
+      !brief.civ.alienGrid &&
+      !(brief.civ.cityGrid?.schoolDesks) &&
+      brief.civ.cityGrid !== undefined
+    ) {
+      delete brief.civ.cityGrid;
+    }
+    if (
+      JSON.stringify(brief).length > budget &&
+      !brief.civ.alienGrid &&
+      !(brief.civ.cityGrid?.schoolDesks) &&
+      brief.civ.civStage !== undefined
+    ) {
+      delete brief.civ.civStage;
+    }
     if (JSON.stringify(brief).length > budget && brief.civ.echo_cities.length > 2) {
       brief.civ.echo_cities = brief.civ.echo_cities.slice(0, 2);
     }
@@ -9246,6 +10065,18 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     }
     if (JSON.stringify(brief).length > budget && brief.civ.innovActive !== undefined) {
       delete brief.civ.innovActive;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.civStage?.next) {
+      brief.civ.civStage = { stage: brief.civ.civStage.stage };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.cityGrid !== undefined) {
+      delete brief.civ.cityGrid;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.civStage !== undefined) {
+      delete brief.civ.civStage;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.alienGrid !== undefined) {
+      delete brief.civ.alienGrid;
     }
   }
 
@@ -9631,6 +10462,58 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
       ? bounded(civ.schoolKids, 99, 0)
       : 0;
 
+  const rawCivStage = civ.civStage;
+  let safeCivStage: CivStageSnapshot | undefined;
+  if (
+    rawCivStage &&
+    typeof rawCivStage === 'object' &&
+    typeof rawCivStage.stage === 'number' &&
+    Number.isFinite(rawCivStage.stage)
+  ) {
+    const clampedStage = bounded(rawCivStage.stage, 7, 1) as CivilizationStageNumber;
+    const rawNext = rawCivStage.next;
+    const safeNext =
+      typeof rawNext === 'string' && isSafeCouncilString(rawNext, 1, 64, secretToBlock)
+        ? sanitizeCouncilText(rawNext, 32, extraSecrets)
+        : '';
+    safeCivStage = {
+      stage: clampedStage,
+      ...(safeNext ? { next: safeNext } : {}),
+    };
+  }
+
+  const rawCityGrid = civ.cityGrid;
+  let safeCityGrid: CivCityGridSnapshot | undefined;
+  if (rawCityGrid && typeof rawCityGrid === 'object') {
+    const safeScore =
+      typeof rawCityGrid.score === 'number' && Number.isFinite(rawCityGrid.score)
+        ? bounded(rawCityGrid.score, 100, 0)
+        : 0;
+    const safeDesks =
+      typeof rawCityGrid.schoolDesks === 'number' && Number.isFinite(rawCityGrid.schoolDesks)
+        ? bounded(rawCityGrid.schoolDesks, 99, 0)
+        : 0;
+    if (safeScore > 0 || safeDesks > 0) {
+      safeCityGrid = { score: safeScore, schoolDesks: safeDesks };
+    }
+  }
+
+  const rawAlienGrid = civ.alienGrid;
+  let safeAlienGrid: CivAlienGridSnapshot | undefined;
+  if (rawAlienGrid && typeof rawAlienGrid === 'object') {
+    const safeOps =
+      typeof rawAlienGrid.operational === 'number' && Number.isFinite(rawAlienGrid.operational)
+        ? bounded(rawAlienGrid.operational, 99, 0)
+        : 0;
+    const safeZpW =
+      typeof rawAlienGrid.zeroPointW === 'number' && Number.isFinite(rawAlienGrid.zeroPointW)
+        ? bounded(rawAlienGrid.zeroPointW, 50000, 0)
+        : 0;
+    if (safeOps > 0 || safeZpW > 0) {
+      safeAlienGrid = { operational: safeOps, zeroPointW: safeZpW };
+    }
+  }
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -9768,6 +10651,9 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeInnovReady > 0 ? { innovReady: safeInnovReady } : {}),
     ...(safeMarriages > 0 ? { marriages: safeMarriages } : {}),
     ...(safeSchoolKids > 0 ? { schoolKids: safeSchoolKids } : {}),
+    ...(safeCivStage ? { civStage: safeCivStage } : {}),
+    ...(safeCityGrid ? { cityGrid: safeCityGrid } : {}),
+    ...(safeAlienGrid ? { alienGrid: safeAlienGrid } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -9882,6 +10768,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'fund_innovation',
   'sponsor_schooling',
   'propose_frontier_doctrine',
+  'commission_alien_forge',
+  'expand_city_avenues',
+  'sponsor_schoolhouse_fest',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -10964,6 +11853,66 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 49 strictly validated Leader-only Alien Forge, Masterplan City & Schoolhouse directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.commission_alien_forge !== undefined && parsed.commission_alien_forge !== null) {
+    const caf = parsed.commission_alien_forge;
+    if (caf === true) {
+      directives.commission_alien_forge = true;
+      hasAny = true;
+    } else if (isValidAlienEquipmentId(caf)) {
+      directives.commission_alien_forge = caf;
+      hasAny = true;
+    } else if (isPlainObject(caf)) {
+      const validKeysOnly = Object.keys(caf).every(k => k === 'itemId');
+      const validItem = caf.itemId === undefined || isValidAlienEquipmentId(caf.itemId);
+      if (validKeysOnly && validItem) {
+        directives.commission_alien_forge = {
+          ...(caf.itemId !== undefined ? { itemId: caf.itemId as AlienEquipmentId } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.expand_city_avenues !== undefined && parsed.expand_city_avenues !== null) {
+    const eca = parsed.expand_city_avenues;
+    if (eca === true) {
+      directives.expand_city_avenues = true;
+      hasAny = true;
+    } else if (isPlainObject(eca)) {
+      const validKeysOnly = Object.keys(eca).every(k => k === 'maxTiles');
+      const validCap =
+        eca.maxTiles === undefined ||
+        (typeof eca.maxTiles === 'number' &&
+          Number.isInteger(eca.maxTiles) &&
+          eca.maxTiles >= 1 &&
+          eca.maxTiles <= LEADER_EXPAND_AVENUES_MAX_TILES);
+      if (validKeysOnly && validCap) {
+        directives.expand_city_avenues = {
+          ...(eca.maxTiles !== undefined ? { maxTiles: eca.maxTiles as number } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.sponsor_schoolhouse_fest !== undefined && parsed.sponsor_schoolhouse_fest !== null) {
+    const ssf = parsed.sponsor_schoolhouse_fest;
+    if (ssf === true) {
+      directives.sponsor_schoolhouse_fest = true;
+      hasAny = true;
+    } else if (isPlainObject(ssf)) {
+      const validKeysOnly = Object.keys(ssf).every(k => k === 'childId');
+      const validChild = ssf.childId === undefined || isValidChildSlug(ssf.childId, secretToBlock);
+      if (validKeysOnly && validChild) {
+        directives.sponsor_schoolhouse_fest = {
+          ...(typeof ssf.childId === 'string' ? { childId: ssf.childId.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -11144,6 +12093,9 @@ export async function requestCouncilAdvice(
     '"fund_innovation":true (or innovationId when civ.innovActive or civ.innovReady>0; spends real 30 Steel, 40 Silver & 1 Component to advance colony R&D +50%), ' +
     '"sponsor_schooling":true (only when civ.schoolKids>0; spends real 15 Silver & 2 Meals to boost child/apprentice schooling +18%), ' +
     '"propose_frontier_doctrine":"civic|agronomy|cybernetics|culture|defense|logistics" (spends real 20 Silver to propose a new Frontier Domain innovation when <2 active proposals), ' +
+    '"commission_alien_forge":true (or Alien equipment id when civ.alienGrid.operational>0 with steel>=70, silver>=60; crafts decoded Alien gear for full real materials & salvage), ' +
+    '"expand_city_avenues":true (Day>=10 delegated mode with wood>=85 or stone>=45; paves up to 4 real-cost Masterplan avenue tiles), ' +
+    '"sponsor_schoolhouse_fest":true (only when civ.cityGrid.schoolDesks>0 with silver>=45, meal>=12 & active children; spends real 20 Silver & 4 Meals for +20% schooling & +4 mood), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

@@ -1,12 +1,13 @@
 import { housingShape } from '../game/ai/projectSites';
 import { projectLabel } from '../game/ai/planTypes';
 import React, { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, BookOpen, Bot, Brain, Captions, ClipboardList, Coffee, Coins, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Globe, Hammer, History, Pause, Play, Radio, Rocket, ScanEye, Shield, Skull, Sparkles, Wine, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, BookOpen, Bot, Brain, Building2, Captions, ClipboardList, Coffee, Coins, Compass, Crosshair, Crown, DoorClosed, DoorOpen, Focus, Gamepad2, Globe, GraduationCap, Hammer, History, Pause, Play, Radio, Rocket, ScanEye, Shield, Skull, Sparkles, Wine, X, Zap } from 'lucide-react';
 import { handsFreeActive, handsFreeAvailable, type LivingEvent } from '../game/ai/living';
 import * as adviserModule from '../game/ai/adviser';
 import { analyzeAllRooms } from '../game/ai/roomDynamics';
 import { getColonyIndex } from '../game/colonyIndex';
 import { getPendingMortalChoices, type MortalChoiceRecord } from '../game/combat/tacticalMedicine17';
+import { getAlienPhysicalGridSummary } from '../game/engine';
 import {
   prioritizeSingleMapEvent,
   selectOnMapSceneCue,
@@ -16,6 +17,12 @@ import {
 import { evaluateMarketOpportunitySummary } from '../game/production/supplyLogistics15';
 import { getStoryletDirectorSummary, type StoryletRecord } from '../game/story/storyletDirector18';
 import type { AiMindStreamState } from '../game/systems/aiThoughtStream';
+import { getCityMasterplanReport } from '../game/systems/cityMasterplan';
+import {
+  CIVILIZATION_STAGES,
+  evaluateCivilizationMission,
+  type CivilizationStageNumber,
+} from '../game/systems/civilizationMissionDirector';
 import { BattleScalesBar, hasActiveRaidForBattleScales } from './BattleScalesBar';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { phoneLink, resolveLiveAiMindResolution, type PhoneDecisionTrace } from './PhoneBrain';
@@ -1393,6 +1400,135 @@ export function buildWave40CivPulseViewModel(state: GameState): Wave40CivPulseVi
   };
 }
 
+export interface Wave49WatchCivGridBadge {
+  stage: CivilizationStageNumber;
+  totalStages: 7;
+  stageLabel: string;
+  stageTitle: string;
+  overallProgressPct: number;
+  nextObjective: string;
+  layoutScore: number;
+  gridScoreLabel: string;
+  avenueCompletionPct: number;
+  schoolhouseActive: boolean;
+  schoolDeskCount: number;
+  schoolhouseLabel: string;
+  zeroPointReactorsOperational: number;
+  zeroPointPowerW: number;
+  zeroPointPowerLabel: string;
+  alienMachinesOperational: number;
+  bioAlloyWallCount: number;
+  solarFlare: boolean;
+  summaryLine: string;
+}
+
+function formatWatchCommaInt(value: number): string {
+  const safe = Number.isFinite(value) ? Math.round(value) : 0;
+  return safe.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function hasValidWatchTileGrid(state: GameState | null | undefined): boolean {
+  return Boolean(
+    state &&
+      Array.isArray(state.tiles) &&
+      state.tiles.length > 0 &&
+      typeof state.width === 'number' &&
+      Number.isFinite(state.width) &&
+      state.width > 0 &&
+      typeof state.height === 'number' &&
+      Number.isFinite(state.height) &&
+      state.height > 0 &&
+      Array.isArray(state.tiles[0]) &&
+      state.tiles[0].length > 0
+  );
+}
+
+/**
+ * Pure zero-mutation Wave 49 compact Civilization Mission, Master City Grid,
+ * Indoor Schoolhouse, and Zero-Point Power badge selector for the expanded
+ * WatchBar Civilization Pulse overlay sheet. Zero liveRuntimeBridge imports.
+ */
+export function buildWave49WatchCivGridBadge(state: GameState): Wave49WatchCivGridBadge {
+  const validGrid = hasValidWatchTileGrid(state);
+  const validMission = Boolean(
+    validGrid &&
+      Array.isArray(state?.pawns) &&
+      state?.resources &&
+      state?.research?.unlocked
+  );
+
+  const mission = validMission
+    ? evaluateCivilizationMission(state)
+    : {
+        stage: 1 as CivilizationStageNumber,
+        stageTitle: CIVILIZATION_STAGES[0].title,
+        overallProgressPct: 0,
+        nextObjective: 'Build enclosed shelter walls and beds for every colonist.',
+      };
+
+  const masterplan = validGrid
+    ? getCityMasterplanReport(state)
+    : {
+        layoutScore: 0,
+        avenueCompletionPct: 0,
+        specializedRooms: {
+          residential: 0,
+          workshop: 0,
+          storage: 0,
+          schoolhouse: 0,
+          civic: 0,
+          xeno: 0,
+          total: 0,
+        },
+      };
+
+  const alienGrid = validGrid
+    ? getAlienPhysicalGridSummary(state)
+    : {
+        schoolDesk: { built: 0, operational: 0, broken: 0 },
+        zeroPointGen: { built: 0, operational: 0, broken: 0 },
+        zeroPointPowerW: 0,
+        totalAlienMachinesOperational: 0,
+        bioAlloyWallCount: 0,
+        solarFlare: false,
+      };
+
+  const stageLabel = `Stage ${mission.stage}/7`;
+  const gridScoreLabel = `Grid ${masterplan.layoutScore}/100`;
+  const schoolhouseActive =
+    masterplan.specializedRooms.schoolhouse > 0 && alienGrid.schoolDesk.operational > 0;
+  const schoolhouseLabel = schoolhouseActive ? 'Schoolhouse Active' : 'Schoolhouse Pending';
+  const zeroPointPowerLabel = alienGrid.solarFlare && alienGrid.zeroPointGen.built > 0
+    ? 'Solar Flare 0W'
+    : alienGrid.zeroPointPowerW > 0
+      ? `+${formatWatchCommaInt(alienGrid.zeroPointPowerW)}W Zero-Point`
+      : '0W Zero-Point';
+
+  const summaryLine = `${stageLabel} · ${gridScoreLabel} · ${schoolhouseLabel} · ${zeroPointPowerLabel}`;
+
+  return {
+    stage: mission.stage,
+    totalStages: 7,
+    stageLabel,
+    stageTitle: mission.stageTitle,
+    overallProgressPct: mission.overallProgressPct,
+    nextObjective: mission.nextObjective,
+    layoutScore: masterplan.layoutScore,
+    gridScoreLabel,
+    avenueCompletionPct: masterplan.avenueCompletionPct,
+    schoolhouseActive,
+    schoolDeskCount: alienGrid.schoolDesk.operational,
+    schoolhouseLabel,
+    zeroPointReactorsOperational: alienGrid.zeroPointGen.operational,
+    zeroPointPowerW: alienGrid.zeroPointPowerW,
+    zeroPointPowerLabel,
+    alienMachinesOperational: alienGrid.totalAlienMachinesOperational,
+    bioAlloyWallCount: alienGrid.bioAlloyWallCount,
+    solarFlare: alienGrid.solarFlare,
+    summaryLine,
+  };
+}
+
 interface WatchBarProps {
   state: GameState;
   follow: string | null;
@@ -1631,6 +1767,10 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
   const civPulse = useMemo(
     () => (aiMindOpen ? buildWave40CivPulseViewModel(state) : null),
     [aiMindOpen, state, state.day, spotlightBucket, liveMindTickKey]
+  );
+  const civGridBadge = useMemo(
+    () => (aiMindOpen ? buildWave49WatchCivGridBadge(state) : null),
+    [aiMindOpen, state, state.day, spotlightBucket, state.gridVersion, liveMindTickKey]
   );
   const showPulseStrip =
     true ||
@@ -2127,6 +2267,62 @@ export function WatchBar({ state, follow, onFollow, onExit, onStories, onOpenSto
                   </div>
                 </div>
               </div>
+              {civGridBadge && (
+                <div
+                  data-testid="wave49-watch-civ-grid-strip"
+                  aria-label={civGridBadge.summaryLine}
+                  className="mt-1.5 pt-1.5 border-t border-slate-800/80 grid grid-cols-2 sm:grid-cols-4 gap-1.5 min-w-0 overflow-hidden"
+                >
+                  <div
+                    data-testid="wave49-watch-stage-badge"
+                    title={`${civGridBadge.stageLabel} · ${civGridBadge.stageTitle} (${civGridBadge.overallProgressPct}%) — ${civGridBadge.nextObjective}`}
+                    className="rounded-lg bg-amber-500/10 border border-amber-400/35 px-2 py-1 flex items-center gap-1 min-w-0 text-[10px] font-bold text-amber-200 rf-nums"
+                  >
+                    <Rocket size={11} className="text-amber-300 shrink-0" aria-hidden />
+                    <span className="truncate">{civGridBadge.stageLabel}</span>
+                  </div>
+                  <div
+                    data-testid="wave49-watch-grid-badge"
+                    title={`Masterplan Grid Score ${civGridBadge.layoutScore}/100 · 2-Tile Avenues ${civGridBadge.avenueCompletionPct}% paved`}
+                    className="rounded-lg bg-sky-500/10 border border-sky-400/35 px-2 py-1 flex items-center gap-1 min-w-0 text-[10px] font-bold text-sky-200 rf-nums"
+                  >
+                    <Building2 size={11} className="text-sky-300 shrink-0" aria-hidden />
+                    <span className="truncate">{civGridBadge.gridScoreLabel}</span>
+                  </div>
+                  <div
+                    data-testid="wave49-watch-school-badge"
+                    title={civGridBadge.schoolhouseActive ? `Indoor Children's Schoolhouse Active (${civGridBadge.schoolDeskCount} operational)` : "Indoor Children's Schoolhouse Pending"}
+                    className={`rounded-lg border px-2 py-1 flex items-center gap-1 min-w-0 text-[10px] font-bold ${
+                      civGridBadge.schoolhouseActive
+                        ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                        : 'bg-slate-900/85 border-slate-700/60 text-slate-300'
+                    }`}
+                  >
+                    <GraduationCap
+                      size={11}
+                      className={civGridBadge.schoolhouseActive ? 'text-emerald-300 shrink-0' : 'text-slate-400 shrink-0'}
+                      aria-hidden
+                    />
+                    <span className="truncate">{civGridBadge.schoolhouseLabel}</span>
+                  </div>
+                  <div
+                    data-testid="wave49-watch-power-badge"
+                    title={civGridBadge.zeroPointPowerW > 0 ? `Zero-Point Clean Power: ${civGridBadge.zeroPointPowerLabel}` : 'Zero-Point Reactor: +5,000W clean power per unit'}
+                    className={`rounded-lg border px-2 py-1 flex items-center gap-1 min-w-0 text-[10px] font-bold rf-nums ${
+                      civGridBadge.zeroPointPowerW > 0
+                        ? 'bg-cyan-500/15 border-cyan-400/45 text-cyan-200'
+                        : 'bg-slate-900/85 border-slate-700/60 text-slate-300'
+                    }`}
+                  >
+                    <Zap
+                      size={11}
+                      className={civGridBadge.zeroPointPowerW > 0 ? 'text-cyan-300 shrink-0' : 'text-slate-400 shrink-0'}
+                      aria-hidden
+                    />
+                    <span className="truncate">{civGridBadge.zeroPointPowerLabel}</span>
+                  </div>
+                </div>
+              )}
             </section>
           )}
           <Suspense

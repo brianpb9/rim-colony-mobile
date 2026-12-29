@@ -649,7 +649,8 @@ function compactRuntimeBridgeMetadata(
           const f = fig as Record<string, unknown>;
           return {
             ...f,
-            actionLog: tailCap(f.actionLog, aggressivePrune ? 2 : 4),
+            ...(Array.isArray(f.actionLog) ? { actionLog: tailCap(f.actionLog, aggressivePrune ? 2 : 4) } : {}),
+            ...(Array.isArray(f.deeds) ? { deeds: tailCap(f.deeds, aggressivePrune ? 2 : 6) } : {}),
           };
         })
       : geo.histfigs;
@@ -672,7 +673,7 @@ function compactRuntimeBridgeMetadata(
       regionalTradeHistory: tailCap(geo.regionalTradeHistory, aggressivePrune ? 8 : 16),
       eyewitnessIntel: tailCap(geo.eyewitnessIntel, aggressivePrune ? 6 : 12),
       compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, aggressivePrune ? 6 : 12),
-      ...(Array.isArray(geo.frontlineEvents) ? { frontlineEvents: tailCap(geo.frontlineEvents, aggressivePrune ? 3 : 6) } : {}),
+      ...(Array.isArray(geo.frontlineEvents) ? { frontlineEvents: tailCap(geo.frontlineEvents, aggressivePrune ? 2 : 6) } : {}),
       autonomousCities: cities,
       lodgingGuests: guests,
       ...(histfigs !== undefined ? { histfigs } : {}),
@@ -727,13 +728,35 @@ function compactRuntimeBridgeMetadata(
     };
   }
 
+  const sd = raw.storyletDirector18 as Record<string, unknown> | undefined;
+  if (aggressivePrune && sd && typeof sd === 'object' && !Array.isArray(sd) && Array.isArray(sd.history) && sd.history.length > 2) {
+    out.storyletDirector18 = {
+      ...sd,
+      history: tailCap(sd.history, 2),
+    };
+  }
+
   const sl = raw.societyLegacy16 as Record<string, unknown> | undefined;
   if (sl && typeof sl === 'object' && !Array.isArray(sl)) {
     const cap = aggressivePrune ? 6 : 14;
+    let boundedSecretHooks: unknown = sl.secretHooks;
+    if (aggressivePrune && Array.isArray(sl.secretHooks) && sl.secretHooks.length > 4) {
+      const activeHooks = sl.secretHooks.filter(
+        (h) => h && typeof h === 'object' && (h as { active?: boolean }).active
+      );
+      const inactiveHooks = sl.secretHooks.filter(
+        (h) => !h || typeof h !== 'object' || !(h as { active?: boolean }).active
+      );
+      boundedSecretHooks = [...activeHooks.slice(-3), ...inactiveHooks.slice(-1)].slice(-4);
+    }
     out.societyLegacy16 = {
       ...sl,
       ...(Array.isArray(sl.secrets) ? { secrets: tailCap(sl.secrets, cap) } : {}),
       ...(Array.isArray(sl.hooks) ? { hooks: tailCap(sl.hooks, cap) } : {}),
+      ...(Array.isArray(sl.secretHooks) ? { secretHooks: boundedSecretHooks } : {}),
+      ...(aggressivePrune && Array.isArray(sl.opinionClaims) && sl.opinionClaims.length > 2
+        ? { opinionClaims: tailCap(sl.opinionClaims, 2) }
+        : {}),
       ...(Array.isArray(sl.witnessedSecrets) ? { witnessedSecrets: tailCap(sl.witnessedSecrets, cap) } : {}),
       ...(Array.isArray(sl.gossipLog) ? { gossipLog: tailCap(sl.gossipLog, cap) } : {}),
       ...(Array.isArray(sl.justiceCases) ? { justiceCases: tailCap(sl.justiceCases, cap) } : {}),
@@ -796,16 +819,29 @@ function compactRuntimeBridgeMetadata(
       compactedLe.emergentSandbox = le.emergentSandbox;
     }
     if (le.federation && typeof le.federation === 'object') {
-      compactedLe.federation = le.federation;
+      const fed = le.federation as Record<string, unknown>;
+      compactedLe.federation = aggressivePrune
+        ? {
+            ...fed,
+            ...(Array.isArray(fed.ch) ? { ch: tailCap(fed.ch, 2) } : {}),
+            ...(Array.isArray(fed.rc) ? { rc: tailCap(fed.rc, 2) } : {}),
+          }
+        : fed;
     }
     if (le.structuresTemp && typeof le.structuresTemp === 'object') {
       compactedLe.structuresTemp = le.structuresTemp;
     }
     if (le.commsOrbital && typeof le.commsOrbital === 'object') {
-      compactedLe.commsOrbital = le.commsOrbital;
+      const co = le.commsOrbital as Record<string, unknown>;
+      compactedLe.commsOrbital = aggressivePrune && Array.isArray(co.ch)
+        ? { ...co, ch: tailCap(co.ch, 1) }
+        : co;
     }
     if (le.anomalyOdyssey && typeof le.anomalyOdyssey === 'object') {
-      compactedLe.anomalyOdyssey = le.anomalyOdyssey;
+      const ao = le.anomalyOdyssey as Record<string, unknown>;
+      compactedLe.anomalyOdyssey = aggressivePrune && Array.isArray(ao.ch)
+        ? { ...ao, ch: tailCap(ao.ch, 1) }
+        : ao;
     }
     if (le.norlandCourt && typeof le.norlandCourt === 'object') {
       compactedLe.norlandCourt = le.norlandCourt;
@@ -820,13 +856,37 @@ function compactRuntimeBridgeMetadata(
       compactedLe.dynastyInnov = le.dynastyInnov;
     }
     if (le.maritimePolitics && typeof le.maritimePolitics === 'object') {
-      compactedLe.maritimePolitics = le.maritimePolitics;
+      const mp = le.maritimePolitics as Record<string, unknown>;
+      const mpPayload = mp.p as Record<string, unknown> | undefined;
+      compactedLe.maritimePolitics =
+        aggressivePrune && mpPayload && typeof mpPayload === 'object' && Array.isArray(mpPayload.ch)
+          ? { ...mp, p: { ...mpPayload, ch: tailCap(mpPayload.ch, 1) } }
+          : mp;
     }
     if (le.alienAscension && typeof le.alienAscension === 'object') {
-      compactedLe.alienAscension = le.alienAscension;
+      const aa = le.alienAscension as Record<string, unknown>;
+      const aaPayload = aa.p as Record<string, unknown> | undefined;
+      compactedLe.alienAscension =
+        aggressivePrune && aaPayload && typeof aaPayload === 'object'
+          ? {
+              ...aa,
+              p: {
+                ...aaPayload,
+                ...(Array.isArray(aaPayload.ch) ? { ch: tailCap(aaPayload.ch, 1) } : {}),
+                ...(Array.isArray(aaPayload.pr) ? { pr: tailCap(aaPayload.pr, 1) } : {}),
+              },
+            }
+          : aa;
     }
     if (le.storyteller && typeof le.storyteller === 'object') {
       compactedLe.storyteller = le.storyteller;
+      if (aggressivePrune) {
+        const st = le.storyteller as Record<string, unknown>;
+        const stPayload = st.p as Record<string, unknown> | undefined;
+        if (stPayload && typeof stPayload === 'object' && Array.isArray(stPayload.ch)) {
+          compactedLe.storyteller = { ...st, p: { ...stPayload, ch: tailCap(stPayload.ch, 1) } };
+        }
+      }
     }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
@@ -955,7 +1015,27 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
                   },
                 }
               : {}),
+            ...(aggressivePrune &&
+            state.campLife.stories16 &&
+            Array.isArray(state.campLife.stories16.firedStorylets) &&
+            state.campLife.stories16.firedStorylets.length > 2
+              ? {
+                  stories16: {
+                    ...state.campLife.stories16,
+                    firedStorylets: state.campLife.stories16.firedStorylets.slice(-2),
+                  },
+                }
+              : {}),
           },
+        }
+      : {}),
+    ...(aggressivePrune && Array.isArray(state.echoColonies) && state.echoColonies.length > 0
+      ? {
+          echoColonies: state.echoColonies.map((ec) =>
+            ec && Array.isArray(ec.chronicle) && ec.chronicle.length > 3
+              ? { ...ec, chronicle: ec.chronicle.slice(-3) }
+              : ec
+          ),
         }
       : {}),
     pawns: state.pawns.map((p) => ({
@@ -970,16 +1050,36 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
         ? p.memories.slice(-(aggressivePrune ? 4 : 16))
         : p.memories,
       ...(() => {
-        const psych = (p as { psychology?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] } }).psychology;
-        if (aggressivePrune && psych && Array.isArray(psych.shortTermMemories) && psych.shortTermMemories.length > 4) {
-          return {
-            psychology: {
-              ...psych,
-              shortTermMemories: psych.shortTermMemories.slice(0, 4),
-            },
+        if (!aggressivePrune) return {};
+        const pRec = p as {
+          psych?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] };
+          psychology?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] };
+        };
+        const outPsych: Record<string, unknown> = {};
+        if (pRec.psych && typeof pRec.psych === 'object') {
+          const trimShort =
+            Array.isArray(pRec.psych.shortTermMemories) && pRec.psych.shortTermMemories.length > 2;
+          const trimCore =
+            Array.isArray(pRec.psych.coreMemories) && pRec.psych.coreMemories.length > 3;
+          if (trimShort || trimCore) {
+            outPsych.psych = {
+              ...pRec.psych,
+              ...(trimShort ? { shortTermMemories: pRec.psych.shortTermMemories!.slice(0, 2) } : {}),
+              ...(trimCore ? { coreMemories: pRec.psych.coreMemories!.slice(0, 3) } : {}),
+            };
+          }
+        }
+        if (
+          pRec.psychology &&
+          Array.isArray(pRec.psychology.shortTermMemories) &&
+          pRec.psychology.shortTermMemories.length > 4
+        ) {
+          outPsych.psychology = {
+            ...pRec.psychology,
+            shortTermMemories: pRec.psychology.shortTermMemories.slice(0, 4),
           };
         }
-        return {};
+        return outPsych;
       })(),
     })),
   };
@@ -1437,7 +1537,7 @@ function writeColonySlotInternal(
   let payloadStr: string;
   try {
     payloadStr = JSON.stringify(buildCompactPayload(state, false));
-    if (payloadStr.length > 104 * 1024) {
+    if (payloadStr.length > 100 * 1024) {
       payloadStr = JSON.stringify(buildCompactPayload(state, true));
     }
   } catch (err) {

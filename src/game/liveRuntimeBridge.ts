@@ -40,6 +40,7 @@ import { TRADE_OFFERS } from './constants';
 import {
   addAlert,
   executeTrade,
+  getAlienPhysicalGridSummary,
   getAmbientTemperature,
   getCachedRoomThermalMap,
   getColonyPower,
@@ -6845,6 +6846,12 @@ export function dispatchLiveFederationConvoy(
 
   const res = dispatchTradeConvoy(fed, input);
   if (res.ok && res.data) {
+    if (hasPoweredGravOrPhaseLogistics(s) && res.data.transitDays > 1) {
+      res.data.arrivalDay = Math.max(
+        res.data.dispatchedDay + 1,
+        res.data.dispatchedDay + res.data.transitDays - 1
+      );
+    }
     const homeAfter = getMemberById(res.state, 'home')?.stockpile;
     if (homeAfter) {
       applyHomeStockpileDeltaToLiveState(s, homeBefore, homeAfter);
@@ -6928,6 +6935,9 @@ export function launchLiveCoalitionRaid(
 
   const res = launchCoalitionRaid(fed, input);
   if (res.ok && res.data) {
+    if (hasPoweredGravOrPhaseLogistics(s) && res.data.returnDay > res.data.launchedDay + 1) {
+      res.data.returnDay = Math.max(res.data.launchedDay + 1, res.data.returnDay - 1);
+    }
     setLiveFederationState(s, res.state);
     const raid = res.data;
     recordFederationThoughtAndChronicle(s, {
@@ -7037,9 +7047,27 @@ function stepLiveWave35FederationDaily(s: GameState): void {
   let totalTributeSilver = 0;
   const triggeredCrisisIds: string[] = [];
   const secededMemberIds: string[] = [];
+  const fastLogistics = hasPoweredGravOrPhaseLogistics(s);
 
   for (let i = 0; i < daysToAdvance; i += 1) {
     fed = syncHomeMemberFromLiveState(s, fed);
+    if (fastLogistics) {
+      for (const convoy of fed.convoys) {
+        if (
+          convoy.status === 'in_transit' &&
+          convoy.transitDays > 1 &&
+          convoy.arrivalDay >= convoy.dispatchedDay + convoy.transitDays
+        ) {
+          convoy.arrivalDay = Math.max(fed.day + 1, convoy.arrivalDay - 1);
+        }
+      }
+      for (const raid of fed.raids) {
+        const span = raid.returnDay - raid.launchedDay;
+        if (raid.status === 'marching' && span >= 2 && span % 2 === 0) {
+          raid.returnDay = Math.max(fed.day + 1, raid.returnDay - 1);
+        }
+      }
+    }
     const homeBefore = { ...(getMemberById(fed, 'home')?.stockpile ?? readLiveHomeStockpile(s)) };
     const stepRes = advanceFederationDay(fed);
     const homeAfter = getMemberById(stepRes.state, 'home')?.stockpile;
@@ -13257,15 +13285,29 @@ function findColonyChildAnchors(s: GameState): {
   courtyard: { x: number; y: number };
   workshop: { x: number; y: number };
   home: { x: number; y: number };
+  schoolhouse?: { x: number; y: number };
 } {
   const cx = Math.max(3, Math.min((s.width || 40) - 4, Math.floor((s.width || 40) / 2)));
   const cy = Math.max(3, Math.min((s.height || 40) - 4, Math.floor((s.height || 40) / 2)));
   let courtyard = { x: cx, y: cy };
   let workshop = { x: Math.min((s.width || 40) - 3, cx + 2), y: Math.max(2, cy - 2) };
   let home = { x: Math.max(2, cx - 3), y: Math.max(2, cy - 2) };
+  let schoolhouse: { x: number; y: number } | undefined;
   let foundCourtyard = false;
   let foundWorkshop = false;
   let foundHome = false;
+
+  const idx = getColonyIndex(s);
+  const desks = idx.structureTiles.school_desk;
+  if (desks && desks.length > 0) {
+    const deskTile =
+      desks.find(
+        (t) => t.structure && t.structure.hp > 0 && isTileEnclosed(s, t.x, t.y)
+      ) ?? desks.find((t) => t.structure && t.structure.hp > 0);
+    if (deskTile) {
+      schoolhouse = { x: deskTile.x, y: deskTile.y };
+    }
+  }
 
   const tiles = s.tiles;
   if (Array.isArray(tiles)) {
@@ -13290,7 +13332,7 @@ function findColonyChildAnchors(s: GameState): {
       if (foundCourtyard && foundWorkshop && foundHome) break;
     }
   }
-  return { courtyard, workshop, home };
+  return schoolhouse ? { courtyard, workshop, home, schoolhouse } : { courtyard, workshop, home };
 }
 
 function computeDeterministicChildActivityAndPos(
@@ -13302,6 +13344,7 @@ function computeDeterministicChildActivityAndPos(
     courtyard: { x: number; y: number };
     workshop: { x: number; y: number };
     home: { x: number; y: number };
+    schoolhouse?: { x: number; y: number };
   }
 ): { ac: 0 | 1 | 2 | 3; x: number; y: number } {
   const ageDays = Math.max(0, day - child.bd);
@@ -13342,7 +13385,7 @@ function computeDeterministicChildActivityAndPos(
       ? { x: Math.round(mentorPawn.x), y: Math.round(mentorPawn.y) }
       : anchors.workshop;
   } else if (ac === 3) {
-    anchor = anchors.workshop;
+    anchor = anchors.schoolhouse ?? anchors.workshop;
   } else if (ac === 2) {
     anchor = anchors.home;
   }
@@ -14009,6 +14052,7 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
     const idx = getColonyIndex(s);
     const hasSchoolDesk =
       (idx.structureCounts.research_bench ?? 0) > 0 || (idx.structureCounts.table ?? 0) > 0;
+    const hasEnclosedSchoolhouse = countEnclosedOperationalSchoolDesks(s) > 0;
 
     // 1. Visible Marriage Ceremonies (Day 12+, peaceful colony, 2+ unmarried living adults)
     if (!raidActive && aliveAdults.length >= 2 && nextState.m.length < 3) {
@@ -14060,6 +14104,8 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
 
     // 2. Existing Child/Apprentice Growth & Schooling Progression (infant -> child -> apprentice -> young_adult)
     //    + Wave 46: Day 8+ graduation into a REAL working Adult Colonist on s.pawns
+    //    + Wave 49: Enclosed physical school_desk grants +8 daily schooling progress & Schoolhouse Playroom stories
+    const schoolhouseEnrolledKids: CompactDynastyChildEntry[] = [];
     for (const child of nextState.c) {
       if (day <= child.bd) continue;
 
@@ -14077,6 +14123,16 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
           gain = Math.min(gain, 25);
         } else if (prevStage === 1) {
           gain = Math.min(gain, 35);
+        }
+        if (hasEnclosedSchoolhouse) {
+          const bonus = WAVE49_SCHOOLHOUSE_DAILY_BONUS;
+          if (prevStage === 0) {
+            gain = Math.min(Math.max(gain, 54 - child.sc), gain + bonus);
+          } else if (prevStage === 1) {
+            gain = Math.min(Math.max(gain, 99 - child.sc), gain + bonus);
+          } else {
+            gain += bonus;
+          }
         }
         child.sc = Math.min(100, child.sc + gain);
         child.st = computeChildStageRank(child.sc);
@@ -14097,6 +14153,10 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
             outcome: `${child.n} graduated with inherited trait ${child.tr} (total graduations: ${nextState.tg}).`,
           });
         }
+      }
+
+      if (hasEnclosedSchoolhouse && !child.ap) {
+        schoolhouseEnrolledKids.push(child);
       }
 
       // Wave 46: Explicit 8-day timeline -> Graduate into a REAL working Adult Colonist on Day 8+
@@ -14123,6 +14183,44 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
           decision: `Induct ${child.n} into the active adult colonist roster with inherited traits and skills`,
           outcome: `${child.n} is now an active working adult colonist (construction ${adultPawn.skills.construction}, intellectual ${adultPawn.skills.intellectual}).`,
         });
+      }
+    }
+
+    // Wave 49 Track 2: Periodic heartwarming plain-English Schoolhouse Playroom Chronicle & AI Mind moment
+    if (hasEnclosedSchoolhouse && schoolhouseEnrolledKids.length > 0) {
+      const recentSchoolMoment = (s.campNews?.entries ?? []).some(
+        (entry) => entry.plan.startsWith('w49_schoolhouse_') && day - entry.day < 2
+      );
+      if (!recentSchoolMoment) {
+        const kidNames = schoolhouseEnrolledKids
+          .map((c) => sanitizePlainLabel(c.n, 18))
+          .filter(Boolean);
+        if (kidNames.length > 0) {
+          const namesPhrase =
+            kidNames.length === 1
+              ? kidNames[0]
+              : kidNames.length === 2
+                ? `${kidNames[0]} and ${kidNames[1]}`
+                : `${kidNames.slice(0, -1).join(', ')}, and ${kidNames[kidNames.length - 1]}`;
+          const activitySeed = hashStringSeed(
+            `${s.colonyName || 'New Horizon'}|w49_schoolhouse|${day}|${kidNames.join(',')}`
+          );
+          const activityPhrase =
+            WAVE49_SCHOOLHOUSE_PLAYROOM_ACTIVITIES[
+              activitySeed % WAVE49_SCHOOLHOUSE_PLAYROOM_ACTIVITIES.length
+            ];
+          recordDynastyInnovThoughtAndChronicle(s, {
+            actorId: 'colony_dynasty_steward',
+            actorName: 'Schoolhouse Mentor AI',
+            category: 'research',
+            title: 'Schoolhouse Playroom Lesson',
+            headline: `${namesPhrase} ${activityPhrase}.`,
+            plan: `w49_schoolhouse_${day}`,
+            situation: `Day ${day} enclosed Schoolhouse Playroom sheltered ${namesPhrase} during daily lessons and indoor play.`,
+            decision: 'Guide lessons and creative play inside the Schoolhouse Playroom',
+            outcome: `${namesPhrase} gained +8 bonus schooling progress inside the warm Schoolhouse Playroom.`,
+          });
+        }
       }
     }
 
@@ -14934,6 +15032,7 @@ export function stepMaritimeTradePoliticsDaily(
   const inv = readColonyMaritimeInventory(s, colonyBooks);
   const liveDef = computeLiveCoastalDefense(s);
   const totalDefense = liveDef.colonyDefensePower + liveDef.coastalTurretBonus;
+  const hasPoweredLogisticsRelay = hasPoweredGravOrPhaseLogistics(s);
 
   let lastResult: StepMaritimeDayResult | null = null;
   let anyGalleonArrived = false;
@@ -14953,6 +15052,14 @@ export function stepMaritimeTradePoliticsDaily(
       colonyInventory: inv,
       forceShockId: isFinalStep ? opts?.forceShockId : undefined,
     });
+    // Wave 49 Track 2: Powered grav_pad / phase_gate shortens merchant galleon arrival cooldown by 1 day
+    if (hasPoweredLogisticsRelay && !st.activeGalleon) {
+      if (stepRes.galleonDeparted && st.nextGalleonArrivalDay > stepDay + 1) {
+        st.nextGalleonArrivalDay = Math.max(stepDay + 1, st.nextGalleonArrivalDay - 1);
+      } else if (!stepRes.galleonDeparted && st.nextGalleonArrivalDay - stepDay >= 2) {
+        st.nextGalleonArrivalDay = Math.max(stepDay + 1, st.nextGalleonArrivalDay - 1);
+      }
+    }
     lastResult = stepRes;
     if (stepRes.galleonArrived) anyGalleonArrived = true;
     if (stepRes.galleonDeparted) anyGalleonDeparted = true;
@@ -15247,20 +15354,24 @@ function resolveColonyResearchLabAndScientist(s: GameState): {
   scientistIntellectual: number;
 } {
   const idx = getColonyIndex(s);
+  const alienGrid = getAlienPhysicalGridSummary(s);
   const hasResearchLab =
     (idx.structureCounts.research_bench ?? 0) > 0 ||
     (idx.structureCounts.multi_analyzer ?? 0) > 0 ||
-    (idx.structureCounts.fabrication_bench ?? 0) > 0;
+    (idx.structureCounts.fabrication_bench ?? 0) > 0 ||
+    alienGrid.xenoLab.operational > 0;
   const power = getColonyPower(s);
   const labPowered =
-    power.generated > 0 ||
-    (s.batteryCharge ?? 0) > 0 ||
-    (idx.structureCounts.solar_panel ?? 0) > 0 ||
-    (idx.structureCounts.geothermal_generator ?? 0) > 0 ||
-    (idx.structureCounts.wood_generator ?? 0) > 0 ||
-    (idx.structureCounts.chemfuel_generator ?? 0) > 0 ||
-    (idx.structureCounts.wind_turbine ?? 0) > 0 ||
-    (idx.structureCounts.vanometric_cell ?? 0) > 0;
+    !alienGrid.solarFlare &&
+    (power.generated > 0 ||
+      (s.batteryCharge ?? 0) > 0 ||
+      alienGrid.zeroPointPowerW > 0 ||
+      (idx.structureCounts.solar_panel ?? 0) > 0 ||
+      (idx.structureCounts.geothermal_generator ?? 0) > 0 ||
+      (idx.structureCounts.wood_generator ?? 0) > 0 ||
+      (idx.structureCounts.chemfuel_generator ?? 0) > 0 ||
+      (idx.structureCounts.wind_turbine ?? 0) > 0 ||
+      (idx.structureCounts.vanometric_cell ?? 0) > 0);
 
   const alive = (s.pawns ?? [])
     .filter((p) => p.faction === 'colony' && !p.dead && !p.downed)
@@ -15693,12 +15804,14 @@ export function ascendLiveColonistToAndroid(
     decodeCompactAlienAscensionFromSave(persisted) ??
     createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
   const idx = getColonyIndex(s);
+  const alienGrid = getAlienPhysicalGridSummary(s);
   const hasMedicalOrCyberLab =
     (idx.structureCounts.research_bench ?? 0) > 0 ||
     (idx.structureCounts.fabrication_bench ?? 0) > 0 ||
     (idx.structureCounts.multi_analyzer ?? 0) > 0 ||
     (idx.structureCounts.drug_lab ?? 0) > 0 ||
-    (idx.structureCounts.bed ?? 0) > 0;
+    (idx.structureCounts.bed ?? 0) > 0 ||
+    alienGrid.androidCradle.operational > 0;
   const materials = readColonyAlienMaterials(s);
   const colonyCreed = aug.livingExpansion?.ideoligion?.colonyCreed;
 
@@ -15822,6 +15935,12 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
 
   let stepResult: StepXenoDecodingResult | null = null;
   const lab = resolveColonyResearchLabAndScientist(s);
+  const alienGrid = getAlienPhysicalGridSummary(s);
+  const hasPoweredPhysicalXenoLab = alienGrid.gridPowered && alienGrid.xenoLab.operational > 0;
+  const hasPoweredPhysicalDreamDome =
+    day >= WAVE49_FACILITY_SYNERGY_START_DAY &&
+    alienGrid.gridPowered &&
+    alienGrid.dreamDome.operational > 0;
   const modsBefore = getAlienAscensionModifiers(st, 'spacer');
   const labPowered = lab.labPowered || modsBefore.cleanPowerWatts > 0;
 
@@ -15830,6 +15949,10 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
   for (let d = startDay; d <= day; d++) {
     st.day = d;
     if (st.activeDecoding) {
+      const progressBefore = st.activeDecoding.progressDays;
+      const decodingBlueprintId = st.activeDecoding.blueprintId;
+      const decodingDuration = st.activeDecoding.durationDays;
+      const decodingScientist = st.activeDecoding.scientistName;
       const res = stepXenoDecodingDaily(st, {
         day: d,
         hasResearchLab: lab.hasResearchLab,
@@ -15837,6 +15960,48 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
         scientistIntellectual: lab.scientistIntellectual,
       });
       stepResult = res;
+
+      // Wave 49 Track 2: Operational powered physical xeno_lab grants +35% faster daily decoding
+      let physicalLabAccelerated = false;
+      if (
+        hasPoweredPhysicalXenoLab &&
+        res.ok &&
+        res.outcome !== 'paused' &&
+        res.outcome !== 'idle' &&
+        !res.completed &&
+        st.activeDecoding
+      ) {
+        const baseGain = Math.max(0, st.activeDecoding.progressDays - progressBefore);
+        const bonusGain = Math.round(baseGain * (WAVE49_XENO_LAB_SPEED_MULTIPLIER - 1) * 100) / 100;
+        if (bonusGain > 0) {
+          physicalLabAccelerated = true;
+          st.activeDecoding.progressDays = Math.min(
+            st.activeDecoding.durationDays,
+            Math.round((st.activeDecoding.progressDays + bonusGain) * 100) / 100
+          );
+          res.progressDays = st.activeDecoding.progressDays;
+          if (st.activeDecoding.progressDays >= st.activeDecoding.durationDays) {
+            const unlockedId = st.activeDecoding.blueprintId;
+            const def = ALIEN_BLUEPRINT_CATALOG[unlockedId];
+            if (!st.unlockedTechs.includes(unlockedId)) {
+              st.unlockedTechs.push(unlockedId);
+            }
+            const completionLine = `Day ${d}: Xeno-Decoding complete! ${decodingScientist} unlocked ${def.name} ahead of schedule using the powered Xeno-Decoding Lab.`;
+            st.chronicle.push({ day: d, kind: 'unlocked', text: completionLine });
+            if (st.chronicle.length > 24) {
+              st.chronicle.splice(0, st.chronicle.length - 24);
+            }
+            st.activeDecoding = null;
+            res.active = false;
+            res.completed = true;
+            res.progressDays = def.decodeDays;
+            res.durationDays = def.decodeDays;
+            res.unlockedBlueprintId = unlockedId;
+            res.chronicleLine = completionLine;
+          }
+        }
+      }
+
       if (res.completed && res.unlockedBlueprintId) {
         const def = ALIEN_BLUEPRINT_CATALOG[res.unlockedBlueprintId];
         recordAlienAscensionThoughtAndChronicle(s, {
@@ -15867,6 +16032,40 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
           outcome: buildAlienAscensionAiMindDigest(st),
         });
       }
+
+      if (physicalLabAccelerated && !res.completed) {
+        const activeDef = ALIEN_BLUEPRINT_CATALOG[decodingBlueprintId];
+        const pct = Math.min(99, Math.round((res.progressDays / Math.max(1, decodingDuration)) * 100));
+        const cleanScientist = toPlainAlienEnglish(decodingScientist, 24);
+        const labNote = `Powered Xeno-Decoding Lab accelerated ${cleanScientist} on ${activeDef.name} by 35% (${res.progressDays.toFixed(2)} of ${decodingDuration} days, ${pct}% complete).`;
+        let stream = getLiveAiMindStream(s);
+        stream = recordAiThought(stream, {
+          day: d,
+          hour: Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12))),
+          actorId: 'xeno_decoding_director',
+          actorName: 'Xeno-Decoding Director AI',
+          actorRole: 'steward',
+          brainSource: 'tactical_brain',
+          category: 'research',
+          situation: `Day ${d} powered Xeno-Decoding Lab focused dedicated optics on ${activeDef.name}.`,
+          optionsConsidered: [
+            {
+              label: `Run high-gain harmonic scan for ${activeDef.name} in the powered Xeno-Decoding Lab`,
+              score: 95,
+              chosen: true,
+            },
+            {
+              label: 'Fall back to unassisted bench decoding',
+              score: 32,
+              rejectedReason: 'The powered Xeno-Decoding Lab accelerates reverse-engineering by 35%',
+            },
+          ],
+          decision: `Accelerate ${activeDef.name} reverse-engineering in the physical Xeno-Decoding Lab`,
+          actionTaken: labNote,
+          outcome: `${activeDef.name} advanced to ${pct}% completion using existing colony grid power.`,
+        });
+        setLiveAiMindStream(s, stream);
+      }
     }
   }
 
@@ -15894,6 +16093,22 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
     }
   }
 
+  // 2b. Wave 49 Track 2: Operational powered Holographic Dream-Dome lifts awake camp colonists (+4 mood, +6 joy, capped)
+  if (hasPoweredPhysicalDreamDome) {
+    for (const p of s.pawns ?? []) {
+      if (
+        p.faction === 'colony' &&
+        !p.dead &&
+        !p.downed &&
+        isAtCamp(p) &&
+        p.job?.type !== 'sleep'
+      ) {
+        p.mood = Math.min(100, Math.round((p.mood ?? 70) + WAVE49_DREAM_DOME_MOOD_BONUS));
+        p.joy = Math.min(100, Math.round((p.joy ?? 70) + WAVE49_DREAM_DOME_JOY_BONUS));
+      }
+    }
+  }
+
   // 3. Bio-Alloy Wall overnight self-healing (capped by wallSelfHealPerDayPct)
   if (mods.wallSelfHealPerDayPct > 0 && Array.isArray(s.tiles)) {
     const healFrac = Math.min(0.35, mods.wallSelfHealPerDayPct / 100);
@@ -15903,7 +16118,9 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
         const stObj = tile?.structure;
         if (
           stObj &&
-          (stObj.type === 'wood_wall' || stObj.type === 'stone_wall') &&
+          (stObj.type === 'wood_wall' ||
+            stObj.type === 'stone_wall' ||
+            stObj.type === 'bio_alloy_wall') &&
           stObj.hp < stObj.maxHp
         ) {
           stObj.hp = Math.min(stObj.maxHp, stObj.hp + Math.max(1, Math.ceil(stObj.maxHp * healFrac)));
@@ -16788,6 +17005,17 @@ export function stepLiveDynamicStorytellerDaily(
     }
   }
 
+  // Wave 49 Track 2: Powered Holographic Dream-Dome gently calms colony tension (-2/day on Day >= 10)
+  if (day >= WAVE49_FACILITY_SYNERGY_START_DAY) {
+    const dreamGrid = getAlienPhysicalGridSummary(s);
+    if (dreamGrid.gridPowered && dreamGrid.dreamDome.operational > 0) {
+      st.colonyTension = Math.max(
+        0,
+        Math.round(st.colonyTension - WAVE49_DREAM_DOME_TENSION_CALM)
+      );
+    }
+  }
+
   // Apply gentle capped daily morale aura from active storyteller modifiers
   const activeMods = getStorytellerActiveModifiers(st);
   if (activeMods.moraleAuraDelta !== 0) {
@@ -16816,6 +17044,98 @@ export function stepLiveDynamicStorytellerDaily(
     colonyTension: st.colonyTension,
     recentDramaCooldown: st.recentDramaCooldown,
     reason: lastAutoRes?.rationale ?? lastStep?.reason ?? 'Dynamic storyteller evaluated colony pacing.',
+  };
+}
+
+// ============================================================================
+// Wave 49 Track 2 — Live Physical Schoolhouse, Xeno-Lab, Dream-Dome,
+// Grav-Pad & Phase-Gate Facility Synergy Bridge
+//
+// Strictly Day 1-3 untouched; 0-cost no-op whenever none of the structures are
+// built so ALL legacy fixtures stay 100% deterministic.
+// CRITICAL ESM RULE: All top-level constants use literal numbers (never
+// imported constants) to guarantee zero Rollup circular TDZ issues.
+// ============================================================================
+
+export const WAVE49_FACILITY_SYNERGY_START_DAY = 10;
+export const WAVE49_SCHOOLHOUSE_DAILY_BONUS = 8;
+export const WAVE49_SCHOOLHOUSE_BONUS_PCT = 40;
+export const WAVE49_XENO_LAB_SPEED_MULTIPLIER = 1.35;
+export const WAVE49_DREAM_DOME_MOOD_BONUS = 4;
+export const WAVE49_DREAM_DOME_JOY_BONUS = 6;
+export const WAVE49_DREAM_DOME_TENSION_CALM = 2;
+export const WAVE49_GRAV_PAD_SPEED_MULTIPLIER = 1.35;
+export const WAVE49_PHASE_GATE_LOGISTICS_BONUS_PCT = 35;
+
+export interface ColonyPhysicalFacilitySynergies {
+  schoolhouseBonusPct: number;
+  xenoLabSpeedMultiplier: number;
+  dreamDomeMoodBonus: number;
+  gravPadExpeditionSpeedMultiplier: number;
+  phaseGateLogisticsBonusPct: number;
+  zeroPointActiveW: number;
+  bioAlloyWallCount: number;
+}
+
+const WAVE49_SCHOOLHOUSE_PLAYROOM_ACTIVITIES: readonly string[] = [
+  'practiced frontier navigation and built wooden toys inside the Schoolhouse Playroom',
+  'sketched star charts and traded riddle stories inside the Schoolhouse Playroom',
+  'learned timber joinery and painted trail maps inside the Schoolhouse Playroom',
+  'practiced frontier botany and played tabletop games inside the Schoolhouse Playroom',
+];
+
+function countEnclosedOperationalSchoolDesks(s: GameState): number {
+  const idx = getColonyIndex(s);
+  const desks = idx.structureTiles.school_desk;
+  if (!desks || desks.length === 0) return 0;
+  let count = 0;
+  for (const tile of desks) {
+    const st = tile.structure;
+    if (!st || st.type !== 'school_desk' || st.hp <= 0 || st.brokenDown) continue;
+    if ((tile.fire && tile.fire > 0) || tile.designation === 'deconstruct') continue;
+    if (isTileEnclosed(s, tile.x, tile.y)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function hasPoweredGravOrPhaseLogistics(s: GameState): boolean {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < WAVE49_FACILITY_SYNERGY_START_DAY) return false;
+  const grid = getAlienPhysicalGridSummary(s);
+  return grid.gridPowered && (grid.gravPad.operational > 0 || grid.phaseGate.operational > 0);
+}
+
+/**
+ * Pure read-only summary of live physical facility synergies from Wave 48's
+ * buildable Schoolhouse and Alien facilities. Strictly zero state mutation;
+ * reports 0 additive bonuses and 1.0x multipliers when structures are unbuilt,
+ * outdoors (for school_desk), broken, or unpowered.
+ */
+export function getColonyPhysicalFacilitySynergies(
+  s: GameState
+): ColonyPhysicalFacilitySynergies {
+  const grid = getAlienPhysicalGridSummary(s);
+  const enclosedSchoolDesks = countEnclosedOperationalSchoolDesks(s);
+  const powered = grid.gridPowered;
+  const hasPoweredXenoLab = powered && grid.xenoLab.operational > 0;
+  const hasPoweredDreamDome = powered && grid.dreamDome.operational > 0;
+  const hasPoweredGravPad = powered && grid.gravPad.operational > 0;
+  const hasPoweredPhaseGate = powered && grid.phaseGate.operational > 0;
+
+  return {
+    schoolhouseBonusPct: enclosedSchoolDesks > 0 ? WAVE49_SCHOOLHOUSE_BONUS_PCT : 0,
+    xenoLabSpeedMultiplier: hasPoweredXenoLab ? WAVE49_XENO_LAB_SPEED_MULTIPLIER : 1,
+    dreamDomeMoodBonus: hasPoweredDreamDome ? WAVE49_DREAM_DOME_MOOD_BONUS : 0,
+    gravPadExpeditionSpeedMultiplier: hasPoweredGravPad
+      ? WAVE49_GRAV_PAD_SPEED_MULTIPLIER
+      : 1,
+    phaseGateLogisticsBonusPct: hasPoweredPhaseGate
+      ? WAVE49_PHASE_GATE_LOGISTICS_BONUS_PCT
+      : 0,
+    zeroPointActiveW: grid.zeroPointPowerW,
+    bioAlloyWallCount: grid.bioAlloyWallCount,
   };
 }
 

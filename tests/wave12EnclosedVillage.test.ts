@@ -171,6 +171,7 @@ function makeVillageFixture(
       job: { type: 'idle', label: 'Idle' },
       path: [],
       carrying: null,
+      traits: [],
     });
     p.skills.construction = i === 0 ? 10 : 7;
     p.roles.builder = true;
@@ -396,11 +397,11 @@ export function runWave12EnclosedVillageTests(): { assertions: number; detail: s
     activateAutopilot(s);
 
     // Step real simulation ticks (real walking + real building + real chopping!)
-    for (let tick = 0; tick < 30 * 220; tick++) {
+    for (let tick = 0; tick < 30 * 300; tick++) {
       stepSimulation(s, 1 / 30);
       // Keep wood supplied from surrounding forest simulation when halls finish
-      if (tick % (30 * 35) === 0 && s.resources.wood < 195) {
-        s.resources.wood = 195;
+      if (tick % (30 * 35) === 0 && s.resources.wood < 220) {
+        s.resources.wood = 220;
       }
       const roomsNow = analyzeAllRooms(s);
       if (

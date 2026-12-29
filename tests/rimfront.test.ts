@@ -281,6 +281,10 @@ import { runWave48AlienBuildMachinesTests } from './wave48AlienBuildMachines.tes
 import { runWave48MasterCitySchoolTests } from './wave48MasterCitySchool.test';
 import { runWave48RendererSmoothKidsAlienTests } from './wave48RendererSmoothKidsAlien.test';
 import { runWave48AlienBuildTileUiTests } from './wave48AlienBuildTileUi.test';
+import { runWave49LlmAlienCityTests } from './wave49LlmAlienCity.test';
+import { runWave49LiveAlienSchoolTests } from './wave49LiveAlienSchool.test';
+import { runWave49OffworldMigrationTests } from './wave49OffworldMigration.test';
+import { runWave49UiCitySchoolHudTests } from './wave49UiCitySchoolHud.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6150,6 +6154,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 329 (Wave 48 Master City Grid 2-Tile Avenues, Automated Indoor Children Schoolhouse/Playroom & Physical Alien Facility Auto-Builder)',fn:async()=>{const r=runWave48MasterCitySchoolTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 330 (Wave 48 P0 Zero-Teleport Smooth-Walking Named Children & Full 2.5D Art for All 10 Physical Alien & Schoolhouse Structures in renderer.ts)',fn:async()=>{const r=runWave48RendererSmoothKidsAlienTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 331 (Wave 48 Mobile Build Menu SVG Icons & 1-Tap Alien Machine / Schoolhouse Tile Inspector UI in BuildIcon & TileContextCard — >=44px & Zero Mutation)',fn:async()=>{const r=runWave48AlienBuildTileUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 332 (Wave 49 Leader LLM Alien Forge, Masterplan City & Schoolhouse Strategic Directives in adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave49LlmAlienCityTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 333 (Wave 49 Live Physical Schoolhouse, Xeno-Lab, Dream-Dome, Grav-Pad & Phase-Gate Synergy Bridge + Save Diet Hardening — <105KB Save & 30Hz===60Hz)',fn:async()=>{const r=runWave49LiveAlienSchoolTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 334 (Wave 49 Frontier Daughter Colonies & Off-World Planet Migration Core — 3 Specializations, 4 Exoplanets, Heirloom Carryover & <2.5KB Save)',fn:async()=>{const r=runWave49OffworldMigrationTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 335 (Wave 49 7-Stage Mission, Master City Grid, Schoolhouse & Physical Alien Facility HUD in EraForgeRoadmapModal & WatchBar — >=44px & Zero Mutation)',fn:async()=>{const r=runWave49UiCitySchoolHudTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {
