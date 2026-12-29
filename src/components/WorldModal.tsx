@@ -301,6 +301,27 @@ import {
   type GravshipModuleId,
   type OdysseyLandmarkId,
 } from '../game/systems/anomalyOdysseyFrontier';
+import {
+  analyzeColonyWeaknesses,
+  assaultSiegeCamp,
+  createInitialStrategicSiegeState,
+  ENEMY_MORTAR_SHELL_INTERVAL_SEC,
+  getUnlockedRaidArchetypes,
+  resolveColonyCounterBattery,
+  STRATEGIC_RAID_ARCHETYPE_CATALOG,
+  STRATEGIC_RAID_ARCHETYPE_IDS,
+  type ColonyInteriorTarget,
+  type ColonyPerimeterWall,
+  type ColonyShieldBeltWearer,
+  type ColonyTacticalSnapshot,
+  type ColonyTurretSensor,
+  type SiegeCampStatus,
+  type SiegeFlank,
+  type SiegeShellKind,
+  type StrategicRaidArchetypeId,
+  type StrategicRaidPhase,
+  type StrategicSiegeState,
+} from '../game/systems/strategicSiegeAi';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -6891,6 +6912,846 @@ export function launchWave38OdysseyExpeditionAction(
   };
 }
 
+// ============================================================================
+// Wave 41 Track 3: Active Siege Counter-Battery & Tactical Threat Intel
+// ============================================================================
+
+export type Wave41VulnerabilityRating = 'Fortified' | 'Guarded' | 'Exposed' | 'Critical';
+
+export interface Wave41CounterBatteryShellSpec {
+  readonly kind: SiegeShellKind;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly steelCost: number;
+  readonly chemfuelCost: number;
+  readonly componentCost: number;
+  readonly costLabel: string;
+  readonly effectSummary: string;
+}
+
+export const WAVE41_COUNTER_BATTERY_SHELL_SPECS: Readonly<
+  Record<SiegeShellKind, Wave41CounterBatteryShellSpec>
+> = {
+  he: {
+    kind: 'he',
+    label: 'HE Shell',
+    shortLabel: 'HE',
+    steelCost: 15,
+    chemfuelCost: 10,
+    componentCost: 0,
+    costLabel: '15 Steel, 10 Chemfuel',
+    effectSummary: 'High-explosive strike: heavy mortar & sandbag damage with ammo cook-off chance.',
+  },
+  incendiary: {
+    kind: 'incendiary',
+    label: 'Incendiary Shell',
+    shortLabel: 'Incendiary',
+    steelCost: 12,
+    chemfuelCost: 18,
+    componentCost: 0,
+    costLabel: '12 Steel, 18 Chemfuel',
+    effectSummary: 'Thermal shell: high 55% ammo crate cook-off chance to neutralize mortar crews.',
+  },
+  emp: {
+    kind: 'emp',
+    label: 'EMP Shell',
+    shortLabel: 'EMP',
+    steelCost: 15,
+    chemfuelCost: 0,
+    componentCost: 1,
+    costLabel: '15 Steel, 1 Component',
+    effectSummary: 'Electromagnetic burst: stuns enemy mortar crews for 18s and resets volley timer.',
+  },
+};
+
+export const WAVE41_SORTIE_ASSAULT_COST = {
+  minColonists: 2,
+  mealCost: 4,
+  medicineCost: 1,
+  costLabel: '4 Meals, 1 Medicine',
+} as const;
+
+export interface Wave41CounterBatteryOptionView extends Wave41CounterBatteryShellSpec {
+  canFire: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave41MortarCampView {
+  id: string;
+  x: number;
+  y: number;
+  flank: SiegeFlank;
+  flankLabel: string;
+  status: SiegeCampStatus;
+  statusLabel: string;
+  stagingRemainingSec: number;
+  shellIntervalSec: number;
+  shellTimerSec: number;
+  nextShellCountdownSec: number;
+  cadenceLabel: string;
+  operationalMortars: number;
+  totalMortars: number;
+  intactSandbags: number;
+  totalSandbags: number;
+  enemyShellsRemaining: number;
+  totalShellsFired: number;
+  counterBatteryHits: number;
+  ammoCookoffTriggered: boolean;
+  canTargetCamp: boolean;
+}
+
+export interface Wave41ActiveSiegeView {
+  id: string;
+  archetype: StrategicRaidArchetypeId;
+  archetypeLabel: string;
+  factionName: string;
+  flank: SiegeFlank;
+  flankLabel: string;
+  phase: StrategicRaidPhase;
+  phaseLabel: string;
+  raidersAlive: number;
+  raiderCountInitial: number;
+  elapsedSec: number;
+  colonyDamageInflicted: number;
+  summary: string;
+  sapperIntel: string | null;
+  breacherIntel: string | null;
+  mortarCamp: Wave41MortarCampView | null;
+}
+
+export interface Wave41ArchetypeIntelView {
+  id: StrategicRaidArchetypeId;
+  label: string;
+  minDay: number;
+  minWealth: number;
+  unlocked: boolean;
+  isActive: boolean;
+  summary: string;
+}
+
+export interface Wave41SiegeCommandViewModel {
+  day: number;
+  colonyWealth: number;
+  threatLevel: 'calm' | 'elevated' | 'high' | 'critical';
+  threatLevelLabel: string;
+  hasActiveSiege: boolean;
+  activeRaid: Wave41ActiveSiegeView | null;
+  archetypeIntel: Wave41ArchetypeIntelView[];
+  vulnerability: {
+    score: number;
+    rating: Wave41VulnerabilityRating;
+    totalWallsEvaluated: number;
+    turretCoveredWallCount: number;
+    unprotectedWallCount: number;
+    blindSpotPct: number;
+    activeTurretCount: number;
+    colonyMortarCount: number;
+    weakestFlank: SiegeFlank;
+    weakestFlankLabel: string;
+    recommendedArchetype: StrategicRaidArchetypeId;
+    recommendedArchetypeLabel: string;
+    bestSapperTargetSummary: string | null;
+    empClusterSummary: string | null;
+    recommendations: string[];
+  };
+  counterBattery: {
+    colonyMortarCount: number;
+    shellOptions: Wave41CounterBatteryOptionView[];
+  };
+  sortieAssault: {
+    availableColonists: number;
+    minColonists: number;
+    estimatedAssaultDamage: number;
+    mealCost: number;
+    medicineCost: number;
+    costLabel: string;
+    canOrder: boolean;
+    disabledReason: string | null;
+  };
+  totals: {
+    totalRaidsLaunched: number;
+    totalShellsFiredByEnemy: number;
+    totalCounterBatteryWins: number;
+    totalWallsBreached: number;
+    totalShieldsOverloaded: number;
+  };
+  recentChronicle: Array<{
+    day: number;
+    archetypeLabel: string;
+    text: string;
+  }>;
+}
+
+export interface Wave41CounterBatteryActionResult {
+  ok: boolean;
+  summary: string;
+  shellKind?: SiegeShellKind;
+  steelSpent?: number;
+  chemfuelSpent?: number;
+  componentSpent?: number;
+  mortarsDestroyed?: number;
+  mortarsStunned?: number;
+  raidersEliminated?: number;
+  ammoCookoffTriggered?: boolean;
+  campNeutralized?: boolean;
+}
+
+export interface Wave41SortieAssaultActionResult {
+  ok: boolean;
+  summary: string;
+  mealsSpent?: number;
+  medicineSpent?: number;
+  assaultDamage?: number;
+  raidersEliminated?: number;
+  mortarsDamaged?: number;
+  shellingHalted?: boolean;
+}
+
+type StateWithLivingStrategicSiege = GameState & {
+  livingExpansion?: {
+    strategicSiege?: StrategicSiegeState;
+    [key: string]: unknown;
+  };
+};
+
+const WAVE41_ARCHETYPE_LABELS: Readonly<Record<StrategicRaidArchetypeId, string>> = {
+  direct_assault: 'Direct Assault',
+  wall_sapper: 'Wall Sapper',
+  mortar_siege: 'Mortar Siege',
+  drop_pod_breacher: 'Drop-Pod Breacher',
+};
+
+const WAVE41_PHASE_LABELS: Readonly<Record<StrategicRaidPhase, string>> = {
+  approaching: 'Approaching',
+  staging: 'Staging Camp',
+  shelling: 'Shelling Colony',
+  sapping_wall: 'Sapping Wall',
+  breaching_drop: 'Drop-Pod Breach',
+  assaulting: 'Assaulting',
+  counter_battered: 'Counter-Battered',
+  repelled: 'Repelled',
+};
+
+const WAVE41_CAMP_STATUS_LABELS: Readonly<Record<SiegeCampStatus, string>> = {
+  staging: 'Staging Camp',
+  shelling: 'Active Shelling',
+  assaulting: 'Camp Broken (Assaulting)',
+  counter_battered: 'Neutralized (Counter-Battered)',
+  defeated: 'Defeated',
+};
+
+const WAVE41_FLANK_LABELS: Readonly<Record<SiegeFlank, string>> = {
+  N: 'North',
+  S: 'South',
+  E: 'East',
+  W: 'West',
+};
+
+const WAVE41_INTERIOR_KIND_LABELS: Readonly<Record<ColonyInteriorTarget['kind'], string>> = {
+  bedroom: 'Bedrooms',
+  depot: 'Stockpile Depot',
+  workshop: 'Workshop',
+  hospital: 'Hospital',
+  generator: 'Power Generator',
+  battery: 'Battery Bank',
+  power_conduit: 'Power Conduit',
+};
+
+const WAVE41_THREAT_LEVEL_LABELS: Readonly<
+  Record<'calm' | 'elevated' | 'high' | 'critical', string>
+> = {
+  calm: 'Calm',
+  elevated: 'Elevated',
+  high: 'High',
+  critical: 'Critical',
+};
+
+function wave41SafeNum(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function wave41SanitizePlainEnglish(text: string): string {
+  return text
+    .replace(/\bdirect_assault\b/g, 'Direct Assault')
+    .replace(/\bwall_sapper\b/g, 'Wall Sapper')
+    .replace(/\bmortar_siege\b/g, 'Mortar Siege')
+    .replace(/\bdrop_pod_breacher\b/g, 'Drop-Pod Breacher')
+    .replace(/\bcounter_battered\b/g, 'Counter-Battered')
+    .replace(/\bsapping_wall\b/g, 'Sapping Wall')
+    .replace(/\bbreaching_drop\b/g, 'Drop-Pod Breach')
+    .replace(/\bpower_conduit\b/g, 'Power Conduit')
+    .replace(/\bshield_belt\b/g, 'Shield Belt');
+}
+
+function readExistingWave41StrategicSiege(state: GameState): StrategicSiegeState | null {
+  const raw = (state as StateWithLivingStrategicSiege)?.livingExpansion?.strategicSiege;
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    typeof raw.seed === 'number' &&
+    typeof raw.currentDay === 'number' &&
+    Array.isArray(raw.chronicle)
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function buildWave41FallbackStrategicSiege(state: GameState): StrategicSiegeState {
+  const day = Math.max(1, Math.floor(wave41SafeNum(state?.day, 1)));
+  const colonyName =
+    typeof state?.colonyName === 'string' && state.colonyName.length > 0
+      ? state.colonyName
+      : 'Frontier Colony';
+  let seed = 4103;
+  for (let i = 0; i < colonyName.length; i += 1) {
+    seed = ((seed * 31) + colonyName.charCodeAt(i)) >>> 0;
+  }
+  return createInitialStrategicSiegeState(seed || 4103, day);
+}
+
+function estimateWave41ColonyWealth(state: GameState): number {
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  const silver = wave41SafeNum(res.silver, 0);
+  const steel = wave41SafeNum(res.steel, 0) * 3;
+  const wood = wave41SafeNum(res.wood, 0) * 1.5;
+  const stone = wave41SafeNum(res.stone, 0) * 2;
+  const meal = wave41SafeNum(res.meal, 0) * 8;
+  const medicine = wave41SafeNum(res.medicine, 0) * 18;
+  const component = wave41SafeNum(res.component, 0) * 35;
+  const chemfuel = wave41SafeNum(res.chemfuel, 0) * 4;
+  const pawns = Array.isArray(state?.pawns)
+    ? state.pawns.filter((p) => p && p.faction === 'colony' && !p.dead).length
+    : 0;
+  return Math.max(
+    0,
+    Math.round(silver + steel + wood + stone + meal + medicine + component + chemfuel + pawns * 450)
+  );
+}
+
+function buildWave41TacticalSnapshotFromState(state: GameState): {
+  snapshot: ColonyTacticalSnapshot;
+  colonyMortarCount: number;
+  activeTurretCount: number;
+} {
+  const tiles = Array.isArray(state?.tiles) ? state.tiles : [];
+  const height = tiles.length > 0 ? tiles.length : 32;
+  const width = tiles.length > 0 && Array.isArray(tiles[0]) ? tiles[0].length : 32;
+
+  let gridPowered = true;
+  if (state?.weather?.type === 'solar_flare') {
+    gridPowered = false;
+  } else if (tiles.length > 0) {
+    try {
+      gridPowered = getColonyPower(state).powered;
+    } catch {
+      gridPowered = true;
+    }
+  }
+
+  const walls: ColonyPerimeterWall[] = [];
+  const turrets: ColonyTurretSensor[] = [];
+  const interiorTargets: ColonyInteriorTarget[] = [];
+  let colonyMortarCount = 0;
+
+  for (let y = 0; y < tiles.length; y += 1) {
+    const row = tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 0; x < row.length; x += 1) {
+      const st = row[x]?.structure;
+      if (!st || st.brokenDown || st.switchOff || wave41SafeNum(st.hp, 0) <= 0) continue;
+      if (st.type === 'wood_wall' || st.type === 'stone_wall') {
+        walls.push({
+          id: `wall-${x}-${y}`,
+          x,
+          y,
+          hp: Math.round(wave41SafeNum(st.hp, 120)),
+          maxHp: Math.round(wave41SafeNum(st.maxHp, 120)),
+          material: st.type === 'stone_wall' ? 'stone' : 'wood',
+          isPerimeter: true,
+        });
+      } else if (st.type === 'turret') {
+        turrets.push({
+          id: `turret-${x}-${y}`,
+          x,
+          y,
+          range: 10,
+          enabled: true,
+          powered: gridPowered,
+        });
+      } else if (st.type === 'mortar') {
+        colonyMortarCount += 1;
+      } else if (st.type === 'bed') {
+        interiorTargets.push({ id: `bed-${x}-${y}`, kind: 'bedroom', x, y, value: 180 });
+      } else if (st.type === 'shelf') {
+        interiorTargets.push({ id: `depot-${x}-${y}`, kind: 'depot', x, y, value: 240 });
+      } else if (st.type === 'med_bed') {
+        interiorTargets.push({ id: `hosp-${x}-${y}`, kind: 'hospital', x, y, value: 220 });
+      } else if (
+        st.type === 'wood_generator' ||
+        st.type === 'chemfuel_generator' ||
+        st.type === 'solar_panel' ||
+        st.type === 'wind_turbine' ||
+        st.type === 'geothermal_generator'
+      ) {
+        interiorTargets.push({ id: `gen-${x}-${y}`, kind: 'generator', x, y, value: 300 });
+      } else if (st.type === 'battery') {
+        interiorTargets.push({ id: `bat-${x}-${y}`, kind: 'battery', x, y, value: 260 });
+      } else if (
+        st.type === 'machining_table' ||
+        st.type === 'fabrication_bench' ||
+        st.type === 'forge'
+      ) {
+        interiorTargets.push({ id: `shop-${x}-${y}`, kind: 'workshop', x, y, value: 250 });
+      }
+    }
+  }
+
+  const shieldBeltWearers: ColonyShieldBeltWearer[] = [];
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  for (const p of pawns) {
+    if (!p || p.faction !== 'colony' || p.dead || p.downed) continue;
+    const rawShield = wave41SafeNum((p as unknown as Record<string, unknown>).shieldHp, 0);
+    if (rawShield > 0) {
+      shieldBeltWearers.push({
+        id: p.id,
+        name: p.name || 'Defender',
+        x: Math.round(wave41SafeNum(p.x, width / 2)),
+        y: Math.round(wave41SafeNum(p.y, height / 2)),
+        shieldHp: rawShield,
+        shieldMaxHp: Math.max(rawShield, 100),
+      });
+    }
+  }
+
+  return {
+    snapshot: {
+      width,
+      height,
+      walls,
+      turrets,
+      interiorTargets,
+      shieldBeltWearers,
+    },
+    colonyMortarCount,
+    activeTurretCount: turrets.filter((t) => t.enabled && t.powered !== false).length,
+  };
+}
+
+function computeWave41VulnerabilityRating(score: number): Wave41VulnerabilityRating {
+  if (score >= 75) return 'Critical';
+  if (score >= 50) return 'Exposed';
+  if (score >= 25) return 'Guarded';
+  return 'Fortified';
+}
+
+function getWave41HealthyCombatants(state: GameState): Array<{ id: string; combatRating: number }> {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  const combatants = pawns
+    .filter((p) => p && p.faction === 'colony' && !p.dead && !p.downed)
+    .map((p) => {
+      const shooting = wave41SafeNum(p.skills?.shooting, 4);
+      const melee = wave41SafeNum(p.skills?.melee, 4);
+      return {
+        id: p.id,
+        combatRating: Math.max(3, Math.round(Math.max(shooting, melee))),
+      };
+    });
+  combatants.sort((a, b) => b.combatRating - a.combatRating || a.id.localeCompare(b.id));
+  return combatants;
+}
+
+function cloneWave41StrategicSiegeState(src: StrategicSiegeState): StrategicSiegeState {
+  return JSON.parse(JSON.stringify(src)) as StrategicSiegeState;
+}
+
+/**
+ * Pure, zero-mutation view model builder for the Wave 41 Track 3
+ * Active Siege Counter-Battery & Tactical Threat Intel panel inside WorldModal.
+ */
+export function buildWave41SiegeCommandViewModel(state: GameState): Wave41SiegeCommandViewModel {
+  const siege = readExistingWave41StrategicSiege(state) ?? buildWave41FallbackStrategicSiege(state);
+  const effectiveDay = Math.max(1, Math.floor(wave41SafeNum(state?.day, siege.currentDay)));
+  const colonyWealth = estimateWave41ColonyWealth(state);
+  const unlockedIds = new Set(getUnlockedRaidArchetypes(effectiveDay, colonyWealth));
+
+  const { snapshot, colonyMortarCount, activeTurretCount } =
+    buildWave41TacticalSnapshotFromState(state);
+  const analysis = analyzeColonyWeaknesses(snapshot);
+
+  const raid = siege.activeRaid;
+  const hasActiveSiege = Boolean(raid && raid.phase !== 'repelled');
+
+  let mortarCampVm: Wave41MortarCampView | null = null;
+  if (raid && raid.siegeCamp) {
+    const camp = raid.siegeCamp;
+    const shellIntervalSec = Math.max(
+      1,
+      Math.round(wave41SafeNum(camp.shellIntervalSec, ENEMY_MORTAR_SHELL_INTERVAL_SEC))
+    );
+    const stagingRemainingSec = Math.max(0, Math.ceil(wave41SafeNum(camp.stagingRemainingSec, 0)));
+    const shellTimerSec = Math.max(0, Math.round(wave41SafeNum(camp.shellTimerSec, 0)));
+    const nextShellCountdownSec =
+      camp.status === 'staging'
+        ? stagingRemainingSec
+        : camp.status === 'shelling'
+          ? Math.max(0, Math.ceil(shellIntervalSec - camp.shellTimerSec))
+          : 0;
+    const operationalMortars = camp.mortars.filter((m) => m.operational && m.hp > 0).length;
+    const intactSandbags = camp.sandbags.filter((s) => s.hp > 0).length;
+    const canTargetCamp =
+      raid.archetype === 'mortar_siege' &&
+      camp.status !== 'defeated' &&
+      camp.status !== 'counter_battered';
+
+    mortarCampVm = {
+      id: camp.id,
+      x: Math.round(camp.x),
+      y: Math.round(camp.y),
+      flank: camp.flank,
+      flankLabel: WAVE41_FLANK_LABELS[camp.flank],
+      status: camp.status,
+      statusLabel: WAVE41_CAMP_STATUS_LABELS[camp.status],
+      stagingRemainingSec,
+      shellIntervalSec,
+      shellTimerSec,
+      nextShellCountdownSec,
+      cadenceLabel: `${shellIntervalSec}s cadence`,
+      operationalMortars,
+      totalMortars: camp.mortars.length,
+      intactSandbags,
+      totalSandbags: camp.sandbags.length,
+      enemyShellsRemaining: Math.max(0, Math.round(camp.heShells + camp.incendiaryShells)),
+      totalShellsFired: Math.max(0, Math.round(camp.totalShellsFired)),
+      counterBatteryHits: Math.max(0, Math.round(camp.counterBatteryHits)),
+      ammoCookoffTriggered: Boolean(camp.ammoCookoffTriggered),
+      canTargetCamp,
+    };
+  }
+
+  let activeRaidVm: Wave41ActiveSiegeView | null = null;
+  if (raid && hasActiveSiege) {
+    const sapperIntel =
+      raid.archetype === 'wall_sapper' && raid.sapperOp
+        ? `Mining ${raid.sapperOp.targetWallMaterial} perimeter wall at (${raid.sapperOp.targetWallX}, ${raid.sapperOp.targetWallY}) — ${Math.round(raid.sapperOp.targetWallHp)}/${Math.round(raid.sapperOp.targetWallMaxHp)} HP toward ${raid.sapperOp.targetInteriorKind ? WAVE41_INTERIOR_KIND_LABELS[raid.sapperOp.targetInteriorKind] : 'colony interior'} (bypassed ${raid.sapperOp.avoidedTurretCount} turret cones).`
+        : null;
+    const breacherIntel =
+      raid.archetype === 'drop_pod_breacher' && raid.breacherOp
+        ? `Drop zone (${raid.breacherOp.dropCenter.x}, ${raid.breacherOp.dropCenter.y}) • ${raid.breacherOp.empGrenadesRemaining} EMP grenades left • ${raid.breacherOp.overloadedShieldWearerIds.length} Shield Belts overloaded • ${raid.breacherOp.disabledConduitIds.length} Power Conduits offline.`
+        : null;
+
+    activeRaidVm = {
+      id: raid.id,
+      archetype: raid.archetype,
+      archetypeLabel: WAVE41_ARCHETYPE_LABELS[raid.archetype],
+      factionName: raid.factionName || 'Hostile Raiders',
+      flank: raid.flank,
+      flankLabel: WAVE41_FLANK_LABELS[raid.flank],
+      phase: raid.phase,
+      phaseLabel: WAVE41_PHASE_LABELS[raid.phase],
+      raidersAlive: Math.max(0, Math.round(raid.raidersAlive)),
+      raiderCountInitial: Math.max(1, Math.round(raid.raiderCountInitial)),
+      elapsedSec: Math.max(0, Math.round(raid.elapsedSec)),
+      colonyDamageInflicted: Math.max(0, Math.round(raid.colonyDamageInflicted)),
+      summary: STRATEGIC_RAID_ARCHETYPE_CATALOG[raid.archetype].summary,
+      sapperIntel,
+      breacherIntel,
+      mortarCamp: mortarCampVm,
+    };
+  }
+
+  const threatLevel: 'calm' | 'elevated' | 'high' | 'critical' = hasActiveSiege && raid
+    ? raid.archetype === 'mortar_siege' || raid.archetype === 'drop_pod_breacher'
+      ? 'critical'
+      : 'high'
+    : analysis.overallVulnerabilityScore >= 55
+      ? 'elevated'
+      : 'calm';
+
+  const archetypeIntel: Wave41ArchetypeIntelView[] = STRATEGIC_RAID_ARCHETYPE_IDS.map((id) => {
+    const spec = STRATEGIC_RAID_ARCHETYPE_CATALOG[id];
+    return {
+      id,
+      label: WAVE41_ARCHETYPE_LABELS[id],
+      minDay: spec.minDay,
+      minWealth: spec.minWealth,
+      unlocked: unlockedIds.has(id),
+      isActive: Boolean(hasActiveSiege && raid?.archetype === id),
+      summary: spec.summary,
+    };
+  });
+
+  const blindSpotPct =
+    analysis.totalWallsEvaluated > 0
+      ? Math.round((analysis.unprotectedWallCount / analysis.totalWallsEvaluated) * 100)
+      : 100;
+
+  const bestSapperTargetSummary = analysis.bestSapperTarget
+    ? `${WAVE41_FLANK_LABELS[analysis.bestSapperTarget.flank]} Flank (${analysis.bestSapperTarget.x}, ${analysis.bestSapperTarget.y}) — ${analysis.bestSapperTarget.material} wall (${analysis.bestSapperTarget.turretCoverageCount} turret coverage)`
+    : null;
+
+  const empClusterSummary =
+    analysis.breacherTargetPlan.empValueScore > 0
+      ? `Drop cluster (${analysis.breacherTargetPlan.dropCenter.x}, ${analysis.breacherTargetPlan.dropCenter.y}): ${analysis.breacherTargetPlan.targetedShieldWearerIds.length} Shield Belts & ${analysis.breacherTargetPlan.targetedPowerConduitIds.length} power nodes exposed`
+      : null;
+
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  const steelStock = Math.floor(wave41SafeNum(res.steel, 0));
+  const chemfuelStock = Math.floor(wave41SafeNum(res.chemfuel, 0));
+  const componentStock = Math.floor(wave41SafeNum(res.component, 0));
+  const mealStock = Math.floor(wave41SafeNum(res.meal, 0));
+  const medicineStock = Math.floor(wave41SafeNum(res.medicine, 0));
+
+  const shellKinds: readonly SiegeShellKind[] = ['he', 'incendiary', 'emp'];
+  const shellOptions: Wave41CounterBatteryOptionView[] = shellKinds.map((kind) => {
+    const spec = WAVE41_COUNTER_BATTERY_SHELL_SPECS[kind];
+    let disabledReason: string | null = null;
+    if (!hasActiveSiege || !raid || raid.archetype !== 'mortar_siege' || !mortarCampVm) {
+      disabledReason = 'No active Mortar Siege camp';
+    } else if (!mortarCampVm.canTargetCamp) {
+      disabledReason = `Siege camp already ${mortarCampVm.statusLabel.toLowerCase()}`;
+    } else if (steelStock < spec.steelCost) {
+      disabledReason = `Need ${spec.steelCost} Steel (${steelStock} stocked)`;
+    } else if (spec.chemfuelCost > 0 && chemfuelStock < spec.chemfuelCost) {
+      disabledReason = `Need ${spec.chemfuelCost} Chemfuel (${chemfuelStock} stocked)`;
+    } else if (spec.componentCost > 0 && componentStock < spec.componentCost) {
+      disabledReason = `Need ${spec.componentCost} Component (${componentStock} stocked)`;
+    }
+
+    return {
+      ...spec,
+      canFire: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  const combatants = getWave41HealthyCombatants(state);
+  const strikeSquad = combatants.slice(0, 4);
+  const estimatedAssaultDamage =
+    strikeSquad.length >= WAVE41_SORTIE_ASSAULT_COST.minColonists
+      ? Math.max(
+          90,
+          strikeSquad.reduce((acc, c) => acc + c.combatRating * 14, 0)
+        )
+      : 0;
+
+  let sortieDisabledReason: string | null = null;
+  if (!hasActiveSiege || !raid || raid.archetype !== 'mortar_siege' || !mortarCampVm) {
+    sortieDisabledReason = 'No active Mortar Siege camp to assault';
+  } else if (mortarCampVm.status === 'defeated') {
+    sortieDisabledReason = 'Siege camp already defeated';
+  } else if (combatants.length < WAVE41_SORTIE_ASSAULT_COST.minColonists) {
+    sortieDisabledReason = `Need ${WAVE41_SORTIE_ASSAULT_COST.minColonists} healthy colonists (${combatants.length} ready)`;
+  } else if (mealStock < WAVE41_SORTIE_ASSAULT_COST.mealCost) {
+    sortieDisabledReason = `Need ${WAVE41_SORTIE_ASSAULT_COST.mealCost} Meals (${mealStock} stocked)`;
+  } else if (medicineStock < WAVE41_SORTIE_ASSAULT_COST.medicineCost) {
+    sortieDisabledReason = `Need ${WAVE41_SORTIE_ASSAULT_COST.medicineCost} Medicine (${medicineStock} stocked)`;
+  }
+
+  return {
+    day: effectiveDay,
+    colonyWealth,
+    threatLevel,
+    threatLevelLabel: WAVE41_THREAT_LEVEL_LABELS[threatLevel],
+    hasActiveSiege,
+    activeRaid: activeRaidVm,
+    archetypeIntel,
+    vulnerability: {
+      score: analysis.overallVulnerabilityScore,
+      rating: computeWave41VulnerabilityRating(analysis.overallVulnerabilityScore),
+      totalWallsEvaluated: analysis.totalWallsEvaluated,
+      turretCoveredWallCount: analysis.turretCoveredWallCount,
+      unprotectedWallCount: analysis.unprotectedWallCount,
+      blindSpotPct,
+      activeTurretCount,
+      colonyMortarCount,
+      weakestFlank: analysis.weakestFlank,
+      weakestFlankLabel: WAVE41_FLANK_LABELS[analysis.weakestFlank],
+      recommendedArchetype: analysis.recommendedArchetype,
+      recommendedArchetypeLabel: WAVE41_ARCHETYPE_LABELS[analysis.recommendedArchetype],
+      bestSapperTargetSummary,
+      empClusterSummary,
+      recommendations: analysis.defenseRecommendations.slice(0, 3).map(wave41SanitizePlainEnglish),
+    },
+    counterBattery: {
+      colonyMortarCount,
+      shellOptions,
+    },
+    sortieAssault: {
+      availableColonists: combatants.length,
+      minColonists: WAVE41_SORTIE_ASSAULT_COST.minColonists,
+      estimatedAssaultDamage,
+      mealCost: WAVE41_SORTIE_ASSAULT_COST.mealCost,
+      medicineCost: WAVE41_SORTIE_ASSAULT_COST.medicineCost,
+      costLabel: WAVE41_SORTIE_ASSAULT_COST.costLabel,
+      canOrder: sortieDisabledReason === null,
+      disabledReason: sortieDisabledReason,
+    },
+    totals: {
+      totalRaidsLaunched: Math.max(0, Math.round(siege.totalRaidsLaunched)),
+      totalShellsFiredByEnemy: Math.max(0, Math.round(siege.totalShellsFiredByEnemy)),
+      totalCounterBatteryWins: Math.max(0, Math.round(siege.totalCounterBatteryWins)),
+      totalWallsBreached: Math.max(0, Math.round(siege.totalWallsBreached)),
+      totalShieldsOverloaded: Math.max(0, Math.round(siege.totalShieldsOverloaded)),
+    },
+    recentChronicle: siege.chronicle
+      .slice(-4)
+      .reverse()
+      .map((entry) => ({
+        day: Math.max(1, Math.floor(entry.day)),
+        archetypeLabel: WAVE41_ARCHETYPE_LABELS[entry.archetype] ?? 'Strategic Raid',
+        text: wave41SanitizePlainEnglish(entry.text),
+      })),
+  };
+}
+
+/**
+ * 1-tap paid Fire Counter-Battery action (HE / Incendiary / EMP shell debit).
+ * Strictly deducts colony ordnance materials with zero freebies and zero mutation on failure.
+ */
+export function fireWave41CounterBatteryAction(
+  state: GameState,
+  shellKind: SiegeShellKind
+): Wave41CounterBatteryActionResult {
+  const vm = buildWave41SiegeCommandViewModel(state);
+  const opt = vm.counterBattery.shellOptions.find((o) => o.kind === shellKind);
+  if (!opt) {
+    return { ok: false, summary: 'Unknown counter-battery shell type.' };
+  }
+  if (!opt.canFire) {
+    return {
+      ok: false,
+      summary: opt.disabledReason ?? `Cannot fire ${opt.label}.`,
+    };
+  }
+
+  const current = readExistingWave41StrategicSiege(state);
+  if (!current) {
+    return { ok: false, summary: 'No active Mortar Siege camp.' };
+  }
+
+  const nextSiege = cloneWave41StrategicSiegeState(current);
+  const accuracyBonus = vm.counterBattery.colonyMortarCount > 0 ? 0.12 : 0;
+  const res = resolveColonyCounterBattery(nextSiege, {
+    shellKind,
+    shellCount: 1,
+    accuracyBonus,
+    seedSalt: `w41-ui:${vm.day}:${shellKind}:${nextSiege.activeRaid?.siegeCamp?.counterBatteryHits ?? 0}`,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      summary: wave41SanitizePlainEnglish(res.reason ?? res.summary),
+    };
+  }
+
+  // Strictly debit shell ordnance materials from colony resources
+  const resources = state.resources as unknown as Record<string, number | undefined>;
+  resources.steel = Math.max(0, wave41SafeNum(resources.steel, 0) - opt.steelCost);
+  if (opt.chemfuelCost > 0) {
+    resources.chemfuel = Math.max(0, wave41SafeNum(resources.chemfuel, 0) - opt.chemfuelCost);
+  }
+  if (opt.componentCost > 0) {
+    resources.component = Math.max(0, wave41SafeNum(resources.component, 0) - opt.componentCost);
+  }
+
+  const host = state as StateWithLivingStrategicSiege;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.strategicSiege = nextSiege;
+
+  const cleanSummary = wave41SanitizePlainEnglish(res.summary);
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    `Counter-Battery ${opt.label} Fired`,
+    `${cleanSummary} (Cost: ${opt.costLabel})`,
+    res.campNeutralized ? 'good' : 'info'
+  );
+
+  return {
+    ok: true,
+    summary: cleanSummary,
+    shellKind,
+    steelSpent: opt.steelCost,
+    chemfuelSpent: opt.chemfuelCost,
+    componentSpent: opt.componentCost,
+    mortarsDestroyed: res.mortarsDestroyed,
+    mortarsStunned: res.mortarsStunned,
+    raidersEliminated: res.raidersEliminated,
+    ammoCookoffTriggered: res.ammoCookoffTriggered,
+    campNeutralized: res.campNeutralized,
+  };
+}
+
+/**
+ * 1-tap paid Order Sortie Assault action against an active enemy Mortar Siege camp.
+ * Strictly deducts Meals & Medicine provisions with zero mutation on failure.
+ */
+export function orderWave41SortieAssaultAction(
+  state: GameState
+): Wave41SortieAssaultActionResult {
+  const vm = buildWave41SiegeCommandViewModel(state);
+  if (!vm.sortieAssault.canOrder) {
+    return {
+      ok: false,
+      summary: vm.sortieAssault.disabledReason ?? 'Cannot order Sortie Assault.',
+    };
+  }
+
+  const current = readExistingWave41StrategicSiege(state);
+  if (!current) {
+    return { ok: false, summary: 'No active Mortar Siege camp to assault.' };
+  }
+
+  const nextSiege = cloneWave41StrategicSiegeState(current);
+  const res = assaultSiegeCamp(nextSiege, vm.sortieAssault.estimatedAssaultDamage);
+  if (!res.ok) {
+    return {
+      ok: false,
+      summary: wave41SanitizePlainEnglish(res.reason ?? res.summary),
+    };
+  }
+
+  // Strictly debit sortie provisions
+  state.resources.meal = Math.max(
+    0,
+    wave41SafeNum(state.resources.meal, 0) - vm.sortieAssault.mealCost
+  );
+  state.resources.medicine = Math.max(
+    0,
+    wave41SafeNum(state.resources.medicine, 0) - vm.sortieAssault.medicineCost
+  );
+
+  const host = state as StateWithLivingStrategicSiege;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.strategicSiege = nextSiege;
+
+  const cleanSummary = wave41SanitizePlainEnglish(res.summary);
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    'Sortie Assault Ordered',
+    `${cleanSummary} (Cost: ${vm.sortieAssault.costLabel})`,
+    'good'
+  );
+
+  return {
+    ok: true,
+    summary: cleanSummary,
+    mealsSpent: vm.sortieAssault.mealCost,
+    medicineSpent: vm.sortieAssault.medicineCost,
+    assaultDamage: vm.sortieAssault.estimatedAssaultDamage,
+    raidersEliminated: res.raidersEliminated,
+    mortarsDamaged: res.mortarsDamaged,
+    shellingHalted: res.shellingHalted,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -7617,6 +8478,38 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   const handleLaunchOdysseyExpedition = (landmarkId: OdysseyLandmarkId) => {
     const res = launchWave38OdysseyExpeditionAction(state, landmarkId);
     setAnomalyOdysseyFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const [siegeCmdFeedback, setSiegeCmdFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const siegeCommandVm = useMemo(
+    () => buildWave41SiegeCommandViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleFireCounterBattery = (shellKind: SiegeShellKind) => {
+    const res = fireWave41CounterBatteryAction(state, shellKind);
+    setSiegeCmdFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleOrderSortieAssault = () => {
+    const res = orderWave41SortieAssaultAction(state);
+    setSiegeCmdFeedback({
       tone: res.ok ? 'good' : 'warn',
       text: res.summary,
     });
@@ -9403,6 +10296,307 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           </div>
                         ))}
                       </div>
+                    </div>
+                  </section>
+
+                  {/* ========================================================== */}
+                  {/* WAVE 41 TRACK 3: ACTIVE SIEGE COUNTER-BATTERY & INTEL      */}
+                  {/* ========================================================== */}
+                  <section
+                    data-testid="wave41-siege-command-panel"
+                    className="rounded-2xl bg-[#141D26] border border-rose-500/40 p-3 sm:p-4 space-y-3 min-w-0"
+                  >
+                    {/* Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-sm font-extrabold text-rose-200">
+                          <Crosshair className="w-4 h-4 text-rose-400 shrink-0" />
+                          <span className="break-words">
+                            Active Siege Counter-Battery & Tactical Threat Intel
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#9BB3BA] break-words">
+                          Day {siegeCommandVm.day} • Perimeter Vulnerability:{' '}
+                          {siegeCommandVm.vulnerability.rating} ({siegeCommandVm.vulnerability.score}
+                          /100) • Weakest Flank: {siegeCommandVm.vulnerability.weakestFlankLabel}
+                        </p>
+                      </div>
+                      <span
+                        data-testid="wave41-siege-threat-badge"
+                        className={`px-2.5 py-1 rounded-full text-xs font-extrabold border self-start sm:self-center shrink-0 ${
+                          siegeCommandVm.threatLevel === 'critical'
+                            ? 'bg-rose-950/85 text-rose-200 border-rose-500/60'
+                            : siegeCommandVm.threatLevel === 'high'
+                              ? 'bg-amber-950/85 text-amber-200 border-amber-500/60'
+                              : siegeCommandVm.threatLevel === 'elevated'
+                                ? 'bg-yellow-950/75 text-yellow-200 border-yellow-500/50'
+                                : 'bg-emerald-950/75 text-emerald-200 border-emerald-500/45'
+                        }`}
+                      >
+                        Threat: {siegeCommandVm.threatLevelLabel}
+                      </span>
+                    </div>
+
+                    {siegeCmdFeedback && (
+                      <div
+                        data-testid="wave41-siege-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+                          siegeCmdFeedback.tone === 'good'
+                            ? 'bg-emerald-950/70 border-emerald-500/50 text-emerald-200'
+                            : 'bg-amber-950/70 border-amber-500/50 text-amber-200'
+                        }`}
+                      >
+                        {siegeCmdFeedback.text}
+                      </div>
+                    )}
+
+                    {/* Active Siege Status & Enemy Mortar Shelling Countdown */}
+                    <div
+                      data-testid="wave41-siege-active-status"
+                      className="rounded-xl bg-[#101722] border border-slate-700/80 p-3 space-y-2.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-rose-200">
+                            <ShieldAlert className="w-4 h-4 shrink-0" />
+                            <span>
+                              {siegeCommandVm.activeRaid
+                                ? `Active Raid: ${siegeCommandVm.activeRaid.archetypeLabel}`
+                                : 'Perimeter Status: No Active Siege'}
+                            </span>
+                          </div>
+                          {siegeCommandVm.activeRaid ? (
+                            <p className="text-xs text-slate-300 break-words">
+                              {siegeCommandVm.activeRaid.factionName} •{' '}
+                              {siegeCommandVm.activeRaid.flankLabel} Flank • Phase:{' '}
+                              {siegeCommandVm.activeRaid.phaseLabel} •{' '}
+                              {siegeCommandVm.activeRaid.raidersAlive}/
+                              {siegeCommandVm.activeRaid.raiderCountInitial} Raiders Active
+                            </p>
+                          ) : (
+                            <p className="text-xs text-[#9BB3BA] break-words">
+                              Most likely incoming threat:{' '}
+                              {siegeCommandVm.vulnerability.recommendedArchetypeLabel} •{' '}
+                              {siegeCommandVm.totals.totalRaidsLaunched} Raids Logged •{' '}
+                              {siegeCommandVm.totals.totalCounterBatteryWins} Counter-Battery Wins
+                            </p>
+                          )}
+                        </div>
+                        {siegeCommandVm.activeRaid && (
+                          <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-950/80 text-rose-200 border border-rose-500/45 self-start sm:self-center shrink-0">
+                            {siegeCommandVm.activeRaid.archetypeLabel}
+                          </span>
+                        )}
+                      </div>
+
+                      {siegeCommandVm.activeRaid?.sapperIntel && (
+                        <div className="rounded-lg bg-amber-950/40 border border-amber-500/40 px-2.5 py-2 text-xs text-amber-100 break-words">
+                          <span className="font-bold">Sapper Intel: </span>
+                          {siegeCommandVm.activeRaid.sapperIntel}
+                        </div>
+                      )}
+
+                      {siegeCommandVm.activeRaid?.breacherIntel && (
+                        <div className="rounded-lg bg-violet-950/40 border border-violet-500/40 px-2.5 py-2 text-xs text-violet-100 break-words">
+                          <span className="font-bold">Breacher Intel: </span>
+                          {siegeCommandVm.activeRaid.breacherIntel}
+                        </div>
+                      )}
+
+                      {/* Enemy Mortar Shelling Countdown (18s cadence) */}
+                      <div
+                        data-testid="wave41-mortar-shelling-countdown"
+                        className="rounded-lg bg-[#162030] border border-rose-500/35 p-2.5 space-y-1.5 min-w-0"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold text-amber-200">
+                            <Clock className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              Enemy Mortar Shelling Countdown (
+                              {siegeCommandVm.activeRaid?.mortarCamp?.cadenceLabel ??
+                                `${ENEMY_MORTAR_SHELL_INTERVAL_SEC}s cadence`}
+                              )
+                            </span>
+                          </div>
+                          <span className="text-xs font-extrabold text-rose-200 shrink-0">
+                            {siegeCommandVm.activeRaid?.mortarCamp
+                              ? siegeCommandVm.activeRaid.mortarCamp.status === 'staging'
+                                ? `Staging: ${siegeCommandVm.activeRaid.mortarCamp.stagingRemainingSec}s`
+                                : siegeCommandVm.activeRaid.mortarCamp.status === 'shelling'
+                                  ? `Next Volley: ${siegeCommandVm.activeRaid.mortarCamp.nextShellCountdownSec}s`
+                                  : siegeCommandVm.activeRaid.mortarCamp.statusLabel
+                              : 'Standby (18s cadence)'}
+                          </span>
+                        </div>
+                        {siegeCommandVm.activeRaid?.mortarCamp ? (
+                          <div className="text-[11px] text-slate-300 break-words">
+                            Camp ({siegeCommandVm.activeRaid.mortarCamp.x},{' '}
+                            {siegeCommandVm.activeRaid.mortarCamp.y}) on{' '}
+                            {siegeCommandVm.activeRaid.mortarCamp.flankLabel} Flank •{' '}
+                            {siegeCommandVm.activeRaid.mortarCamp.operationalMortars}/
+                            {siegeCommandVm.activeRaid.mortarCamp.totalMortars} Enemy Mortars •{' '}
+                            {siegeCommandVm.activeRaid.mortarCamp.intactSandbags}/
+                            {siegeCommandVm.activeRaid.mortarCamp.totalSandbags} Sandbags •{' '}
+                            {siegeCommandVm.activeRaid.mortarCamp.enemyShellsRemaining} Enemy Shells
+                            Left
+                            {siegeCommandVm.activeRaid.mortarCamp.ammoCookoffTriggered
+                              ? ' • Ammo Cook-Off Triggered'
+                              : ''}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-[#9BB3BA] break-words">
+                            No fortified enemy mortar battery is currently shelling the colony.
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Turret Blind-Spot Vulnerability Rating */}
+                    <div
+                      data-testid="wave41-turret-vulnerability-card"
+                      className="rounded-xl bg-[#101722] border border-amber-500/35 p-3 space-y-2 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                          <Target className="w-4 h-4 shrink-0" />
+                          <span>Turret Blind-Spot Vulnerability</span>
+                        </div>
+                        <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-950/75 text-amber-200 border border-amber-500/40 self-start sm:self-center shrink-0">
+                          {siegeCommandVm.vulnerability.rating} (
+                          {siegeCommandVm.vulnerability.score}/100)
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs min-w-0">
+                        <div className="rounded-lg bg-[#162030] border border-slate-700/75 p-2 min-w-0">
+                          <div className="text-[11px] text-[#9BB3BA]">Wall Coverage</div>
+                          <div className="font-bold text-[#F1EDE2] break-words">
+                            {siegeCommandVm.vulnerability.turretCoveredWallCount}/
+                            {siegeCommandVm.vulnerability.totalWallsEvaluated} Covered (
+                            {siegeCommandVm.vulnerability.blindSpotPct}% Blind Spot)
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#162030] border border-slate-700/75 p-2 min-w-0">
+                          <div className="text-[11px] text-[#9BB3BA]">Active Defenses</div>
+                          <div className="font-bold text-[#F1EDE2] break-words">
+                            {siegeCommandVm.vulnerability.activeTurretCount} Turrets •{' '}
+                            {siegeCommandVm.vulnerability.colonyMortarCount} Mortars
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-[#162030] border border-slate-700/75 p-2 min-w-0">
+                          <div className="text-[11px] text-[#9BB3BA]">Weakest Flank</div>
+                          <div className="font-bold text-[#F1EDE2] break-words">
+                            {siegeCommandVm.vulnerability.weakestFlankLabel} Flank
+                          </div>
+                        </div>
+                      </div>
+                      {siegeCommandVm.vulnerability.bestSapperTargetSummary && (
+                        <p className="text-[11px] text-slate-300 break-words">
+                          <span className="font-bold text-amber-200">Primary Blind Spot: </span>
+                          {siegeCommandVm.vulnerability.bestSapperTargetSummary}
+                        </p>
+                      )}
+                      {siegeCommandVm.vulnerability.empClusterSummary && (
+                        <p className="text-[11px] text-violet-200 break-words">
+                          <span className="font-bold">EMP Breacher Risk: </span>
+                          {siegeCommandVm.vulnerability.empClusterSummary}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* 4 Raid Archetype Threat Matrix */}
+                    <div
+                      data-testid="wave41-archetype-intel-grid"
+                      className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0"
+                    >
+                      {siegeCommandVm.archetypeIntel.map((arch) => (
+                        <div
+                          key={arch.id}
+                          data-testid={`wave41-archetype-card-${arch.id}`}
+                          className={`rounded-xl border p-2.5 space-y-1 min-w-0 ${
+                            arch.isActive
+                              ? 'bg-rose-950/45 border-rose-500/60'
+                              : 'bg-[#101722] border-slate-700/75'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                            <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                              {arch.label}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold self-start sm:self-center shrink-0 ${
+                                arch.isActive
+                                  ? 'bg-rose-900/85 text-rose-100 border border-rose-400/50'
+                                  : arch.unlocked
+                                    ? 'bg-amber-950/75 text-amber-200 border border-amber-500/40'
+                                    : 'bg-slate-800/80 text-slate-300 border border-slate-600/50'
+                              }`}
+                            >
+                              {arch.isActive
+                                ? 'Active'
+                                : arch.unlocked
+                                  ? 'Unlocked'
+                                  : `Day ${arch.minDay}+`}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-300 break-words">{arch.summary}</p>
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* 1-Tap Paid Counter-Battery & Sortie Assault Controls */}
+                    <div
+                      data-testid="wave41-counter-battery-controls"
+                      className="rounded-xl bg-[#101722] border border-rose-500/35 p-3 space-y-2.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-rose-200">
+                          <Flame className="w-4 h-4 shrink-0" />
+                          <span>Fire Counter-Battery & Order Sortie Assault</span>
+                        </div>
+                        <span className="text-[11px] text-[#9BB3BA] break-words">
+                          Ready Combatants: {siegeCommandVm.sortieAssault.availableColonists}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+                        {siegeCommandVm.counterBattery.shellOptions.map((opt) => (
+                          <button
+                            key={opt.kind}
+                            type="button"
+                            data-testid={`wave41-fire-counter-battery-${opt.kind}`}
+                            disabled={!opt.canFire}
+                            title={opt.disabledReason ?? opt.effectSummary}
+                            onClick={() => handleFireCounterBattery(opt.kind)}
+                            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-rose-900/80 hover:bg-rose-800/90 border border-rose-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                          >
+                            <span>Fire Counter-Battery ({opt.shortLabel})</span>
+                            <span className="text-[11px] font-semibold">
+                              {opt.disabledReason ?? opt.costLabel}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="wave41-order-sortie-assault"
+                        disabled={!siegeCommandVm.sortieAssault.canOrder}
+                        title={siegeCommandVm.sortieAssault.disabledReason ?? undefined}
+                        onClick={handleOrderSortieAssault}
+                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                      >
+                        <span>
+                          Order Sortie Assault (
+                          {siegeCommandVm.sortieAssault.estimatedAssaultDamage > 0
+                            ? `Est. ${siegeCommandVm.sortieAssault.estimatedAssaultDamage} Dmg`
+                            : 'Sally Squad'}
+                          )
+                        </span>
+                        <span className="text-[11px] font-semibold">
+                          {siegeCommandVm.sortieAssault.disabledReason ??
+                            siegeCommandVm.sortieAssault.costLabel}
+                        </span>
+                      </button>
                     </div>
                   </section>
                 </>

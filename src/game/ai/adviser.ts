@@ -144,6 +144,22 @@ import {
   normalizeUnlockedTechs,
 } from '../systems/deepTechTree';
 import {
+  STRATEGIC_RAID_ARCHETYPE_IDS,
+  analyzeColonyWeaknesses,
+  assaultSiegeCamp,
+  createInitialStrategicSiegeState,
+  deserializeStrategicSiegeState,
+  resolveColonyCounterBattery,
+  serializeStrategicSiegeState,
+  type ColonyInteriorTarget,
+  type ColonyPerimeterWall,
+  type ColonyTacticalSnapshot,
+  type ColonyTurretSensor,
+  type SiegeShellKind,
+  type StrategicRaidArchetypeId,
+  type StrategicSiegeState,
+} from '../systems/strategicSiegeAi';
+import {
   DIPLOMATIC_ENVOY_MEAL_COST,
   DIPLOMATIC_ENVOY_SILVER_COST,
   FEDERATION_RESOURCE_IDS,
@@ -2063,6 +2079,29 @@ export interface LeaderHelperMechRecord {
   active: boolean;
 }
 
+export const LEADER_COUNTER_BATTERY_STEEL_PER_SHELL = 15;
+export const LEADER_COUNTER_BATTERY_CHEMFUEL_PER_SHELL = 6;
+export const LEADER_COUNTER_BATTERY_MAX_SHELLS = 3;
+export const LEADER_SIEGE_SORTIE_MIN_CREW = 2;
+export const LEADER_SIEGE_SORTIE_MAX_SQUAD = 8;
+export const LEADER_SIEGE_SORTIE_MIN_REST = 25;
+export const LEADER_SIEGE_SORTIE_REST_COST = 12;
+
+export const VALID_COUNTER_BATTERY_SHELL_KINDS: readonly SiegeShellKind[] = [
+  'he',
+  'incendiary',
+  'emp',
+];
+
+export interface FireCounterBatteryDirective {
+  shellKind?: SiegeShellKind;
+  shellCount?: number;
+}
+
+export interface OrderSiegeSortieDirective {
+  squadSize?: number;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -2104,6 +2143,8 @@ export interface LeaderCivDirectives {
   renew_steward_mandate?: boolean | string | RenewStewardMandateDirective;
   counter_schemer_plot?: boolean | CounterSchemerMethod | CounterSchemerPlotDirective;
   gestate_helper_mech?: LeaderHelperMechKind | GestateHelperMechDirective;
+  fire_counter_battery?: boolean | SiegeShellKind | FireCounterBatteryDirective;
+  order_siege_sortie?: boolean | OrderSiegeSortieDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2314,6 +2355,9 @@ export interface CivilizationContext {
   schemers?: number;
   soleBooks?: number;
   helperMechs?: number;
+  siegeType?: StrategicRaidArchetypeId;
+  siegeMortars?: number;
+  blindSpots?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2395,6 +2439,8 @@ export interface ActiveCivDirectivesView {
   lastStewardMandateOutcome?: string;
   lastSchemerPlotOutcome?: string;
   lastHelperMechOutcome?: string;
+  lastCounterBatteryOutcome?: string;
+  lastSiegeSortieOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2443,6 +2489,8 @@ type StoredCivDirector = {
   lastStewardMandateOutcome?: string;
   lastSchemerPlotOutcome?: string;
   lastHelperMechOutcome?: string;
+  lastCounterBatteryOutcome?: string;
+  lastSiegeSortieOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -2944,6 +2992,191 @@ function persistWave40NorlandCourtUpdate(
   }
 }
 
+const wave41StrategicSiegeStates = new WeakMap<GameState, StrategicSiegeState>();
+
+function isValidCounterBatteryShellKind(value: unknown): value is SiegeShellKind {
+  return value === 'he' || value === 'incendiary' || value === 'emp';
+}
+
+function isValidStrategicRaidArchetype(value: unknown): value is StrategicRaidArchetypeId {
+  return (STRATEGIC_RAID_ARCHETYPE_IDS as readonly string[]).includes(String(value));
+}
+
+function resolveWave41StrategicSiegeReadOnly(s: GameState): StrategicSiegeState | undefined {
+  const attached = wave41StrategicSiegeStates.get(s);
+  if (attached) return attached;
+  const aug = s as GameState & {
+    livingExpansion?: { strategicSiege?: unknown };
+    wave41StrategicSiege?: unknown;
+  };
+  const persisted = aug.livingExpansion?.strategicSiege ?? aug.wave41StrategicSiege;
+  if (!persisted) return undefined;
+  if (typeof persisted === 'string') {
+    try {
+      return deserializeStrategicSiegeState(persisted);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof persisted === 'object') {
+    const obj = persisted as Record<string, unknown>;
+    if (typeof obj.version === 'number' && typeof obj.nextRaidSeq === 'number') {
+      return persisted as StrategicSiegeState;
+    }
+    if (typeof obj.v === 'number' && Array.isArray(obj.st)) {
+      try {
+        return deserializeStrategicSiegeState(obj);
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Pure read-only peek of Wave 41 Strategic Siege state (zero mutation, safe for Suite 108). */
+export function peekWave41StrategicSiegeState(s: GameState): StrategicSiegeState | undefined {
+  return resolveWave41StrategicSiegeReadOnly(s);
+}
+
+/** Attaches or initializes Wave 41 Strategic Siege state off-GameState (never bloats saves). */
+export function attachWave41StrategicSiegeState(
+  s: GameState,
+  state?: StrategicSiegeState,
+): StrategicSiegeState {
+  const existing = wave41StrategicSiegeStates.get(s);
+  const seed = Math.max(
+    1,
+    Math.trunc(
+      (s as GameState & { mapSeed?: number; seed?: number }).mapSeed ??
+        (s as GameState & { seed?: number }).seed ??
+        Math.max(1, s.day) * 163 + 41,
+    ),
+  );
+  const next = state ?? existing ?? createInitialStrategicSiegeState(seed, Math.max(1, Math.floor(s.day ?? 1)));
+  wave41StrategicSiegeStates.set(s, next);
+  return next;
+}
+
+function persistWave41StrategicSiegeState(s: GameState, next: StrategicSiegeState): void {
+  wave41StrategicSiegeStates.set(s, next);
+  const aug = s as GameState & {
+    livingExpansion?: { strategicSiege?: unknown };
+    wave41StrategicSiege?: unknown;
+  };
+  const encodeLikeExisting = (existing: unknown): unknown => {
+    if (typeof existing === 'string') {
+      return serializeStrategicSiegeState(next);
+    }
+    if (existing && typeof existing === 'object') {
+      const obj = existing as Record<string, unknown>;
+      if (typeof obj.v === 'number' && Array.isArray(obj.st)) {
+        return JSON.parse(serializeStrategicSiegeState(next));
+      }
+      return next;
+    }
+    return existing;
+  };
+  if (aug.livingExpansion && aug.livingExpansion.strategicSiege !== undefined) {
+    aug.livingExpansion.strategicSiege = encodeLikeExisting(aug.livingExpansion.strategicSiege);
+  }
+  if (aug.wave41StrategicSiege !== undefined) {
+    aug.wave41StrategicSiege = encodeLikeExisting(aug.wave41StrategicSiege);
+  }
+}
+
+function buildWave41TacticalSnapshotReadOnly(s: GameState): ColonyTacticalSnapshot {
+  const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
+  const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
+  const walls: ColonyPerimeterWall[] = [];
+  const turrets: ColonyTurretSensor[] = [];
+  const interiorTargets: ColonyInteriorTarget[] = [];
+
+  for (let y = 0; y < height; y++) {
+    const row = s.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < row.length; x++) {
+      const st = row[x]?.structure;
+      if (!st || st.hp <= 0 || st.brokenDown) continue;
+      if ((st.type === 'wood_wall' || st.type === 'stone_wall') && walls.length < 96) {
+        walls.push({
+          id: `w_${x}_${y}`,
+          x,
+          y,
+          hp: st.hp,
+          maxHp: Math.max(1, st.maxHp || st.hp),
+          material: st.type === 'stone_wall' ? 'stone' : 'wood',
+          isPerimeter: true,
+        });
+      } else if (st.type === 'turret' && turrets.length < 32) {
+        turrets.push({
+          id: `t_${x}_${y}`,
+          x,
+          y,
+          range: 11,
+          enabled: !st.switchOff,
+          powered: true,
+        });
+      } else if (interiorTargets.length < 32) {
+        let kind: ColonyInteriorTarget['kind'] | null = null;
+        if (st.type === 'bed') kind = 'bedroom';
+        else if (st.type === 'med_bed') kind = 'hospital';
+        else if (st.type === 'shelf') kind = 'depot';
+        else if (st.type === 'battery') kind = 'battery';
+        else if (
+          st.type === 'wood_generator' ||
+          st.type === 'chemfuel_generator' ||
+          st.type === 'solar_panel' ||
+          st.type === 'wind_turbine' ||
+          st.type === 'geothermal_generator'
+        ) {
+          kind = 'generator';
+        } else if (st.type === 'forge' || st.type === 'research_bench' || st.type === 'machining_table') {
+          kind = 'workshop';
+        }
+        if (kind) {
+          interiorTargets.push({
+            id: `i_${x}_${y}`,
+            kind,
+            x,
+            y,
+            value: kind === 'bedroom' || kind === 'depot' ? 120 : 80,
+            hp: st.hp,
+            maxHp: Math.max(1, st.maxHp || st.hp),
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    width: Math.max(16, width),
+    height: Math.max(16, height),
+    ...(s.landing ? { colonyCenter: { x: s.landing.x, y: s.landing.y } } : {}),
+    walls,
+    turrets,
+    interiorTargets,
+  };
+}
+
+function getReadySortieCombatCrew(s: GameState): Pawn[] {
+  return s.pawns
+    .filter(
+      p =>
+        local(p) &&
+        !p.downed &&
+        !p.isYouth &&
+        p.hp >= p.maxHp * 0.5 &&
+        (p.bleeding ?? 0) <= 0 &&
+        (p.rest ?? 0) >= LEADER_SIEGE_SORTIE_MIN_REST,
+    )
+    .sort((a, b) => {
+      const aPow = Math.max(a.skills.shooting, a.skills.melee) + (a.weapon && a.weapon !== 'fists' ? 4 : 0);
+      const bPow = Math.max(b.skills.shooting, b.skills.melee) + (b.weapon && b.weapon !== 'fists' ? 4 : 0);
+      return bPow - aPow || a.id.localeCompare(b.id);
+    });
+}
+
 const PET_DEFAULT_NAMES: Readonly<Record<PetSpeciesId, readonly string[]>> = {
   tracker_dog: ['Scout', 'Bramble', 'Kestrel', 'Flint'],
   hauling_husky: ['Tundra', 'Boreal', 'Sled', 'Frost'],
@@ -3211,6 +3444,8 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastStewardMandateOutcome ? { lastStewardMandateOutcome: d.lastStewardMandateOutcome } : {}),
     ...(d.lastSchemerPlotOutcome ? { lastSchemerPlotOutcome: d.lastSchemerPlotOutcome } : {}),
     ...(d.lastHelperMechOutcome ? { lastHelperMechOutcome: d.lastHelperMechOutcome } : {}),
+    ...(d.lastCounterBatteryOutcome ? { lastCounterBatteryOutcome: d.lastCounterBatteryOutcome } : {}),
+    ...(d.lastSiegeSortieOutcome ? { lastSiegeSortieOutcome: d.lastSiegeSortieOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -3295,6 +3530,8 @@ export interface CivDirectiveOutcome {
   stewardMandateRenewed?: string;
   schemerPlotCountered?: string;
   helperMechGestated?: string;
+  counterBatteryFired?: string;
+  siegeSortieOrdered?: string;
 }
 
 function applyCallAlliesDirective(
@@ -6703,6 +6940,202 @@ export function applyCivDirectives(
     }
   }
 
+  let counterBatteryFired: string | undefined;
+  let siegeSortieOrdered: string | undefined;
+
+  // Wave 41A: Leader-only fire_counter_battery directive (real Steel + Chemfuel shell debit, atomic rollback on shortfall).
+  if (directives.fire_counter_battery !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Counter-battery fire requires living colonists.');
+    } else {
+      const rawCb = directives.fire_counter_battery;
+      let shellKind: SiegeShellKind | undefined;
+      let shellCount = 1;
+      if (rawCb === true) {
+        shellKind = 'he';
+      } else if (typeof rawCb === 'string' && isValidCounterBatteryShellKind(rawCb)) {
+        shellKind = rawCb;
+      } else if (isPlainObject(rawCb)) {
+        const rawKind = rawCb.shellKind ?? 'he';
+        const rawCount = rawCb.shellCount ?? 1;
+        if (
+          isValidCounterBatteryShellKind(rawKind) &&
+          typeof rawCount === 'number' &&
+          Number.isInteger(rawCount) &&
+          rawCount >= 1 &&
+          rawCount <= LEADER_COUNTER_BATTERY_MAX_SHELLS
+        ) {
+          shellKind = rawKind;
+          shellCount = rawCount;
+        }
+      }
+
+      if (!shellKind) {
+        rejected.push('Invalid fire_counter_battery payload rejected.');
+      } else {
+        const siegeState = resolveWave41StrategicSiegeReadOnly(s);
+        const activeRaid = siegeState?.activeRaid;
+        if (
+          !siegeState ||
+          !activeRaid ||
+          activeRaid.archetype !== 'mortar_siege' ||
+          !activeRaid.siegeCamp ||
+          activeRaid.siegeCamp.status === 'defeated' ||
+          activeRaid.siegeCamp.status === 'counter_battered'
+        ) {
+          rejected.push('No active enemy mortar siege camp to counter-battery.');
+        } else {
+          const steelCost = shellCount * LEADER_COUNTER_BATTERY_STEEL_PER_SHELL;
+          const chemfuelCost = shellCount * LEADER_COUNTER_BATTERY_CHEMFUEL_PER_SHELL;
+          const steelBefore = Number(s.resources.steel ?? 0);
+          const chemfuelBefore = Number(s.resources.chemfuel ?? 0);
+          const haveSteel = Math.max(0, Math.floor(steelBefore));
+          const haveChemfuel = Math.max(0, Math.floor(chemfuelBefore));
+
+          if (haveSteel < steelCost || haveChemfuel < chemfuelCost) {
+            // Strict zero-freebie atomic guard: neither Steel nor Chemfuel are touched on shortfall.
+            rejected.push(
+              `Insufficient ordnance for ${shellCount} ${shellKind.toUpperCase()} counter-battery shell(s): need ${steelCost} Steel and ${chemfuelCost} Chemfuel.`,
+            );
+          } else {
+            try {
+              const clonedSiege = deserializeStrategicSiegeState(serializeStrategicSiegeState(siegeState));
+              const hasColonyMortar = (getColonyIndex(s).structureCounts.mortar ?? 0) > 0;
+              s.resources.steel = Math.max(0, Math.round((steelBefore - steelCost) * 100) / 100);
+              s.resources.chemfuel = Math.max(0, Math.round((chemfuelBefore - chemfuelCost) * 100) / 100);
+
+              const cbRes = resolveColonyCounterBattery(clonedSiege, {
+                shellKind,
+                shellCount,
+                accuracyBonus: hasColonyMortar ? 0.1 : 0,
+                seedSalt: `leader_cb_d${Math.max(1, Math.floor(s.day ?? 1))}_t${Math.floor(s.gameTime ?? 0)}`,
+              });
+
+              if (!cbRes.ok) {
+                s.resources.steel = steelBefore;
+                s.resources.chemfuel = chemfuelBefore;
+                rejected.push(cbRes.reason ?? 'Counter-battery fire failed and was atomically rolled back.');
+              } else {
+                persistWave41StrategicSiegeState(s, clonedSiege);
+                const statusTag = cbRes.campNeutralized
+                  ? 'camp neutralized'
+                  : cbRes.mortarsStunned > 0
+                    ? `${cbRes.mortarsStunned} mortar(s) stunned`
+                    : `${cbRes.mortarDamage} mortar dmg`;
+                const label = `Fired ${shellCount} ${shellKind.toUpperCase()} counter-battery shell(s) (${statusTag}, -${steelCost} Steel, -${chemfuelCost} Chemfuel)`;
+                counterBatteryFired = label;
+                next.lastCounterBatteryOutcome = label;
+                applied.push(`Counter-Battery: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-counter-battery-${activeRaid.id}`,
+                  'Leader Tactical Order: Counter-Battery Volley',
+                  cbRes.summary,
+                  label,
+                );
+              }
+            } catch {
+              s.resources.steel = steelBefore;
+              s.resources.chemfuel = chemfuelBefore;
+              rejected.push('Counter-battery fire failed and was atomically rolled back.');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 41B: Leader-only order_siege_sortie directive (requires ready combat crew, zero freebies).
+  if (directives.order_siege_sortie !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Siege sortie requires living colonists.');
+    } else {
+      const rawSortie = directives.order_siege_sortie;
+      let requestedSquadSize: number | undefined;
+      let validSortiePayload = false;
+      if (rawSortie === true) {
+        validSortiePayload = true;
+      } else if (isPlainObject(rawSortie)) {
+        const keysOk = Object.keys(rawSortie).every(k => k === 'squadSize');
+        const squadOk =
+          rawSortie.squadSize === undefined ||
+          (typeof rawSortie.squadSize === 'number' &&
+            Number.isInteger(rawSortie.squadSize) &&
+            rawSortie.squadSize >= LEADER_SIEGE_SORTIE_MIN_CREW &&
+            rawSortie.squadSize <= LEADER_SIEGE_SORTIE_MAX_SQUAD);
+        if (keysOk && squadOk) {
+          validSortiePayload = true;
+          requestedSquadSize = rawSortie.squadSize as number | undefined;
+        }
+      }
+
+      if (!validSortiePayload) {
+        rejected.push('Invalid order_siege_sortie payload rejected.');
+      } else {
+        const siegeState = resolveWave41StrategicSiegeReadOnly(s);
+        const activeRaid = siegeState?.activeRaid;
+        if (
+          !siegeState ||
+          !activeRaid ||
+          activeRaid.archetype !== 'mortar_siege' ||
+          !activeRaid.siegeCamp ||
+          activeRaid.siegeCamp.status === 'defeated'
+        ) {
+          rejected.push('No active enemy mortar siege camp to sortie against.');
+        } else {
+          const readyCrew = getReadySortieCombatCrew(s);
+          const minRequired = Math.max(LEADER_SIEGE_SORTIE_MIN_CREW, requestedSquadSize ?? LEADER_SIEGE_SORTIE_MIN_CREW);
+          if (readyCrew.length < LEADER_SIEGE_SORTIE_MIN_CREW) {
+            rejected.push(
+              `Insufficient ready combat crew for siege sortie: need at least ${LEADER_SIEGE_SORTIE_MIN_CREW} healthy, rested colonists (found ${readyCrew.length}).`,
+            );
+          } else {
+            const squadCount = Math.min(
+              readyCrew.length,
+              Math.max(LEADER_SIEGE_SORTIE_MIN_CREW, Math.min(minRequired, LEADER_SIEGE_SORTIE_MAX_SQUAD)),
+            );
+            const squad = readyCrew.slice(0, squadCount);
+            const assaultDamage = squad.reduce((sum, pawn) => {
+              const combatSkill = Math.max(pawn.skills.shooting, pawn.skills.melee);
+              const weaponBonus = pawn.weapon && pawn.weapon !== 'fists' ? 14 : 0;
+              return sum + 28 + combatSkill * 4 + weaponBonus;
+            }, 0);
+
+            const restSnapshot = squad.map(p => p.rest);
+            try {
+              const clonedSiege = deserializeStrategicSiegeState(serializeStrategicSiegeState(siegeState));
+              const sortieRes = assaultSiegeCamp(clonedSiege, assaultDamage);
+              if (!sortieRes.ok) {
+                rejected.push(sortieRes.reason ?? 'Siege sortie failed.');
+              } else {
+                for (const fighter of squad) {
+                  fighter.rest = Math.max(5, Math.round((fighter.rest - LEADER_SIEGE_SORTIE_REST_COST) * 10) / 10);
+                }
+                persistWave41StrategicSiegeState(s, clonedSiege);
+                const label = `Ordered ${squad.length}-fighter siege sortie (${assaultDamage} assault dmg, ${sortieRes.raidersEliminated} raiders down, status=${sortieRes.newCampStatus ?? 'assaulting'})`;
+                siegeSortieOrdered = label;
+                next.lastSiegeSortieOutcome = label;
+                applied.push(`Siege Sortie: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-siege-sortie-${activeRaid.id}`,
+                  'Leader Tactical Order: Siege Camp Sortie',
+                  sortieRes.summary,
+                  label,
+                );
+              }
+            } catch {
+              for (let i = 0; i < squad.length; i++) {
+                squad[i].rest = restSnapshot[i];
+              }
+              rejected.push('Siege sortie failed and was atomically rolled back.');
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -6749,6 +7182,8 @@ export function applyCivDirectives(
     ...(stewardMandateRenewed ? { stewardMandateRenewed } : {}),
     ...(schemerPlotCountered ? { schemerPlotCountered } : {}),
     ...(helperMechGestated ? { helperMechGestated } : {}),
+    ...(counterBatteryFired ? { counterBatteryFired } : {}),
+    ...(siegeSortieOrdered ? { siegeSortieOrdered } : {}),
   };
 }
 
@@ -7542,6 +7977,34 @@ export function adviserContext(s: GameState): CivilizationContext {
     0,
   );
 
+  // 17. Wave 41 Strategic Siege Telemetry (strictly read-only, zero PII, zero mutations)
+  const w41Siege = resolveWave41StrategicSiegeReadOnly(s);
+  const w41ActiveRaid =
+    w41Siege?.activeRaid &&
+    w41Siege.activeRaid.phase !== 'repelled' &&
+    w41Siege.activeRaid.raidersAlive > 0
+      ? w41Siege.activeRaid
+      : undefined;
+  const siegeType: StrategicRaidArchetypeId | undefined = w41ActiveRaid?.archetype;
+  const siegeMortars =
+    w41ActiveRaid?.siegeCamp &&
+    w41ActiveRaid.siegeCamp.status !== 'defeated' &&
+    w41ActiveRaid.siegeCamp.status !== 'counter_battered'
+      ? bounded(
+          w41ActiveRaid.siegeCamp.mortars.filter(m => m.operational && m.hp > 0).length,
+          99,
+          0,
+        )
+      : 0;
+  let blindSpots = 0;
+  if (w41ActiveRaid || Math.max(1, Math.floor(s.day ?? 1)) >= 5) {
+    const tactSnap = buildWave41TacticalSnapshotReadOnly(s);
+    if (tactSnap.walls.length > 0) {
+      const analysis = analyzeColonyWeaknesses(tactSnap);
+      blindSpots = bounded(analysis.unprotectedWallCount, 99, 0);
+    }
+  }
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -7618,6 +8081,9 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(schemers > 0 ? { schemers } : {}),
     ...(soleBooks > 0 ? { soleBooks } : {}),
     ...(helperMechs > 0 ? { helperMechs } : {}),
+    ...(siegeType ? { siegeType } : {}),
+    ...(siegeMortars > 0 ? { siegeMortars } : {}),
+    ...(blindSpots > 0 ? { blindSpots } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -7677,7 +8143,9 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.stewardsDue) ||
     Boolean(brief.civ.schemers) ||
     Boolean(brief.civ.soleBooks) ||
-    Boolean(brief.civ.helperMechs)
+    Boolean(brief.civ.helperMechs) ||
+    Boolean(brief.civ.siegeType) ||
+    Boolean(brief.civ.siegeMortars)
       ? 1650
       : 1600;
 
@@ -8161,6 +8629,15 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.schemers !== undefined) {
       delete brief.civ.schemers;
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.blindSpots !== undefined) {
+      delete brief.civ.blindSpots;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.siegeMortars !== undefined) {
+      delete brief.civ.siegeMortars;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.siegeType !== undefined) {
+      delete brief.civ.siegeType;
+    }
   }
 
   return brief;
@@ -8518,6 +8995,17 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     typeof civ.helperMechs === 'number' && Number.isFinite(civ.helperMechs)
       ? bounded(civ.helperMechs, 99, 0)
       : 0;
+  const safeSiegeType = isValidStrategicRaidArchetype(civ.siegeType)
+    ? civ.siegeType
+    : undefined;
+  const safeSiegeMortars =
+    typeof civ.siegeMortars === 'number' && Number.isFinite(civ.siegeMortars)
+      ? bounded(civ.siegeMortars, 99, 0)
+      : 0;
+  const safeBlindSpots =
+    typeof civ.blindSpots === 'number' && Number.isFinite(civ.blindSpots)
+      ? bounded(civ.blindSpots, 99, 0)
+      : 0;
 
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
@@ -8649,6 +9137,9 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeSchemers > 0 ? { schemers: safeSchemers } : {}),
     ...(safeSoleBooks > 0 ? { soleBooks: safeSoleBooks } : {}),
     ...(safeHelperMechs > 0 ? { helperMechs: safeHelperMechs } : {}),
+    ...(safeSiegeType ? { siegeType: safeSiegeType } : {}),
+    ...(safeSiegeMortars > 0 ? { siegeMortars: safeSiegeMortars } : {}),
+    ...(safeBlindSpots > 0 ? { blindSpots: safeBlindSpots } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -8758,6 +9249,8 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'renew_steward_mandate',
   'counter_schemer_plot',
   'gestate_helper_mech',
+  'fire_counter_battery',
+  'order_siege_sortie',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -9714,6 +10207,63 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 41 strictly validated Leader-only Strategic Siege directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.fire_counter_battery !== undefined && parsed.fire_counter_battery !== null) {
+    const fcb = parsed.fire_counter_battery;
+    if (fcb === true) {
+      directives.fire_counter_battery = true;
+      hasAny = true;
+    } else if (
+      typeof fcb === 'string' &&
+      isValidCounterBatteryShellKind(fcb)
+    ) {
+      directives.fire_counter_battery = fcb;
+      hasAny = true;
+    } else if (isPlainObject(fcb)) {
+      const validKeysOnly = Object.keys(fcb).every(
+        k => k === 'shellKind' || k === 'shellCount',
+      );
+      const validKind =
+        fcb.shellKind === undefined ||
+        (typeof fcb.shellKind === 'string' && isValidCounterBatteryShellKind(fcb.shellKind));
+      const validCount =
+        fcb.shellCount === undefined ||
+        (typeof fcb.shellCount === 'number' &&
+          Number.isInteger(fcb.shellCount) &&
+          fcb.shellCount >= 1 &&
+          fcb.shellCount <= LEADER_COUNTER_BATTERY_MAX_SHELLS);
+      if (validKeysOnly && validKind && validCount) {
+        directives.fire_counter_battery = {
+          ...(fcb.shellKind !== undefined ? { shellKind: fcb.shellKind as SiegeShellKind } : {}),
+          ...(fcb.shellCount !== undefined ? { shellCount: fcb.shellCount as number } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.order_siege_sortie !== undefined && parsed.order_siege_sortie !== null) {
+    const oss = parsed.order_siege_sortie;
+    if (oss === true) {
+      directives.order_siege_sortie = true;
+      hasAny = true;
+    } else if (isPlainObject(oss)) {
+      const validKeysOnly = Object.keys(oss).every(k => k === 'squadSize');
+      const validSquad =
+        oss.squadSize === undefined ||
+        (typeof oss.squadSize === 'number' &&
+          Number.isInteger(oss.squadSize) &&
+          oss.squadSize >= LEADER_SIEGE_SORTIE_MIN_CREW &&
+          oss.squadSize <= LEADER_SIEGE_SORTIE_MAX_SQUAD);
+      if (validKeysOnly && validSquad) {
+        directives.order_siege_sortie = {
+          ...(oss.squadSize !== undefined ? { squadSize: oss.squadSize as number } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -9889,6 +10439,8 @@ export async function requestCouncilAdvice(
     '"renew_steward_mandate":true (only when civ.stewardsDue>0; spends real 15 Silver to renew an expired 3-day Steward Mandate), ' +
     '"counter_schemer_plot":"expose|buy_off" (only when civ.schemers>0; spends real 25 Silver to expose or 40 Silver to buy off a plotting noble), ' +
     '"gestate_helper_mech":"agrihand|lifter|constructoid" (requires biotech_gestation tech & cap 6; spends real 55 Steel & 4 Components), ' +
+    '"fire_counter_battery":"he|incendiary|emp" (only during active mortar_siege when civ.siegeMortars>0; spends real 15 Steel & 6 Chemfuel per shell), ' +
+    '"order_siege_sortie":true (only during active mortar_siege with >=2 ready combat crew; halts enemy shelling), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

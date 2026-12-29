@@ -35,6 +35,7 @@ import {
   getCachedRoomThermalMap,
   getColonyPower,
   getPawnImplants,
+  getPawnPowerArmorLoadout,
   isWithdrawingUnderTruce,
   syncPhysicalInnGuests,
 } from './engine';
@@ -524,6 +525,42 @@ import {
   type BiotechHelperMech,
   type MechGestationJob,
 } from './systems/architecturalEvolution';
+import {
+  ENEMY_MORTAR_SHELL_INTERVAL_SEC,
+  STRATEGIC_RAID_ARCHETYPE_CATALOG,
+  STRATEGIC_SIEGE_SAVE_VERSION,
+  analyzeColonyWeaknesses,
+  assaultSiegeCamp,
+  buildStrategicSiegeAiMindDigest,
+  createInitialStrategicSiegeState,
+  deserializeStrategicSiegeState,
+  formatStrategicSiegeChronicleDigest,
+  getUnlockedRaidArchetypes,
+  isRaidArchetypeUnlocked,
+  launchStrategicRaid,
+  mixSiegeSeed,
+  resolveColonyCounterBattery,
+  serializeStrategicSiegeState,
+  stepStrategicSiegeAi,
+  type ActiveStrategicRaid,
+  type AssaultSiegeCampResult,
+  type ColonyInteriorTarget,
+  type ColonyPerimeterWall,
+  type ColonyShieldBeltWearer,
+  type ColonyTacticalSnapshot,
+  type ColonyTurretSensor,
+  type ColonyWeaknessAnalysis,
+  type CounterBatteryResult,
+  type SiegeCampStatus,
+  type SiegeFlank,
+  type SiegeShellKind,
+  type StrategicRaidArchetypeId,
+  type StrategicRaidPhase,
+  type StrategicSiegeAiMindDigest,
+  type StrategicSiegeState,
+  type StrategicSiegeStepResult,
+  type WallMaterialKind,
+} from './systems/strategicSiegeAi';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -659,6 +696,8 @@ export interface LivingExpansionStorage {
   anomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
   /** Compact Norland Court (Noble Stewards, Schemers, Knowledge Books) & Biotech Helper Mechs save (strictly Day 10+ or explicitly activated, < 2.5 KB). */
   norlandCourt?: CompactNorlandCourtSave;
+  /** Compact Strategic Siege AI save (strictly Day 5+ or explicitly activated, < 2.5 KB). */
+  strategicSiege?: CompactStrategicSiegeSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -894,6 +933,7 @@ type BridgeAugmentedState = GameState & {
   wave37CommsOrbital?: CompactCommsOrbitalPodsSave;
   wave38AnomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
   wave39NorlandCourt?: CompactNorlandCourtSave;
+  wave41StrategicSiege?: CompactStrategicSiegeSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -1056,6 +1096,7 @@ interface BridgeRuntimeClock {
   lastCouncilRaidSignal: boolean;
   lastRaidsDefeatedObserved: number;
   wasRaidActiveForCleaner: boolean;
+  lastStrategicSiegeBucket: number;
 }
 
 const runtimeClocks = new WeakMap<GameState, BridgeRuntimeClock>();
@@ -1124,6 +1165,7 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastCouncilRaidSignal: false,
     lastRaidsDefeatedObserved: Math.max(0, Math.floor(s.raidsDefeated ?? 0)),
     wasRaidActiveForCleaner: hasActiveColonyRaid(s),
+    lastStrategicSiegeBucket: -Infinity,
   };
   runtimeClocks.set(s, clock);
   return clock;
@@ -3468,6 +3510,8 @@ interface LivingExpansionRuntimeCache {
   anomalyOdysseySourceRef?: SerializedAnomalyOdysseyStateV1;
   norlandCourt?: LiveNorlandCourtState;
   norlandCourtSourceRef?: CompactNorlandCourtSave;
+  strategicSiege?: StrategicSiegeState;
+  strategicSiegeSourceRef?: CompactStrategicSiegeSave;
 }
 
 const expansionRuntimeCache = new WeakMap<GameState, LivingExpansionRuntimeCache>();
@@ -3987,6 +4031,13 @@ export function compactLivingExpansionMetadata(
   if (exp.norlandCourt) {
     out.norlandCourt = encodeCompactNorlandCourtForSave(
       getLiveNorlandCourtState(s),
+      aggressivePrune
+    );
+  }
+  if (exp.strategicSiege) {
+    out.strategicSiege = encodeCompactStrategicSiegeForSave(
+      getLiveStrategicSiegeState(s),
+      typeof exp.strategicSiege.lb === 'number' ? exp.strategicSiege.lb : undefined,
       aggressivePrune
     );
   }
@@ -11145,6 +11196,1058 @@ function stepLiveWave39NorlandCourtDaily(s: GameState): void {
 }
 
 // ============================================================================
+// Wave 41 Track 1 — Live Strategic Enemy Sieges, Sappers & Breachers AI Bridge
+// ============================================================================
+
+export const LIVE_STRATEGIC_SIEGE_START_DAY = 5;
+export const LIVE_STRATEGIC_SIEGE_MAX_SAVE_BYTES = 2400;
+export const LIVE_SIEGE_SORTIE_REST_COST = 12;
+
+/** Real zero-freebie colony resource cost per counter-battery mortar shell. */
+export const LIVE_COUNTER_BATTERY_SHELL_COSTS: Readonly<
+  Record<SiegeShellKind, { readonly steel: number; readonly chemfuel: number }>
+> = {
+  he: { steel: 15, chemfuel: 10 },
+  incendiary: { steel: 10, chemfuel: 15 },
+  emp: { steel: 20, chemfuel: 12 },
+};
+
+export type CompactStrategicSiegeSave = Record<string, unknown> & {
+  v: number;
+  st: number[];
+  /** Last stepped integer 1-second simulation bucket (`Math.floor(gameTime + 1e-6)`). */
+  lb?: number;
+};
+
+export interface LiveStrategicSiegeSummary {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  currentDay: number;
+  colonyWealth: number;
+  threatLevel: StrategicSiegeAiMindDigest['threatLevel'];
+  headline: string;
+  activeRaid: ActiveStrategicRaid | null;
+  activeArchetype: StrategicRaidArchetypeId | null;
+  activeArchetypeLabel: string | null;
+  activePhase: StrategicRaidPhase | null;
+  unlockedArchetypes: StrategicRaidArchetypeId[];
+  weakestFlank: SiegeFlank;
+  overallVulnerabilityScore: number;
+  unprotectedWallCount: number;
+  turretCoveredWallCount: number;
+  colonyMortarCount: number;
+  counterBatteryReady: boolean;
+  totalRaidsLaunched: number;
+  totalShellsFiredByEnemy: number;
+  totalCounterBatteryWins: number;
+  totalWallsBreached: number;
+  totalShieldsOverloaded: number;
+  alerts: string[];
+  recommendations: string[];
+  chronicleTail: string[];
+  saveBytes: number;
+}
+
+export interface TriggerLiveStrategicSiegeOptions {
+  factionName?: string;
+  stagingDurationSec?: number;
+  colonyWealthOverride?: number;
+  respectUnlockGate?: boolean;
+  replaceActive?: boolean;
+}
+
+export interface TriggerLiveStrategicSiegeResult {
+  ok: boolean;
+  reason?: string;
+  raid: ActiveStrategicRaid | null;
+  analysis: ColonyWeaknessAnalysis;
+  digest: StrategicSiegeAiMindDigest;
+  state: StrategicSiegeState;
+}
+
+export interface FireLiveCounterBatteryOptions {
+  shellCount?: number;
+  accuracyBonus?: number;
+  requireMortarStructure?: boolean;
+  seedSalt?: number | string;
+}
+
+export interface FireLiveCounterBatteryResult {
+  ok: boolean;
+  reason?: string;
+  shellType: SiegeShellKind;
+  shellsFired: number;
+  steelSpent: number;
+  chemfuelSpent: number;
+  result: CounterBatteryResult | null;
+  state: StrategicSiegeState;
+}
+
+export interface OrderLiveSiegeSortieOptions {
+  colonistIds?: string[];
+  maxColonists?: number;
+}
+
+export interface OrderLiveSiegeSortieResult {
+  ok: boolean;
+  reason?: string;
+  participatingPawnIds: string[];
+  assaultDamage: number;
+  raidersEliminated: number;
+  shellingHalted: boolean;
+  newCampStatus: SiegeCampStatus | null;
+  campResult: AssaultSiegeCampResult | null;
+  colonistCounterDamage: number;
+  summary: string;
+  state: StrategicSiegeState;
+}
+
+function getStrategicSiegeTimeBucket(s: GameState): number {
+  const t = Number.isFinite(s.gameTime) ? Math.max(0, s.gameTime) : 0;
+  return Math.floor(t + 1e-6);
+}
+
+function deriveStrategicSiegeSeed(s: GameState): number {
+  const baseSeed =
+    typeof s.mapSeed === 'number' && Number.isFinite(s.mapSeed) ? Math.trunc(s.mapSeed) : 41001;
+  return mixSiegeSeed(baseSeed, 'wave41_strategic_siege');
+}
+
+function cloneStrategicSiegeState(state: StrategicSiegeState): StrategicSiegeState {
+  return deserializeStrategicSiegeState(serializeStrategicSiegeState(state));
+}
+
+function encodeCompactStrategicSiegeForSave(
+  state: StrategicSiegeState,
+  lastBucket?: number,
+  aggressivePrune = false
+): CompactStrategicSiegeSave {
+  const maxChronicle = aggressivePrune ? 2 : 5;
+  const trimmed: StrategicSiegeState = {
+    ...state,
+    chronicle: state.chronicle.slice(-maxChronicle),
+  };
+  const wire = JSON.parse(serializeStrategicSiegeState(trimmed)) as CompactStrategicSiegeSave;
+  if (typeof lastBucket === 'number' && Number.isFinite(lastBucket) && lastBucket >= 0) {
+    wire.lb = Math.floor(lastBucket);
+  }
+  const encoder = new TextEncoder();
+  while (
+    encoder.encode(JSON.stringify(wire)).length > LIVE_STRATEGIC_SIEGE_MAX_SAVE_BYTES &&
+    Array.isArray(wire.ch) &&
+    wire.ch.length > 0
+  ) {
+    wire.ch.shift();
+  }
+  return wire;
+}
+
+function estimateLiveColonyWealthForSiege(s: GameState): number {
+  const r = s.resources;
+  const resourceWealth =
+    Math.max(0, r.silver ?? 0) * 1.0 +
+    Math.max(0, r.steel ?? 0) * 2.0 +
+    Math.max(0, r.wood ?? 0) * 1.0 +
+    Math.max(0, r.stone ?? 0) * 1.5 +
+    Math.max(0, r.component ?? 0) * 32.0 +
+    Math.max(0, r.chemfuel ?? 0) * 2.5 +
+    Math.max(0, r.meal ?? 0) * 12.0 +
+    Math.max(0, r.raw_food ?? 0) * 4.0 +
+    Math.max(0, r.medicine ?? 0) * 18.0;
+
+  let livingColonists = 0;
+  for (const p of s.pawns) {
+    if (p.faction === 'colony' && !p.dead) livingColonists += 1;
+  }
+
+  let intactStructures = 0;
+  for (let y = 0; y < s.height; y++) {
+    const row = s.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < s.width; x++) {
+      const st = row[x]?.structure;
+      if (st && st.hp > 0) intactStructures += 1;
+    }
+  }
+
+  return Math.max(0, Math.round(resourceWealth + livingColonists * 800 + intactStructures * 65));
+}
+
+function countIntactColonyMortars(s: GameState): number {
+  let count = 0;
+  for (let y = 0; y < s.height; y++) {
+    const row = s.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < s.width; x++) {
+      const st = row[x]?.structure;
+      if (st && st.type === 'mortar' && st.hp > 0) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+function classifyWallMaterialForSiege(structureType: string): WallMaterialKind | null {
+  if (structureType === 'wood_wall') return 'wood';
+  if (structureType === 'stone_wall') return 'stone';
+  if (structureType === 'steel_wall') return 'steel';
+  if (structureType === 'plasteel_wall') return 'plasteel';
+  return null;
+}
+
+function classifyInteriorTargetKindForSiege(
+  structureType: string
+): { kind: ColonyInteriorTarget['kind']; value: number } | null {
+  if (structureType === 'bed' || structureType === 'double_bed' || structureType === 'royal_bed') {
+    return { kind: 'bedroom', value: 120 };
+  }
+  if (
+    structureType === 'stockpile' ||
+    structureType === 'shelf' ||
+    structureType === 'storage_crate' ||
+    structureType === 'freezer'
+  ) {
+    return { kind: 'depot', value: 150 };
+  }
+  if (
+    structureType === 'workbench' ||
+    structureType === 'research_bench' ||
+    structureType === 'stove' ||
+    structureType === 'electric_stove' ||
+    structureType === 'machining_table' ||
+    structureType === 'smithy' ||
+    structureType === 'smelter'
+  ) {
+    return { kind: 'workshop', value: 110 };
+  }
+  if (structureType === 'hospital_bed' || structureType === 'med_bay') {
+    return { kind: 'hospital', value: 130 };
+  }
+  if (
+    structureType === 'solar_panel' ||
+    structureType === 'wind_turbine' ||
+    structureType === 'wood_generator' ||
+    structureType === 'geothermal_generator' ||
+    structureType === 'chemfuel_generator' ||
+    structureType === 'ship_reactor'
+  ) {
+    return { kind: 'generator', value: 140 };
+  }
+  if (structureType === 'battery') {
+    return { kind: 'battery', value: 130 };
+  }
+  if (structureType === 'power_conduit') {
+    return { kind: 'power_conduit', value: 90 };
+  }
+  return null;
+}
+
+/** Pure read-only extraction of `ColonyTacticalSnapshot` from live `GameState`. */
+function buildColonyTacticalSnapshotFromGameState(s: GameState): ColonyTacticalSnapshot {
+  const gridPowered = getColonyPower(s).powered;
+  const walls: ColonyPerimeterWall[] = [];
+  const turrets: ColonyTurretSensor[] = [];
+  const interiorTargets: ColonyInteriorTarget[] = [];
+  const powerConduits: ColonyInteriorTarget[] = [];
+
+  for (let y = 0; y < s.height; y++) {
+    const row = s.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < s.width; x++) {
+      const st = row[x]?.structure;
+      if (!st || st.hp <= 0) continue;
+
+      const wallMat = classifyWallMaterialForSiege(st.type);
+      if (wallMat) {
+        walls.push({
+          id: `wall_${x}_${y}`,
+          x,
+          y,
+          hp: st.hp,
+          maxHp: st.maxHp,
+          material: wallMat,
+          isPerimeter: true,
+        });
+        continue;
+      }
+
+      if (st.type === 'turret') {
+        turrets.push({
+          id: `turret_${x}_${y}`,
+          x,
+          y,
+          range: 12,
+          enabled: true,
+          powered: gridPowered,
+        });
+        continue;
+      }
+
+      const interior = classifyInteriorTargetKindForSiege(st.type);
+      if (interior) {
+        const entry: ColonyInteriorTarget = {
+          id: `${st.type}_${x}_${y}`,
+          kind: interior.kind,
+          x,
+          y,
+          value: interior.value,
+          hp: st.hp,
+          maxHp: st.maxHp,
+        };
+        if (interior.kind === 'power_conduit') {
+          powerConduits.push(entry);
+        } else {
+          interiorTargets.push(entry);
+        }
+      }
+    }
+  }
+
+  const shieldBeltWearers: ColonyShieldBeltWearer[] = [];
+  for (const pawn of s.pawns) {
+    if (pawn.faction !== 'colony' || pawn.dead || !isAtCamp(pawn)) continue;
+    const loadout = getPawnPowerArmorLoadout(s, pawn.id);
+    const belt = loadout?.shieldBelt;
+    if (belt && !belt.broken && belt.energy > 0) {
+      shieldBeltWearers.push({
+        id: pawn.id,
+        name: pawn.name,
+        x: Math.round(pawn.x),
+        y: Math.round(pawn.y),
+        shieldHp: Math.round(belt.energy),
+        shieldMaxHp: Math.round(belt.maxEnergy),
+      });
+    }
+  }
+
+  return {
+    width: Math.max(16, Math.floor(s.width || 40)),
+    height: Math.max(16, Math.floor(s.height || 30)),
+    walls,
+    turrets,
+    interiorTargets,
+    powerConduits,
+    shieldBeltWearers,
+  };
+}
+
+function recordStrategicSiegeThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const commanderName = mayor.name ?? 'Defense Commander';
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'strategic_siege_director',
+    actorName: 'Tactical Defense AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: 'defense',
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 92, chosen: true },
+      {
+        label: 'Hold static killbox and ignore siege camp or sapper breach',
+        score: 26,
+        rejectedReason: 'Static defense gets shelled every 18s or bypassed on unprotected flanks',
+      },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'strategic_siege_director',
+    speakerName: 'Tactical Defense AI',
+    speakerRole: 'Defense AI',
+    targetName: commanderName,
+    intent: 'warning',
+    message: opts.headline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: mayor.id ?? 'colony_commander',
+    speakerName: commanderName,
+    speakerRole: 'Leader AI',
+    targetName: 'Tactical Defense AI',
+    intent: 'approval',
+    message: opts.outcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, 'ring', opts.plan);
+}
+
+/**
+ * Pure read-only accessor for Wave 41 Live Strategic Siege AI state.
+ * Never mutates `s` or creates `livingExpansion` on Day 1-4 saves.
+ */
+export function getLiveStrategicSiegeState(s: GameState): StrategicSiegeState {
+  const aug = s as BridgeAugmentedState;
+  const cache = getExpansionCache(s);
+  const persisted = aug.livingExpansion?.strategicSiege ?? aug.wave41StrategicSiege;
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+
+  if (
+    cache.strategicSiege &&
+    cache.strategicSiegeSourceRef === persisted &&
+    (persisted !== undefined || cache.strategicSiege.currentDay === day)
+  ) {
+    return cache.strategicSiege;
+  }
+
+  const hydrated =
+    persisted && typeof persisted === 'object' && typeof persisted.v === 'number'
+      ? deserializeStrategicSiegeState(persisted)
+      : createInitialStrategicSiegeState(deriveStrategicSiegeSeed(s), day);
+
+  cache.strategicSiege = hydrated;
+  cache.strategicSiegeSourceRef = persisted;
+  return hydrated;
+}
+
+/**
+ * Persists `StrategicSiegeState` compactly (< 2.5 KB) under
+ * `livingExpansion.strategicSiege` (and `wave41StrategicSiege` save mirror for
+ * lossless `storage.ts` round-trips).
+ */
+export function setLiveStrategicSiegeState(
+  s: GameState,
+  next: StrategicSiegeState
+): StrategicSiegeState {
+  const aug = s as BridgeAugmentedState;
+  const exp = ensureLivingExpansionStorage(s);
+  const cache = getExpansionCache(s);
+  const bucket = getStrategicSiegeTimeBucket(s);
+  const compact = encodeCompactStrategicSiegeForSave(next, bucket, false);
+  exp.strategicSiege = compact;
+  aug.wave41StrategicSiege = compact;
+  cache.strategicSiege = next;
+  cache.strategicSiegeSourceRef = compact;
+  const clock = runtimeClocks.get(s);
+  if (clock) {
+    clock.lastStrategicSiegeBucket = bucket;
+  }
+  return next;
+}
+
+/**
+ * Pure read-only tactical summary of the live Strategic Siege AI for HUD,
+ * Chronicle, and Live AI Mind views. Never mutates `s`.
+ */
+export function getLiveStrategicSiegeSummary(s: GameState): LiveStrategicSiegeSummary {
+  const aug = s as BridgeAugmentedState;
+  const initialized = Boolean(aug.livingExpansion?.strategicSiege || aug.wave41StrategicSiege);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const state = getLiveStrategicSiegeState(s);
+  const snapshot = buildColonyTacticalSnapshotFromGameState(s);
+  const analysis = analyzeColonyWeaknesses(snapshot);
+  const colonyWealth = estimateLiveColonyWealthForSiege(s);
+  const digest = buildStrategicSiegeAiMindDigest(state, { colonyWealth, analysis });
+  const colonyMortarCount = countIntactColonyMortars(s);
+  const heCost = LIVE_COUNTER_BATTERY_SHELL_COSTS.he;
+  const hasActiveCamp = Boolean(
+    state.activeRaid &&
+      state.activeRaid.archetype === 'mortar_siege' &&
+      state.activeRaid.siegeCamp &&
+      state.activeRaid.siegeCamp.status !== 'defeated' &&
+      state.activeRaid.siegeCamp.status !== 'counter_battered'
+  );
+  const counterBatteryReady =
+    hasActiveCamp &&
+    Math.floor(s.resources.steel ?? 0) >= heCost.steel &&
+    Math.floor(s.resources.chemfuel ?? 0) >= heCost.chemfuel;
+
+  const compact = encodeCompactStrategicSiegeForSave(state, getStrategicSiegeTimeBucket(s), false);
+  const saveBytes = new TextEncoder().encode(JSON.stringify(compact)).length;
+  const activeRaid =
+    state.activeRaid && state.activeRaid.phase !== 'repelled' ? state.activeRaid : null;
+
+  return {
+    initialized,
+    unlocked: day >= LIVE_STRATEGIC_SIEGE_START_DAY || initialized,
+    unlockDay: LIVE_STRATEGIC_SIEGE_START_DAY,
+    currentDay: Math.max(day, state.currentDay),
+    colonyWealth,
+    threatLevel: digest.threatLevel,
+    headline: digest.headline,
+    activeRaid,
+    activeArchetype: digest.activeArchetype,
+    activeArchetypeLabel: digest.activeArchetype
+      ? STRATEGIC_RAID_ARCHETYPE_CATALOG[digest.activeArchetype].label
+      : null,
+    activePhase: digest.activePhase,
+    unlockedArchetypes: digest.unlockedArchetypes,
+    weakestFlank: analysis.weakestFlank,
+    overallVulnerabilityScore: analysis.overallVulnerabilityScore,
+    unprotectedWallCount: analysis.unprotectedWallCount,
+    turretCoveredWallCount: analysis.turretCoveredWallCount,
+    colonyMortarCount,
+    counterBatteryReady,
+    totalRaidsLaunched: state.totalRaidsLaunched,
+    totalShellsFiredByEnemy: state.totalShellsFiredByEnemy,
+    totalCounterBatteryWins: state.totalCounterBatteryWins,
+    totalWallsBreached: state.totalWallsBreached,
+    totalShieldsOverloaded: state.totalShieldsOverloaded,
+    alerts: digest.alerts,
+    recommendations: digest.recommendations,
+    chronicleTail: formatStrategicSiegeChronicleDigest(state, 5),
+    saveBytes,
+  };
+}
+
+/**
+ * Explicitly launches a live Strategic Siege AI operation (Direct Assault,
+ * Wall Sapper, Fortified Mortar Siege, or Drop-Pod Breacher) against the
+ * colony's real perimeter/turret/shield snapshot. Zero enemy nerfs.
+ */
+export function triggerLiveStrategicSiege(
+  s: GameState,
+  archetype?: StrategicRaidArchetypeId,
+  options?: TriggerLiveStrategicSiegeOptions
+): TriggerLiveStrategicSiegeResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const current = cloneStrategicSiegeState(getLiveStrategicSiegeState(s));
+  const snapshot = buildColonyTacticalSnapshotFromGameState(s);
+  const colonyWealth = Math.max(
+    0,
+    options?.colonyWealthOverride ?? estimateLiveColonyWealthForSiege(s)
+  );
+
+  if (
+    !options?.replaceActive &&
+    current.activeRaid &&
+    current.activeRaid.phase !== 'repelled'
+  ) {
+    const analysis = analyzeColonyWeaknesses(snapshot);
+    const digest = buildStrategicSiegeAiMindDigest(current, { colonyWealth, analysis });
+    return {
+      ok: false,
+      reason: 'active_siege_in_progress',
+      raid: current.activeRaid,
+      analysis,
+      digest,
+      state: getLiveStrategicSiegeState(s),
+    };
+  }
+
+  if (
+    archetype &&
+    options?.respectUnlockGate &&
+    !isRaidArchetypeUnlocked(archetype, day, colonyWealth)
+  ) {
+    const analysis = analyzeColonyWeaknesses(snapshot);
+    const digest = buildStrategicSiegeAiMindDigest(current, { colonyWealth, analysis });
+    return {
+      ok: false,
+      reason: `Archetype ${archetype} is locked at Day ${day}, Wealth ${colonyWealth}.`,
+      raid: null,
+      analysis,
+      digest,
+      state: getLiveStrategicSiegeState(s),
+    };
+  }
+
+  const launchRes = launchStrategicRaid(current, {
+    colonyDay: day,
+    colonyWealth,
+    snapshot,
+    factionName: options?.factionName,
+    forceArchetype: archetype,
+    stagingDurationSec: options?.stagingDurationSec,
+  });
+
+  if (!launchRes.ok || !launchRes.raid) {
+    const digest = buildStrategicSiegeAiMindDigest(current, {
+      colonyWealth,
+      analysis: launchRes.analysis,
+    });
+    return {
+      ok: false,
+      reason: launchRes.reason ?? 'launch_failed',
+      raid: null,
+      analysis: launchRes.analysis,
+      digest,
+      state: getLiveStrategicSiegeState(s),
+    };
+  }
+
+  setLiveStrategicSiegeState(s, current);
+  const digest = buildStrategicSiegeAiMindDigest(current, {
+    colonyWealth,
+    analysis: launchRes.analysis,
+  });
+  const spec = STRATEGIC_RAID_ARCHETYPE_CATALOG[launchRes.raid.archetype];
+  const latestChronicle =
+    current.chronicle[current.chronicle.length - 1]?.text ?? digest.headline;
+
+  recordStrategicSiegeThoughtAndChronicle(s, {
+    title: `Strategic Siege Alert: ${spec.label}`,
+    headline: latestChronicle,
+    plan: `w41_siege_launch_${launchRes.raid.id}`,
+    situation: `${launchRes.raid.factionName} launched ${spec.label} (${launchRes.raid.raidersAlive} full-strength raiders) on ${launchRes.raid.flank} flank.`,
+    decision: digest.recommendations[0] ?? 'Mobilize perimeter counter-measures immediately',
+    outcome: digest.headline,
+  });
+
+  return {
+    ok: true,
+    raid: launchRes.raid,
+    analysis: launchRes.analysis,
+    digest,
+    state: current,
+  };
+}
+
+/**
+ * Real-cost, zero-freebie wrapper: fires colony counter-battery mortar shells
+ * against an active enemy siege camp, debiting real Steel & Chemfuel from
+ * `s.resources`. Rejects with zero mutation if resources are insufficient or
+ * no siege camp is active.
+ */
+export function fireLiveCounterBattery(
+  s: GameState,
+  shellType: SiegeShellKind = 'he',
+  options?: FireLiveCounterBatteryOptions
+): FireLiveCounterBatteryResult {
+  const current = getLiveStrategicSiegeState(s);
+  const raid = current.activeRaid;
+  if (
+    !raid ||
+    raid.archetype !== 'mortar_siege' ||
+    !raid.siegeCamp ||
+    raid.siegeCamp.status === 'defeated' ||
+    raid.siegeCamp.status === 'counter_battered'
+  ) {
+    return {
+      ok: false,
+      reason: 'no_active_siege_camp',
+      shellType,
+      shellsFired: 0,
+      steelSpent: 0,
+      chemfuelSpent: 0,
+      result: null,
+      state: current,
+    };
+  }
+
+  const mortarCount = countIntactColonyMortars(s);
+  if (options?.requireMortarStructure && mortarCount <= 0) {
+    return {
+      ok: false,
+      reason: 'no_mortar_emplacement',
+      shellType,
+      shellsFired: 0,
+      steelSpent: 0,
+      chemfuelSpent: 0,
+      result: null,
+      state: current,
+    };
+  }
+
+  const shellCount = Math.max(1, Math.min(6, Math.floor(options?.shellCount ?? 1)));
+  const unitCost = LIVE_COUNTER_BATTERY_SHELL_COSTS[shellType];
+  const steelCost = unitCost.steel * shellCount;
+  const chemfuelCost = unitCost.chemfuel * shellCount;
+  const steelAvail = Math.max(0, Math.floor(s.resources.steel ?? 0));
+  const chemfuelAvail = Math.max(0, Math.floor(s.resources.chemfuel ?? 0));
+
+  if (steelAvail < steelCost) {
+    return {
+      ok: false,
+      reason: 'insufficient_steel',
+      shellType,
+      shellsFired: 0,
+      steelSpent: 0,
+      chemfuelSpent: 0,
+      result: null,
+      state: current,
+    };
+  }
+  if (chemfuelAvail < chemfuelCost) {
+    return {
+      ok: false,
+      reason: 'insufficient_chemfuel',
+      shellType,
+      shellsFired: 0,
+      steelSpent: 0,
+      chemfuelSpent: 0,
+      result: null,
+      state: current,
+    };
+  }
+
+  // Real zero-freebie resource debit
+  s.resources.steel = steelAvail - steelCost;
+  s.resources.chemfuel = chemfuelAvail - chemfuelCost;
+
+  const next = cloneStrategicSiegeState(current);
+  const mortarBonus = mortarCount >= 2 ? 0.15 : mortarCount === 1 ? 0.08 : 0;
+  const cbRes = resolveColonyCounterBattery(next, {
+    shellKind: shellType,
+    shellCount,
+    accuracyBonus: (options?.accuracyBonus ?? 0) + mortarBonus,
+    seedSalt: options?.seedSalt ?? `${s.day}:${getStrategicSiegeTimeBucket(s)}`,
+  });
+
+  setLiveStrategicSiegeState(s, next);
+  recordStrategicSiegeThoughtAndChronicle(s, {
+    title: cbRes.campNeutralized ? 'Counter-Battery Victory!' : 'Counter-Battery Barrage Fired',
+    headline: `${cbRes.summary} (Spent ${steelCost} Steel, ${chemfuelCost} Chemfuel).`,
+    plan: `w41_cb_${raid.id}_${next.activeRaid?.siegeCamp?.counterBatteryHits ?? 0}`,
+    situation: `Enemy mortar siege camp on ${raid.flank} flank required counter-battery suppression.`,
+    decision: `Expend ${steelCost} Steel + ${chemfuelCost} Chemfuel for ${shellCount} ${shellType.toUpperCase()} counter-battery shell(s)`,
+    outcome: cbRes.summary,
+  });
+
+  return {
+    ok: true,
+    shellType,
+    shellsFired: cbRes.shellsFired,
+    steelSpent: steelCost,
+    chemfuelSpent: chemfuelCost,
+    result: cbRes,
+    state: next,
+  };
+}
+
+/**
+ * Real-cost, zero-freebie wrapper: orders able-bodied living colony defenders
+ * to sally out and assault the active siege camp (or engage active siege
+ * raiders). Draws real combat strength from participating colonists, applies
+ * real fatigue (`rest`) cost and deterministic enemy counter-fire damage
+ * (zero enemy nerfs).
+ */
+export function orderLiveSiegeSortie(
+  s: GameState,
+  options?: OrderLiveSiegeSortieOptions
+): OrderLiveSiegeSortieResult {
+  const current = getLiveStrategicSiegeState(s);
+  const raid = current.activeRaid;
+  if (!raid || raid.phase === 'repelled') {
+    return {
+      ok: false,
+      reason: 'no_active_siege',
+      participatingPawnIds: [],
+      assaultDamage: 0,
+      raidersEliminated: 0,
+      shellingHalted: false,
+      newCampStatus: null,
+      campResult: null,
+      colonistCounterDamage: 0,
+      summary: 'No active strategic siege to sortie against.',
+      state: current,
+    };
+  }
+
+  const eligible = s.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed && isAtCamp(p) && p.hp > 15
+  );
+  const maxSquad = Math.max(1, Math.min(8, Math.floor(options?.maxColonists ?? 4)));
+  const requestedSet =
+    options?.colonistIds && options.colonistIds.length > 0
+      ? new Set(options.colonistIds)
+      : null;
+
+  const squad = (
+    requestedSet ? eligible.filter((p) => requestedSet.has(p.id)) : eligible
+  )
+    .slice()
+    .sort((a, b) => {
+      const scoreA = (a.skills?.shooting ?? 0) + (a.skills?.melee ?? 0) + a.hp * 0.1;
+      const scoreB = (b.skills?.shooting ?? 0) + (b.skills?.melee ?? 0) + b.hp * 0.1;
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, maxSquad);
+
+  if (squad.length === 0) {
+    return {
+      ok: false,
+      reason: 'no_able_colonists',
+      participatingPawnIds: [],
+      assaultDamage: 0,
+      raidersEliminated: 0,
+      shellingHalted: false,
+      newCampStatus: raid.siegeCamp?.status ?? null,
+      campResult: null,
+      colonistCounterDamage: 0,
+      summary: 'No able-bodied colonists available at camp for a siege sortie.',
+      state: current,
+    };
+  }
+
+  let assaultDamage = 0;
+  for (const pawn of squad) {
+    const combatSkill = Math.max(pawn.skills?.shooting ?? 0, pawn.skills?.melee ?? 0);
+    const hpRatio = pawn.maxHp > 0 ? Math.max(0.25, Math.min(1, pawn.hp / pawn.maxHp)) : 1;
+    const weaponFactor = pawn.weapon && pawn.weapon !== 'club' ? 1.35 : 1.0;
+    assaultDamage += Math.round((48 + combatSkill * 8) * hpRatio * weaponFactor);
+  }
+
+  const next = cloneStrategicSiegeState(current);
+  const nextRaid = next.activeRaid!;
+  let campResult: AssaultSiegeCampResult | null = null;
+  let raidersEliminated = 0;
+  let shellingHalted = false;
+  let newCampStatus: SiegeCampStatus | null = null;
+  let summary = '';
+
+  if (nextRaid.archetype === 'mortar_siege' && nextRaid.siegeCamp) {
+    campResult = assaultSiegeCamp(next, assaultDamage);
+    raidersEliminated = campResult.raidersEliminated;
+    shellingHalted = campResult.shellingHalted;
+    newCampStatus = campResult.newCampStatus;
+    summary = campResult.summary;
+  } else {
+    const kills = Math.min(
+      nextRaid.raidersAlive,
+      Math.max(1, Math.floor(assaultDamage / Math.max(1, nextRaid.raiderHpEach)))
+    );
+    nextRaid.raidersAlive = Math.max(0, nextRaid.raidersAlive - kills);
+    raidersEliminated = kills;
+    if (nextRaid.raidersAlive <= 0) {
+      nextRaid.phase = 'repelled';
+    }
+    summary =
+      nextRaid.raidersAlive <= 0
+        ? `Colony sortie (${squad.length} defenders) repelled the ${STRATEGIC_RAID_ARCHETYPE_CATALOG[nextRaid.archetype].label} (${kills} raiders eliminated).`
+        : `Colony sortie (${squad.length} defenders) engaged ${nextRaid.factionName} (${kills} raiders eliminated, ${nextRaid.raidersAlive} remaining).`;
+    next.chronicle.push({
+      day: Math.max(1, Math.floor(s.day ?? 1)),
+      sec: Math.round(nextRaid.elapsedSec),
+      archetype: nextRaid.archetype,
+      text: summary.slice(0, 140),
+    });
+  }
+
+  // Real fatigue & deterministic enemy return-fire damage (zero enemy nerfs)
+  let colonistCounterDamage = 0;
+  const survivingRaiders = nextRaid.raidersAlive;
+  for (let i = 0; i < squad.length; i++) {
+    const pawn = squad[i];
+    pawn.rest = Math.max(5, Math.round((pawn.rest ?? 60) - LIVE_SIEGE_SORTIE_REST_COST));
+    if (survivingRaiders > 0) {
+      const rawReturn = Math.round(
+        Math.min(18, (nextRaid.raiderDpsEach * 0.45 * Math.min(3, survivingRaiders)) / squad.length)
+      );
+      const armorScale = pawn.hasArmor ? 0.65 : 1.0;
+      const dmg = Math.max(1, Math.round(rawReturn * armorScale));
+      const applied = Math.min(Math.max(0, pawn.hp - 10), dmg);
+      pawn.hp = Math.max(10, pawn.hp - applied);
+      colonistCounterDamage += applied;
+    }
+  }
+
+  setLiveStrategicSiegeState(s, next);
+  recordStrategicSiegeThoughtAndChronicle(s, {
+    title: nextRaid.phase === 'repelled' ? 'Siege Repelled by Sortie' : 'Colony Siege Sortie Ordered',
+    headline: summary,
+    plan: `w41_sortie_${nextRaid.id}_${nextRaid.raidersAlive}`,
+    situation: `${squad.length} defenders sallied against ${nextRaid.factionName} (${nextRaid.archetype}).`,
+    decision: `Commit ${squad.length} colonists to direct sortie (${assaultDamage} assault damage)`,
+    outcome: `${summary} (${colonistCounterDamage} return-fire dmg taken by squad).`,
+  });
+
+  return {
+    ok: true,
+    participatingPawnIds: squad.map((p) => p.id),
+    assaultDamage,
+    raidersEliminated,
+    shellingHalted,
+    newCampStatus,
+    campResult,
+    colonistCounterDamage,
+    summary,
+    state: next,
+  };
+}
+
+function applyLiveSiegeStepEffects(
+  s: GameState,
+  state: StrategicSiegeState,
+  stepRes: StrategicSiegeStepResult
+): void {
+  const raid = state.activeRaid;
+  if (!raid) return;
+
+  // 1. Enemy mortar volley real map impact & fire ignition
+  for (const volley of stepRes.mortarVolleys) {
+    const ix = Math.max(0, Math.min(s.width - 1, Math.round(volley.impactX)));
+    const iy = Math.max(0, Math.min(s.height - 1, Math.round(volley.impactY)));
+    const tile = s.tiles[iy]?.[ix];
+    if (tile) {
+      if (tile.structure && tile.structure.hp > 0) {
+        const dmg = Math.min(tile.structure.hp, Math.round(volley.damage * 0.5));
+        tile.structure.hp -= dmg;
+        if (tile.structure.hp <= 0) {
+          tile.structure = null;
+        }
+      }
+      if (volley.ignitedFire) {
+        tile.fire = Math.max(tile.fire ?? 0, 0.65);
+      }
+    }
+  }
+
+  // 2. Sapper wall damage & live wall breach on map tile
+  if (raid.sapperOp && stepRes.sapperWallDamage > 0) {
+    const wx = Math.max(0, Math.min(s.width - 1, Math.round(raid.sapperOp.targetWallX)));
+    const wy = Math.max(0, Math.min(s.height - 1, Math.round(raid.sapperOp.targetWallY)));
+    const wallTile = s.tiles[wy]?.[wx];
+    if (wallTile?.structure && classifyWallMaterialForSiege(wallTile.structure.type)) {
+      wallTile.structure.hp = Math.max(0, Math.round(raid.sapperOp.targetWallHp));
+      if (raid.sapperOp.breached || wallTile.structure.hp <= 0) {
+        wallTile.structure = null;
+      }
+    }
+  }
+
+  // 3. Breacher EMP overload against live Shield Belts & colony battery reserve
+  if (stepRes.breacherEmpTriggered && raid.breacherOp) {
+    for (const wearerId of raid.breacherOp.overloadedShieldWearerIds) {
+      const loadout = getPawnPowerArmorLoadout(s, wearerId);
+      if (loadout?.shieldBelt) {
+        loadout.shieldBelt.energy = 0;
+        loadout.shieldBelt.broken = true;
+      }
+    }
+    if (raid.breacherOp.disabledConduitIds.length > 0 && typeof s.batteryCharge === 'number') {
+      s.batteryCharge = Math.max(0, s.batteryCharge - 120);
+    }
+  }
+}
+
+/**
+ * Deterministic 1-second-bucket active siege stepper.
+ * Runs in O(1) on sub-second ticks and stays 100% dormant on Day 1-4 saves
+ * unless explicitly activated via wrappers. Guarantees 30Hz === 60Hz parity.
+ */
+function stepLiveWave41StrategicSiege1s(s: GameState, clock: BridgeRuntimeClock): void {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.strategicSiege ?? aug.wave41StrategicSiege;
+  if (!persisted) return;
+
+  const state = getLiveStrategicSiegeState(s);
+  const raid = state.activeRaid;
+  if (!raid || raid.phase === 'repelled') return;
+
+  const bucketSec = getStrategicSiegeTimeBucket(s);
+  if (clock.lastStrategicSiegeBucket === -Infinity) {
+    clock.lastStrategicSiegeBucket =
+      typeof persisted.lb === 'number' && Number.isFinite(persisted.lb)
+        ? Math.floor(persisted.lb)
+        : bucketSec;
+  }
+  if (bucketSec <= clock.lastStrategicSiegeBucket) {
+    return;
+  }
+
+  const deltaSec = Math.min(300, bucketSec - clock.lastStrategicSiegeBucket);
+  clock.lastStrategicSiegeBucket = bucketSec;
+
+  const next = cloneStrategicSiegeState(state);
+  next.currentDay = Math.max(next.currentDay, Math.max(1, Math.floor(s.day ?? 1)));
+  const snapshot = buildColonyTacticalSnapshotFromGameState(s);
+  const aggregatedEvents: string[] = [];
+  let totalVolleys = 0;
+  let breachedWall = false;
+  let empTriggered = false;
+  let campToAssault = false;
+
+  // Step in exact 1-second increments so 30Hz, 60Hz & coarse steps stay bit-for-bit identical
+  for (let i = 0; i < deltaSec; i++) {
+    if (!next.activeRaid || next.activeRaid.phase === 'repelled') break;
+    const stepRes = stepStrategicSiegeAi(next, 1, snapshot);
+    applyLiveSiegeStepEffects(s, next, stepRes);
+    totalVolleys += stepRes.mortarVolleys.length;
+    if (stepRes.sapperWallBreached) breachedWall = true;
+    if (stepRes.breacherEmpTriggered) empTriggered = true;
+    if (stepRes.campTransitionedToAssault) campToAssault = true;
+    for (const ev of stepRes.events) {
+      aggregatedEvents.push(ev);
+    }
+  }
+
+  setLiveStrategicSiegeState(s, next);
+
+  if (aggregatedEvents.length > 0) {
+    const headline = aggregatedEvents[aggregatedEvents.length - 1];
+    const activeAfter = next.activeRaid;
+    const title = breachedWall
+      ? 'Perimeter Wall Breached by Sappers!'
+      : empTriggered
+        ? 'Drop-Pod Breacher EMP Strike!'
+        : totalVolleys > 0
+          ? 'Enemy Mortar Shell Impact!'
+          : campToAssault
+            ? 'Siegers Charging Colony!'
+            : 'Strategic Siege Update';
+    recordStrategicSiegeThoughtAndChronicle(s, {
+      title,
+      headline,
+      plan: `w41_step_${activeAfter?.id ?? 'siege'}_${bucketSec}`,
+      situation: `Active ${activeAfter ? STRATEGIC_RAID_ARCHETYPE_CATALOG[activeAfter.archetype].label : 'siege'} at elapsed ${Math.round(activeAfter?.elapsedSec ?? 0)}s.`,
+      decision:
+        activeAfter?.archetype === 'mortar_siege'
+          ? `Counter-battery enemy camp or order sortie before next ${ENEMY_MORTAR_SHELL_INTERVAL_SEC}s mortar volley`
+          : 'Direct colony defenders to intercept breachers and seal perimeter',
+      outcome: headline,
+    });
+  }
+}
+
+/**
+ * Day 5+ lazy initialization and daily day-counter sync for Wave 41 Strategic
+ * Siege AI. Strictly untouched on Day 1-4 saves & tests.
+ */
+function stepLiveWave41StrategicSiegeDaily(s: GameState, clock: BridgeRuntimeClock): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const isPersisted = Boolean(aug.livingExpansion?.strategicSiege || aug.wave41StrategicSiege);
+
+  // Strictly lazy-initialize on Day 5+ (or when explicitly activated via wrappers);
+  // Day 1-4 saves & tests stay 100% untouched.
+  if (day < LIVE_STRATEGIC_SIEGE_START_DAY && !isPersisted) {
+    return;
+  }
+
+  const bucketSec = getStrategicSiegeTimeBucket(s);
+  if (!isPersisted) {
+    const initial = createInitialStrategicSiegeState(deriveStrategicSiegeSeed(s), day);
+    setLiveStrategicSiegeState(s, initial);
+    clock.lastStrategicSiegeBucket = bucketSec;
+    return;
+  }
+
+  const current = getLiveStrategicSiegeState(s);
+  if (day > current.currentDay) {
+    const next = cloneStrategicSiegeState(current);
+    next.currentDay = day;
+    setLiveStrategicSiegeState(s, next);
+  }
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -11171,6 +12274,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   if (tickDt > 0) {
     stepAlliedRangers(s, tickDt, { fromSimulation: dt === undefined });
   }
+
+  // Wave 41 Track 1: O(1) deterministic 1s-bucket active strategic siege stepper
+  // (18s enemy mortar shelling, sapper wall mining, drop-pod breacher EMP/axe).
+  stepLiveWave41StrategicSiege1s(s, clock);
 
   if (s.gameTime < clock.lastCoarseSim) {
     clock.lastCoarseSim = s.gameTime - COARSE_INTERVAL_SEC;
@@ -11271,6 +12378,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5l. Wave 39 Track 1: Day-10+ Live Norland Court (Noble Stewards, Schemer Coups,
   //     Physical Knowledge Books) & Biotech Helper Mechs (Agrihand, Lifter, Constructoid)
   stepLiveWave39NorlandCourtDaily(s);
+
+  // 5m. Wave 41 Track 1: Day-5+ Live Strategic Enemy Sieges, Sappers & Breachers AI
+  //     (Lazy Day-5+ init + daily sync; active sieges step on 1s buckets above)
+  stepLiveWave41StrategicSiegeDaily(s, clock);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

@@ -9891,6 +9891,9 @@ export function renderGame(
     reducedMotion
   );
 
+  // Wave 41: Passive 2.5D Strategic Enemy Sieges, Sappers & Breachers FX hook (0 draw calls when no siege is active)
+  drawLiveStrategicSiegeFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -27529,6 +27532,1301 @@ export function drawLiveMechsCourt(
       reducedMotion,
       tileX: Math.round(tx),
       tileY: Math.round(ty),
+    });
+  }
+}
+
+// ============================================================================
+// Wave 41 Track 2 — 2.5D Strategic Enemy Sieges, Sappers & Breachers FX
+//
+// Passively renders `livingExpansion.strategicSiege` (full state, compact wire,
+// or JSON string) with zero runtime-bridge imports, zero state mutation,
+// zero non-seeded RNG, zero NaN draw coordinates, `lowPerf`/`reducedMotion`
+// awareness, and 0 draw calls when no siege is active.
+// ============================================================================
+
+export const WAVE41_SIEGE_FX_KINDS = [
+  'siege_staging_camp',
+  'incoming_shell_reticle',
+  'arcing_mortar_tracer',
+  'sapper_tunnel_sparks',
+  'breacher_emp_shockwave',
+  'breacher_axe_flash',
+] as const;
+
+export type Wave41SiegeFxKind = (typeof WAVE41_SIEGE_FX_KINDS)[number];
+
+export interface Wave41SiegeDrawOptions {
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  shellKind?: 'he' | 'incendiary';
+  progress?: number;
+  blastRadiusTiles?: number;
+  empRadiusTiles?: number;
+  intensity?: number;
+  hpRatio?: number;
+  operational?: boolean;
+  stunned?: boolean;
+  breached?: boolean;
+  ammoCookoff?: boolean;
+  seedSalt?: number;
+  approachPath?: ReadonlyArray<{ x: number; y: number }>;
+}
+
+export interface Wave41SiegeSandbagInput {
+  id: string;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+}
+
+export interface Wave41SiegeMortarInput {
+  id: string;
+  x: number;
+  y: number;
+  hp: number;
+  maxHp: number;
+  operational: boolean;
+  stunnedSec: number;
+  shellsFired: number;
+}
+
+export interface Wave41SiegeCampRenderInput {
+  id: string;
+  x: number;
+  y: number;
+  flank: 'N' | 'S' | 'E' | 'W';
+  status: string;
+  shellIntervalSec: number;
+  shellTimerSec: number;
+  heShells: number;
+  incendiaryShells: number;
+  ammoCookoffTriggered: boolean;
+  sandbags: Wave41SiegeSandbagInput[];
+  mortars: Wave41SiegeMortarInput[];
+}
+
+export interface Wave41SapperOpRenderInput {
+  targetWallX: number;
+  targetWallY: number;
+  targetWallHp: number;
+  targetWallMaxHp: number;
+  breached: boolean;
+  approachPath: Array<{ x: number; y: number }>;
+}
+
+export interface Wave41BreacherOpRenderInput {
+  dropCenterX: number;
+  dropCenterY: number;
+  podsLanded: boolean;
+  empDetonations: number;
+  empGrenadesRemaining: number;
+  breachingAxeWallHits: number;
+  shieldLockoutTimerSec: number;
+  stunnedTurretTimerSec: number;
+  disabledConduitTimerSec: number;
+}
+
+export interface Wave41ResolvedStrategicSiegeVisual {
+  raidId: string;
+  archetype: 'direct_assault' | 'wall_sapper' | 'mortar_siege' | 'drop_pod_breacher';
+  phase: string;
+  flank: 'N' | 'S' | 'E' | 'W';
+  elapsedSec: number;
+  raidersAlive: number;
+  siegeCamp: Wave41SiegeCampRenderInput | null;
+  sapperOp: Wave41SapperOpRenderInput | null;
+  breacherOp: Wave41BreacherOpRenderInput | null;
+  incomingTarget: { x: number; y: number; shellKind: 'he' | 'incendiary' } | null;
+}
+
+const WAVE41_ARCHETYPE_CODES = [
+  'direct_assault',
+  'wall_sapper',
+  'mortar_siege',
+  'drop_pod_breacher',
+] as const;
+const WAVE41_FLANK_CODES = ['N', 'S', 'E', 'W'] as const;
+const WAVE41_CAMP_STATUS_CODES = [
+  'staging',
+  'shelling',
+  'assaulting',
+  'counter_battered',
+  'defeated',
+] as const;
+const WAVE41_RAID_PHASE_CODES = [
+  'approaching',
+  'staging',
+  'shelling',
+  'sapping_wall',
+  'breaching_drop',
+  'assaulting',
+  'counter_battered',
+  'repelled',
+] as const;
+
+const WAVE41_DEFAULT_SANDBAG_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [-1, -1],
+  [0, -1],
+  [1, -1],
+  [-1, 0],
+  [1, 0],
+  [-1, 1],
+  [0, 1],
+  [1, 1],
+];
+
+function clamp01W41(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function asFlankW41(v: unknown): 'N' | 'S' | 'E' | 'W' {
+  if (v === 'N' || v === 'S' || v === 'E' || v === 'W') return v;
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return WAVE41_FLANK_CODES[Math.max(0, Math.min(3, Math.floor(v)))] ?? 'N';
+  }
+  return 'N';
+}
+
+function asArchetypeW41(
+  v: unknown
+): 'direct_assault' | 'wall_sapper' | 'mortar_siege' | 'drop_pod_breacher' {
+  if (
+    v === 'direct_assault' ||
+    v === 'wall_sapper' ||
+    v === 'mortar_siege' ||
+    v === 'drop_pod_breacher'
+  ) {
+    return v;
+  }
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    return WAVE41_ARCHETYPE_CODES[Math.max(0, Math.min(3, Math.floor(v)))] ?? 'direct_assault';
+  }
+  return 'direct_assault';
+}
+
+/**
+ * Pure read-only parser for `state.livingExpansion?.strategicSiege` (or fallback
+ * `state.strategicSiege`). Supports full `StrategicSiegeState`, compact wire
+ * `{ v, st, ar }`, serialized JSON string, or direct `ActiveStrategicRaid`.
+ * Returns `null` when no siege is active.
+ */
+export function resolveLiveStrategicSiegeVisual(
+  state: GameState
+): Wave41ResolvedStrategicSiegeVisual | null {
+  const rec = state as unknown as {
+    strategicSiege?: unknown;
+    livingExpansion?: { strategicSiege?: unknown };
+  };
+  let raw: unknown = rec.livingExpansion?.strategicSiege ?? rec.strategicSiege;
+  if (!raw) return null;
+
+  if (typeof raw === 'string') {
+    if (raw.length < 4 || raw.indexOf('{') < 0) return null;
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+
+  let raidRec: Record<string, unknown> | null = null;
+  let isWire = false;
+
+  if (typeof obj.v === 'number' && 'ar' in obj) {
+    if (!obj.ar || typeof obj.ar !== 'object') return null;
+    raidRec = obj.ar as Record<string, unknown>;
+    isWire = true;
+  } else if ('activeRaid' in obj) {
+    if (!obj.activeRaid || typeof obj.activeRaid !== 'object') return null;
+    raidRec = obj.activeRaid as Record<string, unknown>;
+  } else if (
+    typeof obj.archetype === 'string' &&
+    ('siegeCamp' in obj || 'sapperOp' in obj || 'breacherOp' in obj || 'phase' in obj)
+  ) {
+    raidRec = obj;
+  } else {
+    return null;
+  }
+
+  const phase = isWire
+    ? WAVE41_RAID_PHASE_CODES[Math.max(0, Math.floor(finiteOr(Number(raidRec.ph), 0)))] ?? 'approaching'
+    : typeof raidRec.phase === 'string'
+      ? raidRec.phase
+      : 'approaching';
+  if (phase === 'repelled' || phase === 'defeated') return null;
+
+  const archetype = isWire ? asArchetypeW41(raidRec.a) : asArchetypeW41(raidRec.archetype);
+  const flank = isWire ? asFlankW41(raidRec.fl) : asFlankW41(raidRec.flank);
+  const raidId = String((isWire ? raidRec.i : raidRec.id) ?? 'siege-active');
+  const elapsedSec = Math.max(0, finiteOr(Number(isWire ? raidRec.el : raidRec.elapsedSec), 0));
+  const raidersAlive = Math.max(
+    0,
+    Math.floor(finiteOr(Number(isWire ? raidRec.ra : raidRec.raidersAlive), 1))
+  );
+
+  // Decode siegeCamp
+  let siegeCamp: Wave41SiegeCampRenderInput | null = null;
+  const rawCamp = (isWire ? raidRec.sc : raidRec.siegeCamp) as Record<string, unknown> | null | undefined;
+  if (rawCamp && typeof rawCamp === 'object') {
+    const campStatus = isWire
+      ? WAVE41_CAMP_STATUS_CODES[Math.max(0, Math.floor(finiteOr(Number(rawCamp.st), 0)))] ?? 'staging'
+      : typeof rawCamp.status === 'string'
+        ? rawCamp.status
+        : 'staging';
+    if (campStatus !== 'defeated') {
+      const cx = finiteOr(Number(rawCamp.x), Math.floor(finiteOr(state.width, 32) * 0.5));
+      const cy = finiteOr(Number(rawCamp.y), 4);
+      const rawBags = (isWire ? rawCamp.sb : rawCamp.sandbags) as unknown;
+      const sandbags: Wave41SiegeSandbagInput[] = [];
+      if (Array.isArray(rawBags)) {
+        for (let i = 0; i < rawBags.length && sandbags.length < 8; i++) {
+          const item = rawBags[i];
+          if (Array.isArray(item)) {
+            sandbags.push({
+              id: String(item[0] ?? `sb-${i}`),
+              x: finiteOr(Number(item[1]), cx),
+              y: finiteOr(Number(item[2]), cy),
+              hp: Math.max(0, finiteOr(Number(item[3]), 180)),
+              maxHp: 180,
+            });
+          } else if (item && typeof item === 'object') {
+            const b = item as Record<string, unknown>;
+            sandbags.push({
+              id: String(b.id ?? `sb-${i}`),
+              x: finiteOr(Number(b.x), cx),
+              y: finiteOr(Number(b.y), cy),
+              hp: Math.max(0, finiteOr(Number(b.hp), 180)),
+              maxHp: Math.max(1, finiteOr(Number(b.maxHp), 180)),
+            });
+          }
+        }
+      }
+      const rawMortars = (isWire ? rawCamp.mt : rawCamp.mortars) as unknown;
+      const mortars: Wave41SiegeMortarInput[] = [];
+      if (Array.isArray(rawMortars)) {
+        for (let i = 0; i < rawMortars.length && mortars.length < 4; i++) {
+          const item = rawMortars[i];
+          if (Array.isArray(item)) {
+            mortars.push({
+              id: String(item[0] ?? `mt-${i}`),
+              x: finiteOr(Number(item[1]), cx),
+              y: finiteOr(Number(item[2]), cy),
+              hp: Math.max(0, finiteOr(Number(item[3]), 240)),
+              maxHp: 240,
+              operational: Boolean(item[4]),
+              stunnedSec: Math.max(0, finiteOr(Number(item[5]), 0)),
+              shellsFired: Math.max(0, Math.floor(finiteOr(Number(item[6]), 0))),
+            });
+          } else if (item && typeof item === 'object') {
+            const m = item as Record<string, unknown>;
+            mortars.push({
+              id: String(m.id ?? `mt-${i}`),
+              x: finiteOr(Number(m.x), cx),
+              y: finiteOr(Number(m.y), cy),
+              hp: Math.max(0, finiteOr(Number(m.hp), 240)),
+              maxHp: Math.max(1, finiteOr(Number(m.maxHp), 240)),
+              operational: m.operational !== false,
+              stunnedSec: Math.max(0, finiteOr(Number(m.stunnedSec), 0)),
+              shellsFired: Math.max(0, Math.floor(finiteOr(Number(m.shellsFired), 0))),
+            });
+          }
+        }
+      }
+      siegeCamp = {
+        id: String((isWire ? rawCamp.i : rawCamp.id) ?? 'camp-1'),
+        x: cx,
+        y: cy,
+        flank: asFlankW41(isWire ? rawCamp.fl : rawCamp.flank),
+        status: campStatus,
+        shellIntervalSec: Math.max(1, finiteOr(Number(isWire ? rawCamp.si : rawCamp.shellIntervalSec), 18)),
+        shellTimerSec: Math.max(0, finiteOr(Number(isWire ? rawCamp.tm : rawCamp.shellTimerSec), 0)),
+        heShells: Math.max(0, Math.floor(finiteOr(Number(isWire ? rawCamp.he : rawCamp.heShells), 0))),
+        incendiaryShells: Math.max(
+          0,
+          Math.floor(finiteOr(Number(isWire ? rawCamp.ic : rawCamp.incendiaryShells), 0))
+        ),
+        ammoCookoffTriggered: Boolean(isWire ? rawCamp.ck : rawCamp.ammoCookoffTriggered),
+        sandbags,
+        mortars,
+      };
+    }
+  }
+
+  // Decode sapperOp
+  let sapperOp: Wave41SapperOpRenderInput | null = null;
+  const rawSap = (isWire ? raidRec.sp : raidRec.sapperOp) as Record<string, unknown> | null | undefined;
+  if (rawSap && typeof rawSap === 'object') {
+    const wx = finiteOr(Number(isWire ? rawSap.wx : rawSap.targetWallX), NaN);
+    const wy = finiteOr(Number(isWire ? rawSap.wy : rawSap.targetWallY), NaN);
+    if (Number.isFinite(wx) && Number.isFinite(wy)) {
+      const rawPath = (isWire ? rawSap.ap : rawSap.approachPath) as unknown;
+      const approachPath: Array<{ x: number; y: number }> = [];
+      if (Array.isArray(rawPath)) {
+        for (let i = 0; i < rawPath.length && approachPath.length < 10; i++) {
+          const pt = rawPath[i];
+          if (Array.isArray(pt) && pt.length >= 2) {
+            const px = finiteOr(Number(pt[0]), NaN);
+            const py = finiteOr(Number(pt[1]), NaN);
+            if (Number.isFinite(px) && Number.isFinite(py)) approachPath.push({ x: px, y: py });
+          } else if (pt && typeof pt === 'object') {
+            const p = pt as Record<string, unknown>;
+            const px = finiteOr(Number(p.x), NaN);
+            const py = finiteOr(Number(p.y), NaN);
+            if (Number.isFinite(px) && Number.isFinite(py)) approachPath.push({ x: px, y: py });
+          }
+        }
+      }
+      sapperOp = {
+        targetWallX: wx,
+        targetWallY: wy,
+        targetWallHp: Math.max(0, finiteOr(Number(isWire ? rawSap.wh : rawSap.targetWallHp), 120)),
+        targetWallMaxHp: Math.max(1, finiteOr(Number(isWire ? rawSap.wxm : rawSap.targetWallMaxHp), 180)),
+        breached: Boolean(isWire ? rawSap.br : rawSap.breached),
+        approachPath,
+      };
+    }
+  }
+
+  // Decode breacherOp
+  let breacherOp: Wave41BreacherOpRenderInput | null = null;
+  const rawBr = (isWire ? raidRec.bp : raidRec.breacherOp) as Record<string, unknown> | null | undefined;
+  if (rawBr && typeof rawBr === 'object') {
+    const dropCenterObj = !isWire && rawBr.dropCenter && typeof rawBr.dropCenter === 'object'
+      ? (rawBr.dropCenter as Record<string, unknown>)
+      : null;
+    const dx = finiteOr(Number(isWire ? rawBr.dx : dropCenterObj?.x ?? rawBr.dropCenterX), NaN);
+    const dy = finiteOr(Number(isWire ? rawBr.dy : dropCenterObj?.y ?? rawBr.dropCenterY), NaN);
+    if (Number.isFinite(dx) && Number.isFinite(dy)) {
+      breacherOp = {
+        dropCenterX: dx,
+        dropCenterY: dy,
+        podsLanded: Boolean(isWire ? rawBr.pl : rawBr.podsLanded),
+        empDetonations: Math.max(0, Math.floor(finiteOr(Number(isWire ? rawBr.ed : rawBr.empDetonations), 0))),
+        empGrenadesRemaining: Math.max(
+          0,
+          Math.floor(finiteOr(Number(isWire ? rawBr.eg : rawBr.empGrenadesRemaining), 0))
+        ),
+        breachingAxeWallHits: Math.max(
+          0,
+          Math.floor(finiteOr(Number(isWire ? rawBr.bh : rawBr.breachingAxeWallHits), 0))
+        ),
+        shieldLockoutTimerSec: Math.max(
+          0,
+          finiteOr(Number(isWire ? rawBr.slt : rawBr.shieldLockoutTimerSec), 0)
+        ),
+        stunnedTurretTimerSec: Math.max(
+          0,
+          finiteOr(Number(isWire ? rawBr.stt : rawBr.stunnedTurretTimerSec), 0)
+        ),
+        disabledConduitTimerSec: Math.max(
+          0,
+          finiteOr(Number(isWire ? rawBr.dt : rawBr.disabledConduitTimerSec), 0)
+        ),
+      };
+    }
+  }
+
+  // Optional explicit incoming shell target (or deterministic colony center target during active mortar siege)
+  let incomingTarget: { x: number; y: number; shellKind: 'he' | 'incendiary' } | null = null;
+  const explicitTarget = (obj.incomingTarget ?? raidRec.incomingTarget) as
+    | Record<string, unknown>
+    | undefined;
+  if (explicitTarget && typeof explicitTarget === 'object') {
+    const ix = finiteOr(Number(explicitTarget.x), NaN);
+    const iy = finiteOr(Number(explicitTarget.y), NaN);
+    if (Number.isFinite(ix) && Number.isFinite(iy)) {
+      incomingTarget = {
+        x: ix,
+        y: iy,
+        shellKind: explicitTarget.shellKind === 'incendiary' ? 'incendiary' : 'he',
+      };
+    }
+  } else if (siegeCamp && (siegeCamp.status === 'shelling' || siegeCamp.status === 'staging')) {
+    const operationalMortar = siegeCamp.mortars.some((m) => m.operational && m.hp > 0);
+    if (operationalMortar && siegeCamp.heShells + siegeCamp.incendiaryShells > 0) {
+      const mapW = Math.max(12, finiteOr(state.width, 32));
+      const mapH = Math.max(12, finiteOr(state.height, 32));
+      const hash = pawnIdHash(`${raidId}:${siegeCamp.id}`);
+      const offX = (hash - 0.5) * 4;
+      const offY = (pawnIdHash(`${siegeCamp.id}:y`) - 0.5) * 4;
+      incomingTarget = {
+        x: Math.max(2, Math.min(mapW - 3, Math.floor(mapW * 0.5 + offX))),
+        y: Math.max(2, Math.min(mapH - 3, Math.floor(mapH * 0.5 + offY))),
+        shellKind: siegeCamp.incendiaryShells > siegeCamp.heShells ? 'incendiary' : 'he',
+      };
+    }
+  }
+
+  if (!siegeCamp && !sapperOp && !breacherOp && !incomingTarget) {
+    return null;
+  }
+
+  return {
+    raidId,
+    archetype,
+    phase,
+    flank,
+    elapsedSec,
+    raidersAlive,
+    siegeCamp,
+    sapperOp,
+    breacherOp,
+    incomingTarget,
+  };
+}
+
+/**
+ * Draws a single 2.5D enemy fortified sandbag berm segment (55% cover).
+ */
+export function drawSiegeSandbagSegmentSprite(
+  ctx: CanvasRenderingContext2D,
+  wx: number,
+  wy: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+  const hpRatio = clamp01W41(opts?.hpRatio ?? 1);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const cx = wx + TILE_SIZE * 0.5;
+  const cy = wy + TILE_SIZE * 0.5;
+
+  ctx.save();
+  if (hpRatio <= 0.01) {
+    // Destroyed sandbag rubble scatter
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 5, 11, 4.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#6b5b47';
+    ctx.fillRect(cx - 8, cy + 1, 6, 4);
+    ctx.fillRect(cx + 1, cy + 2, 7, 3.5);
+    ctx.fillStyle = '#a18868';
+    ctx.fillRect(cx - 5, cy + 3, 5, 2.5);
+    ctx.restore();
+    return;
+  }
+
+  // Ground drop shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 8, 13.5, 5.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Lower sandbag row (2 overlapping burlap sacks)
+  ctx.fillStyle = '#786144';
+  ctx.beginPath();
+  ctx.ellipse(cx - 5.5, cy + 4.5, 7.2, 4.3, -0.08, 0, Math.PI * 2);
+  ctx.ellipse(cx + 5.5, cy + 4.5, 7.2, 4.3, 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Upper sandbag pillow (2.5D top-lit burlap)
+  ctx.fillStyle = hpRatio < 0.5 ? '#8c7355' : '#a18868';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - 0.5, 10.5, 5.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Top specular burlap highlight
+  ctx.fillStyle = '#c4ab89';
+  ctx.beginPath();
+  ctx.ellipse(cx - 1.2, cy - 2.1, 7.2, 2.2, -0.05, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Burlap tie seams & outline
+  ctx.strokeStyle = '#57442d';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - 0.5, 10.5, 5.2, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.beginPath();
+    ctx.moveTo(cx - 4, cy - 4.8);
+    ctx.lineTo(cx - 3.5, cy + 4.2);
+    ctx.moveTo(cx + 4, cy - 4.8);
+    ctx.lineTo(cx + 3.5, cy + 4.2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Draws a 2.5D enemy siege mortar emplacement (cast-iron baseplate, bipod, angled tube).
+ */
+export function drawEnemyMortarTubeSprite(
+  ctx: CanvasRenderingContext2D,
+  wx: number,
+  wy: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+  const safeTime = opts?.reducedMotion ? 0 : finiteOr(opts?.time ?? 0, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const operational = opts?.operational !== false;
+  const stunned = Boolean(opts?.stunned);
+  const hpRatio = clamp01W41(opts?.hpRatio ?? 1);
+  const cx = wx + TILE_SIZE * 0.5;
+  const cy = wy + TILE_SIZE * 0.5;
+
+  ctx.save();
+  // Ground shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.38)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 8.5, 12.5, 5.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Heavy steel baseplate
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.ellipse(cx - 1, cy + 6, 9.5, 4.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  if (!operational || hpRatio <= 0.01) {
+    // Destroyed/counter-battered mortar wreckage
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(cx - 7, cy + 1, 13, 4.5);
+    ctx.fillStyle = '#78716c';
+    ctx.beginPath();
+    ctx.arc(cx + 2, cy - 2, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  // Bipod legs
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 2.0;
+  ctx.beginPath();
+  ctx.moveTo(cx + 3, cy - 3);
+  ctx.lineTo(cx + 9, cy + 6.5);
+  ctx.moveTo(cx + 3, cy - 3);
+  ctx.lineTo(cx - 3.5, cy + 6.5);
+  ctx.stroke();
+
+  // Angled cast-iron mortar tube
+  const recoil = opts?.reducedMotion ? 0 : Math.max(0, Math.sin(safeTime * 4.2)) * 1.1;
+  ctx.save();
+  ctx.translate(cx - 1 - recoil * 0.5, cy + 3.5 + recoil * 0.4);
+  ctx.rotate(-0.92);
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(0, -3.6, 17, 7.2);
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(1, -3.2, 15, 2.0);
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.0;
+  ctx.strokeRect(0, -3.6, 17, 7.2);
+  // Dark bore muzzle
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.ellipse(17, 0, 1.8, 3.3, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Subtle muzzle heat shimmer when active & not stunned
+  if (!lowPerf && !stunned) {
+    const pulse = opts?.reducedMotion ? 0.55 : 0.4 + 0.4 * Math.sin(safeTime * 5.0);
+    ctx.fillStyle = '#f97316';
+    ctx.globalAlpha = pulse * 0.55;
+    ctx.beginPath();
+    ctx.arc(cx + 9.2, cy - 9.8, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // EMP stun crackle if stunned by colony counter-battery
+  if (stunned) {
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(cx - 7, cy - 4);
+    ctx.lineTo(cx - 2, cy - 8);
+    ctx.lineTo(cx + 3, cy - 3);
+    ctx.lineTo(cx + 8, cy - 7);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a 2.5D enemy siege HE or Incendiary artillery shell crate.
+ */
+export function drawSiegeAmmoCrateSprite(
+  ctx: CanvasRenderingContext2D,
+  kind: 'he' | 'incendiary',
+  wx: number,
+  wy: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+  const cx = wx + TILE_SIZE * 0.5;
+  const cy = wy + TILE_SIZE * 0.5;
+  const isIncendiary = kind === 'incendiary';
+
+  ctx.save();
+  // Ground shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.fillRect(cx - 10, cy + 2.5, 20, 8);
+
+  // Crate front face (2.5D extrusion)
+  ctx.fillStyle = isIncendiary ? '#292524' : '#364228';
+  ctx.fillRect(cx - 9.5, cy - 1, 19, 8.5);
+  // Crate top lid
+  ctx.fillStyle = isIncendiary ? '#44403c' : '#4d5d3b';
+  ctx.fillRect(cx - 9.5, cy - 7.5, 19, 6.8);
+
+  // Hazard stripe band (amber/yellow for HE, bright flame orange for Incendiary)
+  ctx.fillStyle = isIncendiary ? '#f97316' : '#eab308';
+  ctx.fillRect(cx - 9, cy + 1.2, 18, 2.6);
+
+  // Exposed shell tips peeking from open crate tray
+  const tipColor = isIncendiary ? '#ea580c' : '#d97706';
+  ctx.fillStyle = tipColor;
+  ctx.beginPath();
+  ctx.arc(cx - 4.5, cy - 4.5, 2.2, 0, Math.PI * 2);
+  ctx.arc(cx, cy - 4.5, 2.2, 0, Math.PI * 2);
+  ctx.arc(cx + 4.5, cy - 4.5, 2.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Iron corner straps
+  ctx.strokeStyle = isIncendiary ? '#fb923c' : '#1f2918';
+  ctx.lineWidth = 1.0;
+  ctx.strokeRect(cx - 9.5, cy - 7.5, 19, 15);
+  ctx.restore();
+}
+
+/**
+ * Draws the complete enemy fortified sandbag staging camp:
+ * 8 sandbags + 1–2 enemy mortar tubes + HE/Incendiary ammo crates.
+ */
+export function drawSiegeStagingCamp25d(
+  ctx: CanvasRenderingContext2D,
+  camp: Wave41SiegeCampRenderInput,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!camp || !Number.isFinite(camp.x) || !Number.isFinite(camp.y)) return;
+  const cx = camp.x;
+  const cy = camp.y;
+
+  // 1. Render 8 fortified sandbags around the staging camp
+  const bags: Wave41SiegeSandbagInput[] =
+    camp.sandbags.length > 0
+      ? camp.sandbags.slice(0, 8)
+      : WAVE41_DEFAULT_SANDBAG_OFFSETS.map(([dx, dy], idx) => ({
+          id: `sb-default-${idx}`,
+          x: cx + dx,
+          y: cy + dy,
+          hp: 180,
+          maxHp: 180,
+        }));
+
+  for (let i = 0; i < bags.length; i++) {
+    const bag = bags[i];
+    if (!Number.isFinite(bag.x) || !Number.isFinite(bag.y)) continue;
+    drawSiegeSandbagSegmentSprite(ctx, bag.x * TILE_SIZE, bag.y * TILE_SIZE, {
+      ...opts,
+      hpRatio: bag.maxHp > 0 ? bag.hp / bag.maxHp : 1,
+    });
+  }
+
+  // 2. Render HE & Incendiary shell crates inside staging camp perimeter
+  if (camp.heShells > 0 || (camp.heShells === 0 && camp.incendiaryShells === 0 && !camp.ammoCookoffTriggered)) {
+    drawSiegeAmmoCrateSprite(ctx, 'he', (cx - 0.55) * TILE_SIZE, (cy + 0.35) * TILE_SIZE, opts);
+  }
+  if (camp.incendiaryShells > 0) {
+    drawSiegeAmmoCrateSprite(ctx, 'incendiary', (cx + 0.55) * TILE_SIZE, (cy + 0.35) * TILE_SIZE, opts);
+  }
+
+  // 3. Ammo cook-off scorch crater if counter-battery detonated the crates
+  if (camp.ammoCookoffTriggered) {
+    const px = (cx + 0.5) * TILE_SIZE;
+    const py = (cy + 0.5) * TILE_SIZE;
+    ctx.save();
+    ctx.fillStyle = '#292524';
+    ctx.globalAlpha = 0.7;
+    ctx.beginPath();
+    ctx.ellipse(px, py + 4, 15, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#f97316';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 4. Render enemy mortar tubes
+  const mortars: Wave41SiegeMortarInput[] =
+    camp.mortars.length > 0
+      ? camp.mortars
+      : [
+          {
+            id: 'mortar-default-0',
+            x: cx,
+            y: cy,
+            hp: 240,
+            maxHp: 240,
+            operational: true,
+            stunnedSec: 0,
+            shellsFired: 0,
+          },
+        ];
+
+  for (let i = 0; i < mortars.length; i++) {
+    const mortar = mortars[i];
+    if (!Number.isFinite(mortar.x) || !Number.isFinite(mortar.y)) continue;
+    drawEnemyMortarTubeSprite(ctx, mortar.x * TILE_SIZE, mortar.y * TILE_SIZE, {
+      ...opts,
+      operational: mortar.operational,
+      stunned: mortar.stunnedSec > 0,
+      hpRatio: mortar.maxHp > 0 ? mortar.hp / mortar.maxHp : 1,
+    });
+  }
+}
+
+/**
+ * Draws the pulsing crimson incoming-shell target reticle at world pixel `(tx, ty)`.
+ * Uses Suite-203-safe crimson hexes (`#b91c1c`, `#ef4444`, `#f43f5e`, `#991b1b`).
+ */
+export function drawIncomingShellTargetReticle(
+  ctx: CanvasRenderingContext2D,
+  tx: number,
+  ty: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!Number.isFinite(tx) || !Number.isFinite(ty)) return;
+  const safeTime = opts?.reducedMotion ? 0 : finiteOr(opts?.time ?? 0, 0);
+  const lowPerf = Boolean(opts?.lowPerf);
+  const blastTiles = Math.max(1.5, Math.min(6, finiteOr(opts?.blastRadiusTiles ?? 3.5, 3.5)));
+  const outerRadius = blastTiles * TILE_SIZE * 0.52;
+  const pulseWave = opts?.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 6.4);
+  const innerRadius = outerRadius * (0.28 + pulseWave * 0.16);
+
+  ctx.save();
+  // Translucent danger blast fill
+  ctx.fillStyle = 'rgba(239, 68, 68, 0.14)';
+  ctx.beginPath();
+  ctx.arc(tx, ty, outerRadius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Outer dashed blast perimeter ring
+  ctx.strokeStyle = '#b91c1c';
+  ctx.lineWidth = 2.0;
+  ctx.setLineDash([7, 5]);
+  ctx.beginPath();
+  ctx.arc(tx, ty, outerRadius, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Pulsing crimson inner target ring
+  ctx.strokeStyle = '#ef4444';
+  ctx.lineWidth = 2.2;
+  ctx.globalAlpha = 0.65 + pulseWave * 0.35;
+  ctx.beginPath();
+  ctx.arc(tx, ty, innerRadius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    // Secondary expanding shock accent ring
+    ctx.strokeStyle = '#f43f5e';
+    ctx.lineWidth = 1.2;
+    ctx.globalAlpha = 0.45 * (1 - pulseWave * 0.5);
+    ctx.beginPath();
+    ctx.arc(tx, ty, outerRadius * (0.55 + pulseWave * 0.25), 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 4 cardinal tactical crosshair ticks
+  ctx.globalAlpha = 0.92;
+  ctx.strokeStyle = '#991b1b';
+  ctx.lineWidth = 2.0;
+  const tickIn = innerRadius + 4;
+  const tickOut = outerRadius + 5;
+  ctx.beginPath();
+  ctx.moveTo(tx - tickOut, ty);
+  ctx.lineTo(tx - tickIn, ty);
+  ctx.moveTo(tx + tickIn, ty);
+  ctx.lineTo(tx + tickOut, ty);
+  ctx.moveTo(tx, ty - tickOut);
+  ctx.lineTo(tx, ty - tickIn);
+  ctx.moveTo(tx, ty + tickIn);
+  ctx.lineTo(tx, ty + tickOut);
+  ctx.stroke();
+
+  // Bullseye center dot
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  ctx.arc(tx, ty, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * Draws a 2.5D parabolic arcing mortar tracer & glowing shell head from `(fromX, fromY)` to `(toX, toY)`.
+ */
+export function drawArcingMortarTracer(
+  ctx: CanvasRenderingContext2D,
+  fromX: number,
+  fromY: number,
+  toX: number,
+  toY: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (
+    !Number.isFinite(fromX) ||
+    !Number.isFinite(fromY) ||
+    !Number.isFinite(toX) ||
+    !Number.isFinite(toY)
+  ) {
+    return;
+  }
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts?.time ?? 0, 0);
+  const rawProgress =
+    opts?.progress !== undefined && Number.isFinite(opts.progress)
+      ? clamp01W41(opts.progress)
+      : reducedMotion
+        ? 0.55
+        : (safeTime * 0.35) % 1;
+  const t = clamp01W41(rawProgress);
+
+  const dist = Math.hypot(toX - fromX, toY - fromY);
+  const apexLift = Math.max(42, Math.min(180, dist * 0.42));
+  const ctrlX = (fromX + toX) * 0.5;
+  const ctrlY = Math.min(fromY, toY) - apexLift;
+
+  // Quadratic Bezier point at t
+  const oneMinusT = 1 - t;
+  const shellX = oneMinusT * oneMinusT * fromX + 2 * oneMinusT * t * ctrlX + t * t * toX;
+  const shellY = oneMinusT * oneMinusT * fromY + 2 * oneMinusT * t * ctrlY + t * t * toY;
+  // Trailing tail point at max(0, t - 0.12)
+  const tTail = Math.max(0, t - 0.12);
+  const omTail = 1 - tTail;
+  const tailX = omTail * omTail * fromX + 2 * omTail * tTail * ctrlX + tTail * tTail * toX;
+  const tailY = omTail * omTail * fromY + 2 * omTail * tTail * ctrlY + tTail * tTail * toY;
+
+  const isIncendiary = opts?.shellKind === 'incendiary';
+
+  ctx.save();
+  // Full dashed ballistic arc preview
+  ctx.strokeStyle = isIncendiary ? '#fb923c' : '#ef4444';
+  ctx.lineWidth = lowPerf ? 1.4 : 1.8;
+  ctx.globalAlpha = 0.52;
+  ctx.setLineDash([6, 6]);
+  ctx.beginPath();
+  ctx.moveTo(fromX, fromY);
+  ctx.quadraticCurveTo(ctrlX, ctrlY, toX, toY);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Ground shadow directly beneath arcing shell
+  const groundX = fromX + (toX - fromX) * t;
+  const groundY = fromY + (toY - fromY) * t;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+  ctx.globalAlpha = 0.7;
+  ctx.beginPath();
+  ctx.ellipse(groundX, groundY, 5.5, 2.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Glowing hot tracer tail
+  ctx.globalAlpha = 0.92;
+  ctx.strokeStyle = isIncendiary ? '#f97316' : '#fb923c';
+  ctx.lineWidth = 3.2;
+  ctx.beginPath();
+  ctx.moveTo(tailX, tailY);
+  ctx.lineTo(shellX, shellY);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.fillStyle = isIncendiary ? '#fb923c' : '#ef4444';
+    ctx.globalAlpha = 0.35;
+    ctx.beginPath();
+    ctx.arc(shellX, shellY, 8.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Artillery shell warhead core
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = isIncendiary ? '#f97316' : '#b91c1c';
+  ctx.beginPath();
+  ctx.arc(shellX, shellY, 4.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.arc(shellX, shellY, 2.1, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/**
+ * Draws the wall-sapper tunnel dust plume, breach rubble, and deterministic pickaxe sparks
+ * at world pixel `(wx, wy)`.
+ */
+export function drawSapperTunnelDustAndSparks(
+  ctx: CanvasRenderingContext2D,
+  wx: number,
+  wy: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!Number.isFinite(wx) || !Number.isFinite(wy)) return;
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts?.time ?? 0, 0);
+  const breached = Boolean(opts?.breached);
+  const cx = wx + TILE_SIZE * 0.5;
+  const cy = wy + TILE_SIZE * 0.5;
+
+  ctx.save();
+  // Optional dotted sapper stealth approach trail
+  if (Array.isArray(opts?.approachPath) && opts!.approachPath.length >= 2) {
+    ctx.strokeStyle = '#a8a29e';
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.55;
+    ctx.setLineDash([4, 5]);
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < opts!.approachPath.length; i++) {
+      const pt = opts!.approachPath[i];
+      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+      const px = (pt.x + 0.5) * TILE_SIZE;
+      const py = (pt.y + 0.5) * TILE_SIZE;
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+  }
+
+  // Dark earthen breach / tunnel rubble base
+  ctx.fillStyle = '#44403c';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 7, 14, 6.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#57534e';
+  ctx.beginPath();
+  ctx.ellipse(cx - 5, cy + 5, 5.5, 3.2, -0.2, 0, Math.PI * 2);
+  ctx.ellipse(cx + 6, cy + 6, 4.8, 2.8, 0.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Rising layered tunnel dust plume (deterministic cycle, zero non-seeded RNG)
+  const puffCount = lowPerf ? 3 : 6;
+  const dustColors = ['#78716c', '#a8a29e', '#d6d3d1'];
+  for (let i = 0; i < puffCount; i++) {
+    const phase = reducedMotion
+      ? (i + 0.5) / puffCount
+      : ((safeTime * 0.65 + i / puffCount) % 1 + 1) % 1;
+    const driftX = Math.sin(i * 2.1 + phase * 2.4) * (5 + phase * 7);
+    const liftY = -phase * (breached ? 26 : 20);
+    const radius = 5.5 + phase * 7.5;
+    ctx.fillStyle = dustColors[i % dustColors.length];
+    ctx.globalAlpha = (1 - phase) * 0.68;
+    ctx.beginPath();
+    ctx.arc(cx + driftX, cy + 2 + liftY, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Deterministic pickaxe metallic sparks bursting from wall strike point
+  ctx.globalAlpha = 1;
+  const sparkCount = lowPerf ? 4 : 8;
+  const strikeCycle = reducedMotion ? 0.35 : ((safeTime * 2.4) % 1 + 1) % 1;
+  for (let i = 0; i < sparkCount; i++) {
+    const angle = -Math.PI * 0.85 + (i / Math.max(1, sparkCount - 1)) * Math.PI * 1.45;
+    const len = (5 + (i % 3) * 3.5) * (0.45 + strikeCycle * 0.75);
+    const x0 = cx + Math.cos(angle) * 3;
+    const y0 = cy - 1 + Math.sin(angle) * 3;
+    const x1 = cx + Math.cos(angle) * (3 + len);
+    const y1 = cy - 1 + Math.sin(angle) * (3 + len) + strikeCycle * 4.5;
+    ctx.strokeStyle = i % 2 === 0 ? '#facc15' : '#f97316';
+    ctx.lineWidth = i % 2 === 0 ? 1.8 : 1.3;
+    ctx.globalAlpha = Math.max(0.25, 1 - strikeCycle * 0.65);
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  }
+
+  // Hot white-gold strike core + tiny sapper pickaxe head glint
+  ctx.globalAlpha = 0.95;
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.arc(cx, cy - 1, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(cx - 5, cy - 5);
+  ctx.quadraticCurveTo(cx, cy - 8, cx + 5, cy - 4);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * Draws the drop-pod breacher EMP shockwave ring (`#38bdf8`) & jagged electric arcs
+ * centered at world pixel `(cx, cy)`.
+ */
+export function drawBreacherEmpShockwave(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts?.time ?? 0, 0);
+  const empTiles = Math.max(1.5, Math.min(6, finiteOr(opts?.empRadiusTiles ?? 4, 4)));
+  const maxRadius = empTiles * TILE_SIZE * 0.48;
+  const wavePhase = reducedMotion ? 0.65 : ((safeTime * 0.85) % 1 + 1) % 1;
+  const radius = maxRadius * (0.28 + wavePhase * 0.72);
+
+  ctx.save();
+  // Drop-pod landing scorch crater & steel hull shards
+  ctx.fillStyle = '#334155';
+  ctx.globalAlpha = 0.68;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 3, 12, 6, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(cx - 6, cy - 3, 5, 4);
+  ctx.fillRect(cx + 2, cy - 2, 5, 3.5);
+
+  // Translucent electric EMP field wash
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+  ctx.globalAlpha = Math.max(0.25, 1 - wavePhase * 0.6);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Primary #38bdf8 EMP shockwave ring
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2.8;
+  ctx.globalAlpha = Math.max(0.4, 1 - wavePhase * 0.5);
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    // Secondary bright inner harmonic ring & outer cyan halo
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = Math.max(0.3, 0.85 - wavePhase * 0.45);
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius * 0.68, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#0284c7';
+    ctx.lineWidth = 1.2;
+    ctx.globalAlpha = 0.45;
+    ctx.beginPath();
+    ctx.arc(cx, cy, maxRadius, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Deterministic jagged lightning bolts radiating along the EMP shockwave
+  const boltCount = lowPerf ? 4 : 8;
+  ctx.strokeStyle = '#bae6fd';
+  ctx.lineWidth = 1.4;
+  ctx.globalAlpha = 0.9;
+  for (let i = 0; i < boltCount; i++) {
+    const baseAngle = (i / boltCount) * Math.PI * 2 + (reducedMotion ? 0 : safeTime * 0.6);
+    const r0 = radius * 0.55;
+    const rMid = radius * 0.82;
+    const r1 = radius * 1.05;
+    const jag = i % 2 === 0 ? 0.14 : -0.14;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(baseAngle) * r0, cy + Math.sin(baseAngle) * r0);
+    ctx.lineTo(cx + Math.cos(baseAngle + jag) * rMid, cy + Math.sin(baseAngle + jag) * rMid);
+    ctx.lineTo(cx + Math.cos(baseAngle) * r1, cy + Math.sin(baseAngle) * r1);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Draws the drop-pod breacher heavy breaching-axe cleave flash (5x wall damage)
+ * & masonry impact shards centered at world pixel `(cx, cy)`.
+ */
+export function drawBreachingAxeFlash(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  opts?: Wave41SiegeDrawOptions
+): void {
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+  const lowPerf = Boolean(opts?.lowPerf);
+  const reducedMotion = Boolean(opts?.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts?.time ?? 0, 0);
+  const flashCycle = reducedMotion ? 0.4 : ((safeTime * 2.8) % 1 + 1) % 1;
+  const swingAngle = -0.9 + flashCycle * 1.5;
+
+  ctx.save();
+  // Sweeping steel crescent cleave arc
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = lowPerf ? 2.4 : 3.4;
+  ctx.globalAlpha = Math.max(0.35, 1 - flashCycle * 0.55);
+  ctx.beginPath();
+  ctx.arc(cx, cy, 17, swingAngle - 0.85, swingAngle + 0.45);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.strokeStyle = '#bae6fd';
+    ctx.lineWidth = 1.8;
+    ctx.globalAlpha = 0.72;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 13.5, swingAngle - 0.65, swingAngle + 0.35);
+    ctx.stroke();
+  }
+
+  // Heavy breaching axe head bevel silhouette
+  ctx.globalAlpha = 0.95;
+  ctx.save();
+  ctx.translate(cx + Math.cos(swingAngle) * 10, cy + Math.sin(swingAngle) * 10);
+  ctx.rotate(swingAngle + Math.PI * 0.25);
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(-5, -3, 10, 6);
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(2, -4, 3.5, 8);
+  ctx.restore();
+
+  // Impact sparks & cleaved stone shards
+  const shardCount = lowPerf ? 3 : 6;
+  for (let i = 0; i < shardCount; i++) {
+    const a = swingAngle - 0.5 + (i / Math.max(1, shardCount - 1)) * 1.1;
+    const dist = 10 + flashCycle * 12 + (i % 2) * 3;
+    const sx = cx + Math.cos(a) * dist;
+    const sy = cy + Math.sin(a) * dist;
+    ctx.fillStyle = i % 2 === 0 ? '#f59e0b' : '#78716c';
+    ctx.globalAlpha = Math.max(0.3, 1 - flashCycle * 0.6);
+    ctx.fillRect(sx - 1.5, sy - 1.5, 3, 3);
+  }
+  ctx.restore();
+}
+
+/**
+ * Passive live rendering hook for Wave 41 `livingExpansion.strategicSiege`.
+ * Draws 0 canvas calls when no siege is active; zero runtime-bridge imports;
+ * 100% read-only; deterministic (zero non-seeded RNG, 0 NaN).
+ */
+export function drawLiveStrategicSiegeFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const siege = resolveLiveStrategicSiegeVisual(state);
+  if (!siege) return;
+
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const margin = 8;
+  const inBounds = (tx: number, ty: number): boolean =>
+    Number.isFinite(tx) &&
+    Number.isFinite(ty) &&
+    tx >= minX - margin &&
+    tx <= maxX + margin &&
+    ty >= minY - margin &&
+    ty <= maxY + margin;
+
+  // 1. Enemy fortified sandbag staging camp (8 sandbags + mortar tubes + HE/Incendiary crates)
+  if (siege.siegeCamp && inBounds(siege.siegeCamp.x, siege.siegeCamp.y)) {
+    drawSiegeStagingCamp25d(ctx, siege.siegeCamp, {
+      time: safeAnimT,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 2. Pulsing crimson incoming-shell target reticle & arcing mortar tracer
+  if (siege.incomingTarget) {
+    const targetPx = (siege.incomingTarget.x + 0.5) * TILE_SIZE;
+    const targetPy = (siege.incomingTarget.y + 0.5) * TILE_SIZE;
+    if (inBounds(siege.incomingTarget.x, siege.incomingTarget.y)) {
+      drawIncomingShellTargetReticle(ctx, targetPx, targetPy, {
+        time: safeAnimT,
+        lowPerf,
+        reducedMotion,
+        shellKind: siege.incomingTarget.shellKind,
+        blastRadiusTiles: 3.5,
+      });
+    }
+    if (siege.siegeCamp) {
+      const activeMortar =
+        siege.siegeCamp.mortars.find((m) => m.operational && m.hp > 0) ?? siege.siegeCamp.mortars[0];
+      const originTileX = activeMortar ? activeMortar.x : siege.siegeCamp.x;
+      const originTileY = activeMortar ? activeMortar.y : siege.siegeCamp.y;
+      if (
+        inBounds(originTileX, originTileY) ||
+        inBounds(siege.incomingTarget.x, siege.incomingTarget.y)
+      ) {
+        const interval = Math.max(1, siege.siegeCamp.shellIntervalSec);
+        const timerProgress = reducedMotion
+          ? 0.55
+          : clamp01W41(((siege.siegeCamp.shellTimerSec + safeAnimT * 2.2) % interval) / interval);
+        drawArcingMortarTracer(
+          ctx,
+          (originTileX + 0.5) * TILE_SIZE,
+          (originTileY + 0.5) * TILE_SIZE,
+          targetPx,
+          targetPy,
+          {
+            time: safeAnimT,
+            lowPerf,
+            reducedMotion,
+            shellKind: siege.incomingTarget.shellKind,
+            progress: timerProgress,
+          }
+        );
+      }
+    }
+  }
+
+  // 3. Wall-sapper tunnel dust plume & pickaxe sparks
+  if (siege.sapperOp && inBounds(siege.sapperOp.targetWallX, siege.sapperOp.targetWallY)) {
+    drawSapperTunnelDustAndSparks(
+      ctx,
+      siege.sapperOp.targetWallX * TILE_SIZE,
+      siege.sapperOp.targetWallY * TILE_SIZE,
+      {
+        time: safeAnimT,
+        lowPerf,
+        reducedMotion,
+        breached: siege.sapperOp.breached,
+        approachPath: siege.sapperOp.approachPath,
+      }
+    );
+  }
+
+  // 4. Drop-pod breacher EMP shockwave ring (#38bdf8) & breaching axe flash
+  if (siege.breacherOp && inBounds(siege.breacherOp.dropCenterX, siege.breacherOp.dropCenterY)) {
+    const bx = (siege.breacherOp.dropCenterX + 0.5) * TILE_SIZE;
+    const by = (siege.breacherOp.dropCenterY + 0.5) * TILE_SIZE;
+    drawBreacherEmpShockwave(ctx, bx, by, {
+      time: safeAnimT,
+      lowPerf,
+      reducedMotion,
+      empRadiusTiles: 4,
+    });
+    drawBreachingAxeFlash(ctx, bx + TILE_SIZE * 0.45, by - TILE_SIZE * 0.25, {
+      time: safeAnimT,
+      lowPerf,
+      reducedMotion,
     });
   }
 }

@@ -249,6 +249,10 @@ import { runWave40StrategicSiegeAiTests } from './wave40StrategicSiegeAi.test';
 import { runWave40LlmCourtMechsTests } from './wave40LlmCourtMechs.test';
 import { runWave40DistrictPlannerTests } from './wave40DistrictPlanner.test';
 import { runWave40WatchBarPolishTests } from './wave40WatchBarPolish.test';
+import { runWave41LiveSiegeAiBridgeTests } from './wave41LiveSiegeAiBridge.test';
+import { runWave41SiegeFx25dTests } from './wave41SiegeFx25d.test';
+import { runWave41SiegeCmdUiTests } from './wave41SiegeCmdUi.test';
+import { runWave41LlmSiegeDirTests } from './wave41LlmSiegeDir.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6086,6 +6090,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 297 (Wave 40 Leader LLM Norland Court & Biotech Helper Mechs Directives — renew_steward_mandate, counter_schemer_plot & gestate_helper_mech)',fn:async()=>{const r=await runWave40LlmCourtMechsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 298 (Wave 40 Living Multi-District City Planning in neighborhood.ts — 4 Named Quarters, Day 14+ Real-Cost Blueprints & Path Clearance)',fn:async()=>{const r=runWave40DistrictPlannerTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 299 (Wave 40 Civilization Pulse & Mobile WatchBar UX Polish — 390x844/844x390 Zero-Clutter, >=44px & Suite 237 Clean)',fn:async()=>{const r=runWave40WatchBarPolishTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 300 (Wave 41 Live Strategic Enemy Sieges/Sappers/Breachers Bridge — Day 5+ Lazy-Init, 18s Mortar Shelling, Paid Counter-Battery & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave41LiveSiegeAiBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 301 (Wave 41 2.5D Strategic Siege Visuals in renderer.ts — Sandbag Mortar Camp, Incoming Reticle/Tracer, Sapper Dust & Breacher EMP Ring, 0 Math.random)',fn:async()=>{const r=runWave41SiegeFx25dTests();if(r.failed>0)throw new Error(`Wave 41 2.5D Siege FX failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 41 2.5D Siege FX verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 302 (Wave 41 Active Siege Counter-Battery & Tactical Threat Intel UI in WorldModal — 390x844/844x390, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave41SiegeCmdUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 303 (Wave 41 Leader LLM Strategic Siege Directives in adviser.ts — fire_counter_battery & order_siege_sortie, <=1650 Brief & Crew Isolated)',fn:async()=>{const r=await runWave41LlmSiegeDirTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {
