@@ -13,6 +13,16 @@ import {
 } from './ai/civicSystems14';
 import { computeColonyForecast, type ColdRiskLevel } from './ai/colonyForecast';
 import { emitLiving, handsFreeActive } from './ai/living';
+import {
+  DISTRICT_PLANNER_MIN_DAY,
+  evaluateColonyDistrictQuarters,
+  planAutonomousCityDistricts,
+  type AutonomousDistrictPlanResult,
+  type DistrictCityTier,
+  type DistrictQuarterId,
+  type DistrictQuarterName,
+  type DistrictQuarterTier,
+} from './ai/neighborhood';
 import { weaponQueue } from './ai/weaponOrders';
 import { isAtCamp } from './character/journey';
 import { getColonyIndex, isTileEnclosed } from './colonyIndex';
@@ -698,6 +708,8 @@ export interface LivingExpansionStorage {
   norlandCourt?: CompactNorlandCourtSave;
   /** Compact Strategic Siege AI save (strictly Day 5+ or explicitly activated, < 2.5 KB). */
   strategicSiege?: CompactStrategicSiegeSave;
+  /** Compact Multi-District City Quarters save (strictly Day 14+, < 1.5 KB). */
+  cityQuarters?: CompactLiveCityQuartersSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -934,6 +946,7 @@ type BridgeAugmentedState = GameState & {
   wave38AnomalyOdyssey?: SerializedAnomalyOdysseyStateV1;
   wave39NorlandCourt?: CompactNorlandCourtSave;
   wave41StrategicSiege?: CompactStrategicSiegeSave;
+  wave42CityQuarters?: CompactLiveCityQuartersSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -1097,6 +1110,7 @@ interface BridgeRuntimeClock {
   lastRaidsDefeatedObserved: number;
   wasRaidActiveForCleaner: boolean;
   lastStrategicSiegeBucket: number;
+  lastCityQuartersBucket: number;
 }
 
 const runtimeClocks = new WeakMap<GameState, BridgeRuntimeClock>();
@@ -1166,6 +1180,7 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastRaidsDefeatedObserved: Math.max(0, Math.floor(s.raidsDefeated ?? 0)),
     wasRaidActiveForCleaner: hasActiveColonyRaid(s),
     lastStrategicSiegeBucket: -Infinity,
+    lastCityQuartersBucket: -Infinity,
   };
   runtimeClocks.set(s, clock);
   return clock;
@@ -4040,6 +4055,9 @@ export function compactLivingExpansionMetadata(
       typeof exp.strategicSiege.lb === 'number' ? exp.strategicSiege.lb : undefined,
       aggressivePrune
     );
+  }
+  if (exp.cityQuarters) {
+    out.cityQuarters = encodeCompactCityQuartersForSave(exp.cityQuarters);
   }
 
   return out;
@@ -12248,6 +12266,464 @@ function stepLiveWave41StrategicSiegeDaily(s: GameState, clock: BridgeRuntimeClo
 }
 
 // ============================================================================
+// Wave 42 Track 2 — Live Multi-District City Planner Bridge (Day 14+ Gated)
+// Wires Wave 40's 4-quarter city scorer & autonomous real-cost district planner
+// live into stepLiveRuntimeBridge on Day 14+ (100% untouched on Day 1-13),
+// with deterministic 1-day / 1s-bucket cadence, compact < 1.5 KB persistence
+// under livingExpansion.cityQuarters, plain-English Chronicle & AI Mind
+// milestone logging, exact 30Hz === 60Hz parity, and zero nondeterministic RNG.
+// ============================================================================
+
+export const LIVE_CITY_QUARTERS_START_DAY = DISTRICT_PLANNER_MIN_DAY;
+export const LIVE_CITY_QUARTERS_SAVE_VERSION = 1 as const;
+
+export interface CompactCityQuarterEntry {
+  /** District quarter identifier */
+  id: DistrictQuarterId;
+  /** Current quarter score (0..100) */
+  sc: number;
+  /** Current tier rank: 0=nascent, 1=developing, 2=established, 3=metropolitan */
+  t: 0 | 1 | 2 | 3;
+  /** Highest milestone tier rank reached (monotonic 0..3) */
+  ht: 0 | 1 | 2 | 3;
+  /** Built structures counted in quarter */
+  st: number;
+  /** Enclosed rooms counted in quarter */
+  rm: number;
+}
+
+export interface CompactLiveCityQuartersSave {
+  /** Schema version */
+  v: 1;
+  /** Last integer day evaluated */
+  d: number;
+  /** Last quantized 1-second time bucket evaluated */
+  lb: number;
+  /** Overall city score (0..100) */
+  os: number;
+  /** City tier rank: 0=frontier_outpost, 1=district_town, 2=regional_city, 3=citadel_metropolis */
+  ct: 0 | 1 | 2 | 3;
+  /** Total real-cost district plans executed by the live bridge */
+  tp: number;
+  /** Total quarter tier milestones reached */
+  tm: number;
+  /** Compact summary of most recent district plan (<= 96 chars) */
+  lp?: string;
+  /** Day of most recent district plan */
+  lpd?: number;
+  /** Compact 4-quarter metrics */
+  q: CompactCityQuarterEntry[];
+}
+
+export interface LiveCityQuarterView {
+  id: DistrictQuarterId;
+  name: DistrictQuarterName;
+  score: number;
+  tier: DistrictQuarterTier;
+  tierRank: 0 | 1 | 2 | 3;
+  highestTier: DistrictQuarterTier;
+  highestTierRank: 0 | 1 | 2 | 3;
+  structureCount: number;
+  roomCount: number;
+  strengths: string[];
+  deficits: string[];
+  recommendedActionLabel: string | null;
+}
+
+export interface LiveCityQuartersSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  lastEvaluatedBucket: number;
+  overallScore: number;
+  cityTier: DistrictCityTier;
+  cityTierLabel: string;
+  weakestQuarter: DistrictQuarterId;
+  strongestQuarter: DistrictQuarterId;
+  recommendedQuarter: DistrictQuarterId | null;
+  totalPlansExecuted: number;
+  totalMilestonesReached: number;
+  lastPlannedSummary: string | null;
+  lastPlannedDay: number | null;
+  quarters: LiveCityQuarterView[];
+  digest: string;
+  saveBytes: number;
+}
+
+const QUARTER_TIER_ORDER: readonly DistrictQuarterTier[] = [
+  'nascent',
+  'developing',
+  'established',
+  'metropolitan',
+];
+
+const QUARTER_TIER_LABELS: readonly string[] = [
+  'Tier 0 (Nascent)',
+  'Tier 1 (Developing)',
+  'Tier 2 (Established)',
+  'Tier 3 (Metropolitan)',
+];
+
+const CITY_TIER_ORDER: readonly DistrictCityTier[] = [
+  'frontier_outpost',
+  'district_town',
+  'regional_city',
+  'citadel_metropolis',
+];
+
+const CITY_TIER_LABELS: Record<DistrictCityTier, string> = {
+  frontier_outpost: 'Frontier Outpost',
+  district_town: 'District Town',
+  regional_city: 'Regional City',
+  citadel_metropolis: 'Citadel Metropolis',
+};
+
+function quarterTierToRank(tier: DistrictQuarterTier): 0 | 1 | 2 | 3 {
+  const idx = QUARTER_TIER_ORDER.indexOf(tier);
+  return (idx >= 0 && idx <= 3 ? idx : 0) as 0 | 1 | 2 | 3;
+}
+
+function rankToQuarterTier(rank: number): DistrictQuarterTier {
+  const clamped = Math.max(0, Math.min(3, Math.floor(rank)));
+  return QUARTER_TIER_ORDER[clamped];
+}
+
+function formatQuarterTierLabel(rank: number): string {
+  const clamped = Math.max(0, Math.min(3, Math.floor(rank)));
+  return QUARTER_TIER_LABELS[clamped];
+}
+
+function cityTierToRank(tier: DistrictCityTier): 0 | 1 | 2 | 3 {
+  const idx = CITY_TIER_ORDER.indexOf(tier);
+  return (idx >= 0 && idx <= 3 ? idx : 0) as 0 | 1 | 2 | 3;
+}
+
+function formatCityTierLabel(tier: DistrictCityTier): string {
+  return CITY_TIER_LABELS[tier] ?? 'Frontier Outpost';
+}
+
+function getCityQuartersTimeBucket(s: GameState): number {
+  const t = Number.isFinite(s.gameTime) ? Math.max(0, s.gameTime) : 0;
+  return Math.floor(t + 1e-6);
+}
+
+function encodeCompactCityQuartersForSave(
+  raw: CompactLiveCityQuartersSave
+): CompactLiveCityQuartersSave {
+  const out: CompactLiveCityQuartersSave = {
+    v: LIVE_CITY_QUARTERS_SAVE_VERSION,
+    d: Math.max(1, Math.floor(raw.d || 1)),
+    lb: Math.max(0, Math.floor(raw.lb || 0)),
+    os: Math.max(0, Math.min(100, Math.round(raw.os || 0))),
+    ct: Math.max(0, Math.min(3, Math.floor(raw.ct || 0))) as 0 | 1 | 2 | 3,
+    tp: Math.max(0, Math.floor(raw.tp || 0)),
+    tm: Math.max(0, Math.floor(raw.tm || 0)),
+    q: (Array.isArray(raw.q) ? raw.q.slice(0, 4) : []).map((entry) => ({
+      id: entry.id,
+      sc: Math.max(0, Math.min(100, Math.round(entry.sc || 0))),
+      t: Math.max(0, Math.min(3, Math.floor(entry.t || 0))) as 0 | 1 | 2 | 3,
+      ht: Math.max(0, Math.min(3, Math.floor(entry.ht || 0))) as 0 | 1 | 2 | 3,
+      st: Math.max(0, Math.floor(entry.st || 0)),
+      rm: Math.max(0, Math.floor(entry.rm || 0)),
+    })),
+  };
+  if (typeof raw.lp === 'string' && raw.lp.length > 0) {
+    out.lp = raw.lp.slice(0, 96);
+  }
+  if (typeof raw.lpd === 'number' && Number.isFinite(raw.lpd) && raw.lpd >= 1) {
+    out.lpd = Math.floor(raw.lpd);
+  }
+  return out;
+}
+
+function recordCityDistrictThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = mayor.name ?? 'Colony Steward';
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'city_district_architect',
+    actorName: 'City Architect AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: 'building',
+    situation: opts.situation,
+    optionsConsidered: [
+      { label: opts.decision, score: 90, chosen: true },
+      {
+        label: 'Defer district growth and leave quarters unplanned',
+        score: 30,
+        rejectedReason: 'Colony reserves and infrastructure support balanced multi-district growth',
+      },
+    ],
+    decision: opts.decision,
+    actionTaken: opts.headline,
+    outcome: opts.outcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'city_district_architect',
+    speakerName: 'City Architect AI',
+    speakerRole: 'Architect AI',
+    targetName: leaderName,
+    intent: 'proposal',
+    message: opts.headline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: mayor.id ?? 'colony_steward',
+    speakerName: leaderName,
+    speakerRole: 'Leader AI',
+    targetName: 'City Architect AI',
+    intent: 'approval',
+    message: opts.outcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, opts.title, opts.headline, 'ring', opts.plan);
+}
+
+/**
+ * Pure read-only snapshot of Wave 42 Live Multi-District City Quarters.
+ * Never mutates `s` or creates `livingExpansion` on Day 1-13 saves.
+ */
+export function getLiveCityQuartersSnapshot(s: GameState): LiveCityQuartersSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.cityQuarters ?? aug.wave42CityQuarters;
+  const initialized = Boolean(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const report = evaluateColonyDistrictQuarters(s);
+
+  const persistedById = new Map<DistrictQuarterId, CompactCityQuarterEntry>();
+  if (persisted && Array.isArray(persisted.q)) {
+    for (const entry of persisted.q) {
+      persistedById.set(entry.id, entry);
+    }
+  }
+
+  const quarters: LiveCityQuarterView[] = report.quarters.map((q) => {
+    const tierRank = quarterTierToRank(q.tier);
+    const saved = persistedById.get(q.id);
+    const highestRank = (
+      saved ? Math.max(saved.ht, tierRank) : tierRank
+    ) as 0 | 1 | 2 | 3;
+    return {
+      id: q.id,
+      name: q.name,
+      score: q.score,
+      tier: q.tier,
+      tierRank,
+      highestTier: rankToQuarterTier(highestRank),
+      highestTierRank: highestRank,
+      structureCount: q.structureCount,
+      roomCount: q.roomCount,
+      strengths: q.strengths,
+      deficits: q.deficits,
+      recommendedActionLabel: q.recommendedAction ? q.recommendedAction.label : null,
+    };
+  });
+
+  const saveBytes = persisted
+    ? new TextEncoder().encode(JSON.stringify(encodeCompactCityQuartersForSave(persisted))).length
+    : 0;
+
+  return {
+    initialized,
+    unlocked: report.unlocked || initialized,
+    unlockDay: LIVE_CITY_QUARTERS_START_DAY,
+    day,
+    lastEvaluatedDay: persisted ? persisted.d : 0,
+    lastEvaluatedBucket: persisted ? persisted.lb : 0,
+    overallScore: report.overallScore,
+    cityTier: report.cityTier,
+    cityTierLabel: formatCityTierLabel(report.cityTier),
+    weakestQuarter: report.weakestQuarter,
+    strongestQuarter: report.strongestQuarter,
+    recommendedQuarter: report.recommendedQuarter,
+    totalPlansExecuted: persisted ? persisted.tp : 0,
+    totalMilestonesReached: persisted ? persisted.tm : 0,
+    lastPlannedSummary: persisted?.lp ?? null,
+    lastPlannedDay: persisted?.lpd ?? null,
+    quarters,
+    digest: report.digest,
+    saveBytes,
+  };
+}
+
+/**
+ * Deterministic 1-day / 1s-bucket live multi-district city planner stepper.
+ * Strictly untouched on Day 1-13. Guarantees exact 30Hz === 60Hz parity.
+ */
+function stepLiveWave42CityQuarters(s: GameState, clock: BridgeRuntimeClock): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const existing = aug.livingExpansion?.cityQuarters ?? aug.wave42CityQuarters;
+
+  // Strictly untouched on Day 1-13 unless already persisted
+  if (day < LIVE_CITY_QUARTERS_START_DAY && !existing) {
+    return;
+  }
+
+  const bucketSec = getCityQuartersTimeBucket(s);
+  if (clock.lastCityQuartersBucket === -Infinity && existing) {
+    clock.lastCityQuartersBucket = existing.lb;
+  }
+
+  const isFirstInit = !existing;
+  const isNewDay = Boolean(existing && day > existing.d);
+  const isNewSecond = bucketSec > clock.lastCityQuartersBucket;
+
+  if (!isFirstInit && !isNewDay && !isNewSecond) {
+    return;
+  }
+
+  clock.lastCityQuartersBucket = bucketSec;
+
+  // Evaluate the 4 named quarters (pure read-only)
+  let report = evaluateColonyDistrictQuarters(s);
+
+  // Run real-cost autonomous multi-district planning on Day 14+ lazy-init and each new day
+  // (strictly real costs, zero freebies; never steals plots/labor from unsheltered colonies,
+  // small <3-colonist camps, or active dorm/starship autonomy projects)
+  let planRes: AutonomousDistrictPlanResult | null = null;
+  if (isFirstInit || isNewDay) {
+    const aliveCols = s.pawns.filter((p) => p.faction === 'colony' && !p.dead).length;
+    const idx = getColonyIndex(s);
+    const shelteredBeds = idx.shelteredBeds;
+    const hasCivicCore =
+      aliveCols >= 4 ||
+      (idx.structureCounts.tavern_bar ?? 0) > 0 ||
+      (idx.structureCounts.hearth_cafe ?? 0) > 0 ||
+      (idx.structureCounts.game_hall ?? 0) > 0;
+    const waitingForStarshipReactor = Boolean(
+      s.research?.unlocked?.starship && (idx.structureCounts.ship_reactor ?? 0) === 0
+    );
+    const hasPendingWork =
+      idx.blueprints.length > 0 ||
+      (s.wardrobe?.orders?.length ?? 0) > 0 ||
+      waitingForStarshipReactor ||
+      Boolean(
+        s.milestones &&
+          ((s.milestones.irrigator && !s.milestones.irrigator.done) ||
+            (s.milestones.ship_reactor && !s.milestones.ship_reactor.done))
+      );
+    const hasUrgentProject = Boolean(
+      s.autonomy?.projects?.some(
+        (p) =>
+          p.status !== 'operational' &&
+          p.status !== 'used' &&
+          p.status !== 'cancelled' &&
+          p.goal === 'dorm'
+      )
+    );
+    if (
+      aliveCols >= 3 &&
+      shelteredBeds >= aliveCols &&
+      hasCivicCore &&
+      !hasUrgentProject &&
+      !hasPendingWork
+    ) {
+      planRes = planAutonomousCityDistricts(s);
+      report = planRes.report;
+    }
+  }
+
+  const prevById = new Map<DistrictQuarterId, CompactCityQuarterEntry>();
+  if (existing && Array.isArray(existing.q)) {
+    for (const entry of existing.q) {
+      prevById.set(entry.id, entry);
+    }
+  }
+
+  let totalPlans = existing ? existing.tp : 0;
+  let totalMilestones = existing ? existing.tm : 0;
+  let lastPlannedSummary = existing?.lp;
+  let lastPlannedDay = existing?.lpd;
+
+  if (planRes?.planned && planRes.quarterName && planRes.label) {
+    totalPlans += 1;
+    lastPlannedSummary = `${planRes.quarterName}: ${planRes.label}`.slice(0, 96);
+    lastPlannedDay = day;
+    const cellCount = planRes.cells?.length ?? 1;
+    recordCityDistrictThoughtAndChronicle(s, {
+      title: `District Expansion: ${planRes.quarterName}`,
+      headline: `${planRes.quarterName} commissioned ${planRes.label} (${cellCount} tile${cellCount === 1 ? '' : 's'}) using colony reserves.`,
+      plan: `w42_plan_${planRes.quarterId}_${day}_${totalPlans}`,
+      situation: `Day ${day} city audit selected ${planRes.quarterName} for real-cost expansion.`,
+      decision: `Commission ${planRes.label} in ${planRes.quarterName}`,
+      outcome: `Blueprints placed cleanly with real materials deducted (${planRes.reason}).`,
+    });
+  }
+
+  const nextQuarters: CompactCityQuarterEntry[] = [];
+  for (const q of report.quarters) {
+    const tierRank = quarterTierToRank(q.tier);
+    const prev = prevById.get(q.id);
+    const prevHighest = prev ? prev.ht : tierRank;
+    const nextHighest = (tierRank > prevHighest ? tierRank : prevHighest) as 0 | 1 | 2 | 3;
+
+    if (prev && tierRank > prevHighest) {
+      totalMilestones += 1;
+      const fromLabel = formatQuarterTierLabel(prevHighest);
+      const toLabel = formatQuarterTierLabel(tierRank);
+      recordCityDistrictThoughtAndChronicle(s, {
+        title: `${q.name} Reached ${toLabel}`,
+        headline: `${q.name} advanced from ${fromLabel} to ${toLabel} (score ${q.score}/100, ${q.structureCount} structures).`,
+        plan: `w42_milestone_${q.id}_t${tierRank}`,
+        situation: `${q.name} reached ${q.score}/100 across ${q.structureCount} structures and ${q.roomCount} rooms.`,
+        decision: `Record ${q.name} milestone advancement to ${toLabel}`,
+        outcome: `Overall colony city rating is now ${report.overallScore}/100 (${formatCityTierLabel(report.cityTier)}).`,
+      });
+    }
+
+    nextQuarters.push({
+      id: q.id,
+      sc: q.score,
+      t: tierRank,
+      ht: nextHighest,
+      st: q.structureCount,
+      rm: q.roomCount,
+    });
+  }
+
+  const compact = encodeCompactCityQuartersForSave({
+    v: LIVE_CITY_QUARTERS_SAVE_VERSION,
+    d: day,
+    lb: bucketSec,
+    os: report.overallScore,
+    ct: cityTierToRank(report.cityTier),
+    tp: totalPlans,
+    tm: totalMilestones,
+    ...(lastPlannedSummary ? { lp: lastPlannedSummary } : {}),
+    ...(typeof lastPlannedDay === 'number' ? { lpd: lastPlannedDay } : {}),
+    q: nextQuarters,
+  });
+
+  const exp = ensureLivingExpansionStorage(s);
+  exp.cityQuarters = compact;
+  aug.wave42CityQuarters = compact;
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -12278,6 +12754,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // Wave 41 Track 1: O(1) deterministic 1s-bucket active strategic siege stepper
   // (18s enemy mortar shelling, sapper wall mining, drop-pod breacher EMP/axe).
   stepLiveWave41StrategicSiege1s(s, clock);
+
+  // Wave 42 Track 2: O(1) deterministic Day 14+ 1-day / 1s-bucket live multi-district
+  // city planner bridge (strictly untouched on Day 1-13).
+  stepLiveWave42CityQuarters(s, clock);
 
   if (s.gameTime < clock.lastCoarseSim) {
     clock.lastCoarseSim = s.gameTime - COARSE_INTERVAL_SEC;

@@ -9894,6 +9894,9 @@ export function renderGame(
   // Wave 41: Passive 2.5D Strategic Enemy Sieges, Sappers & Breachers FX hook (0 draw calls when no siege is active)
   drawLiveStrategicSiegeFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
 
+  // Wave 42: Passive 2.5D Multi-District Quarter Banners & Bastion Pennants FX hook (0 draw calls when Day < 14 or inactive)
+  drawLiveCityQuartersFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -28827,6 +28830,843 @@ export function drawLiveStrategicSiegeFx(
       time: safeAnimT,
       lowPerf,
       reducedMotion,
+    });
+  }
+}
+
+// ============================================================================
+// Wave 42 Track 3 — 2.5D Multi-District Quarter Banners & Bastion Pennants FX
+// Pure read-only visual layer; zero runtime-bridge imports; zero state mutation;
+// deterministic math only; 0 draw calls when Day < 14 or no active quarters.
+// ============================================================================
+
+export type Wave42CityQuarterId =
+  | 'residential_estate'
+  | 'industrial_forge'
+  | 'biotech_research'
+  | 'fortified_bastion';
+
+export const WAVE42_CITY_QUARTER_IDS: readonly Wave42CityQuarterId[] = [
+  'residential_estate',
+  'industrial_forge',
+  'biotech_research',
+  'fortified_bastion',
+] as const;
+
+export type Wave42CityQuarterTierLevel = 1 | 2 | 3;
+
+export type Wave42CityQuarterTierLabel = 'nascent' | 'developing' | 'established' | 'metropolitan';
+
+export interface Wave42CityQuarterVisualEntry {
+  id: Wave42CityQuarterId;
+  name: string;
+  tier: Wave42CityQuarterTierLevel;
+  tierLabel: Wave42CityQuarterTierLabel;
+  score: number;
+  structureCount: number;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave42ResolvedCityQuartersVisual {
+  day: number;
+  unlocked: boolean;
+  overallScore: number;
+  cityTier: string;
+  quarters: Wave42CityQuarterVisualEntry[];
+}
+
+export interface Wave42QuarterBannerOptions {
+  quarterId: Wave42CityQuarterId;
+  tier: Wave42CityQuarterTierLevel;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  phaseOffset?: number;
+}
+
+const WAVE42_QUARTER_DISPLAY_NAMES: Record<Wave42CityQuarterId, string> = {
+  residential_estate: 'Residential Estate',
+  industrial_forge: 'Industrial Forge',
+  biotech_research: 'Biotech & Research',
+  fortified_bastion: 'Fortified Bastion Perimeter',
+};
+
+interface Wave42QuarterPalette {
+  clothPrimary: string;
+  clothHighlight: string;
+  clothShadow: string;
+  trimGold: string;
+  emblemPrimary: string;
+  emblemAccent: string;
+  lanternCore: string;
+  lanternGlowRgb: string;
+  sealStroke: string;
+}
+
+const WAVE42_QUARTER_PALETTES: Record<Wave42CityQuarterId, Wave42QuarterPalette> = {
+  residential_estate: {
+    clothPrimary: '#d97706',
+    clothHighlight: '#f59e0b',
+    clothShadow: '#92400e',
+    trimGold: '#fde68a',
+    emblemPrimary: '#fef3c7',
+    emblemAccent: '#fb923c',
+    lanternCore: '#fbbf24',
+    lanternGlowRgb: '251, 191, 36',
+    sealStroke: '#f59e0b',
+  },
+  industrial_forge: {
+    clothPrimary: '#c2410c',
+    clothHighlight: '#ea580c',
+    clothShadow: '#7c2d12',
+    trimGold: '#fdba74',
+    emblemPrimary: '#fed7aa',
+    emblemAccent: '#f97316',
+    lanternCore: '#f97316',
+    lanternGlowRgb: '249, 115, 22',
+    sealStroke: '#ea580c',
+  },
+  biotech_research: {
+    clothPrimary: '#0e7490',
+    clothHighlight: '#0891b2',
+    clothShadow: '#164e63',
+    trimGold: '#67e8f9',
+    emblemPrimary: '#cffafe',
+    emblemAccent: '#22d3ee',
+    lanternCore: '#38bdf8',
+    lanternGlowRgb: '56, 189, 248',
+    sealStroke: '#06b6d4',
+  },
+  fortified_bastion: {
+    clothPrimary: '#334155',
+    clothHighlight: '#475569',
+    clothShadow: '#1e293b',
+    trimGold: '#cbd5e1',
+    emblemPrimary: '#e2e8f0',
+    emblemAccent: '#94a3b8',
+    lanternCore: '#f59e0b',
+    lanternGlowRgb: '245, 158, 11',
+    sealStroke: '#94a3b8',
+  },
+};
+
+function normalizeQuarterIdW42(raw: unknown): Wave42CityQuarterId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return WAVE42_CITY_QUARTER_IDS[idx] ?? null;
+  }
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (
+    s === 'residential_estate' ||
+    s === 'residential' ||
+    s === 'r' ||
+    s.startsWith('residential estate')
+  ) {
+    return 'residential_estate';
+  }
+  if (
+    s === 'industrial_forge' ||
+    s === 'industrial' ||
+    s === 'i' ||
+    s.startsWith('industrial forge')
+  ) {
+    return 'industrial_forge';
+  }
+  if (
+    s === 'biotech_research' ||
+    s === 'biotech' ||
+    s === 'b' ||
+    s.startsWith('biotech')
+  ) {
+    return 'biotech_research';
+  }
+  if (
+    s === 'fortified_bastion' ||
+    s === 'bastion' ||
+    s === 'f' ||
+    s.startsWith('fortified bastion')
+  ) {
+    return 'fortified_bastion';
+  }
+  return null;
+}
+
+function normalizeQuarterTierW42(
+  rawTier: unknown,
+  score: number,
+  structureCount: number
+): { level: Wave42CityQuarterTierLevel; label: Wave42CityQuarterTierLabel } | null {
+  if (typeof rawTier === 'number' && Number.isFinite(rawTier)) {
+    const n = Math.floor(rawTier);
+    if (n >= 3) return { level: 3, label: 'metropolitan' };
+    if (n === 2) return { level: 2, label: 'established' };
+    if (n === 1) return { level: 1, label: 'developing' };
+    if (score >= 85) return { level: 3, label: 'metropolitan' };
+    if (score >= 60) return { level: 2, label: 'established' };
+    if (score > 0 || structureCount > 0) return { level: 1, label: 'nascent' };
+    return null;
+  }
+  if (typeof rawTier === 'string') {
+    const t = rawTier.trim().toLowerCase();
+    if (t === 'metropolitan' || t === 'tier3' || t === '3' || t === 'm') {
+      return { level: 3, label: 'metropolitan' };
+    }
+    if (t === 'established' || t === 'tier2' || t === '2' || t === 'e') {
+      return { level: 2, label: 'established' };
+    }
+    if (t === 'developing' || t === 'tier1' || t === '1' || t === 'd') {
+      return { level: 1, label: 'developing' };
+    }
+    if (t === 'nascent' || t === 'n') {
+      if (score >= 85) return { level: 3, label: 'metropolitan' };
+      if (score >= 60) return { level: 2, label: 'established' };
+      if (score > 0 || structureCount > 0) return { level: 1, label: 'nascent' };
+      return null;
+    }
+  }
+  if (score >= 85) return { level: 3, label: 'metropolitan' };
+  if (score >= 60) return { level: 2, label: 'established' };
+  if (score > 0 || structureCount > 0) return { level: 1, label: 'developing' };
+  return null;
+}
+
+function extractQuarterAnchorW42(item: Record<string, unknown>): { x: number; y: number } | null {
+  const anchorRaw = item.anchor ?? item.a ?? item.pos ?? item.center;
+  if (Array.isArray(anchorRaw) && anchorRaw.length >= 2) {
+    const ax = Number(anchorRaw[0]);
+    const ay = Number(anchorRaw[1]);
+    if (Number.isFinite(ax) && Number.isFinite(ay)) {
+      return { x: ax, y: ay };
+    }
+  } else if (anchorRaw && typeof anchorRaw === 'object') {
+    const pt = anchorRaw as Record<string, unknown>;
+    const ax = Number(pt.x);
+    const ay = Number(pt.y);
+    if (Number.isFinite(ax) && Number.isFinite(ay)) {
+      return { x: ax, y: ay };
+    }
+  }
+  const directX = Number(item.anchorX ?? item.ax ?? item.x);
+  const directY = Number(item.anchorY ?? item.ay ?? item.y);
+  if (Number.isFinite(directX) && Number.isFinite(directY)) {
+    return { x: directX, y: directY };
+  }
+  return null;
+}
+
+const WAVE42_QUARTER_STRUCTURE_SETS: Record<Wave42CityQuarterId, ReadonlySet<string>> = {
+  residential_estate: new Set(['bed', 'table', 'chair', 'dresser', 'end_table', 'torch', 'lamp', 'flower_pot', 'chess_table']),
+  industrial_forge: new Set(['workbench', 'smithy', 'stonecutter', 'stove', 'butcher_table', 'generator', 'solar', 'battery', 'smelter', 'biofuel_refinery']),
+  biotech_research: new Set(['research_bench', 'med_bed', 'hospital_bed', 'vitals_monitor', 'hydroponics', 'comms_console', 'mech_gestator']),
+  fortified_bastion: new Set(['turret', 'sandbag', 'stone_wall', 'wood_wall', 'barricade', 'mortar', 'trap']),
+};
+
+function computePassiveQuarterAnchorW42(
+  state: GameState,
+  qId: Wave42CityQuarterId
+): { x: number; y: number } | null {
+  const tiles = state.tiles;
+  const set = WAVE42_QUARTER_STRUCTURE_SETS[qId];
+  if (Array.isArray(tiles) && set) {
+    let sx = 0;
+    let sy = 0;
+    let count = 0;
+    for (let y = 0; y < tiles.length; y++) {
+      const row = tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x++) {
+        const rawSt = row[x]?.structure;
+        const st = typeof rawSt === 'string' ? rawSt : rawSt?.type;
+        if (st && set.has(st)) {
+          sx += x;
+          sy += y;
+          count++;
+        }
+      }
+    }
+    if (count > 0) {
+      return { x: Math.round(sx / count), y: Math.round(sy / count) };
+    }
+  }
+  const w = Math.max(8, finiteOr(Number(state.width), 32));
+  const h = Math.max(8, finiteOr(Number(state.height), 32));
+  const cx = Math.floor(w * 0.5);
+  const cy = Math.floor(h * 0.5);
+  if (qId === 'residential_estate') return { x: Math.max(2, cx - 4), y: Math.max(2, cy - 4) };
+  if (qId === 'industrial_forge') return { x: Math.min(w - 3, cx + 4), y: Math.max(2, cy - 4) };
+  if (qId === 'biotech_research') return { x: Math.max(2, cx - 4), y: Math.min(h - 3, cy + 4) };
+  return { x: Math.min(w - 3, cx + 4), y: Math.min(h - 3, cy + 4) };
+}
+
+/**
+ * Pure read-only resolver for `state.livingExpansion?.cityQuarters` (or fallback
+ * `state.wave42CityQuarters` / `state.cityQuarters`). Zero state mutation;
+ * returns `null` when Day < 14 or when no active city quarters are present.
+ */
+export function resolveLiveCityQuartersVisual(
+  state: GameState
+): Wave42ResolvedCityQuartersVisual | null {
+  if (!state) return null;
+  const currentDay = finiteOr(Number(state.day), 1);
+  if (currentDay < 14) return null;
+
+  const rec = state as unknown as {
+    cityQuarters?: unknown;
+    wave42CityQuarters?: unknown;
+    livingExpansion?: { cityQuarters?: unknown };
+  };
+  let raw: unknown =
+    rec.livingExpansion?.cityQuarters ?? rec.wave42CityQuarters ?? rec.cityQuarters;
+  if (!raw) return null;
+
+  if (typeof raw === 'string') {
+    if (raw.length < 4 || (raw.indexOf('{') < 0 && raw.indexOf('[') < 0)) return null;
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!raw || typeof raw !== 'object') return null;
+
+  let unlocked = true;
+  let overallScore = 0;
+  let cityTier = 'frontier_outpost';
+  let rawQuarters: unknown = null;
+
+  if (Array.isArray(raw)) {
+    rawQuarters = raw;
+  } else {
+    const obj = raw as Record<string, unknown>;
+    if (obj.unlocked === false || obj.u === false || obj.u === 0) {
+      return null;
+    }
+    unlocked = true;
+    overallScore = Math.max(
+      0,
+      Math.min(100, finiteOr(Number(obj.overallScore ?? obj.os ?? obj.score), 0))
+    );
+    cityTier = String(obj.cityTier ?? obj.ct ?? 'district_town');
+    rawQuarters = obj.quarters ?? obj.q ?? obj.districts ?? null;
+  }
+
+  if (!rawQuarters || typeof rawQuarters !== 'object') return null;
+
+  const entries: Wave42CityQuarterVisualEntry[] = [];
+  const seen = new Set<Wave42CityQuarterId>();
+
+  const pushEntry = (rawId: unknown, rawItem: unknown) => {
+    if (entries.length >= 4) return;
+    if (Array.isArray(rawItem)) {
+      // Compact tuple: [id, score, tier, anchorX, anchorY, structureCount?]
+      const qId = normalizeQuarterIdW42(rawItem[0] ?? rawId);
+      if (!qId || seen.has(qId)) return;
+      const score = Math.max(0, Math.min(100, finiteOr(Number(rawItem[1]), 0)));
+      const ax = Number(rawItem[3]);
+      const ay = Number(rawItem[4]);
+      if (!Number.isFinite(ax) || !Number.isFinite(ay)) return;
+      const structureCount = Math.max(0, Math.floor(finiteOr(Number(rawItem[5]), score > 0 ? 1 : 0)));
+      const tierInfo = normalizeQuarterTierW42(rawItem[2], score, structureCount);
+      if (!tierInfo) return;
+      seen.add(qId);
+      entries.push({
+        id: qId,
+        name: WAVE42_QUARTER_DISPLAY_NAMES[qId],
+        tier: tierInfo.level,
+        tierLabel: tierInfo.label,
+        score,
+        structureCount,
+        anchorX: ax,
+        anchorY: ay,
+      });
+      return;
+    }
+    if (!rawItem || typeof rawItem !== 'object') return;
+    const item = rawItem as Record<string, unknown>;
+    const qId = normalizeQuarterIdW42(item.id ?? item.i ?? item.quarterId ?? item.name ?? rawId);
+    if (!qId || seen.has(qId)) return;
+
+    const isCompactWireEntry =
+      'sc' in item && !('score' in item) && ('t' in item || 'st' in item || 'ht' in item);
+    const score = Math.max(
+      0,
+      Math.min(100, finiteOr(Number(isCompactWireEntry ? item.sc : (item.score ?? item.s)), 0))
+    );
+    const structureCount = Math.max(
+      0,
+      Math.floor(
+        finiteOr(
+          Number(
+            isCompactWireEntry
+              ? item.st
+              : (item.structureCount ?? item.st ?? item.sc ?? item.structures)
+          ),
+          0
+        )
+      )
+    );
+    const tierInfo = normalizeQuarterTierW42(item.tier ?? item.t ?? item.level, score, structureCount);
+    if (!tierInfo) return;
+
+    let anchor = extractQuarterAnchorW42(item);
+    if (!anchor) {
+      if ('anchor' in item && item.anchor === null) return;
+      anchor = computePassiveQuarterAnchorW42(state, qId);
+    }
+    if (!anchor) return;
+
+    seen.add(qId);
+    entries.push({
+      id: qId,
+      name: WAVE42_QUARTER_DISPLAY_NAMES[qId],
+      tier: tierInfo.level,
+      tierLabel: tierInfo.label,
+      score,
+      structureCount,
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+    });
+  };
+
+  if (Array.isArray(rawQuarters)) {
+    for (let i = 0; i < rawQuarters.length; i++) {
+      pushEntry(i, rawQuarters[i]);
+    }
+  } else {
+    const mapObj = rawQuarters as Record<string, unknown>;
+    for (const [k, v] of Object.entries(mapObj)) {
+      pushEntry(k, v);
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  return {
+    day: currentDay,
+    unlocked,
+    overallScore,
+    cityTier,
+    quarters: entries,
+  };
+}
+
+/**
+ * Draws a crisp 2.5D heraldic district banner & street lantern signpost for one
+ * of the 4 colony quarters, scaling visual richness across Tier 1..3.
+ * Balanced save/restore; 0 NaN coords; deterministic; lowPerf/reducedMotion aware.
+ */
+export function drawCityQuarterBanner25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave42QuarterBannerOptions
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const quarterId = opts.quarterId;
+  const palette = WAVE42_QUARTER_PALETTES[quarterId];
+  if (!palette) return;
+
+  const tier: Wave42CityQuarterTierLevel = opts.tier >= 3 ? 3 : opts.tier === 2 ? 2 : 1;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+
+  const sway = reducedMotion ? 0 : Math.sin(t * 2.4 + phase) * (tier === 3 ? 2.1 : 1.5);
+  const flutter = reducedMotion ? 0 : Math.cos(t * 3.7 + phase * 1.3) * 1.1;
+  const glowPulse = reducedMotion ? 0.85 : 0.72 + 0.24 * Math.sin(t * 3.1 + phase);
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // 1. Grounded 2.5D plinth shadow & Tier-3 heraldic stone seal ring
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(1.5, 4.5, tier === 3 ? 13.5 : tier === 2 ? 11.0 : 9.0, tier === 3 ? 5.2 : 4.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (tier >= 3 && !lowPerf) {
+    ctx.strokeStyle = palette.sealStroke;
+    ctx.lineWidth = 1.1;
+    ctx.globalAlpha = 0.45 + glowPulse * 0.2;
+    ctx.beginPath();
+    ctx.ellipse(0, 3.5, 15.5, 6.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // 2. Pedestal / Cobblestone Plinth Base (scales with tier 1..3)
+  const plinthW = tier === 3 ? 16 : tier === 2 ? 13 : 10;
+  const plinthH = tier === 3 ? 6.5 : tier === 2 ? 5.5 : 4.5;
+  ctx.fillStyle = tier >= 2 ? '#64748b' : '#57534e';
+  ctx.fillRect(-plinthW * 0.5, 1.5 - plinthH * 0.5, plinthW, plinthH);
+  ctx.fillStyle = tier >= 3 ? '#cbd5e1' : '#94a3b8';
+  ctx.fillRect(-plinthW * 0.5, 1.5 - plinthH * 0.5, plinthW, 1.8);
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 0.9;
+  ctx.strokeRect(-plinthW * 0.5, 1.5 - plinthH * 0.5, plinthW, plinthH);
+
+  // 3. Banner Pole & Ornate Crossbar
+  const poleHeight = tier === 3 ? 34 : tier === 2 ? 30 : 26;
+  const poleTopY = -poleHeight;
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(-1.8, poleTopY, 3.6, poleHeight + 1);
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(-1.2, poleTopY, 1.2, poleHeight);
+
+  // Tier 2+ gilded rank collar bands on pole
+  if (tier >= 2) {
+    ctx.fillStyle = palette.trimGold;
+    ctx.fillRect(-2.4, poleTopY + 6, 4.8, 1.6);
+    if (tier === 3) {
+      ctx.fillRect(-2.4, poleTopY + 10, 4.8, 1.6);
+    }
+  }
+
+  // Horizontal heraldic banner arm (right side) & lantern bracket (left side)
+  const armLen = tier === 3 ? 17 : tier === 2 ? 15 : 13;
+  const armY = poleTopY + 4;
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(0, armY - 1, armLen, 2.2);
+  ctx.fillStyle = palette.trimGold;
+  ctx.fillRect(armLen - 1.5, armY - 1.6, 2.4, 3.4);
+
+  // Pole finial (Tier 1 orb, Tier 2 spearhead, Tier 3 crowned crest)
+  ctx.fillStyle = palette.trimGold;
+  if (tier === 1) {
+    ctx.beginPath();
+    ctx.arc(0, poleTopY - 1.5, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (tier === 2) {
+    ctx.beginPath();
+    ctx.moveTo(0, poleTopY - 5.5);
+    ctx.lineTo(2.6, poleTopY - 0.5);
+    ctx.lineTo(-2.6, poleTopY - 0.5);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(0, poleTopY - 7.5);
+    ctx.lineTo(3.4, poleTopY - 1.0);
+    ctx.lineTo(0, poleTopY + 0.5);
+    ctx.lineTo(-3.4, poleTopY - 1.0);
+    ctx.closePath();
+    ctx.fill();
+    // Flanking crown pips
+    ctx.fillStyle = palette.lanternCore;
+    ctx.beginPath();
+    ctx.arc(-4.2, poleTopY - 2.2, 1.3, 0, Math.PI * 2);
+    ctx.arc(4.2, poleTopY - 2.2, 1.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 4. 2.5D Swallowtail Heraldic Pennant Cloth
+  const bannerLeft = 2.0;
+  const bannerW = tier === 3 ? 14.5 : tier === 2 ? 12.8 : 11.2;
+  const bannerTop = armY + 1.2;
+  const bannerH = tier === 3 ? 19.5 : tier === 2 ? 17.0 : 14.5;
+  const midX = bannerLeft + bannerW * 0.5 + sway * 0.55;
+  const botLeftX = bannerLeft + sway * 0.7;
+  const botRightX = bannerLeft + bannerW + sway;
+  const notchY = bannerTop + bannerH - 3.8 + flutter * 0.3;
+
+  // Cloth drop shadow strip
+  ctx.fillStyle = palette.clothShadow;
+  ctx.beginPath();
+  ctx.moveTo(bannerLeft, bannerTop);
+  ctx.lineTo(bannerLeft + bannerW, bannerTop);
+  ctx.lineTo(botRightX + 0.8, bannerTop + bannerH + 0.8);
+  ctx.lineTo(midX, notchY + 0.8);
+  ctx.lineTo(botLeftX + 0.8, bannerTop + bannerH + 0.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Main heraldic cloth
+  ctx.fillStyle = palette.clothPrimary;
+  ctx.beginPath();
+  ctx.moveTo(bannerLeft, bannerTop);
+  ctx.lineTo(bannerLeft + bannerW, bannerTop);
+  ctx.lineTo(botRightX, bannerTop + bannerH);
+  ctx.lineTo(midX, notchY);
+  ctx.lineTo(botLeftX, bannerTop + bannerH);
+  ctx.closePath();
+  ctx.fill();
+
+  // 2.5D sunlit cloth fold highlight on leading edge
+  ctx.fillStyle = palette.clothHighlight;
+  ctx.beginPath();
+  ctx.moveTo(bannerLeft + 1.0, bannerTop + 0.8);
+  ctx.lineTo(bannerLeft + bannerW * 0.48, bannerTop + 0.8);
+  ctx.lineTo(bannerLeft + bannerW * 0.42 + sway * 0.45, bannerTop + bannerH - 4.2);
+  ctx.lineTo(botLeftX + 1.0, bannerTop + bannerH - 1.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Gilded border trim (thicker & doubled at Tier 2+)
+  ctx.strokeStyle = palette.trimGold;
+  ctx.lineWidth = tier >= 2 ? 1.25 : 0.9;
+  ctx.beginPath();
+  ctx.moveTo(bannerLeft, bannerTop);
+  ctx.lineTo(bannerLeft + bannerW, bannerTop);
+  ctx.lineTo(botRightX, bannerTop + bannerH);
+  ctx.lineTo(midX, notchY);
+  ctx.lineTo(botLeftX, bannerTop + bannerH);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Tier 3 flanking mini-pennant ribbon on left arm
+  if (tier === 3 && !lowPerf) {
+    ctx.fillStyle = palette.clothHighlight;
+    ctx.beginPath();
+    ctx.moveTo(-2.2, armY + 1.2);
+    ctx.lineTo(-6.8, armY + 1.2);
+    ctx.lineTo(-6.2 + sway * 0.5, armY + 9.2);
+    ctx.lineTo(-4.2 + sway * 0.3, armY + 7.2);
+    ctx.lineTo(-2.4 + sway * 0.3, armY + 9.2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // 5. Distinct Quarter Emblem centered on the pennant
+  const embX = bannerLeft + bannerW * 0.5 + sway * 0.3;
+  const embY = bannerTop + bannerH * 0.42;
+  if (quarterId === 'residential_estate') {
+    // Warm amber hearth roof & glowing hearth flame
+    ctx.strokeStyle = palette.emblemPrimary;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(embX - 3.6, embY + 0.4);
+    ctx.lineTo(embX, embY - 3.4);
+    ctx.lineTo(embX + 3.6, embY + 0.4);
+    ctx.stroke();
+    ctx.fillStyle = palette.emblemPrimary;
+    ctx.beginPath();
+    ctx.moveTo(embX, embY - 1.2);
+    ctx.quadraticCurveTo(embX + 2.4, embY + 1.6, embX, embY + 3.4);
+    ctx.quadraticCurveTo(embX - 2.4, embY + 1.6, embX, embY - 1.2);
+    ctx.fill();
+  } else if (quarterId === 'industrial_forge') {
+    // Copper anvil silhouette + forge spark dot
+    ctx.fillStyle = palette.emblemPrimary;
+    ctx.beginPath();
+    ctx.moveTo(embX - 4.0, embY - 1.8);
+    ctx.lineTo(embX + 3.6, embY - 1.8);
+    ctx.lineTo(embX + 2.2, embY + 0.2);
+    ctx.lineTo(embX + 3.2, embY + 2.8);
+    ctx.lineTo(embX - 3.0, embY + 2.8);
+    ctx.lineTo(embX - 1.8, embY + 0.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#facc15';
+    ctx.beginPath();
+    ctx.arc(embX + 0.5, embY - 3.4 + flutter * 0.25, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (quarterId === 'biotech_research') {
+    // Cyan double-helix strands + base-pair rungs
+    ctx.strokeStyle = palette.emblemPrimary;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(embX - 2.4, embY - 3.8);
+    ctx.quadraticCurveTo(embX + 2.8, embY - 1.2, embX - 2.4, embY + 1.2);
+    ctx.quadraticCurveTo(embX + 2.8, embY + 3.0, embX - 1.6, embY + 4.2);
+    ctx.stroke();
+    ctx.strokeStyle = palette.emblemAccent;
+    ctx.beginPath();
+    ctx.moveTo(embX + 2.4, embY - 3.8);
+    ctx.quadraticCurveTo(embX - 2.8, embY - 1.2, embX + 2.4, embY + 1.2);
+    ctx.quadraticCurveTo(embX - 2.8, embY + 3.0, embX + 1.6, embY + 4.2);
+    ctx.stroke();
+    ctx.strokeStyle = '#f0fdfa';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(embX - 1.6, embY - 1.8);
+    ctx.lineTo(embX + 1.6, embY - 1.8);
+    ctx.moveTo(embX - 1.6, embY + 1.2);
+    ctx.lineTo(embX + 1.6, embY + 1.2);
+    ctx.stroke();
+  } else {
+    // Fortified Bastion Perimeter: steel kite shield + chevron
+    ctx.fillStyle = palette.emblemPrimary;
+    ctx.beginPath();
+    ctx.moveTo(embX, embY - 3.8);
+    ctx.lineTo(embX + 3.4, embY - 2.2);
+    ctx.lineTo(embX + 2.6, embY + 1.6);
+    ctx.lineTo(embX, embY + 4.0);
+    ctx.lineTo(embX - 2.6, embY + 1.6);
+    ctx.lineTo(embX - 3.4, embY - 2.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(embX - 1.8, embY - 0.5);
+    ctx.lineTo(embX, embY + 1.2);
+    ctx.lineTo(embX + 1.8, embY - 0.5);
+    ctx.stroke();
+  }
+
+  // 6. Street Lantern Signpost OR Watch-Fire Brazier (Fortified Bastion)
+  if (quarterId === 'fortified_bastion') {
+    // Watch-fire iron tripod brazier beside the steel bastion banner
+    const bx = -9.5;
+    const by = -4.5;
+    // Brazier tripod legs
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(bx - 3.2, 3.0);
+    ctx.lineTo(bx - 1.2, by + 2.0);
+    ctx.moveTo(bx + 3.2, 3.0);
+    ctx.lineTo(bx + 1.2, by + 2.0);
+    ctx.moveTo(bx, 3.2);
+    ctx.lineTo(bx, by + 2.2);
+    ctx.stroke();
+    // Iron fire bowl
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.moveTo(bx - 4.4, by - 0.5);
+    ctx.lineTo(bx + 4.4, by - 0.5);
+    ctx.lineTo(bx + 2.6, by + 2.6);
+    ctx.lineTo(bx - 2.6, by + 2.6);
+    ctx.closePath();
+    ctx.fill();
+    // Watch-fire radial glow (skipped in lowPerf)
+    const flameH = (tier === 3 ? 8.2 : tier === 2 ? 6.8 : 5.4) + (reducedMotion ? 0 : Math.sin(t * 6.5 + phase) * 1.1);
+    if (!lowPerf) {
+      const glowR = tier === 3 ? 16 : tier === 2 ? 13 : 10;
+      const grad = ctx.createRadialGradient(bx, by - 2.5, 1.0, bx, by - 2.5, glowR);
+      grad.addColorStop(0, `rgba(${palette.lanternGlowRgb}, ${(0.42 * glowPulse).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${palette.lanternGlowRgb}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(bx, by - 2.5, glowR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Outer watch-fire flame
+    ctx.fillStyle = '#f97316';
+    ctx.beginPath();
+    ctx.moveTo(bx - 3.2, by - 0.5);
+    ctx.quadraticCurveTo(bx - 2.0, by - flameH * 0.7, bx + flutter * 0.4, by - flameH);
+    ctx.quadraticCurveTo(bx + 2.4, by - flameH * 0.65, bx + 3.2, by - 0.5);
+    ctx.closePath();
+    ctx.fill();
+    // Inner bright watch-fire core
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.moveTo(bx - 1.6, by - 0.5);
+    ctx.quadraticCurveTo(bx, by - flameH * 0.65, bx + 1.6, by - 0.5);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    // Hanging wrought-iron street lantern on left signpost bracket
+    const lx = -8.5;
+    const bracketY = poleTopY + 7.5;
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(-1.0, bracketY);
+    ctx.lineTo(lx, bracketY);
+    ctx.lineTo(lx, bracketY + 3.0);
+    ctx.stroke();
+
+    const ly = bracketY + 5.8;
+    // Soft lantern radial glow (culled in lowPerf)
+    if (!lowPerf) {
+      const glowR = tier === 3 ? 15.5 : tier === 2 ? 12.5 : 9.5;
+      const grad = ctx.createRadialGradient(lx, ly, 1.0, lx, ly, glowR);
+      grad.addColorStop(0, `rgba(${palette.lanternGlowRgb}, ${(0.44 * glowPulse).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${palette.lanternGlowRgb}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(lx, ly, glowR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Lantern cap
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.moveTo(lx - 3.2, ly - 2.4);
+    ctx.lineTo(lx, ly - 4.4);
+    ctx.lineTo(lx + 3.2, ly - 2.4);
+    ctx.closePath();
+    ctx.fill();
+    // Glowing lantern glass core
+    ctx.fillStyle = palette.lanternCore;
+    ctx.fillRect(lx - 2.1, ly - 2.4, 4.2, 4.8);
+    ctx.fillStyle = '#fefce8';
+    ctx.fillRect(lx - 0.9, ly - 1.4, 1.8, 2.8);
+    // Lantern bottom bezel
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(lx - 2.5, ly + 2.4, 5.0, 1.2);
+  }
+
+  // 7. Tier 2+ Deterministic Ambient Motes / Forge Embers (culled in lowPerf)
+  if (!lowPerf && (tier >= 2 || quarterId === 'industrial_forge')) {
+    const moteCount = tier === 3 ? 3 : 2;
+    for (let i = 0; i < moteCount; i++) {
+      const cycle = reducedMotion ? 0.35 + i * 0.25 : ((t * 0.55 + phase * 0.37 + i * 0.33) % 1 + 1) % 1;
+      const mx = (quarterId === 'fortified_bastion' ? -9.5 : 7.5) + Math.sin(cycle * Math.PI * 2 + i * 2.1) * 4.5;
+      const my = (quarterId === 'fortified_bastion' ? -10 : poleTopY + 12) - cycle * 12.0;
+      const alpha = (1 - cycle) * 0.78;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = quarterId === 'biotech_research' ? '#67e8f9' : '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(mx, my, tier === 3 ? 1.35 : 1.05, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive Wave 42 live Multi-District Quarter Banners & Bastion Pennants FX hook.
+ * Draws 0 canvas calls when Day < 14 or no active quarters; zero state mutation;
+ * deterministic (0 NaN, balanced save/restore, lowPerf/reducedMotion aware).
+ */
+export function drawLiveCityQuartersFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveCityQuartersVisual(state);
+  if (!visual || visual.quarters.length === 0) return;
+
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const margin = 4;
+
+  for (let i = 0; i < visual.quarters.length; i++) {
+    const q = visual.quarters[i];
+    if (
+      !Number.isFinite(q.anchorX) ||
+      !Number.isFinite(q.anchorY) ||
+      q.anchorX < minX - margin ||
+      q.anchorX > maxX + margin ||
+      q.anchorY < minY - margin ||
+      q.anchorY > maxY + margin
+    ) {
+      continue;
+    }
+    const px = (q.anchorX + 0.5) * TILE_SIZE;
+    const py = (q.anchorY + 0.5) * TILE_SIZE;
+    drawCityQuarterBanner25d(ctx, px, py, {
+      quarterId: q.id,
+      tier: q.tier,
+      time: safeAnimT,
+      lowPerf,
+      reducedMotion,
+      phaseOffset: i * 1.45,
     });
   }
 }

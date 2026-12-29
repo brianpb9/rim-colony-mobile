@@ -65,6 +65,21 @@ import {
   DEEP_TECH_BY_ID,
   normalizeUnlockedTechs,
 } from './systems/deepTechTree';
+import {
+  analyzeColonyWeaknesses,
+  assaultSiegeCamp,
+  deserializeStrategicSiegeState,
+  resolveColonyCounterBattery,
+  serializeStrategicSiegeState,
+  type AssaultSiegeCampResult,
+  type ColonyInteriorTarget,
+  type ColonyPerimeterWall,
+  type ColonyTacticalSnapshot,
+  type ColonyTurretSensor,
+  type CounterBatteryResult,
+  type SiegeShellKind,
+  type StrategicSiegeState,
+} from './systems/strategicSiegeAi';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
 import {
@@ -164,6 +179,9 @@ const powerLoadShedCooldown=new WeakMap<GameState,number>();
 const powerArmorCooldown=new WeakMap<GameState,number>();
 const structuresColdChainCooldown=new WeakMap<GameState,number>();
 const biotechMechCooldown=new WeakMap<GameState,number>();
+const siegeCounterBatteryCooldown=new WeakMap<GameState,number>();
+const siegeSortieCooldown=new WeakMap<GameState,number>();
+const siegeFortifyCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -208,6 +226,9 @@ export function releaseIndustry(s:GameState) {
   powerArmorCooldown.delete(s);
   structuresColdChainCooldown.delete(s);
   biotechMechCooldown.delete(s);
+  siegeCounterBatteryCooldown.delete(s);
+  siegeSortieCooldown.delete(s);
+  siegeFortifyCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -2247,6 +2268,619 @@ export function stepAutonomousBiotechMechs(s: GameState): AutoBiotechMechResult 
   };
 }
 
+// ── WAVE 42 TRACK 1: AUTOPILOT STRATEGIC SIEGE RESPONSE ──
+
+export const AUTO_SIEGE_RESP_MIN_DAY = 10;
+export const AUTO_SIEGE_FORTIFY_MIN_DAY = 12;
+
+export const AUTO_COUNTER_BATTERY_COOLDOWN_SEC = 24;
+export const AUTO_COUNTER_BATTERY_STEEL_COST = 15;
+export const AUTO_COUNTER_BATTERY_CHEMFUEL_COST = 6;
+export const AUTO_COUNTER_BATTERY_STEEL_RESERVE = 50;
+export const AUTO_COUNTER_BATTERY_CHEMFUEL_RESERVE = 24;
+export const AUTO_COUNTER_BATTERY_EMP_MIN_MORTARS = 2;
+export const AUTO_COUNTER_BATTERY_EMP_MIN_COMPONENTS = 4;
+
+export const AUTO_SIEGE_SORTIE_COOLDOWN_SEC = 32;
+export const AUTO_SIEGE_SORTIE_MIN_SQUAD = 3;
+export const AUTO_SIEGE_SORTIE_MAX_SQUAD = 4;
+export const AUTO_SIEGE_SORTIE_MIN_HP = 75;
+export const AUTO_SIEGE_SORTIE_MIN_REST = 45;
+export const AUTO_SIEGE_SORTIE_MIN_MEALS = 8;
+export const AUTO_SIEGE_SORTIE_MIN_MEDICINE = 2;
+export const AUTO_SIEGE_SORTIE_REST_COST = 12;
+export const AUTO_SIEGE_SORTIE_MEAL_COST = 4;
+export const AUTO_SIEGE_SORTIE_MEDICINE_COST = 1;
+
+export const AUTO_SIEGE_FORTIFY_COOLDOWN_SEC = 35;
+export const AUTO_SIEGE_FORTIFY_STEEL_RESERVE = 65;
+export const AUTO_SIEGE_FORTIFY_WOOD_RESERVE = 75;
+export const AUTO_SIEGE_FORTIFY_MIN_UNPROTECTED_WALLS = 3;
+
+export interface AutoSiegeResponseResult {
+  acted: boolean;
+  kind?: 'counter_battery' | 'siege_sortie' | 'fortify_blind_spot';
+  shellKind?: SiegeShellKind;
+  steelSpent?: number;
+  chemfuelSpent?: number;
+  woodSpent?: number;
+  stoneSpent?: number;
+  mealSpent?: number;
+  medicineSpent?: number;
+  restCostPerPawn?: number;
+  squadIds?: string[];
+  assaultDamage?: number;
+  structure?: 'turret' | 'sandbag';
+  x?: number;
+  y?: number;
+  unprotectedWallCount?: number;
+  counterBatteryResult?: CounterBatteryResult;
+  sortieResult?: AssaultSiegeCampResult;
+  note?: string;
+  reason?: string;
+}
+
+type Wave42SiegeAugmented = GameState & {
+  livingExpansion?: {
+    strategicSiege?: unknown;
+    [key: string]: unknown;
+  };
+  wave41StrategicSiege?: unknown;
+};
+
+/**
+ * Pure read-only passive reader for `livingExpansion.strategicSiege`.
+ * Handles full `StrategicSiegeState`, compact wire object `{ v, st, ... }`,
+ * wrapped compact save `{ v, j: string }`, or serialized JSON string.
+ */
+export function getAutoStrategicSiegeState(s: GameState): StrategicSiegeState | null {
+  const aug = s as Wave42SiegeAugmented;
+  const raw = aug.livingExpansion?.strategicSiege ?? aug.wave41StrategicSiege;
+  if (!raw) return null;
+
+  if (typeof raw === 'string') {
+    if (raw.length < 4 || raw.indexOf('{') < 0) return null;
+    try {
+      return deserializeStrategicSiegeState(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.version === 'number' && typeof obj.nextRaidSeq === 'number') {
+      return raw as StrategicSiegeState;
+    }
+    if (typeof obj.v === 'number' && typeof obj.j === 'string') {
+      try {
+        return deserializeStrategicSiegeState(obj.j);
+      } catch {
+        return null;
+      }
+    }
+    if (typeof obj.v === 'number' && Array.isArray(obj.st)) {
+      try {
+        return deserializeStrategicSiegeState(obj);
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Persists an updated `StrategicSiegeState` back into `livingExpansion.strategicSiege`,
+ * preserving the existing wire format (string, wrapped JSON, compact wire object, or full object).
+ */
+export function setAutoStrategicSiegeState(
+  s: GameState,
+  next: StrategicSiegeState
+): StrategicSiegeState {
+  const aug = s as Wave42SiegeAugmented;
+  const encodeLikeExisting = (existing: unknown): unknown => {
+    if (typeof existing === 'string') {
+      return serializeStrategicSiegeState(next);
+    }
+    if (existing && typeof existing === 'object') {
+      const obj = existing as Record<string, unknown>;
+      if (typeof obj.v === 'number' && typeof obj.j === 'string') {
+        return { ...obj, j: serializeStrategicSiegeState(next) };
+      }
+      if (typeof obj.v === 'number' && Array.isArray(obj.st)) {
+        return JSON.parse(serializeStrategicSiegeState(next));
+      }
+      if (typeof obj.version === 'number' && typeof obj.nextRaidSeq === 'number') {
+        return next;
+      }
+    }
+    return JSON.parse(serializeStrategicSiegeState(next));
+  };
+
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.strategicSiege = encodeLikeExisting(aug.livingExpansion.strategicSiege);
+  if (aug.wave41StrategicSiege !== undefined) {
+    aug.wave41StrategicSiege = encodeLikeExisting(aug.wave41StrategicSiege);
+  }
+  return next;
+}
+
+/** Pure read-only tactical snapshot builder for `analyzeColonyWeaknesses`. */
+export function buildAutoSiegeTacticalSnapshot(s: GameState): ColonyTacticalSnapshot {
+  const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
+  const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
+  const gridPowered = getColonyPower(s).powered;
+  const walls: ColonyPerimeterWall[] = [];
+  const turrets: ColonyTurretSensor[] = [];
+  const interiorTargets: ColonyInteriorTarget[] = [];
+
+  for (let y = 0; y < height; y++) {
+    const row = s.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < row.length; x++) {
+      const st = row[x]?.structure;
+      if (!st || st.hp <= 0 || st.brokenDown) continue;
+      if ((st.type === 'wood_wall' || st.type === 'stone_wall') && walls.length < 96) {
+        walls.push({
+          id: `w_${x}_${y}`,
+          x,
+          y,
+          hp: st.hp,
+          maxHp: Math.max(1, st.maxHp || st.hp),
+          material: st.type === 'stone_wall' ? 'stone' : 'wood',
+          isPerimeter: true,
+        });
+      } else if (st.type === 'turret' && turrets.length < 32) {
+        turrets.push({
+          id: `t_${x}_${y}`,
+          x,
+          y,
+          range: 11,
+          enabled: !st.switchOff,
+          powered: gridPowered,
+        });
+      } else if (interiorTargets.length < 32) {
+        let kind: ColonyInteriorTarget['kind'] | null = null;
+        if (st.type === 'bed') kind = 'bedroom';
+        else if (st.type === 'med_bed') kind = 'hospital';
+        else if (st.type === 'shelf') kind = 'depot';
+        else if (st.type === 'battery') kind = 'battery';
+        else if (
+          st.type === 'wood_generator' ||
+          st.type === 'chemfuel_generator' ||
+          st.type === 'solar_panel' ||
+          st.type === 'wind_turbine' ||
+          st.type === 'geothermal_generator'
+        ) {
+          kind = 'generator';
+        } else if (
+          st.type === 'forge' ||
+          st.type === 'research_bench' ||
+          st.type === 'machining_table'
+        ) {
+          kind = 'workshop';
+        }
+        if (kind) {
+          interiorTargets.push({
+            id: `i_${x}_${y}`,
+            kind,
+            x,
+            y,
+            value: kind === 'bedroom' || kind === 'depot' ? 120 : 80,
+            hp: st.hp,
+            maxHp: Math.max(1, st.maxHp || st.hp),
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    width: Math.max(16, width),
+    height: Math.max(16, height),
+    ...(s.landing ? { colonyCenter: { x: s.landing.x, y: s.landing.y } } : {}),
+    walls,
+    turrets,
+    interiorTargets,
+  };
+}
+
+function findDeterministicFortifySpot(
+  s: GameState,
+  anchorX: number,
+  anchorY: number,
+  centerX: number,
+  centerY: number,
+  maxRadius = 4
+): { x: number; y: number } | null {
+  const candidates: Array<{ x: number; y: number; distSq: number; centerDistSq: number }> = [];
+  for (let dy = -maxRadius; dy <= maxRadius; dy++) {
+    for (let dx = -maxRadius; dx <= maxRadius; dx++) {
+      const distSq = dx * dx + dy * dy;
+      if (distSq === 0 || distSq > maxRadius * maxRadius) continue;
+      const cx = anchorX + dx;
+      const cy = anchorY + dy;
+      if (cx < 1 || cy < 1 || cx >= s.width - 1 || cy >= s.height - 1) continue;
+      const centerDistSq = (cx - centerX) * (cx - centerX) + (cy - centerY) * (cy - centerY);
+      candidates.push({ x: cx, y: cy, distSq, centerDistSq });
+    }
+  }
+  candidates.sort(
+    (a, b) => a.distSq - b.distSq || a.centerDistSq - b.centerDistSq || a.y - b.y || a.x - b.x
+  );
+
+  for (const c of candidates) {
+    const tile = s.tiles[c.y]?.[c.x];
+    if (!tile) continue;
+    const terr = String(tile.terrain ?? '');
+    if (terr === 'water' || terr === 'deep_water' || terr === 'river') continue;
+    if ((tile.natural && tile.natural !== 'none') || tile.structure || tile.blueprint || tile.zonePolicy) continue;
+    const pawnHere = s.pawns.some(
+      (p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === c.x && Math.floor(p.y) === c.y
+    );
+    if (pawnHere) continue;
+    return { x: c.x, y: c.y };
+  }
+  return null;
+}
+
+/**
+ * Wave 42 Track 1 — Autonomous Strategic Siege Response:
+ * Strictly gated to Day 10+ (Day 1–9 strictly untouched so Suite 61, Suite 110, Suite 295 stay green).
+ * 1. Passively reads `livingExpansion.strategicSiege` (full state, compact wire, or JSON string).
+ * 2. Active mortar siege with operational mortars + safe reserves (`steel >= 50`, `chemfuel >= 24`,
+ *    no blocked weaponQueue): fires 1 paid counter-battery shell (EMP if mortars >= 2 & components >= 4,
+ *    else HE) with real Steel+Chemfuel debit and persists updated siege state.
+ * 3. Active mortar siege when counter-battery is on cooldown or out of chemfuel + >= 3 healthy rested
+ *    colonists (`hp >= 75`, `rest >= 45`, `meal >= 8`, `medicine >= 2`): launches a paid sortie
+ *    (`assaultSiegeCamp`) with real exertion (`-12` rest, `-4` meals, `-1` medicine).
+ * 4. Peacetime Day 12+ with strong reserves (`steel >= 65`, `wood >= 75`, `weaponQueue` shielded):
+ *    inspects `analyzeColonyWeaknesses` and if `unprotectedWallCount >= 3`, builds up to 1 real-cost
+ *    defensive `turret` or `sandbag` near the blind spot (zero freebies, 100% deterministic).
+ */
+export function stepAutonomousSiegeResponse(s: GameState): AutoSiegeResponseResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  if (s.day < AUTO_SIEGE_RESP_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, reason: 'trader_care' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (s.pendingEvent || s.pendingRaidNegotiation) {
+    return { acted: false, reason: 'pending_modal' };
+  }
+
+  const siegeState = getAutoStrategicSiegeState(s);
+  const activeRaid = siegeState?.activeRaid ?? null;
+  const siegeOngoing = Boolean(activeRaid && activeRaid.phase !== 'repelled');
+
+  const availSteel = Math.floor(s.resources.steel ?? 0);
+  const availChemfuel = Math.floor(s.resources.chemfuel ?? 0);
+  const availComponents = Math.floor(s.resources.component ?? 0);
+  const availWood = Math.floor(s.resources.wood ?? 0);
+  const availStone = Math.floor(s.resources.stone ?? 0);
+  const availMeals = Math.floor(s.resources.meal ?? 0);
+  const availMedicine = Math.floor(s.resources.medicine ?? 0);
+
+  // ── 1 & 2. Active Enemy Mortar Siege Response (Counter-Battery -> Paid Sortie) ──
+  if (
+    siegeState &&
+    activeRaid &&
+    siegeOngoing &&
+    activeRaid.archetype === 'mortar_siege' &&
+    activeRaid.siegeCamp
+  ) {
+    const camp = activeRaid.siegeCamp;
+    const campActive = camp.status !== 'defeated' && camp.status !== 'counter_battered';
+    if (!campActive) {
+      return { acted: false, reason: 'siege_camp_inactive' };
+    }
+
+    const operationalMortars = camp.mortars.filter((m) => m.operational && m.hp > 0);
+    const cbOnCooldown = s.gameTime < (siegeCounterBatteryCooldown.get(s) ?? -Infinity);
+    const wqBlocked = weaponQueue(s).length > 0;
+
+    // 1. Paid Counter-Battery Shell
+    if (
+      operationalMortars.length > 0 &&
+      !cbOnCooldown &&
+      !wqBlocked &&
+      availSteel >= AUTO_COUNTER_BATTERY_STEEL_RESERVE &&
+      availChemfuel >= AUTO_COUNTER_BATTERY_CHEMFUEL_RESERVE
+    ) {
+      const shellKind: SiegeShellKind =
+        operationalMortars.length >= AUTO_COUNTER_BATTERY_EMP_MIN_MORTARS &&
+        availComponents >= AUTO_COUNTER_BATTERY_EMP_MIN_COMPONENTS
+          ? 'emp'
+          : 'he';
+
+      const steelBefore = Number(s.resources.steel ?? 0);
+      const chemfuelBefore = Number(s.resources.chemfuel ?? 0);
+      const hasColonyMortar = (getColonyIndex(s).structureCounts.mortar ?? 0) > 0;
+
+      try {
+        const clonedSiege = deserializeStrategicSiegeState(serializeStrategicSiegeState(siegeState));
+        s.resources.steel = Math.max(
+          0,
+          Math.round((steelBefore - AUTO_COUNTER_BATTERY_STEEL_COST) * 100) / 100
+        );
+        s.resources.chemfuel = Math.max(
+          0,
+          Math.round((chemfuelBefore - AUTO_COUNTER_BATTERY_CHEMFUEL_COST) * 100) / 100
+        );
+
+        const cbRes = resolveColonyCounterBattery(clonedSiege, {
+          shellKind,
+          shellCount: 1,
+          accuracyBonus: hasColonyMortar ? 0.1 : 0,
+          seedSalt: `auto_cb_d${Math.max(1, Math.floor(s.day))}_t${Math.floor(s.gameTime)}`,
+        });
+
+        if (!cbRes.ok) {
+          s.resources.steel = steelBefore;
+          s.resources.chemfuel = chemfuelBefore;
+          return { acted: false, reason: 'counter_battery_failed' };
+        }
+
+        setAutoStrategicSiegeState(s, clonedSiege);
+        siegeCounterBatteryCooldown.set(s, s.gameTime + AUTO_COUNTER_BATTERY_COOLDOWN_SEC);
+        const note = `Fired 1 ${shellKind.toUpperCase()} counter-battery shell at siege camp (-${AUTO_COUNTER_BATTERY_STEEL_COST} Steel, -${AUTO_COUNTER_BATTERY_CHEMFUEL_COST} Chemfuel).`;
+        return {
+          acted: true,
+          kind: 'counter_battery',
+          shellKind,
+          steelSpent: AUTO_COUNTER_BATTERY_STEEL_COST,
+          chemfuelSpent: AUTO_COUNTER_BATTERY_CHEMFUEL_COST,
+          counterBatteryResult: cbRes,
+          note,
+        };
+      } catch {
+        s.resources.steel = steelBefore;
+        s.resources.chemfuel = chemfuelBefore;
+        return { acted: false, reason: 'counter_battery_failed' };
+      }
+    }
+
+    // 2. Paid Sortie when counter-battery is on cooldown or out of chemfuel
+    const cbOutOfChemfuel = availChemfuel < AUTO_COUNTER_BATTERY_CHEMFUEL_RESERVE;
+    if (
+      (camp.status === 'staging' || camp.status === 'shelling') &&
+      activeRaid.raidersAlive > 0 &&
+      (cbOnCooldown || cbOutOfChemfuel)
+    ) {
+      if (s.gameTime < (siegeSortieCooldown.get(s) ?? -Infinity)) {
+        return { acted: false, reason: 'sortie_cooldown' };
+      }
+      if (
+        availMeals < AUTO_SIEGE_SORTIE_MIN_MEALS ||
+        availMedicine < AUTO_SIEGE_SORTIE_MIN_MEDICINE
+      ) {
+        return { acted: false, reason: 'sortie_supply_shortfall' };
+      }
+
+      const readyCrew = s.pawns
+        .filter(
+          (p) =>
+            local(p) &&
+            !p.downed &&
+            !p.isYouth &&
+            !p.drafted &&
+            p.mentalBreakUntil <= s.gameTime &&
+            (p.bleeding ?? 0) <= 0 &&
+            p.hp >= AUTO_SIEGE_SORTIE_MIN_HP &&
+            (p.rest ?? 0) >= AUTO_SIEGE_SORTIE_MIN_REST
+        )
+        .sort((a, b) => {
+          const aPow =
+            Math.max(a.skills.shooting, a.skills.melee) +
+            (a.weapon && a.weapon !== 'fists' ? 4 : 0);
+          const bPow =
+            Math.max(b.skills.shooting, b.skills.melee) +
+            (b.weapon && b.weapon !== 'fists' ? 4 : 0);
+          return bPow - aPow || a.id.localeCompare(b.id);
+        });
+
+      if (readyCrew.length < AUTO_SIEGE_SORTIE_MIN_SQUAD) {
+        return { acted: false, reason: 'sortie_squad_shortfall' };
+      }
+
+      const squad = readyCrew.slice(
+        0,
+        Math.min(readyCrew.length, AUTO_SIEGE_SORTIE_MAX_SQUAD)
+      );
+      const assaultDamage = squad.reduce((sum, fighter) => {
+        const combatSkill = Math.max(fighter.skills.shooting, fighter.skills.melee);
+        const armedBonus = fighter.weapon && fighter.weapon !== 'fists' ? 14 : 0;
+        return sum + 26 + combatSkill * 4 + armedBonus;
+      }, 0);
+
+      const mealBefore = Number(s.resources.meal ?? 0);
+      const medBefore = Number(s.resources.medicine ?? 0);
+      const restSnapshot = squad.map((f) => ({ pawn: f, rest: f.rest }));
+
+      try {
+        const clonedSiege = deserializeStrategicSiegeState(serializeStrategicSiegeState(siegeState));
+        s.resources.meal = Math.max(
+          0,
+          Math.round((mealBefore - AUTO_SIEGE_SORTIE_MEAL_COST) * 100) / 100
+        );
+        s.resources.medicine = Math.max(
+          0,
+          Math.round((medBefore - AUTO_SIEGE_SORTIE_MEDICINE_COST) * 100) / 100
+        );
+        for (const f of squad) {
+          f.rest = Math.max(5, Math.round((f.rest - AUTO_SIEGE_SORTIE_REST_COST) * 10) / 10);
+        }
+
+        const sortieRes = assaultSiegeCamp(clonedSiege, assaultDamage);
+        if (!sortieRes.ok) {
+          s.resources.meal = mealBefore;
+          s.resources.medicine = medBefore;
+          for (const snap of restSnapshot) snap.pawn.rest = snap.rest;
+          return { acted: false, reason: 'sortie_failed' };
+        }
+
+        setAutoStrategicSiegeState(s, clonedSiege);
+        siegeSortieCooldown.set(s, s.gameTime + AUTO_SIEGE_SORTIE_COOLDOWN_SEC);
+        const note = `Launched ${squad.length}-colonist sortie against siege camp (-${AUTO_SIEGE_SORTIE_MEAL_COST} meals, -${AUTO_SIEGE_SORTIE_MEDICINE_COST} medicine, -${AUTO_SIEGE_SORTIE_REST_COST} rest).`;
+        return {
+          acted: true,
+          kind: 'siege_sortie',
+          squadIds: squad.map((f) => f.id),
+          assaultDamage,
+          restCostPerPawn: AUTO_SIEGE_SORTIE_REST_COST,
+          mealSpent: AUTO_SIEGE_SORTIE_MEAL_COST,
+          medicineSpent: AUTO_SIEGE_SORTIE_MEDICINE_COST,
+          sortieResult: sortieRes,
+          note,
+        };
+      } catch {
+        s.resources.meal = mealBefore;
+        s.resources.medicine = medBefore;
+        for (const snap of restSnapshot) snap.pawn.rest = snap.rest;
+        return { acted: false, reason: 'sortie_failed' };
+      }
+    }
+
+    if (wqBlocked) return { acted: false, reason: 'weapon_queue_shield' };
+    if (cbOnCooldown) return { acted: false, reason: 'counter_battery_cooldown' };
+    return { acted: false, reason: 'counter_battery_shortfall' };
+  }
+
+  // ── 3. Peacetime Blind-Spot Fortification (Day 12+, no active siege) ──
+  if (siegeOngoing) {
+    return { acted: false, reason: 'non_mortar_siege_active' };
+  }
+  if (s.day < AUTO_SIEGE_FORTIFY_MIN_DAY) {
+    return { acted: false, reason: 'fortify_day_gate' };
+  }
+  if (unsafe(s)) {
+    return { acted: false, reason: 'unsafe_for_fortify' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+  if (s.gameTime < (siegeFortifyCooldown.get(s) ?? -Infinity)) {
+    return { acted: false, reason: 'fortify_cooldown' };
+  }
+  const capableBuilders = s.pawns.filter(
+    (p) => local(p) && p.roles.builder && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  ).length;
+  if (capableBuilders < 2) {
+    return { acted: false, reason: 'no_actor' };
+  }
+  if (
+    availSteel < AUTO_SIEGE_FORTIFY_STEEL_RESERVE ||
+    availWood < AUTO_SIEGE_FORTIFY_WOOD_RESERVE
+  ) {
+    return { acted: false, reason: 'fortify_reserve_shortfall' };
+  }
+
+  const index = getColonyIndex(s);
+  if (index.blueprints.length > 0) {
+    return { acted: false, reason: 'fortify_blueprint_pending' };
+  }
+  if ((s.wardrobe?.orders?.length ?? 0) > 0) {
+    return { acted: false, reason: 'wardrobe_order_pending' };
+  }
+  if (s.research?.unlocked?.starship && (index.structureCounts.ship_reactor ?? 0) === 0) {
+    return { acted: false, reason: 'starship_priority' };
+  }
+  if (s.season === 'winter' && s.pawns.some((p) => local(p) && p.worn?.pattern === 'wrap')) {
+    return { acted: false, reason: 'winter_wardrobe_priority' };
+  }
+
+  const snapshot = buildAutoSiegeTacticalSnapshot(s);
+  const analysis = analyzeColonyWeaknesses(snapshot);
+  if (
+    analysis.unprotectedWallCount < AUTO_SIEGE_FORTIFY_MIN_UNPROTECTED_WALLS ||
+    !analysis.bestSapperTarget
+  ) {
+    return { acted: false, reason: 'perimeter_adequate' };
+  }
+
+  const unlocked = normalizeUnlockedTechs(s.research.unlocked);
+  const powerSnap = getColonyPower(s);
+  const gridPowered = powerSnap.powered;
+  const turretCost = STRUCTURES.turret.cost;
+  const sandbagCost = STRUCTURES.sandbag.cost;
+  const turretSteelCost = turretCost.steel ?? 32;
+  const turretWoodCost = turretCost.wood ?? 10;
+  const sandbagWoodCost = sandbagCost.wood ?? 4;
+  const sandbagStoneCost = sandbagCost.stone ?? 3;
+
+  const canBuildTurret =
+    unlocked.has('precision_turrets') &&
+    gridPowered &&
+    availSteel >= Math.max(AUTO_SIEGE_FORTIFY_STEEL_RESERVE, turretSteelCost + 32) &&
+    availWood >= Math.max(AUTO_SIEGE_FORTIFY_WOOD_RESERVE, turretWoodCost + 60);
+
+  const canBuildSandbag =
+    availWood >= AUTO_SIEGE_FORTIFY_WOOD_RESERVE &&
+    availStone >= sandbagStoneCost;
+
+  const buildKind: 'turret' | 'sandbag' | null = canBuildTurret
+    ? 'turret'
+    : canBuildSandbag
+      ? 'sandbag'
+      : null;
+
+  if (!buildKind) {
+    return { acted: false, reason: 'fortify_material_shortfall' };
+  }
+
+  const spot = findDeterministicFortifySpot(
+    s,
+    analysis.bestSapperTarget.x,
+    analysis.bestSapperTarget.y,
+    analysis.colonyCenter.x,
+    analysis.colonyCenter.y,
+    4
+  );
+  if (!spot) {
+    return { acted: false, reason: 'no_fortify_spot' };
+  }
+
+  const placed = applyToolAtTile(
+    s,
+    spot.x,
+    spot.y,
+    { category: 'build', structure: buildKind },
+    true
+  );
+  if (!placed) {
+    return { acted: false, reason: 'fortify_build_rejected' };
+  }
+
+  siegeFortifyCooldown.set(s, s.gameTime + AUTO_SIEGE_FORTIFY_COOLDOWN_SEC);
+  const note =
+    buildKind === 'turret'
+      ? `Placed Auto-Turret blueprint at (${spot.x},${spot.y}) to cover ${analysis.unprotectedWallCount} unprotected perimeter walls.`
+      : `Placed Sandbags blueprint at (${spot.x},${spot.y}) near ${analysis.weakestFlank}-flank blind spot (${analysis.unprotectedWallCount} unprotected walls).`;
+
+  return {
+    acted: true,
+    kind: 'fortify_blind_spot',
+    structure: buildKind,
+    x: spot.x,
+    y: spot.y,
+    unprotectedWallCount: analysis.unprotectedWallCount,
+    steelSpent: buildKind === 'turret' ? turretSteelCost : 0,
+    woodSpent: buildKind === 'turret' ? turretWoodCost : sandbagWoodCost,
+    stoneSpent: buildKind === 'sandbag' ? sandbagStoneCost : 0,
+    note,
+  };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -2276,6 +2910,10 @@ export function stepAutoIndustry(s:GameState) {
       if(actor)emitLiving(s,{kind:'effect',actor,plan:tag,decision:site.decision,action:'build',
         text:'The sewing table is ready for work gear.',before:'Paid blueprint',after:'Sewing table',x:t.x,y:t.y});
     }
+  }
+  const siegeResp=stepAutonomousSiegeResponse(s);
+  if(siegeResp.acted && siegeResp.note){
+    r.note=siegeResp.note;
   }
   if(unsafe(s))return;
   const machineMaint=stepAutonomousMachineMaintenance(s);

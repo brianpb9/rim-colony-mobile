@@ -253,6 +253,10 @@ import { runWave41LiveSiegeAiBridgeTests } from './wave41LiveSiegeAiBridge.test'
 import { runWave41SiegeFx25dTests } from './wave41SiegeFx25d.test';
 import { runWave41SiegeCmdUiTests } from './wave41SiegeCmdUi.test';
 import { runWave41LlmSiegeDirTests } from './wave41LlmSiegeDir.test';
+import { runWave42AutoSiegeRespTests } from './wave42AutoSiegeResp.test';
+import { runWave42LiveDistrictsBridgeTests } from './wave42LiveDistrictsBridge.test';
+import { runWave42QuarterFx25dTests } from './wave42QuarterFx25d.test';
+import { runWave42TileDistrictUiTests } from './wave42TileDistrictUi.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6094,6 +6098,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 301 (Wave 41 2.5D Strategic Siege Visuals in renderer.ts — Sandbag Mortar Camp, Incoming Reticle/Tracer, Sapper Dust & Breacher EMP Ring, 0 Math.random)',fn:async()=>{const r=runWave41SiegeFx25dTests();if(r.failed>0)throw new Error(`Wave 41 2.5D Siege FX failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 41 2.5D Siege FX verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 302 (Wave 41 Active Siege Counter-Battery & Tactical Threat Intel UI in WorldModal — 390x844/844x390, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave41SiegeCmdUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 303 (Wave 41 Leader LLM Strategic Siege Directives in adviser.ts — fire_counter_battery & order_siege_sortie, <=1650 Brief & Crew Isolated)',fn:async()=>{const r=await runWave41LlmSiegeDirTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 304 (Wave 42 Autopilot Strategic Siege Response in autoIndustry.ts — Paid Counter-Battery, Sortie & Day 12+ Blind-Spot Fortification)',fn:async()=>{const r=await runWave42AutoSiegeRespTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 305 (Wave 42 Live Multi-District City Planner Bridge — Day 14+ 4 Quarters, 373B Payload, <116KB Save & 30Hz===60Hz Parity)',fn:async()=>{const r=runWave42LiveDistrictsBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
+  {name:'Suite 306 (Wave 42 2.5D Multi-District Quarter Banners & Street Lanterns in renderer.ts — 4 Quarters, 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=runWave42QuarterFx25dTests();if(r.failed>0)throw new Error(`Wave 42 2.5D Quarter FX failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 42 2.5D Quarter Banners verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 307 (Wave 42 1-Tap District Quarter & Siege Fortification Tile Inspector in TileContextCard — >=44px, Paid Fortify & Zero Mutation)',fn:async()=>{const r=await runWave42TileDistrictUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

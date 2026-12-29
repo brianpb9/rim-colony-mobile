@@ -128,6 +128,29 @@ import {
   type StructureId,
   type StructuresTempState,
 } from '../game/systems/rimworldStructuresTemp';
+import {
+  evaluateColonyDistrictQuarters,
+  type DistrictQuarterId,
+  type DistrictQuarterName,
+  type DistrictQuarterTier,
+} from '../game/ai/neighborhood';
+import {
+  SIEGE_SANDBAG_COVER_PCT,
+  SIEGE_SANDBAG_MAX_HP,
+  STRATEGIC_RAID_ARCHETYPE_CATALOG,
+  analyzeColonyWeaknesses,
+  countTurretCoverageAtTile,
+  deserializeStrategicSiegeState,
+  type ColonyInteriorTarget,
+  type ColonyPerimeterWall,
+  type ColonyShieldBeltWearer,
+  type ColonyTacticalSnapshot,
+  type ColonyTurretSensor,
+  type SiegeFlank,
+  type StrategicRaidPhase,
+  type StrategicSiegeState,
+  type WallMaterialKind,
+} from '../game/systems/strategicSiegeAi';
 import type { GameState, SeasonType, ShipModuleType, StructureType, Tile } from '../game/types';
 import { getRelicEffectModifiers } from '../game/world/livingWorld';
 import { BuildIcon } from './BuildIcon';
@@ -3376,6 +3399,938 @@ export function buildTileContextViewModel(
   return null;
 }
 
+// ============================================================================
+// Wave 42 Track 4 — 1-Tap District Quarter & Siege Fortification Inspector
+// ============================================================================
+
+export type Wave42FortificationActionKind = 'sandbag' | 'wall_reinforce';
+
+export type Wave42DefenseCoverageBadge =
+  | 'Bastion Covered'
+  | 'Turret Blind Spot'
+  | 'Active Siege Threat';
+
+export interface Wave42FortificationActionAvailability {
+  kind: Wave42FortificationActionKind;
+  label: string;
+  costLabel: string;
+  cost: { wood: number; steel: number };
+  shortfall: { wood: number; steel: number };
+  applicable: boolean;
+  canExecute: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave42TileDistrictFortViewModel {
+  tx: number;
+  ty: number;
+  quarterId: DistrictQuarterId | null;
+  quarterName: DistrictQuarterName | 'Frontier Outskirts';
+  quarterTier: 0 | 1 | 2 | 3 | 4;
+  quarterTierLabel: string;
+  quarterScore: number;
+  quarterSource: 'snapshot' | 'evaluated';
+  defenseCoverageBadge: Wave42DefenseCoverageBadge;
+  turretCoverageCount: number;
+  weakestFlank: SiegeFlank;
+  weakestFlankLabel: 'North' | 'South' | 'East' | 'West';
+  unprotectedWallCount: number;
+  overallVulnerabilityScore: number;
+  activeSiegeActive: boolean;
+  activeSiegeLabel: string | null;
+  tacticalSummary: string;
+  sandbagAction: Wave42FortificationActionAvailability;
+  wallReinforceAction: Wave42FortificationActionAvailability;
+}
+
+export interface Wave42FortificationActionResult {
+  ok: boolean;
+  kind: Wave42FortificationActionKind;
+  tx: number;
+  ty: number;
+  costPaid: { wood: number; steel: number };
+  shortfall: { wood: number; steel: number };
+  coverPct: number | null;
+  hpAfter: number | null;
+  maxHpAfter: number | null;
+  armorTierLabel: string | null;
+  chronicleEntry: string | null;
+  message: string;
+}
+
+export const WAVE42_SANDBAG_COST = { wood: 10, steel: 5 } as const;
+export const WAVE42_WALL_REINFORCE_COST = { wood: 0, steel: 15 } as const;
+
+type Wave42StateWithLivingExpansion = GameState & {
+  livingExpansion?: {
+    cityQuarters?: unknown;
+    strategicSiege?: unknown;
+  };
+  wave41StrategicSiege?: unknown;
+};
+
+interface Wave42QuarterRecord {
+  id: DistrictQuarterId;
+  name: DistrictQuarterName;
+  score: number;
+  tier: 1 | 2 | 3 | 4;
+  tierLabel: string;
+  structureCount: number;
+  anchor: { x: number; y: number } | null;
+}
+
+const WAVE42_QUARTER_DISPLAY_NAMES: Record<DistrictQuarterId, DistrictQuarterName> = {
+  residential_estate: 'Residential Estate Quarter',
+  industrial_forge: 'Industrial Forge Quarter',
+  biotech_research: 'Biotech & Research Quarter',
+  fortified_bastion: 'Fortified Bastion Perimeter',
+};
+
+const WAVE42_RESIDENTIAL_STRUCTURES: ReadonlySet<string> = new Set([
+  'bed',
+  'double_bed',
+  'royal_bed',
+  'dresser',
+  'end_table',
+  'table',
+  'tavern_bar',
+  'hearth_cafe',
+  'game_hall',
+  'horseshoe_pin',
+  'chess_table',
+  'billiards_table',
+  'lamp',
+  'torch',
+  'shelf',
+  'campfire',
+  'heater',
+  'cooler',
+  'passive_cooler',
+  'vent',
+]);
+
+const WAVE42_INDUSTRIAL_STRUCTURES: ReadonlySet<string> = new Set([
+  'forge',
+  'mill',
+  'loom',
+  'sewing_table',
+  'stove',
+  'stonecutter',
+  'machining_table',
+  'tool_cabinet',
+  'butcher_table',
+  'nutrient_paste',
+  'brewery',
+  'biofuel_refinery',
+  'fabrication_bench',
+  'electric_smelter',
+  'deep_drill',
+  'art_bench',
+  'wood_generator',
+  'chemfuel_generator',
+  'wind_turbine',
+  'watermill_generator',
+  'geothermal_generator',
+  'solar_panel',
+  'battery',
+  'power_switch',
+  'vanometric_cell',
+]);
+
+const WAVE42_BIOTECH_STRUCTURES: ReadonlySet<string> = new Set([
+  'research_bench',
+  'multi_analyzer',
+  'herb_bench',
+  'drug_lab',
+  'med_bed',
+  'hospital_bed',
+  'vitals_monitor',
+  'hydroponics_basin',
+  'sun_lamp',
+  'comms_console',
+  'orbital_beacon',
+  'ship_reactor',
+  'ship_beam',
+  'ship_engine',
+  'ship_ai_core',
+  'ship_casket',
+]);
+
+const WAVE42_BASTION_STRUCTURES: ReadonlySet<string> = new Set([
+  'wood_wall',
+  'stone_wall',
+  'steel_wall',
+  'plasteel_wall',
+  'door',
+  'autodoor',
+  'sandbag',
+  'barricade',
+  'turret',
+  'mini_turret',
+  'autocannon_turret',
+  'uranium_slug_turret',
+  'firefoam_turret',
+  'rocketswarm_launcher',
+  'mortar',
+  'mortar_battery',
+  'spike_trap',
+  'ied_he',
+  'ied_emp',
+  'ied_firefoam',
+  'ied_incendiary',
+  'ied_smoke',
+]);
+
+const WAVE42_TURRET_RANGES: Record<string, number> = {
+  turret: 10,
+  mini_turret: 10,
+  autocannon_turret: 15,
+  uranium_slug_turret: 18,
+  firefoam_turret: 8,
+  rocketswarm_launcher: 14,
+};
+
+function formatWave42QuarterTier(tier: DistrictQuarterTier | number | undefined, score: number): {
+  num: 1 | 2 | 3 | 4;
+  label: string;
+} {
+  if (tier === 'metropolitan' || tier === 4 || score >= 85) {
+    return { num: 4, label: 'Tier 4 · Metropolitan' };
+  }
+  if (tier === 'established' || tier === 3 || score >= 60) {
+    return { num: 3, label: 'Tier 3 · Established' };
+  }
+  if (tier === 'developing' || tier === 2 || score >= 30) {
+    return { num: 2, label: 'Tier 2 · Developing' };
+  }
+  return { num: 1, label: 'Tier 1 · Nascent' };
+}
+
+function formatWave42Flank(flank: SiegeFlank): 'North' | 'South' | 'East' | 'West' {
+  switch (flank) {
+    case 'N':
+      return 'North';
+    case 'S':
+      return 'South';
+    case 'E':
+      return 'East';
+    case 'W':
+    default:
+      return 'West';
+  }
+}
+
+function formatWave42RaidPhase(phase: StrategicRaidPhase): string {
+  switch (phase) {
+    case 'approaching':
+      return 'Approaching';
+    case 'staging':
+      return 'Staging Camp';
+    case 'shelling':
+      return 'Mortar Shelling';
+    case 'sapping_wall':
+      return 'Sapping Perimeter';
+    case 'breaching_drop':
+      return 'Drop-Pod Breach';
+    case 'assaulting':
+      return 'Active Assault';
+    case 'counter_battered':
+      return 'Counter-Battered';
+    case 'repelled':
+    default:
+      return 'Repelled';
+  }
+}
+
+function normalizeWave42QuarterId(raw: unknown): DistrictQuarterId | null {
+  if (
+    raw === 'residential_estate' ||
+    raw === 'industrial_forge' ||
+    raw === 'biotech_research' ||
+    raw === 'fortified_bastion'
+  ) {
+    return raw;
+  }
+  return null;
+}
+
+function readWave42QuarterRecords(state: GameState): {
+  records: Wave42QuarterRecord[];
+  source: 'snapshot' | 'evaluated';
+} {
+  const aug = state as Wave42StateWithLivingExpansion;
+  const rawSnap = aug.livingExpansion?.cityQuarters;
+  let evaluated: ReturnType<typeof evaluateColonyDistrictQuarters> | null = null;
+  try {
+    evaluated = evaluateColonyDistrictQuarters(state);
+  } catch {
+    evaluated = null;
+  }
+  const evalById = new Map<DistrictQuarterId, NonNullable<typeof evaluated>['quarters'][number]>();
+  if (evaluated) {
+    for (const q of evaluated.quarters) {
+      evalById.set(q.id, q);
+    }
+  }
+
+  if (rawSnap && typeof rawSnap === 'object') {
+    const obj = rawSnap as Record<string, unknown>;
+    const list = Array.isArray(obj.quarters)
+      ? obj.quarters
+      : Array.isArray(obj.q)
+        ? obj.q
+        : null;
+    if (list && list.length > 0) {
+      const parsed: Wave42QuarterRecord[] = [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const id = normalizeWave42QuarterId(rec.id ?? rec.i);
+        if (!id) continue;
+        const fallback = evalById.get(id);
+        const rawScore =
+          typeof rec.score === 'number'
+            ? rec.score
+            : typeof rec.s === 'number'
+              ? rec.s
+              : fallback?.score ?? 0;
+        const score = Math.max(0, Math.min(100, Math.round(rawScore)));
+        const rawTier =
+          (rec.tier as DistrictQuarterTier | number | undefined) ??
+          (rec.t as DistrictQuarterTier | number | undefined) ??
+          fallback?.tier;
+        const tierInfo = formatWave42QuarterTier(rawTier, score);
+        let anchor: { x: number; y: number } | null = fallback?.anchor ?? null;
+        if (
+          rec.anchor &&
+          typeof rec.anchor === 'object' &&
+          typeof (rec.anchor as Record<string, unknown>).x === 'number' &&
+          typeof (rec.anchor as Record<string, unknown>).y === 'number'
+        ) {
+          anchor = {
+            x: Math.round((rec.anchor as Record<string, unknown>).x as number),
+            y: Math.round((rec.anchor as Record<string, unknown>).y as number),
+          };
+        } else if (typeof rec.x === 'number' && typeof rec.y === 'number') {
+          anchor = { x: Math.round(rec.x), y: Math.round(rec.y) };
+        }
+        const structureCount =
+          typeof rec.structureCount === 'number'
+            ? rec.structureCount
+            : typeof rec.c === 'number'
+              ? rec.c
+              : fallback?.structureCount ?? 0;
+        parsed.push({
+          id,
+          name: WAVE42_QUARTER_DISPLAY_NAMES[id],
+          score,
+          tier: tierInfo.num,
+          tierLabel: tierInfo.label,
+          structureCount,
+          anchor,
+        });
+      }
+      if (parsed.length > 0) {
+        return { records: parsed, source: 'snapshot' };
+      }
+    }
+  }
+
+  return {
+    records: (evaluated?.quarters ?? []).map((q) => {
+      const tierInfo = formatWave42QuarterTier(q.tier, q.score);
+      return {
+        id: q.id,
+        name: q.name,
+        score: q.score,
+        tier: tierInfo.num,
+        tierLabel: tierInfo.label,
+        structureCount: q.structureCount,
+        anchor: q.anchor,
+      };
+    }),
+    source: 'evaluated',
+  };
+}
+
+function readWave42PassiveSiegeState(state: GameState): StrategicSiegeState | null {
+  const aug = state as Wave42StateWithLivingExpansion;
+  const raw = aug.livingExpansion?.strategicSiege ?? aug.wave41StrategicSiege;
+  if (!raw) return null;
+  if (
+    typeof raw === 'object' &&
+    raw !== null &&
+    'activeRaid' in (raw as Record<string, unknown>) &&
+    'version' in (raw as Record<string, unknown>)
+  ) {
+    return raw as StrategicSiegeState;
+  }
+  return deserializeStrategicSiegeState(raw);
+}
+
+function buildWave42TacticalSnapshot(state: GameState): {
+  snapshot: ColonyTacticalSnapshot;
+  wallSet: Set<string>;
+} {
+  const walls: ColonyPerimeterWall[] = [];
+  const turrets: ColonyTurretSensor[] = [];
+  const interiorTargets: ColonyInteriorTarget[] = [];
+  const wallSet = new Set<string>();
+  let gridPowered = false;
+  try {
+    const power = getColonyPower(state);
+    const solarFlare = state.weather?.type === 'solar_flare';
+    gridPowered = !solarFlare && (power.powered || power.generated > 0);
+  } catch {
+    gridPowered = false;
+  }
+
+  for (let y = 0; y < state.height; y++) {
+    const row = state.tiles[y];
+    if (!row) continue;
+    for (let x = 0; x < state.width; x++) {
+      const st = row[x]?.structure;
+      if (!st || (st.hp ?? 0) <= 0) continue;
+      const stType = st.type as string;
+      if (
+        stType === 'wood_wall' ||
+        stType === 'stone_wall' ||
+        stType === 'steel_wall' ||
+        stType === 'plasteel_wall'
+      ) {
+        const material: WallMaterialKind =
+          stType === 'plasteel_wall'
+            ? 'plasteel'
+            : stType === 'steel_wall' || isReinforcedSteelCitadelWall(st)
+              ? 'steel'
+              : stType === 'stone_wall'
+                ? 'stone'
+                : 'wood';
+        walls.push({
+          id: `w_${x}_${y}`,
+          x,
+          y,
+          hp: Math.max(1, Math.round(st.hp)),
+          maxHp: Math.max(1, Math.round(st.maxHp || st.hp)),
+          material,
+          isPerimeter: true,
+        });
+        wallSet.add(`${x},${y}`);
+      } else if (stType in WAVE42_TURRET_RANGES) {
+        turrets.push({
+          id: `t_${x}_${y}`,
+          x,
+          y,
+          range: WAVE42_TURRET_RANGES[stType],
+          enabled: !st.brokenDown && !st.switchOff,
+          powered: gridPowered,
+        });
+      } else if (stType === 'bed' || stType === 'double_bed' || stType === 'royal_bed') {
+        interiorTargets.push({ id: `bed_${x}_${y}`, kind: 'bedroom', x, y, value: 80 });
+      } else if (stType === 'shelf') {
+        interiorTargets.push({ id: `dep_${x}_${y}`, kind: 'depot', x, y, value: 90 });
+      } else if (stType === 'med_bed' || stType === 'hospital_bed') {
+        interiorTargets.push({ id: `med_${x}_${y}`, kind: 'hospital', x, y, value: 95 });
+      } else if (stType === 'battery') {
+        interiorTargets.push({ id: `bat_${x}_${y}`, kind: 'battery', x, y, value: 75 });
+      } else if (BREAKABLE_POWER_GENERATORS.has(stType) || stType === 'solar_panel') {
+        interiorTargets.push({ id: `gen_${x}_${y}`, kind: 'generator', x, y, value: 85 });
+      }
+    }
+  }
+
+  const shieldBeltWearers: ColonyShieldBeltWearer[] = [];
+  for (const pawn of state.pawns ?? []) {
+    if (!pawn || pawn.dead || pawn.faction !== 'colony') continue;
+    const belt = (
+      pawn as unknown as {
+        shieldBelt?: { energy?: number; maxEnergy?: number };
+      }
+    ).shieldBelt;
+    if (belt && (belt.energy ?? 0) > 0 && (belt.maxEnergy ?? 0) > 0) {
+      shieldBeltWearers.push({
+        id: pawn.id,
+        name: pawn.name,
+        x: Math.round(pawn.x),
+        y: Math.round(pawn.y),
+        shieldHp: Math.round(belt.energy ?? 0),
+        shieldMaxHp: Math.round(belt.maxEnergy ?? 0),
+      });
+    }
+  }
+
+  return {
+    snapshot: {
+      width: Math.max(16, Math.floor(state.width || 40)),
+      height: Math.max(16, Math.floor(state.height || 30)),
+      walls,
+      turrets,
+      interiorTargets,
+      shieldBeltWearers,
+    },
+    wallSet,
+  };
+}
+
+function classifyWave42StructureQuarter(stType: string | undefined): DistrictQuarterId | null {
+  if (!stType) return null;
+  if (WAVE42_BASTION_STRUCTURES.has(stType)) return 'fortified_bastion';
+  if (WAVE42_BIOTECH_STRUCTURES.has(stType)) return 'biotech_research';
+  if (WAVE42_INDUSTRIAL_STRUCTURES.has(stType)) return 'industrial_forge';
+  if (WAVE42_RESIDENTIAL_STRUCTURES.has(stType)) return 'residential_estate';
+  return null;
+}
+
+function formatWave42Shortfall(shortfall: { wood: number; steel: number }): string {
+  const parts: string[] = [];
+  if (shortfall.wood > 0) parts.push(`${shortfall.wood} Wood`);
+  if (shortfall.steel > 0) parts.push(`${shortfall.steel} Steel`);
+  return parts.join(', ');
+}
+
+function appendWave42Chronicle(
+  state: GameState,
+  title: string,
+  detail: string,
+  tx: number,
+  ty: number
+): string {
+  const day = Math.max(1, Math.floor(state.day ?? 1));
+  const hourVal = Number.isFinite(state.hour) ? state.hour : 12;
+  const hh = String(Math.floor(hourVal) % 24).padStart(2, '0');
+  const mm = String(Math.floor((hourVal % 1) * 60)).padStart(2, '0');
+  const line = `D${day} ${hh}:${mm} — ${title}: ${detail}`;
+  if (!Array.isArray(state.eventLog)) state.eventLog = [];
+  state.eventLog.unshift(line);
+  if (state.eventLog.length > 24) state.eventLog.length = 24;
+
+  if (!Array.isArray(state.eventHistory)) state.eventHistory = [];
+  state.eventHistory.unshift({
+    id: `w42_fort_${day}_${tx}_${ty}_${state.eventHistory.length + 1}`,
+    day,
+    hour: hourVal,
+    severity: 'good',
+    title,
+    detail,
+    focusX: tx,
+    focusY: ty,
+  });
+  if (state.eventHistory.length > 60) state.eventHistory.length = 60;
+  return line;
+}
+
+/**
+ * Pure zero-mutation view-model identifying the tile's named City Quarter
+ * (or Frontier Outskirts), tactical siege defense coverage, and 1-tap paid
+ * fortification readiness.
+ */
+export function buildWave42TileDistrictFortViewModel(
+  state: GameState,
+  x: number,
+  y: number
+): Wave42TileDistrictFortViewModel | null {
+  if (!isValidGrid(state) || x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    return null;
+  }
+  const tile = state.tiles[y]?.[x];
+  if (!tile) return null;
+
+  // 1. Identify named City Quarter (or Frontier Outskirts)
+  const { records, source } = readWave42QuarterRecords(state);
+  const directQuarterId = classifyWave42StructureQuarter(tile.structure?.type as string | undefined);
+  let matchedQuarter: Wave42QuarterRecord | null = null;
+  if (directQuarterId) {
+    matchedQuarter = records.find((q) => q.id === directQuarterId) ?? null;
+  }
+  if (!matchedQuarter) {
+    let bestDist = Infinity;
+    for (const q of records) {
+      if (!q.anchor || q.structureCount <= 0) continue;
+      const dist = Math.hypot(q.anchor.x - x, q.anchor.y - y);
+      if (dist <= 7 && dist < bestDist) {
+        bestDist = dist;
+        matchedQuarter = q;
+      }
+    }
+  }
+
+  const quarterId: DistrictQuarterId | null = matchedQuarter ? matchedQuarter.id : null;
+  const quarterName: DistrictQuarterName | 'Frontier Outskirts' = matchedQuarter
+    ? matchedQuarter.name
+    : 'Frontier Outskirts';
+  const quarterTier: 0 | 1 | 2 | 3 | 4 = matchedQuarter ? matchedQuarter.tier : 0;
+  const quarterTierLabel = matchedQuarter ? matchedQuarter.tierLabel : 'Unzoned';
+  const quarterScore = matchedQuarter ? matchedQuarter.score : 0;
+
+  // 2. Tactical Siege Defense coverage via analyzeColonyWeaknesses + passive strategicSiege
+  const { snapshot, wallSet } = buildWave42TacticalSnapshot(state);
+  const weakness = analyzeColonyWeaknesses(snapshot);
+  const activeTurrets = snapshot.turrets.filter((t) => t.enabled && t.powered !== false);
+  const wallTargetEntry = weakness.rankedSapperTargets.find((t) => t.x === x && t.y === y);
+  const turretCoverageCount = wallTargetEntry
+    ? wallTargetEntry.turretCoverageCount
+    : countTurretCoverageAtTile(x, y, activeTurrets, wallSet);
+
+  const siegeState = readWave42PassiveSiegeState(state);
+  const activeRaid =
+    siegeState?.activeRaid && siegeState.activeRaid.phase !== 'repelled'
+      ? siegeState.activeRaid
+      : null;
+
+  const activeSiegeActive = Boolean(activeRaid);
+  const activeSiegeLabel = activeRaid
+    ? `${STRATEGIC_RAID_ARCHETYPE_CATALOG[activeRaid.archetype].label} · ${formatWave42Flank(activeRaid.flank)} Flank (${formatWave42RaidPhase(activeRaid.phase)})`
+    : null;
+
+  const defenseCoverageBadge: Wave42DefenseCoverageBadge = activeSiegeActive
+    ? 'Active Siege Threat'
+    : turretCoverageCount > 0
+      ? 'Bastion Covered'
+      : 'Turret Blind Spot';
+
+  const weakestFlankLabel = formatWave42Flank(weakness.weakestFlank);
+  let tacticalSummary: string;
+  if (activeRaid && activeSiegeLabel) {
+    tacticalSummary = `${activeSiegeLabel} · ${turretCoverageCount > 0 ? `${turretCoverageCount} active turret fire cone${turretCoverageCount === 1 ? '' : 's'} covering tile` : 'Tile sits outside active turret fire cones'}.`;
+  } else if (turretCoverageCount > 0) {
+    tacticalSummary = `Covered by ${turretCoverageCount} active turret fire cone${turretCoverageCount === 1 ? '' : 's'} · Weakest colony flank: ${weakestFlankLabel} (${weakness.unprotectedWallCount} unguarded wall${weakness.unprotectedWallCount === 1 ? '' : 's'}).`;
+  } else {
+    tacticalSummary = `No active turret fire cone covers this tile · Weakest colony flank: ${weakestFlankLabel} (${weakness.unprotectedWallCount} unguarded wall${weakness.unprotectedWallCount === 1 ? '' : 's'}).`;
+  }
+
+  // 3. Paid 1-tap fortification action readiness (zero freebies)
+  const woodAvail = Math.max(0, Math.floor(state.resources?.wood ?? 0));
+  const steelAvail = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+  const ended = Boolean(state.gameOver || state.victory);
+  const onFire = (tile.fire ?? 0) > 0;
+  const deconstructing = tile.designation === 'deconstruct';
+
+  const sandbagShortfall = {
+    wood: Math.max(0, WAVE42_SANDBAG_COST.wood - woodAvail),
+    steel: Math.max(0, WAVE42_SANDBAG_COST.steel - steelAvail),
+  };
+  const emptyBuildable =
+    !tile.structure &&
+    !tile.blueprint &&
+    tile.terrain !== 'water' &&
+    tile.natural === 'none' &&
+    !onFire;
+
+  let sandbagDisabledReason: string | null = null;
+  if (ended) sandbagDisabledReason = 'Campaign has ended';
+  else if (onFire) sandbagDisabledReason = 'Extinguish fire first';
+  else if (!emptyBuildable) sandbagDisabledReason = 'Requires open buildable ground';
+  else if (sandbagShortfall.wood > 0 || sandbagShortfall.steel > 0) {
+    sandbagDisabledReason = `Short ${formatWave42Shortfall(sandbagShortfall)}`;
+  }
+
+  const sandbagAction: Wave42FortificationActionAvailability = {
+    kind: 'sandbag',
+    label: 'Emplace Sandbag',
+    costLabel: `${WAVE42_SANDBAG_COST.wood} Wood, ${WAVE42_SANDBAG_COST.steel} Steel`,
+    cost: { ...WAVE42_SANDBAG_COST },
+    shortfall: sandbagShortfall,
+    applicable: emptyBuildable,
+    canExecute: emptyBuildable && sandbagDisabledReason === null,
+    disabledReason: sandbagDisabledReason,
+  };
+
+  const st = tile.structure;
+  const reinforceableWall =
+    Boolean(st && (st.type === 'wood_wall' || st.type === 'stone_wall')) &&
+    !deconstructing &&
+    !onFire;
+  const reinforceShortfall = {
+    wood: 0,
+    steel: Math.max(0, WAVE42_WALL_REINFORCE_COST.steel - steelAvail),
+  };
+
+  let reinforceDisabledReason: string | null = null;
+  if (ended) reinforceDisabledReason = 'Campaign has ended';
+  else if (onFire) reinforceDisabledReason = 'Extinguish fire first';
+  else if (deconstructing) reinforceDisabledReason = 'Cancel deconstruction first';
+  else if (!reinforceableWall) reinforceDisabledReason = 'Requires Wood or Stone Wall';
+  else if (reinforceShortfall.steel > 0) {
+    reinforceDisabledReason = `Short ${formatWave42Shortfall(reinforceShortfall)}`;
+  }
+
+  const wallReinforceAction: Wave42FortificationActionAvailability = {
+    kind: 'wall_reinforce',
+    label: 'Reinforce Wall Armor',
+    costLabel: `${WAVE42_WALL_REINFORCE_COST.steel} Steel`,
+    cost: { ...WAVE42_WALL_REINFORCE_COST },
+    shortfall: reinforceShortfall,
+    applicable: reinforceableWall,
+    canExecute: reinforceableWall && reinforceDisabledReason === null,
+    disabledReason: reinforceDisabledReason,
+  };
+
+  return {
+    tx: x,
+    ty: y,
+    quarterId,
+    quarterName,
+    quarterTier,
+    quarterTierLabel,
+    quarterScore,
+    quarterSource: source,
+    defenseCoverageBadge,
+    turretCoverageCount,
+    weakestFlank: weakness.weakestFlank,
+    weakestFlankLabel,
+    unprotectedWallCount: weakness.unprotectedWallCount,
+    overallVulnerabilityScore: weakness.overallVulnerabilityScore,
+    activeSiegeActive,
+    activeSiegeLabel,
+    tacticalSummary,
+    sandbagAction,
+    wallReinforceAction,
+  };
+}
+
+/**
+ * 1-tap paid zero-freebie tile fortification action:
+ * - `'sandbag'`: 10 Wood + 5 Steel on empty buildable tile -> places sandbag (55% cover)
+ * - `'wall_reinforce'`: 15 Steel on existing wood/stone wall -> upgrades/repairs wall HP + armor
+ * Strictly zero mutation on shortfall or invalid target; logs to Chronicle on success.
+ */
+export function buildWave42TileFortificationAction(
+  state: GameState,
+  x: number,
+  y: number,
+  kind: Wave42FortificationActionKind
+): Wave42FortificationActionResult {
+  const zero = { wood: 0, steel: 0 };
+  if (!isValidGrid(state) || x < 0 || y < 0 || x >= state.width || y >= state.height) {
+    return {
+      ok: false,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: zero,
+      shortfall: zero,
+      coverPct: null,
+      hpAfter: null,
+      maxHpAfter: null,
+      armorTierLabel: null,
+      chronicleEntry: null,
+      message: 'Selected tile is out of bounds.',
+    };
+  }
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: zero,
+      shortfall: zero,
+      coverPct: null,
+      hpAfter: null,
+      maxHpAfter: null,
+      armorTierLabel: null,
+      chronicleEntry: null,
+      message: 'Campaign has ended.',
+    };
+  }
+
+  const tile = state.tiles[y]?.[x];
+  if (!tile) {
+    return {
+      ok: false,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: zero,
+      shortfall: zero,
+      coverPct: null,
+      hpAfter: null,
+      maxHpAfter: null,
+      armorTierLabel: null,
+      chronicleEntry: null,
+      message: 'Tile not found.',
+    };
+  }
+  if ((tile.fire ?? 0) > 0) {
+    return {
+      ok: false,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: zero,
+      shortfall: zero,
+      coverPct: null,
+      hpAfter: null,
+      maxHpAfter: null,
+      armorTierLabel: null,
+      chronicleEntry: null,
+      message: 'Extinguish fire before fortifying this tile.',
+    };
+  }
+
+  const woodAvail = Math.max(0, Math.floor(state.resources?.wood ?? 0));
+  const steelAvail = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+
+  if (kind === 'sandbag') {
+    const emptyBuildable =
+      !tile.structure &&
+      !tile.blueprint &&
+      tile.terrain !== 'water' &&
+      tile.natural === 'none';
+    if (!emptyBuildable) {
+      return {
+        ok: false,
+        kind,
+        tx: x,
+        ty: y,
+        costPaid: zero,
+        shortfall: zero,
+        coverPct: null,
+        hpAfter: null,
+        maxHpAfter: null,
+        armorTierLabel: null,
+        chronicleEntry: null,
+        message: 'Sandbags require an open buildable ground tile.',
+      };
+    }
+
+    const shortfall = {
+      wood: Math.max(0, WAVE42_SANDBAG_COST.wood - woodAvail),
+      steel: Math.max(0, WAVE42_SANDBAG_COST.steel - steelAvail),
+    };
+    if (shortfall.wood > 0 || shortfall.steel > 0) {
+      return {
+        ok: false,
+        kind,
+        tx: x,
+        ty: y,
+        costPaid: zero,
+        shortfall,
+        coverPct: null,
+        hpAfter: null,
+        maxHpAfter: null,
+        armorTierLabel: null,
+        chronicleEntry: null,
+        message: `Insufficient resources for Sandbag (short ${formatWave42Shortfall(shortfall)}).`,
+      };
+    }
+
+    state.resources.wood = woodAvail - WAVE42_SANDBAG_COST.wood;
+    state.resources.steel = steelAvail - WAVE42_SANDBAG_COST.steel;
+    tile.structure = {
+      type: 'sandbag',
+      hp: SIEGE_SANDBAG_MAX_HP,
+      maxHp: SIEGE_SANDBAG_MAX_HP,
+    };
+    state.gridVersion = (state.gridVersion ?? 0) + 1;
+    const detail = `Sandbag Barricade (${SIEGE_SANDBAG_COVER_PCT}% cover) emplaced at (${x}, ${y}) for ${WAVE42_SANDBAG_COST.wood} Wood, ${WAVE42_SANDBAG_COST.steel} Steel.`;
+    const chronicleEntry = appendWave42Chronicle(state, 'Bastion Fortification', detail, x, y);
+    return {
+      ok: true,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: { ...WAVE42_SANDBAG_COST },
+      shortfall: zero,
+      coverPct: SIEGE_SANDBAG_COVER_PCT,
+      hpAfter: SIEGE_SANDBAG_MAX_HP,
+      maxHpAfter: SIEGE_SANDBAG_MAX_HP,
+      armorTierLabel: `${SIEGE_SANDBAG_COVER_PCT}% Cover Barricade`,
+      chronicleEntry,
+      message: `Emplaced Sandbag Barricade (${SIEGE_SANDBAG_COVER_PCT}% cover, -10 Wood, -5 Steel).`,
+    };
+  }
+
+  // kind === 'wall_reinforce'
+  if (tile.designation === 'deconstruct') {
+    return {
+      ok: false,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: zero,
+      shortfall: zero,
+      coverPct: null,
+      hpAfter: null,
+      maxHpAfter: null,
+      armorTierLabel: null,
+      chronicleEntry: null,
+      message: 'Cancel deconstruction before reinforcing this wall.',
+    };
+  }
+  const st = tile.structure;
+  if (!st || (st.type !== 'wood_wall' && st.type !== 'stone_wall')) {
+    return {
+      ok: false,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: zero,
+      shortfall: zero,
+      coverPct: null,
+      hpAfter: null,
+      maxHpAfter: null,
+      armorTierLabel: null,
+      chronicleEntry: null,
+      message: 'Wall reinforcement requires an existing Wood or Stone Wall.',
+    };
+  }
+
+  const shortfall = {
+    wood: 0,
+    steel: Math.max(0, WAVE42_WALL_REINFORCE_COST.steel - steelAvail),
+  };
+  if (shortfall.steel > 0) {
+    return {
+      ok: false,
+      kind,
+      tx: x,
+      ty: y,
+      costPaid: zero,
+      shortfall,
+      coverPct: null,
+      hpAfter: null,
+      maxHpAfter: null,
+      armorTierLabel: null,
+      chronicleEntry: null,
+      message: `Insufficient Steel to reinforce wall (short ${formatWave42Shortfall(shortfall)}).`,
+    };
+  }
+
+  state.resources.steel = steelAvail - WAVE42_WALL_REINFORCE_COST.steel;
+  const wasWood = st.type === 'wood_wall';
+  if (wasWood) {
+    st.type = 'stone_wall';
+    const nextMaxHp = Math.max(380, (st.maxHp ?? 140) + 240);
+    st.maxHp = nextMaxHp;
+    st.hp = nextMaxHp;
+    st.qualityTitle = 'Steel-Braced Masonry';
+  } else {
+    const nextMaxHp = Math.min(660, Math.max(540, (st.maxHp ?? 340) + 120));
+    st.maxHp = nextMaxHp;
+    st.hp = nextMaxHp;
+    st.qualityTitle = 'Bastion Steel Armor';
+  }
+  state.gridVersion = (state.gridVersion ?? 0) + 1;
+  const armorTierLabel = st.qualityTitle ?? 'Bastion Steel Armor';
+  const detail = `Reinforced perimeter wall at (${x}, ${y}) to ${armorTierLabel} (${st.hp}/${st.maxHp} HP) for ${WAVE42_WALL_REINFORCE_COST.steel} Steel.`;
+  const chronicleEntry = appendWave42Chronicle(state, 'Bastion Fortification', detail, x, y);
+  return {
+    ok: true,
+    kind,
+    tx: x,
+    ty: y,
+    costPaid: { ...WAVE42_WALL_REINFORCE_COST },
+    shortfall: zero,
+    coverPct: COVER_WALL_CORNER_PEEK_PCT,
+    hpAfter: st.hp,
+    maxHpAfter: st.maxHp,
+    armorTierLabel,
+    chronicleEntry,
+    message: `Reinforced wall to ${armorTierLabel} (${st.hp} HP, -15 Steel).`,
+  };
+}
+
 export interface TileContextCardProps {
   state: GameState;
   tx: number;
@@ -3473,7 +4428,34 @@ export function TileContextCard({
     state.weather?.type,
   ]);
 
+  const livingExpansionWave42 = (state as unknown as Wave42StateWithLivingExpansion)
+    ?.livingExpansion;
+
+  const wave42Vm = useMemo(() => {
+    if (!vm) return null;
+    return buildWave42TileDistrictFortViewModel(state, tx, ty);
+  }, [
+    state,
+    vm,
+    tx,
+    ty,
+    actionTick,
+    state.gridVersion,
+    livingExpansionWave42?.cityQuarters,
+    livingExpansionWave42?.strategicSiege,
+    state.resources.wood,
+    state.resources.steel,
+    state.weather?.type,
+  ]);
+
   if (!vm) return null;
+
+  const handleWave42FortificationAction = (kind: Wave42FortificationActionKind) => {
+    const res = buildWave42TileFortificationAction(state, tx, ty, kind);
+    setMachineFeedback({ ok: res.ok, text: res.message });
+    setActionTick((t) => t + 1);
+    if (res.ok) onMutate?.();
+  };
 
   const handleWave36RefuelCooler = (coolerUid: string) => {
     const res = executeWave36RefuelPassiveCooler(state, coolerUid);
@@ -4699,6 +5681,91 @@ export function TileContextCard({
               }`}
             >
               {machineFeedback.text}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Wave 42: District Quarter & Siege Fortification Tile Inspector */}
+      {wave42Vm && (
+        <div
+          data-testid="wave42-tile-district-card"
+          className="rounded-lg bg-[#11191C]/85 border border-[#E8AD55]/45 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+            <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2] min-w-0">
+              <Shield className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+              <span data-testid="wave42-tile-quarter-name" className="break-words">
+                {wave42Vm.quarterName}
+              </span>
+            </span>
+            <span
+              data-testid="wave42-tile-siege-badge"
+              className={`inline-flex items-center self-start sm:self-auto px-1.5 py-0.5 rounded-md border text-[10px] font-bold leading-none shrink-0 ${
+                wave42Vm.defenseCoverageBadge === 'Active Siege Threat'
+                  ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                  : wave42Vm.defenseCoverageBadge === 'Bastion Covered'
+                    ? 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                    : 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+              }`}
+            >
+              {wave42Vm.defenseCoverageBadge}
+            </span>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[#AEC0C1] min-w-0">
+            <span data-testid="wave42-tile-quarter-tier" className="font-semibold text-[#C9D6D9] break-words">
+              {wave42Vm.quarterTierLabel}
+              {wave42Vm.quarterTier > 0 ? ` · Score ${wave42Vm.quarterScore}/100` : ''}
+            </span>
+            <span className="rf-nums shrink-0 text-[#98DBEC]">
+              Turrets Covering: {wave42Vm.turretCoverageCount}
+            </span>
+          </div>
+
+          <p className="text-[#AEC0C1] leading-snug break-words">
+            {wave42Vm.tacticalSummary}
+          </p>
+
+          {(wave42Vm.sandbagAction.applicable || wave42Vm.wallReinforceAction.applicable) && (
+            <div className="flex flex-col sm:flex-row gap-1.5 pt-0.5">
+              {wave42Vm.sandbagAction.applicable && (
+                <button
+                  type="button"
+                  data-testid="wave42-tile-fort-sandbag-btn"
+                  disabled={!wave42Vm.sandbagAction.canExecute}
+                  title={
+                    wave42Vm.sandbagAction.disabledReason ??
+                    `${wave42Vm.sandbagAction.label} (${wave42Vm.sandbagAction.costLabel})`
+                  }
+                  onClick={() => handleWave42FortificationAction('sandbag')}
+                  className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span>
+                    {wave42Vm.sandbagAction.label} ({wave42Vm.sandbagAction.costLabel})
+                  </span>
+                </button>
+              )}
+
+              {wave42Vm.wallReinforceAction.applicable && (
+                <button
+                  type="button"
+                  data-testid="wave42-tile-fort-reinforce-btn"
+                  disabled={!wave42Vm.wallReinforceAction.canExecute}
+                  title={
+                    wave42Vm.wallReinforceAction.disabledReason ??
+                    `${wave42Vm.wallReinforceAction.label} (${wave42Vm.wallReinforceAction.costLabel})`
+                  }
+                  onClick={() => handleWave42FortificationAction('wall_reinforce')}
+                  className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5"
+                >
+                  <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                  <span>
+                    {wave42Vm.wallReinforceAction.label} ({wave42Vm.wallReinforceAction.costLabel})
+                  </span>
+                </button>
+              )}
             </div>
           )}
         </div>
