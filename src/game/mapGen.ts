@@ -1,8 +1,20 @@
 import { surveyLandscape } from './landscape';
-import { simulationRandom, simulationId } from './simulation';
+import { runWithClock, simulationRandom, simulationId } from './simulation';
 import { appearanceSeed, freezeAppearance, type HeroKey } from './character/appearance';
 import { mealCast, professions, trainCandidate } from './crew';
 import { newAutonomy } from './ai/planTypes';
+import { getSteamGeysers } from './colonyIndex';
+import {
+  EXOPLANET_CATALOG,
+  createOffworldMigrationState,
+  formatPlainAlienBlueprintName,
+  serializeOffworldMigration,
+  type ExoplanetId,
+  type ExoplanetWorldModifiers,
+  type LaunchVesselMode,
+  type NewWorldSeedManifest,
+  type OffworldMigrationState,
+} from './systems/offworldMigration';
 import {
   COLONIST_BACKSTORIES,
   COLONIST_FIRST_NAMES,
@@ -21,9 +33,11 @@ import {
   TRAIT_POOL,
 } from './constants';
 import {
+  BiomeType,
   BodyPartSlot,
   BodyPartState,
   CrashPodAnim,
+  DifficultyType,
   DirectorId,
   EchoColonyRecord,
   GameAlert,
@@ -883,3 +897,1140 @@ export function createInitialGameState(
 
   return state;
 }
+
+// ============================================================================
+// Wave 51 Track 1 — Real Playable New-World Exoplanet Colony Engine
+//
+// Deterministic (0 unseeded RNG, 0 runtime-bridge imports), zero-freebie
+// playable Day-1 World #2+ Exoplanet colony builder with authentic planetary
+// terrain/world modifiers, Interstellar Legacy carryover, compact persistence
+// (< 450 B activeExoplanet, < 1.4 KB offworld), and pure read-only profile
+// inspection. Ordinary World #1 createInitialGameState stays 100% unchanged.
+// ============================================================================
+
+const NEW_WORLD_MAX_FOUNDERS = 6;
+const NEW_WORLD_MAX_ANDROIDS = 3;
+const NEW_WORLD_MAX_BOOKS = 8;
+const NEW_WORLD_MAX_BLUEPRINTS = 14;
+const NEW_WORLD_ACTIVE_PROFILE_MAX_BYTES = 450;
+const NEW_WORLD_OFFWORLD_MAX_BYTES = 1380;
+const VERDANT_GAIA_RICH_SOIL_TARGET = 14;
+const CRYSTALLINE_FORGE_GEOTHERMAL_SPOTS = 2;
+const CRYSTALLINE_FORGE_ORE_TARGET = 10;
+const ARCHON_PRIME_RUIN_SITES = 2;
+
+export interface ActiveExoplanetProfile {
+  id: ExoplanetId;
+  name: string;
+  worldNumber: number;
+  dynastyName: string;
+  vesselMode: Exclude<LaunchVesselMode, 'none'>;
+  originColonyName: string;
+  modifiers: ExoplanetWorldModifiers;
+  booksCarried: number;
+  blueprintsCarried: number;
+  foundersCarried: number;
+  androidsCarried: number;
+  geo?: Array<[number, number]>;
+}
+
+export interface CompactExoplanetAlienTechCarryover {
+  v: 1;
+  decodedBlueprints: string[];
+  xenoAndroids: Array<{ id: string; name: string; chassisTier: string }>;
+  archonSignalResonance: number;
+  archonRuinSites?: Array<[number, number]>;
+}
+
+export interface CompactExoplanetOffworldEnvelope {
+  v: 1;
+  d: number;
+  p: Record<string, unknown>;
+}
+
+export interface CreateExoplanetNewWorldOptions {
+  difficulty?: DifficultyType;
+  colonyName?: string;
+  originColonyName?: string;
+}
+
+interface ExoplanetAugmentedGameState extends GameState {
+  livingExpansion?: {
+    version: number;
+    lastExpansionDay: number;
+    activeExoplanet?: ActiveExoplanetProfile;
+    offworld?: CompactExoplanetOffworldEnvelope;
+    alienTech?: CompactExoplanetAlienTechCarryover;
+    [key: string]: unknown;
+  };
+}
+
+const EXOPLANET_ID_ALIASES: Readonly<Record<string, ExoplanetId>> = {
+  verdant_gaia: 'verdant_gaia',
+  verdant_gaia_iv: 'verdant_gaia',
+  crystalline_forge: 'crystalline_forge',
+  crystalline_forge_ix: 'crystalline_forge',
+  archon_relic_world: 'archon_relic_world',
+  archon_prime: 'archon_relic_world',
+  crimson_frontier: 'crimson_frontier',
+};
+
+const VALID_BIOMES: ReadonlySet<BiomeType> = new Set<BiomeType>(['temperate', 'desert', 'tundra']);
+
+const VESSEL_PLAIN_LABELS: Readonly<Record<Exclude<LaunchVesselMode, 'none'>, string>> = {
+  modular_starship: 'Modular Starship',
+  xeno_drive_gravship: 'Xeno-Drive Gravship',
+  dual_fleet: 'Modular Starship and Xeno-Drive Gravship Fleet',
+};
+
+function resolveCanonicalExoplanetId(rawId: unknown): ExoplanetId | null {
+  if (typeof rawId !== 'string') return null;
+  const key = rawId.trim().toLowerCase();
+  return EXOPLANET_ID_ALIASES[key] ?? null;
+}
+
+function resolveValidVesselMode(rawMode: unknown): Exclude<LaunchVesselMode, 'none'> {
+  if (rawMode === 'xeno_drive_gravship' || rawMode === 'dual_fleet' || rawMode === 'modular_starship') {
+    return rawMode;
+  }
+  return 'modular_starship';
+}
+
+function normalizeExoSeed(seed: number): number {
+  const n = typeof seed === 'number' && Number.isFinite(seed) ? Math.trunc(seed) : 5101;
+  return (n >>> 0) || 5101;
+}
+
+function exoHash32(seed: number, ...parts: readonly (number | string)[]): number {
+  let h = (normalizeExoSeed(seed) ^ 0x811c9dc5) >>> 0;
+  for (const part of parts) {
+    if (typeof part === 'number') {
+      const n = Math.trunc(part) >>> 0;
+      h ^= n & 0xff;
+      h = Math.imul(h, 16777619) >>> 0;
+      h ^= (n >>> 8) & 0xff;
+      h = Math.imul(h, 16777619) >>> 0;
+      h ^= (n >>> 16) & 0xff;
+      h = Math.imul(h, 16777619) >>> 0;
+      h ^= (n >>> 24) & 0xff;
+      h = Math.imul(h, 16777619) >>> 0;
+    } else {
+      for (let i = 0; i < part.length; i += 1) {
+        h ^= part.charCodeAt(i) & 0xff;
+        h = Math.imul(h, 16777619) >>> 0;
+      }
+      h ^= 0xff;
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+  }
+  return h >>> 0;
+}
+
+function sanitizeExoPlainEnglish(text: unknown, fallback: string, maxLen: number): string {
+  if (typeof text !== 'string') return fallback;
+  const cleaned = text
+    .replace(/_/g, ' ')
+    .replace(/[^\x20-\x7e]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen).trim() || fallback;
+}
+
+function sanitizeExoIdentifier(text: unknown, fallback: string, maxLen: number): string {
+  if (typeof text !== 'string') return fallback;
+  const cleaned = text
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+function utf8Bytes(str: string): number {
+  return new TextEncoder().encode(str).length;
+}
+
+function clampFiniteInt(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
+function clampFiniteNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return Math.max(min, Math.min(max, Math.round(num * 100) / 100));
+}
+
+function matchFounderSpecialtySkill(specialty: string | undefined, seed: number, idx: number): SkillKey {
+  const text = (specialty ?? '').toLowerCase();
+  if (/research|science|intellect|xeno|scholar|decode|tech/.test(text)) return 'intellectual';
+  if (/defense|shoot|marksman|marshal|sniper|combat|security|tactic/.test(text)) return 'shooting';
+  if (/melee|warden|guard|brawl|blade|vanguard/.test(text)) return 'melee';
+  if (/build|architect|engineer|construct|smith|craft|forge/.test(text)) return 'construction';
+  if (/mine|geolog|quarry|excavat|ore|drill/.test(text)) return 'mining';
+  if (/farm|grow|botan|agricult|harvest|flora|garden/.test(text)) return 'growing';
+  if (/cook|chef|galley|culinar|kitchen|brew/.test(text)) return 'cooking';
+  if (/medic|doctor|surgeon|heal|triage|nurse/.test(text)) return 'medical';
+  const keys: readonly SkillKey[] = [
+    'shooting',
+    'construction',
+    'growing',
+    'mining',
+    'intellectual',
+    'medical',
+    'cooking',
+    'melee',
+  ];
+  return keys[exoHash32(seed, 'founder_skill', idx) % keys.length];
+}
+
+function buildOccupiedTileSet(state: GameState): Set<number> {
+  const occupied = new Set<number>();
+  const w = state.width;
+  for (const p of state.pawns) {
+    const px = Math.floor(p.x);
+    const py = Math.floor(p.y);
+    if (px >= 0 && py >= 0 && px < w && py < state.height) {
+      occupied.add(py * w + px);
+    }
+  }
+  for (const item of state.groundItems) {
+    const ix = Math.floor(item.x);
+    const iy = Math.floor(item.y);
+    if (ix >= 0 && iy >= 0 && ix < w && iy < state.height) {
+      occupied.add(iy * w + ix);
+    }
+  }
+  return occupied;
+}
+
+function findSafeLandingSpot(
+  state: GameState,
+  preferredX: number,
+  preferredY: number,
+  usedKeys: Set<number>
+): { x: number; y: number } {
+  const w = state.width;
+  const h = state.height;
+  const tryCoord = (tx: number, ty: number): boolean => {
+    if (tx < 2 || ty < 2 || tx >= w - 2 || ty >= h - 2) return false;
+    const key = ty * w + tx;
+    if (usedKeys.has(key)) return false;
+    const tile = state.tiles[ty]?.[tx];
+    if (!tile || tile.terrain === 'water') return false;
+    if (tile.structure || tile.natural === 'rock' || tile.natural === 'steel_ore') return false;
+    return true;
+  };
+  if (tryCoord(preferredX, preferredY)) {
+    usedKeys.add(preferredY * w + preferredX);
+    return { x: preferredX + 0.5, y: preferredY + 0.5 };
+  }
+  for (let radius = 1; radius <= 6; radius += 1) {
+    for (let dy = -radius; dy <= radius; dy += 1) {
+      for (let dx = -radius; dx <= radius; dx += 1) {
+        const tx = preferredX + dx;
+        const ty = preferredY + dy;
+        if (tryCoord(tx, ty)) {
+          usedKeys.add(ty * w + tx);
+          return { x: tx + 0.5, y: ty + 0.5 };
+        }
+      }
+    }
+  }
+  return { x: preferredX + 0.5, y: preferredY + 0.5 };
+}
+
+function applyVerdantGaiaTerrain(
+  state: GameState,
+  cx: number,
+  cy: number,
+  seed: number,
+  occupied: Set<number>
+): number {
+  const w = state.width;
+  const h = state.height;
+  const candidates: Array<{ x: number; y: number; score: number }> = [];
+
+  for (let y = 2; y < h - 2; y += 1) {
+    for (let x = 2; x < w - 2; x += 1) {
+      const dist = Math.hypot(x - cx, y - cy);
+      if (dist < 3 || dist > 14) continue;
+      if (occupied.has(y * w + x)) continue;
+      const tile = state.tiles[y]?.[x];
+      if (!tile) continue;
+      if (tile.terrain !== 'grass' && tile.terrain !== 'dirt' && tile.terrain !== 'sand') continue;
+      if (tile.natural !== 'none') continue;
+      if (tile.structure || tile.blueprint || tile.zone !== 'none') continue;
+      const hash = exoHash32(seed, 'verdant_soil', x, y);
+      const distBias = Math.floor(dist * 1000000);
+      candidates.push({ x, y, score: (hash >>> 4) + distBias });
+    }
+  }
+
+  candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  let enriched = 0;
+  for (let i = 0; i < candidates.length && enriched < VERDANT_GAIA_RICH_SOIL_TARGET; i += 1) {
+    const c = candidates[i];
+    state.tiles[c.y][c.x].terrain = 'rich_soil';
+    enriched += 1;
+  }
+  return enriched;
+}
+
+function applyCrystallineForgeTerrain(
+  state: GameState,
+  cx: number,
+  cy: number,
+  seed: number,
+  occupied: Set<number>
+): { geothermalSites: Array<[number, number]>; oreEnriched: number } {
+  const w = state.width;
+  const h = state.height;
+  const baseGeysers = getSteamGeysers(state);
+
+  // 1. Seed 2 extra safe geothermal steam geyser clearings (avoiding landing, water, structures, base geysers)
+  const geyserCandidates: Array<{ x: number; y: number; score: number }> = [];
+  for (let y = 4; y < h - 4; y += 1) {
+    for (let x = 4; x < w - 4; x += 1) {
+      const dist = Math.hypot(x - cx, y - cy);
+      if (dist < 8 || dist > 20) continue;
+      if (occupied.has(y * w + x)) continue;
+      const tile = state.tiles[y]?.[x];
+      if (!tile || tile.terrain === 'water' || tile.terrain === 'stone_floor') continue;
+      if (tile.structure || tile.blueprint || tile.zone !== 'none') continue;
+      if (tile.natural === 'rock' || tile.natural === 'steel_ore') continue;
+      if (baseGeysers.some((g) => Math.hypot(g.x - x, g.y - y) < 4)) continue;
+
+      let walkableNeighbors = 0;
+      const dirs = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const;
+      for (const [dx, dy] of dirs) {
+        const nb = state.tiles[y + dy]?.[x + dx];
+        if (nb && nb.terrain !== 'water' && !nb.structure && nb.natural !== 'rock' && nb.natural !== 'steel_ore') {
+          walkableNeighbors += 1;
+        }
+      }
+      if (walkableNeighbors < 3) continue;
+
+      geyserCandidates.push({ x, y, score: exoHash32(seed, 'forge_geyser', x, y) });
+    }
+  }
+  geyserCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+
+  const geothermalSites: Array<[number, number]> = [];
+  for (const cand of geyserCandidates) {
+    if (geothermalSites.length >= CRYSTALLINE_FORGE_GEOTHERMAL_SPOTS) break;
+    if (geothermalSites.some(([gx, gy]) => Math.hypot(gx - cand.x, gy - cand.y) < 6)) continue;
+    const tile = state.tiles[cand.y][cand.x];
+    tile.terrain = 'dirt';
+    tile.natural = 'none';
+    tile.naturalHp = 0;
+    tile.cropGrowth = 0;
+    tile.designation = 'none';
+    geothermalSites.push([cand.x, cand.y]);
+  }
+
+  const geoSet = new Set<number>(geothermalSites.map(([gx, gy]) => gy * w + gx));
+
+  // 2. Enrich 10 safe rocky/mountain tiles into rich steel_ore veins
+  const rockCandidates: Array<{ x: number; y: number; score: number }> = [];
+  for (let y = 2; y < h - 2; y += 1) {
+    for (let x = 2; x < w - 2; x += 1) {
+      if (Math.hypot(x - cx, y - cy) < 6) continue;
+      if (occupied.has(y * w + x) || geoSet.has(y * w + x)) continue;
+      const tile = state.tiles[y]?.[x];
+      if (!tile || tile.terrain === 'water' || tile.structure || tile.blueprint || tile.zone !== 'none') continue;
+      if (tile.natural !== 'rock') continue;
+      rockCandidates.push({ x, y, score: exoHash32(seed, 'forge_ore', x, y) });
+    }
+  }
+  rockCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+
+  let oreEnriched = 0;
+  for (let i = 0; i < rockCandidates.length && oreEnriched < CRYSTALLINE_FORGE_ORE_TARGET; i += 1) {
+    const c = rockCandidates[i];
+    const tile = state.tiles[c.y][c.x];
+    tile.natural = 'steel_ore';
+    tile.naturalHp = 100;
+    oreEnriched += 1;
+  }
+
+  // Fallback if an unusual seed has fewer than 10 rock tiles: enrich safe outer ground ridges
+  if (oreEnriched < CRYSTALLINE_FORGE_ORE_TARGET) {
+    const fallbackCandidates: Array<{ x: number; y: number; score: number }> = [];
+    for (let y = 3; y < h - 3; y += 1) {
+      for (let x = 3; x < w - 3; x += 1) {
+        if (Math.hypot(x - cx, y - cy) < 10) continue;
+        if (occupied.has(y * w + x) || geoSet.has(y * w + x)) continue;
+        const tile = state.tiles[y]?.[x];
+        if (!tile || tile.terrain === 'water' || tile.terrain === 'stone_floor') continue;
+        if (tile.structure || tile.blueprint || tile.zone !== 'none' || tile.natural !== 'none') continue;
+        if (baseGeysers.some((g) => g.x === x && g.y === y)) continue;
+        fallbackCandidates.push({ x, y, score: exoHash32(seed, 'forge_ore_fb', x, y) });
+      }
+    }
+    fallbackCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (let i = 0; i < fallbackCandidates.length && oreEnriched < CRYSTALLINE_FORGE_ORE_TARGET; i += 1) {
+      const c = fallbackCandidates[i];
+      const tile = state.tiles[c.y][c.x];
+      tile.terrain = 'dirt';
+      tile.natural = 'steel_ore';
+      tile.naturalHp = 100;
+      oreEnriched += 1;
+    }
+  }
+
+  return { geothermalSites, oreEnriched };
+}
+
+function applyArchonPrimeRuins(
+  state: GameState,
+  cx: number,
+  cy: number,
+  seed: number,
+  occupied: Set<number>
+): Array<[number, number]> {
+  const w = state.width;
+  const h = state.height;
+  const baseGeysers = getSteamGeysers(state);
+  const candidates: Array<{ x: number; y: number; score: number }> = [];
+
+  for (let y = 5; y < h - 5; y += 1) {
+    for (let x = 5; x < w - 5; x += 1) {
+      const dist = Math.hypot(x - cx, y - cy);
+      if (dist < 13) continue;
+      let footprintSafe = true;
+      for (let dy = -1; dy <= 1 && footprintSafe; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const tx = x + dx;
+          const ty = y + dy;
+          if (occupied.has(ty * w + tx)) {
+            footprintSafe = false;
+            break;
+          }
+          const t = state.tiles[ty]?.[tx];
+          if (
+            !t ||
+            t.terrain === 'water' ||
+            t.terrain === 'stone_floor' ||
+            t.structure ||
+            t.blueprint ||
+            t.zone !== 'none'
+          ) {
+            footprintSafe = false;
+            break;
+          }
+          if (baseGeysers.some((g) => g.x === tx && g.y === ty)) {
+            footprintSafe = false;
+            break;
+          }
+        }
+      }
+      if (!footprintSafe) continue;
+      candidates.push({ x, y, score: exoHash32(seed, 'archon_ruin', x, y) });
+    }
+  }
+
+  candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  const sites: Array<[number, number]> = [];
+
+  for (const cand of candidates) {
+    if (sites.length >= ARCHON_PRIME_RUIN_SITES) break;
+    if (sites.some(([rx, ry]) => Math.hypot(rx - cand.x, ry - cand.y) < 8)) continue;
+
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dx = -1; dx <= 1; dx += 1) {
+        const tile = state.tiles[cand.y + dy][cand.x + dx];
+        tile.terrain = 'stone_floor';
+        tile.natural = 'none';
+        tile.naturalHp = 0;
+        tile.cropGrowth = 0;
+        tile.designation = 'none';
+        // Place ancient sealed stone pillars on the 4 corners, leaving all 4 cardinal entrances open
+        if (Math.abs(dx) === 1 && Math.abs(dy) === 1) {
+          tile.structure = {
+            type: 'stone_wall',
+            hp: 260,
+            maxHp: 340,
+            isAncientSeal: true,
+          };
+        }
+      }
+    }
+    sites.push([cand.x, cand.y]);
+  }
+
+  return sites;
+}
+
+function buildCompactOffworldEnvelopeForNewWorld(
+  offworldState: OffworldMigrationState
+): CompactExoplanetOffworldEnvelope {
+  const payloadObj = JSON.parse(serializeOffworldMigration(offworldState)) as Record<string, unknown>;
+  const envelope: CompactExoplanetOffworldEnvelope = {
+    v: 1,
+    d: 1,
+    p: payloadObj,
+  };
+
+  let bytes = utf8Bytes(JSON.stringify(envelope));
+  while (bytes >= NEW_WORLD_OFFWORLD_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = utf8Bytes(JSON.stringify(envelope));
+  }
+  if (bytes >= NEW_WORLD_OFFWORLD_MAX_BYTES && Array.isArray(payloadObj.la)) {
+    for (const row of payloadObj.la) {
+      if (Array.isArray(row) && row.length >= 15) {
+        if (Array.isArray(row[8]) && row[8].length > 3) row[8] = row[8].slice(0, 3);
+        if (Array.isArray(row[11]) && row[11].length > 8) row[11] = row[11].slice(0, 8);
+      }
+    }
+  }
+  return envelope;
+}
+
+/**
+ * Generates a real playable Day-1 World #2+ Exoplanet colony from a
+ * `NewWorldSeedManifest` produced by off-world planet migration.
+ *
+ * Purely deterministic from `manifest.seed` (zero unseeded RNG), zero freebies,
+ * zero enemy nerfs, valid `types.ts` tiles/structures only, compact persistence
+ * (`< 450 B` activeExoplanet, `< 1.4 KB` offworld), and plain-English Chronicle.
+ */
+export function createExoplanetNewWorldState(
+  manifest: NewWorldSeedManifest,
+  options?: CreateExoplanetNewWorldOptions
+): GameState {
+  const exoId: ExoplanetId = resolveCanonicalExoplanetId(manifest?.exoplanetId) ?? 'verdant_gaia';
+  const exoSpec = EXOPLANET_CATALOG[exoId];
+  const normalizedSeed = normalizeExoSeed(manifest?.seed ?? 5101);
+  const worldNumber = clampFiniteInt(manifest?.worldNumber, 2, 999, 2);
+  const originWorldNumber = clampFiniteInt(
+    manifest?.originWorldNumber,
+    1,
+    Math.max(1, worldNumber - 1),
+    Math.max(1, worldNumber - 1)
+  );
+  const biome: BiomeType = VALID_BIOMES.has(manifest?.recommendedBiome)
+    ? manifest.recommendedBiome
+    : exoSpec.recommendedBiome;
+  const difficulty: DifficultyType = options?.difficulty ?? 'classic';
+  const vesselMode = resolveValidVesselMode(manifest?.vesselMode);
+  const vesselLabel = VESSEL_PLAIN_LABELS[vesselMode];
+
+  const originColonyName = sanitizeExoPlainEnglish(
+    options?.originColonyName ?? manifest?.originColonyName,
+    `Frontier World ${originWorldNumber}`,
+    20
+  );
+  const dynastyName = sanitizeExoPlainEnglish(manifest?.dynastyName, 'Starborn Vanguard', 20);
+  const defaultNewColonyName = sanitizeExoPlainEnglish(
+    `${exoSpec.name.split(' ')[0]} Haven`,
+    'Exoplanet Haven',
+    22
+  );
+  const resolvedColonyName = sanitizeExoPlainEnglish(options?.colonyName, defaultNewColonyName, 22);
+
+  // Deduplicate & bound Interstellar Legacy carryover
+  const carriedFounders: Array<{
+    id: string;
+    name: string;
+    dynastyRole: string;
+    generation: number;
+    specialty?: string;
+  }> = [];
+  const seenFounderIds = new Set<string>();
+  const seenFounderNames = new Set<string>();
+  for (const rawFounder of manifest?.heirloomFounders ?? []) {
+    if (carriedFounders.length >= NEW_WORLD_MAX_FOUNDERS) break;
+    const fId = sanitizeExoIdentifier(rawFounder?.id, `founder-${carriedFounders.length + 1}`, 18);
+    if (seenFounderIds.has(fId)) continue;
+    seenFounderIds.add(fId);
+    let fName = sanitizeExoPlainEnglish(rawFounder?.name, `Founder ${carriedFounders.length + 1}`, 20);
+    if (seenFounderNames.has(fName.toLowerCase())) {
+      fName = sanitizeExoPlainEnglish(`${fName} ${carriedFounders.length + 1}`, `Founder ${carriedFounders.length + 1}`, 20);
+    }
+    seenFounderNames.add(fName.toLowerCase());
+    carriedFounders.push({
+      id: fId,
+      name: fName,
+      dynastyRole: sanitizeExoPlainEnglish(rawFounder?.dynastyRole, 'Founder', 18),
+      generation: clampFiniteInt(rawFounder?.generation, 1, 99, 1),
+      specialty: rawFounder?.specialty
+        ? sanitizeExoPlainEnglish(rawFounder.specialty, 'Pioneer', 18)
+        : undefined,
+    });
+  }
+
+  const carriedAndroids: Array<{ id: string; name: string; chassisTier: string }> = [];
+  const seenAndroidIds = new Set<string>();
+  for (const rawAndroid of manifest?.xenoAndroids ?? []) {
+    if (carriedAndroids.length >= NEW_WORLD_MAX_ANDROIDS) break;
+    const aId = sanitizeExoIdentifier(rawAndroid?.id, `android-${carriedAndroids.length + 1}`, 18);
+    if (seenAndroidIds.has(aId)) continue;
+    seenAndroidIds.add(aId);
+    carriedAndroids.push({
+      id: aId,
+      name: sanitizeExoPlainEnglish(rawAndroid?.name, `Vega-${carriedAndroids.length + 1}`, 20),
+      chassisTier: sanitizeExoPlainEnglish(rawAndroid?.chassisTier, 'Xeno-Android', 20),
+    });
+  }
+
+  const carriedBooks: Array<{ id: string; title: string; doctrineId: string }> = [];
+  const seenBookIds = new Set<string>();
+  for (const rawBook of manifest?.knowledgeBooks ?? []) {
+    if (carriedBooks.length >= NEW_WORLD_MAX_BOOKS) break;
+    const bId = sanitizeExoIdentifier(rawBook?.id, `book-${carriedBooks.length + 1}`, 18);
+    if (seenBookIds.has(bId)) continue;
+    seenBookIds.add(bId);
+    carriedBooks.push({
+      id: bId,
+      title: sanitizeExoPlainEnglish(rawBook?.title, 'Frontier Codex', 30),
+      doctrineId: sanitizeExoIdentifier(rawBook?.doctrineId, 'frontier', 24),
+    });
+  }
+
+  const carriedBlueprints: string[] = [];
+  const seenBlueprintIds = new Set<string>();
+  for (const rawBp of manifest?.decodedAlienBlueprints ?? []) {
+    if (carriedBlueprints.length >= NEW_WORLD_MAX_BLUEPRINTS) break;
+    const cleanBp = sanitizeExoIdentifier(rawBp, '', 28);
+    if (!cleanBp || seenBlueprintIds.has(cleanBp)) continue;
+    seenBlueprintIds.add(cleanBp);
+    carriedBlueprints.push(cleanBp);
+  }
+
+  const resolvedModifiers: ExoplanetWorldModifiers = {
+    richSoilMultiplier: clampFiniteNumber(
+      manifest?.worldModifiers?.richSoilMultiplier,
+      0.5,
+      2.5,
+      exoSpec.worldModifiers.richSoilMultiplier
+    ),
+    mineralMultiplier: clampFiniteNumber(
+      manifest?.worldModifiers?.mineralMultiplier,
+      0.5,
+      2.5,
+      exoSpec.worldModifiers.mineralMultiplier
+    ),
+    geothermalBonus: clampFiniteInt(
+      manifest?.worldModifiers?.geothermalBonus,
+      0,
+      6,
+      exoSpec.worldModifiers.geothermalBonus
+    ),
+    wildlifeDensity: clampFiniteNumber(
+      manifest?.worldModifiers?.wildlifeDensity,
+      0.4,
+      2.5,
+      exoSpec.worldModifiers.wildlifeDensity
+    ),
+    threatScale: clampFiniteNumber(
+      manifest?.worldModifiers?.threatScale,
+      1.0,
+      2.5,
+      exoSpec.worldModifiers.threatScale
+    ),
+    alienRuinDensity: clampFiniteNumber(
+      manifest?.worldModifiers?.alienRuinDensity,
+      0.1,
+      3.0,
+      exoSpec.worldModifiers.alienRuinDensity
+    ),
+  };
+
+  // Run entire base world generation & any extra founder creation under a deterministic seeded SimulationClock
+  const simClock = { rng: normalizedSeed, sequence: 0, remainder: 0 };
+  const state = runWithClock(simClock, () => {
+    const baseState = createInitialGameState(
+      resolvedColonyName,
+      biome,
+      difficulty,
+      'crashlanded',
+      undefined,
+      undefined,
+      false,
+      false,
+      false,
+      false,
+      normalizedSeed
+    );
+
+    // Deterministic colonyId (no wall-clock drift across runs with same seed/manifest)
+    const idTag = exoHash32(normalizedSeed, exoId, worldNumber, resolvedColonyName)
+      .toString(36)
+      .slice(0, 5);
+    baseState.colonyId = `col_exo_w${worldNumber}_${normalizedSeed.toString(36)}_${idTag}`;
+
+    const cx = baseState.landing?.x ?? Math.floor(baseState.width / 2);
+    const cy = baseState.landing?.y ?? Math.floor(baseState.height / 2);
+
+    // Map up to 6 Heirloom Founders onto starter colonists (spawning extra starter slots for founders 4..6)
+    const starterColonists = baseState.pawns.filter(
+      (p) => p.faction === 'colony' && !p.dead && !p.downed
+    );
+    const usedNames = new Set<string>(baseState.pawns.map((p) => p.name));
+    const standardWeapons: readonly WeaponType[] = ['rifle', 'pistol', 'knife'];
+
+    const usedLandingTiles = new Set<number>(
+      starterColonists.map((p) => Math.floor(p.y) * baseState.width + Math.floor(p.x))
+    );
+    usedLandingTiles.add(cy * baseState.width + cx);
+
+    while (starterColonists.length < carriedFounders.length) {
+      const idx = starterColonists.length;
+      const offset = idx - Math.floor((carriedFounders.length - 1) / 2);
+      const spot = findSafeLandingSpot(baseState, cx + offset, cy + 2, usedLandingTiles);
+      const extraCol = createColonist(
+        spot.x,
+        spot.y,
+        idx,
+        standardWeapons[idx % standardWeapons.length],
+        usedNames
+      );
+      extraCol.hasArmor = false;
+      baseState.pawns.push(extraCol);
+      starterColonists.push(extraCol);
+      if (Array.isArray(baseState.crashPods)) {
+        baseState.crashPods.push({
+          x: extraCol.x,
+          y: extraCol.y,
+          startX: extraCol.x - 9 - idx * 1.4,
+          startY: extraCol.y - 11 - idx * 0.8,
+          progress: 0,
+          landed: false,
+        });
+      }
+    }
+
+    const mappedFounderNames = new Set<string>(carriedFounders.map((f) => f.name.toLowerCase()));
+    for (let i = 0; i < starterColonists.length; i += 1) {
+      const pawn = starterColonists[i];
+      if (i < carriedFounders.length) {
+        const founder = carriedFounders[i];
+        pawn.name = founder.name;
+        pawn.backstory = sanitizeExoPlainEnglish(
+          `${founder.dynastyRole} of ${dynastyName} (Gen ${founder.generation}, ${originColonyName})`,
+          'Interstellar Pioneer',
+          64
+        );
+        pawn.epithet = sanitizeExoPlainEnglish(
+          `World ${worldNumber} ${founder.dynastyRole}`,
+          'World Pioneer',
+          32
+        );
+
+        // Ensure valid TRAIT_POOL entry deterministically if needed
+        const validTrait =
+          TRAIT_POOL.find((t) => t.name === pawn.trait) ??
+          TRAIT_POOL[exoHash32(normalizedSeed, 'founder_trait', founder.id, i) % TRAIT_POOL.length];
+        pawn.trait = validTrait.name;
+        pawn.traitDesc = validTrait.desc;
+
+        // Align specialty skill & bound all 8 skills strictly in [1, 14] (zero god-pawns)
+        const specialtySkill = matchFounderSpecialtySkill(founder.specialty, normalizedSeed, i);
+        const skillKeys = Object.keys(pawn.skills) as SkillKey[];
+        for (const key of skillKeys) {
+          pawn.skills[key] = clampFiniteInt(pawn.skills[key], 1, 14, 5);
+        }
+        pawn.skills[specialtySkill] = Math.min(12, Math.max(pawn.skills[specialtySkill], 9));
+        if (!pawn.passions) {
+          pawn.passions = {
+            shooting: 0,
+            melee: 0,
+            construction: 0,
+            mining: 0,
+            growing: 0,
+            cooking: 0,
+            medical: 0,
+            intellectual: 0,
+          };
+        }
+        pawn.passions[specialtySkill] = 2;
+
+        if (!Array.isArray(pawn.memories)) pawn.memories = [];
+        pawn.memories.push({
+          id: `mem_exo_w${worldNumber}_f${i + 1}`,
+          day: 1,
+          hour: 7.5,
+          kind: 'expedition',
+          place: exoSpec.name,
+          moodDelta: 2,
+          opinionDelta: 0,
+          expiresAt: 360,
+          summary: sanitizeExoPlainEnglish(
+            `Voyaged aboard ${vesselLabel} from ${originColonyName} (World ${originWorldNumber}) to settle ${resolvedColonyName} on ${exoSpec.name} as ${founder.dynastyRole} of ${dynastyName}.`,
+            `Voyaged from ${originColonyName} to settle ${exoSpec.name}.`,
+            180
+          ),
+        });
+      } else if (mappedFounderNames.has(pawn.name.toLowerCase())) {
+        const replacement =
+          COLONIST_FIRST_NAMES.find(
+            (n) => !mappedFounderNames.has(n.toLowerCase()) && !usedNames.has(n)
+          ) ?? `Pioneer ${i + 1}`;
+        pawn.name = replacement;
+        usedNames.add(replacement);
+      }
+    }
+
+    // Record carried Knowledge Books in lead scholar's memory (pure cultural archive, zero free unlocks)
+    if (carriedBooks.length > 0 && starterColonists.length > 0) {
+      const leadScholar = [...starterColonists].sort(
+        (a, b) => (b.skills.intellectual ?? 0) - (a.skills.intellectual ?? 0) || a.id.localeCompare(b.id)
+      )[0];
+      if (!Array.isArray(leadScholar.memories)) leadScholar.memories = [];
+      const firstTitle = carriedBooks[0].title;
+      leadScholar.memories.push({
+        id: `mem_exo_w${worldNumber}_books`,
+        day: 1,
+        hour: 7.5,
+        kind: 'expedition',
+        place: exoSpec.name,
+        moodDelta: 1,
+        opinionDelta: 0,
+        expiresAt: 360,
+        summary: sanitizeExoPlainEnglish(
+          `Preserved ${carriedBooks.length} heirloom codex archive${carriedBooks.length === 1 ? '' : 's'} from ${originColonyName}, led by ${firstTitle}.`,
+          `Preserved heirloom codex archives from ${originColonyName}.`,
+          160
+        ),
+      });
+    }
+
+    // Record up to 3 carried Xeno-Androids in starter colonist memories/lineage
+    if (carriedAndroids.length > 0 && starterColonists.length > 0) {
+      for (let aIdx = 0; aIdx < carriedAndroids.length; aIdx += 1) {
+        const android = carriedAndroids[aIdx];
+        const partner = starterColonists[aIdx % starterColonists.length];
+        if (!Array.isArray(partner.memories)) partner.memories = [];
+        partner.memories.push({
+          id: `mem_exo_w${worldNumber}_and${aIdx + 1}`,
+          day: 1,
+          hour: 7.5,
+          kind: 'expedition',
+          place: exoSpec.name,
+          moodDelta: 1,
+          opinionDelta: 0,
+          expiresAt: 360,
+          summary: sanitizeExoPlainEnglish(
+            `Descended alongside Xeno-Android companion ${android.name} (${android.chassisTier}) from ${originColonyName} onto ${exoSpec.name}.`,
+            `Descended alongside Xeno-Android ${android.name} onto ${exoSpec.name}.`,
+            160
+          ),
+        });
+      }
+    }
+
+    return baseState;
+  });
+
+  // Apply authentic deterministic planetary terrain & world modifiers (strictly valid types.ts values!)
+  const cx = state.landing?.x ?? Math.floor(state.width / 2);
+  const cy = state.landing?.y ?? Math.floor(state.height / 2);
+  const occupied = buildOccupiedTileSet(state);
+
+  let richSoilEnriched = 0;
+  let geothermalSites: Array<[number, number]> = [];
+  let oreEnriched = 0;
+  let archonRuinSites: Array<[number, number]> = [];
+
+  if (exoId === 'verdant_gaia') {
+    richSoilEnriched = applyVerdantGaiaTerrain(state, cx, cy, normalizedSeed, occupied);
+  } else if (exoId === 'crystalline_forge') {
+    const forgeRes = applyCrystallineForgeTerrain(state, cx, cy, normalizedSeed, occupied);
+    geothermalSites = forgeRes.geothermalSites;
+    oreEnriched = forgeRes.oreEnriched;
+  } else if (exoId === 'archon_relic_world') {
+    archonRuinSites = applyArchonPrimeRuins(state, cx, cy, normalizedSeed, occupied);
+  } else if (exoId === 'crimson_frontier') {
+    // Authentic heightened frontier threat readiness (tighter initial nextEventAt — NEVER nerfs enemies!)
+    state.nextEventAt = Math.max(30, Math.round(state.nextEventAt * 0.65));
+    if (state.directorState) {
+      state.directorState.tension = Math.min(45, (state.directorState.tension ?? 10) + 18);
+    }
+  }
+
+  // Build compact activeExoplanet profile (< 450 B guaranteed)
+  const activeExoplanet: ActiveExoplanetProfile = {
+    id: exoId,
+    name: exoSpec.name,
+    worldNumber,
+    dynastyName,
+    vesselMode,
+    originColonyName,
+    modifiers: resolvedModifiers,
+    booksCarried: carriedBooks.length,
+    blueprintsCarried: carriedBlueprints.length,
+    foundersCarried: carriedFounders.length,
+    androidsCarried: carriedAndroids.length,
+    ...(geothermalSites.length > 0 ? { geo: geothermalSites } : {}),
+  };
+
+  if (utf8Bytes(JSON.stringify(activeExoplanet)) >= NEW_WORLD_ACTIVE_PROFILE_MAX_BYTES) {
+    activeExoplanet.dynastyName = activeExoplanet.dynastyName.slice(0, 14);
+    activeExoplanet.originColonyName = activeExoplanet.originColonyName.slice(0, 14);
+  }
+
+  // Build plain-English landing Chronicle & planetary survey details (100% English, 0 snake_case!)
+  const planetFeatureNote =
+    exoId === 'verdant_gaia'
+      ? `Survey logged ${richSoilEnriched} fertile soil plots near camp.`
+      : exoId === 'crystalline_forge'
+        ? `Survey logged ${geothermalSites.length} extra geothermal vents and ${oreEnriched} rich steel ore veins.`
+        : exoId === 'archon_relic_world'
+          ? `Survey logged ${archonRuinSites.length} ancient Archon ruin sites and active relic signal resonance.`
+          : `Storm scanners report heightened frontier threat readiness across the frozen border.`;
+
+  const heirloomParts: string[] = [];
+  if (carriedFounders.length > 0) {
+    heirloomParts.push(`${carriedFounders.length} founder${carriedFounders.length === 1 ? '' : 's'}`);
+  }
+  if (carriedAndroids.length > 0) {
+    heirloomParts.push(`${carriedAndroids.length} xeno-android${carriedAndroids.length === 1 ? '' : 's'}`);
+  }
+  if (carriedBooks.length > 0) {
+    heirloomParts.push(`${carriedBooks.length} codex book${carriedBooks.length === 1 ? '' : 's'}`);
+  }
+  if (carriedBlueprints.length > 0) {
+    heirloomParts.push(
+      `${carriedBlueprints.length} decoded alien blueprint${carriedBlueprints.length === 1 ? '' : 's'}`
+    );
+  }
+  const heirloomSummary =
+    heirloomParts.length > 0 ? `Manifest carried ${heirloomParts.join(', ')}.` : 'Manifest recorded fresh frontier pioneers.';
+
+  const blueprintPreview =
+    exoId === 'archon_relic_world' && carriedBlueprints.length > 0
+      ? ` Alien archive online: ${carriedBlueprints
+          .slice(0, 2)
+          .map((bp) => formatPlainAlienBlueprintName(bp))
+          .join(', ')}.`
+      : '';
+
+  const landingDetail = sanitizeExoPlainEnglish(
+    `${dynastyName} landed on ${exoSpec.name} (World ${worldNumber}) from ${originColonyName} aboard ${vesselLabel}. ${heirloomSummary} ${planetFeatureNote}${blueprintPreview}`,
+    `${dynastyName} landed on ${exoSpec.name} (World ${worldNumber}) from ${originColonyName}.`,
+    280
+  );
+
+  const landingLogLine = sanitizeExoPlainEnglish(
+    `D1 07:30 - World ${worldNumber} Landfall (${exoSpec.name}): ${dynastyName} arrived from ${originColonyName} aboard ${vesselLabel}. ${planetFeatureNote}`,
+    `D1 07:30 - World ${worldNumber} Landfall on ${exoSpec.name}.`,
+    220
+  );
+
+  state.openingEventTitle = sanitizeExoPlainEnglish(
+    `World ${worldNumber} Landfall: ${exoSpec.name}`,
+    `World ${worldNumber} Landfall`,
+    64
+  );
+  if (!Array.isArray(state.eventLog)) state.eventLog = [];
+  state.eventLog.push(landingLogLine);
+
+  if (!Array.isArray(state.eventHistory)) state.eventHistory = [];
+  state.eventHistory.push({
+    id: `hist_exo_w${worldNumber}_${normalizedSeed.toString(36)}`,
+    day: 1,
+    hour: 7.5,
+    severity: exoId === 'crimson_frontier' ? 'warn' : 'good',
+    title: sanitizeExoPlainEnglish(`World ${worldNumber} Landfall: ${exoSpec.name}`, 'Exoplanet Landfall', 64),
+    detail: landingDetail,
+    focusX: cx,
+    focusY: cy,
+  });
+
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  state.worldNews.unshift(
+    sanitizeExoPlainEnglish(
+      `Day 1: ${dynastyName} established ${resolvedColonyName} on ${exoSpec.name} (World ${worldNumber}). ${planetFeatureNote}`,
+      `Day 1: Established ${resolvedColonyName} on ${exoSpec.name}.`,
+      180
+    )
+  );
+
+  // Build compact OffworldMigrationState envelope (< 1.4 KB matching Wave 50 Track 1)
+  const offworldState = createOffworldMigrationState(normalizedSeed, 1);
+  offworldState.worldNumber = worldNumber;
+  offworldState.currentPlanetName = exoSpec.name;
+  offworldState.currentExoplanetId = exoId;
+  offworldState.totalMigrationsCompleted = Math.max(1, worldNumber - 1);
+  offworldState.totalLegacyPrestige = Math.max(
+    exoSpec.legacyPrestige,
+    clampFiniteInt(manifest?.legacyPrestigeTotal, 0, 999999, exoSpec.legacyPrestige)
+  );
+  offworldState.alliedStarFederationPartners = clampFiniteInt(
+    manifest?.alliedStarFederationPartners,
+    0,
+    999,
+    0
+  );
+  offworldState.lastLaunchDay = 1;
+  offworldState.chartedExoplanets = [exoId];
+  offworldState.daughterColonies = [];
+  offworldState.legacyArchive = [
+    {
+      worldNumber: originWorldNumber,
+      colonyName: originColonyName,
+      originPlanetName:
+        originWorldNumber === 1 ? 'RimFront Prime' : `Frontier World ${originWorldNumber}`,
+      destinationExoplanetId: exoId,
+      destinationPlanetName: exoSpec.name,
+      launchDay: 1,
+      eraReached:
+        carriedBlueprints.length > 0 || vesselMode !== 'modular_starship' ? 'alien' : 'spacer',
+      vesselMode,
+      foundingDynastyName: dynastyName,
+      departedFounderNames: carriedFounders.map((f) => f.name).slice(0, NEW_WORLD_MAX_FOUNDERS),
+      androidCount: carriedAndroids.length,
+      knowledgeBookCount: carriedBooks.length,
+      alienBlueprintsCarried: [...carriedBlueprints],
+      alliedDaughterColoniesLeftBehind: offworldState.alliedStarFederationPartners,
+      alliedPartnerNames: [],
+      legacyPrestigeAwarded: exoSpec.legacyPrestige,
+    },
+  ];
+  offworldState.chronicle = [
+    {
+      day: 1,
+      kind: 'planet_migration',
+      text: sanitizeExoPlainEnglish(
+        `Day 1: ${dynastyName} settled ${exoSpec.name} as World ${worldNumber} from ${originColonyName}.`,
+        `Day 1: Settled ${exoSpec.name} as World ${worldNumber}.`,
+        108
+      ),
+    },
+  ];
+
+  const compactOffworld = buildCompactOffworldEnvelopeForNewWorld(offworldState);
+
+  // Build compact livingExpansion.alienTech whenever Archon Prime, blueprints, or xeno-androids apply
+  const archonSignalResonance =
+    exoId === 'archon_relic_world'
+      ? Math.min(100, 40 + archonRuinSites.length * 15 + carriedBlueprints.length * 3)
+      : 0;
+  const shouldAttachAlienTech =
+    exoId === 'archon_relic_world' || carriedBlueprints.length > 0 || carriedAndroids.length > 0;
+
+  const aug = state as ExoplanetAugmentedGameState;
+  const existingExp =
+    aug.livingExpansion && typeof aug.livingExpansion === 'object' ? aug.livingExpansion : undefined;
+  aug.livingExpansion = {
+    ...(existingExp ?? {}),
+    version: 1,
+    lastExpansionDay: 1,
+    activeExoplanet,
+    offworld: compactOffworld,
+    ...(shouldAttachAlienTech
+      ? {
+          alienTech: {
+            v: 1,
+            decodedBlueprints: [...carriedBlueprints],
+            xenoAndroids: carriedAndroids.map((a) => ({ ...a })),
+            archonSignalResonance,
+            ...(archonRuinSites.length > 0
+              ? { archonRuinSites: archonRuinSites.map(([rx, ry]) => [rx, ry] as [number, number]) }
+              : {}),
+          },
+        }
+      : {}),
+  };
+
+  return state;
+}
+
+/**
+ * Pure read-only zero-mutation reader for an active World #2+ Exoplanet profile.
+ * Returns `null` on ordinary World #1 homeworld colonies.
+ */
+export function readActiveExoplanetProfile(state: GameState): ActiveExoplanetProfile | null {
+  if (!state || typeof state !== 'object') return null;
+  const aug = state as ExoplanetAugmentedGameState;
+  const raw = aug.livingExpansion?.activeExoplanet;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+
+  const rec = raw as unknown as Record<string, unknown>;
+  const id = resolveCanonicalExoplanetId(rec.id);
+  if (!id) return null;
+
+  const worldNumber = clampFiniteInt(rec.worldNumber, 0, 999, 0);
+  if (worldNumber < 2) return null;
+
+  const spec = EXOPLANET_CATALOG[id];
+  const rawMods =
+    rec.modifiers && typeof rec.modifiers === 'object' && !Array.isArray(rec.modifiers)
+      ? (rec.modifiers as Record<string, unknown>)
+      : {};
+
+  const geoRaw = Array.isArray(rec.geo) ? rec.geo : null;
+  const geo: Array<[number, number]> | undefined = geoRaw
+    ? geoRaw
+        .filter(
+          (pair): pair is [number, number] =>
+            Array.isArray(pair) &&
+            pair.length >= 2 &&
+            typeof pair[0] === 'number' &&
+            Number.isFinite(pair[0]) &&
+            typeof pair[1] === 'number' &&
+            Number.isFinite(pair[1])
+        )
+        .slice(0, 4)
+        .map((pair) => [Math.floor(pair[0]), Math.floor(pair[1])])
+    : undefined;
+
+  return {
+    id,
+    name: sanitizeExoPlainEnglish(rec.name, spec.name, 24),
+    worldNumber,
+    dynastyName: sanitizeExoPlainEnglish(rec.dynastyName, 'Starborn Vanguard', 22),
+    vesselMode: resolveValidVesselMode(rec.vesselMode),
+    originColonyName: sanitizeExoPlainEnglish(rec.originColonyName, 'RimFront Prime', 22),
+    modifiers: {
+      richSoilMultiplier: clampFiniteNumber(
+        rawMods.richSoilMultiplier,
+        0.5,
+        2.5,
+        spec.worldModifiers.richSoilMultiplier
+      ),
+      mineralMultiplier: clampFiniteNumber(
+        rawMods.mineralMultiplier,
+        0.5,
+        2.5,
+        spec.worldModifiers.mineralMultiplier
+      ),
+      geothermalBonus: clampFiniteInt(
+        rawMods.geothermalBonus,
+        0,
+        6,
+        spec.worldModifiers.geothermalBonus
+      ),
+      wildlifeDensity: clampFiniteNumber(
+        rawMods.wildlifeDensity,
+        0.4,
+        2.5,
+        spec.worldModifiers.wildlifeDensity
+      ),
+      threatScale: clampFiniteNumber(
+        rawMods.threatScale,
+        1.0,
+        2.5,
+        spec.worldModifiers.threatScale
+      ),
+      alienRuinDensity: clampFiniteNumber(
+        rawMods.alienRuinDensity,
+        0.1,
+        3.0,
+        spec.worldModifiers.alienRuinDensity
+      ),
+    },
+    booksCarried: clampFiniteInt(rec.booksCarried, 0, NEW_WORLD_MAX_BOOKS, 0),
+    blueprintsCarried: clampFiniteInt(rec.blueprintsCarried, 0, NEW_WORLD_MAX_BLUEPRINTS, 0),
+    foundersCarried: clampFiniteInt(rec.foundersCarried, 0, NEW_WORLD_MAX_FOUNDERS, 0),
+    androidsCarried: clampFiniteInt(rec.androidsCarried, 0, NEW_WORLD_MAX_ANDROIDS, 0),
+    ...(geo && geo.length > 0 ? { geo } : {}),
+  };
+}
+

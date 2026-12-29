@@ -9855,6 +9855,16 @@ export function renderGame(
     reducedMotion
   );
 
+  // Wave 51: Passive 2.5D Volumetric Exoplanet Atmosphere, Alien Sky Tints & Planetary Landmarks (0 draw calls on World #1 homeworld)
+  drawLiveExoplanetAtmosphereAndLandmarks(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -38816,5 +38826,1571 @@ export function drawLiveOffworldExpansionFx(
     );
   }
 }
+
+// ============================================================================
+// Wave 51 Track 3: 2.5D Volumetric Exoplanet Atmosphere, Alien Sky Tints &
+// Planetary Landmarks
+// 100% deterministic, zero runtime-bridge imports, zero Suite 203 guarded hex,
+// 0 NaN, balanced save/restore, camera-culled, lowPerf & reducedMotion aware.
+// ============================================================================
+
+export type Wave51ExoplanetId =
+  | 'verdant_gaia'
+  | 'crystalline_forge'
+  | 'archon_relic_world'
+  | 'crimson_frontier';
+
+export type Wave51ExoplanetAliasId =
+  | 'verdant_gaia_iv'
+  | 'crystalline_forge_ix'
+  | 'archon_prime'
+  | 'crimson_frontier';
+
+export type Wave51ExoplanetIdInput = Wave51ExoplanetId | Wave51ExoplanetAliasId;
+
+export const WAVE51_EXOPLANET_IDS: readonly Wave51ExoplanetId[] = [
+  'verdant_gaia',
+  'crystalline_forge',
+  'archon_relic_world',
+  'crimson_frontier',
+] as const;
+
+export const WAVE51_EXOPLANET_BADGE_MIN_ZOOM = 0.6;
+export const WAVE51_EXOPLANET_BADGE_MAX_ZOOM = 1.9;
+
+export type Wave51ExoplanetLandmarkKind =
+  | 'bioluminescent_floral_pod'
+  | 'amethyst_amber_crystal_spire'
+  | 'archon_obsidian_monolith'
+  | 'basalt_mesa_crag';
+
+export interface Wave51ExoplanetLandmarkAnchor {
+  id: string;
+  kind: Wave51ExoplanetLandmarkKind;
+  tileX: number;
+  tileY: number;
+  scale: number;
+  phase: number;
+  variant: 0 | 1 | 2;
+}
+
+export interface Wave51ExoplanetPalette {
+  id: Wave51ExoplanetId;
+  aliasId: Wave51ExoplanetAliasId;
+  displayName: string;
+  landmarkKind: Wave51ExoplanetLandmarkKind;
+  skyVeilTop: string;
+  skyVeilBottom: string;
+  flatLowPerfTint: string;
+  rimTint: string;
+  motePrimary: string;
+  moteSecondary: string;
+  landmarkPrimary: string;
+  landmarkSecondary: string;
+  landmarkHighlight: string;
+  badgeBg: string;
+  badgeBorder: string;
+  badgeAccent: string;
+  badgeText: string;
+}
+
+export interface Wave51ResolvedExoplanetVisual {
+  id: Wave51ExoplanetId;
+  aliasId: Wave51ExoplanetAliasId;
+  name: string;
+  worldNumber: number;
+  dynastyName: string;
+  vesselMode: Wave50LaunchVesselKind;
+  originColonyName: string;
+  badgeLabel: string;
+  landmarkKind: Wave51ExoplanetLandmarkKind;
+  palette: Wave51ExoplanetPalette;
+  landmarks: Wave51ExoplanetLandmarkAnchor[];
+  seedHash: number;
+}
+
+export interface Wave51ExoplanetLandmarkOptions {
+  exoplanetId: Wave51ExoplanetIdInput;
+  variant?: 0 | 1 | 2;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave51ExoplanetBadgeOptions {
+  worldNumber: number;
+  planetName: string;
+  exoplanetId: Wave51ExoplanetIdInput;
+  dynastyName?: string;
+  timeSec?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+const WAVE51_EXOPLANET_PALETTES: Readonly<Record<Wave51ExoplanetId, Wave51ExoplanetPalette>> =
+  Object.freeze({
+    verdant_gaia: Object.freeze({
+      id: 'verdant_gaia',
+      aliasId: 'verdant_gaia_iv',
+      displayName: 'Verdant Gaia-IV',
+      landmarkKind: 'bioluminescent_floral_pod',
+      skyVeilTop: 'rgba(16, 185, 129, 0.09)',
+      skyVeilBottom: 'rgba(52, 211, 153, 0.04)',
+      flatLowPerfTint: 'rgba(16, 185, 129, 0.06)',
+      rimTint: 'rgba(110, 231, 183, 0.14)',
+      motePrimary: '#34d399',
+      moteSecondary: '#a7f3d0',
+      landmarkPrimary: '#059669',
+      landmarkSecondary: '#10b981',
+      landmarkHighlight: '#fde047',
+      badgeBg: 'rgba(6, 36, 28, 0.86)',
+      badgeBorder: '#10b981',
+      badgeAccent: '#34d399',
+      badgeText: '#ecfdf5',
+    }),
+    crystalline_forge: Object.freeze({
+      id: 'crystalline_forge',
+      aliasId: 'crystalline_forge_ix',
+      displayName: 'Crystalline Forge-IX',
+      landmarkKind: 'amethyst_amber_crystal_spire',
+      skyVeilTop: 'rgba(139, 92, 246, 0.10)',
+      skyVeilBottom: 'rgba(245, 158, 11, 0.09)',
+      flatLowPerfTint: 'rgba(168, 85, 247, 0.07)',
+      rimTint: 'rgba(251, 191, 36, 0.14)',
+      motePrimary: '#c084fc',
+      moteSecondary: '#fbbf24',
+      landmarkPrimary: '#7c3aed',
+      landmarkSecondary: '#d97706',
+      landmarkHighlight: '#f5d0fe',
+      badgeBg: 'rgba(34, 18, 48, 0.86)',
+      badgeBorder: '#a855f7',
+      badgeAccent: '#fbbf24',
+      badgeText: '#faf5ff',
+    }),
+    archon_relic_world: Object.freeze({
+      id: 'archon_relic_world',
+      aliasId: 'archon_prime',
+      displayName: 'Archon Prime',
+      landmarkKind: 'archon_obsidian_monolith',
+      skyVeilTop: 'rgba(34, 211, 238, 0.10)',
+      skyVeilBottom: 'rgba(129, 140, 248, 0.06)',
+      flatLowPerfTint: 'rgba(34, 211, 238, 0.06)',
+      rimTint: 'rgba(129, 140, 248, 0.12)',
+      motePrimary: '#22d3ee',
+      moteSecondary: '#67e8f9',
+      landmarkPrimary: '#1e293b',
+      landmarkSecondary: '#0f172a',
+      landmarkHighlight: '#06b6d4',
+      badgeBg: 'rgba(10, 24, 38, 0.86)',
+      badgeBorder: '#06b6d4',
+      badgeAccent: '#22d3ee',
+      badgeText: '#ecfeff',
+    }),
+    crimson_frontier: Object.freeze({
+      id: 'crimson_frontier',
+      aliasId: 'crimson_frontier',
+      displayName: 'Crimson Frontier',
+      landmarkKind: 'basalt_mesa_crag',
+      skyVeilTop: 'rgba(154, 52, 18, 0.12)',
+      skyVeilBottom: 'rgba(180, 83, 9, 0.08)',
+      flatLowPerfTint: 'rgba(154, 52, 18, 0.08)',
+      rimTint: 'rgba(251, 146, 60, 0.13)',
+      motePrimary: '#fb923c',
+      moteSecondary: '#fdba74',
+      landmarkPrimary: '#7c2d12',
+      landmarkSecondary: '#9a3412',
+      landmarkHighlight: '#c2410c',
+      badgeBg: 'rgba(48, 18, 8, 0.86)',
+      badgeBorder: '#c2410c',
+      badgeAccent: '#fb923c',
+      badgeText: '#ffedd5',
+    }),
+  });
+
+function hashExoUnitW51(a: number, b: number, c: number): number {
+  let h = (Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263) + Math.imul(c | 0, 2147483647)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+
+function normalizeExoplanetIdW51(raw: unknown): Wave51ExoplanetId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return WAVE51_EXOPLANET_IDS[idx] ?? null;
+  }
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if (
+    s === 'verdant_gaia' ||
+    s === 'verdant_gaia_iv' ||
+    s === 'verdant gaia-iv' ||
+    s === 'verdant gaia'
+  ) {
+    return 'verdant_gaia';
+  }
+  if (
+    s === 'crystalline_forge' ||
+    s === 'crystalline_forge_ix' ||
+    s === 'crystalline forge-ix' ||
+    s === 'crystalline forge'
+  ) {
+    return 'crystalline_forge';
+  }
+  if (
+    s === 'archon_relic_world' ||
+    s === 'archon_prime' ||
+    s === 'archon prime' ||
+    s === 'archon_relic'
+  ) {
+    return 'archon_relic_world';
+  }
+  if (s === 'crimson_frontier' || s === 'crimson frontier') {
+    return 'crimson_frontier';
+  }
+  return null;
+}
+
+function normalizeVesselModeW51(raw: unknown): Wave50LaunchVesselKind {
+  const s = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (s === 'dual_fleet' || s.includes('dual')) return 'dual_fleet';
+  if (s === 'xeno_drive_gravship' || s.includes('grav') || s.includes('xeno')) {
+    return 'xeno_drive_gravship';
+  }
+  if (s === 'modular_starship' || s.includes('starship') || s.includes('modular')) {
+    return 'modular_starship';
+  }
+  return 'none';
+}
+
+function sanitizeLabelW51(raw: unknown, fallback: string, maxLen = 32): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+function unwrapActiveExoplanetW51(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 3; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+function isTileSafeForExoLandmarkW51(state: GameState, tx: number, ty: number): boolean {
+  const row = state.tiles?.[ty];
+  if (!Array.isArray(row)) return true;
+  const tile = row[tx];
+  if (!tile) return false;
+  if (tile.structure || tile.blueprint) return false;
+  if (tile.terrain === 'water') return false;
+  return true;
+}
+
+function buildExoplanetLandmarksReadOnlyW51(
+  state: GameState,
+  exoId: Wave51ExoplanetId,
+  worldNumber: number,
+  seedHash: number
+): Wave51ExoplanetLandmarkAnchor[] {
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const cx = clampCoordW50(finiteOr(Number(state.landing?.x), Math.floor(mapW * 0.5)), 2, mapW - 3);
+  const cy = clampCoordW50(finiteOr(Number(state.landing?.y), Math.floor(mapH * 0.5)), 2, mapH - 3);
+  const palette = WAVE51_EXOPLANET_PALETTES[exoId];
+
+  // 5 inner-ring landmarks around the colony + 3 outer-ring exploration landmarks
+  const ringSlots: ReadonlyArray<readonly [number, number, number]> = [
+    [-7.5, -4.5, 0.96],
+    [7.8, -4.0, 1.04],
+    [-8.4, 3.8, 1.0],
+    [8.2, 4.4, 0.94],
+    [0.8, -5.8, 1.08],
+    [-15.2, -10.4, 1.12],
+    [15.6, -9.8, 1.06],
+    [-14.8, 10.6, 1.02],
+  ];
+
+  const spiralOffsets: ReadonlyArray<readonly [number, number]> = [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1],
+    [1, 1],
+    [-1, 1],
+    [1, -1],
+    [-1, -1],
+    [2, 0],
+    [-2, 0],
+  ];
+
+  const placed: Wave51ExoplanetLandmarkAnchor[] = [];
+  const rotAngle = (hashExoUnitW51(seedHash, worldNumber, 17) - 0.5) * 0.42;
+  const cosR = Math.cos(rotAngle);
+  const sinR = Math.sin(rotAngle);
+
+  for (let i = 0; i < ringSlots.length; i++) {
+    const [rawDx, rawDy, baseScale] = ringSlots[i];
+    const jitterX = (hashExoUnitW51(seedHash, i + 11, 29) - 0.5) * 1.8;
+    const jitterY = (hashExoUnitW51(seedHash, i + 31, 53) - 0.5) * 1.4;
+    const rx = rawDx * cosR - rawDy * sinR + jitterX;
+    const ry = rawDx * sinR + rawDy * cosR + jitterY;
+    const baseTx = Math.round(clampCoordW50(cx + rx, 2, mapW - 3));
+    const baseTy = Math.round(clampCoordW50(cy + ry, 2, mapH - 3));
+
+    let chosenX = baseTx;
+    let chosenY = baseTy;
+    let foundSafe = false;
+
+    for (let s = 0; s < spiralOffsets.length; s++) {
+      const candX = Math.round(clampCoordW50(baseTx + spiralOffsets[s][0], 2, mapW - 3));
+      const candY = Math.round(clampCoordW50(baseTy + spiralOffsets[s][1], 2, mapH - 3));
+      const distLanding = Math.hypot(candX - cx, candY - cy);
+      if (distLanding < 3.4) continue;
+      if (!isTileSafeForExoLandmarkW51(state, candX, candY)) continue;
+
+      let overlaps = false;
+      for (let j = 0; j < placed.length; j++) {
+        if (Math.hypot(candX - placed[j].tileX, candY - placed[j].tileY) < 2.8) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
+
+      chosenX = candX;
+      chosenY = candY;
+      foundSafe = true;
+      break;
+    }
+
+    if (!foundSafe) {
+      if (Math.hypot(chosenX - cx, chosenY - cy) < 3.4) continue;
+      let overlaps = false;
+      for (let j = 0; j < placed.length; j++) {
+        if (Math.hypot(chosenX - placed[j].tileX, chosenY - placed[j].tileY) < 2.4) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
+    }
+
+    const variant = ((i + Math.floor(hashExoUnitW51(seedHash, i, 71) * 3)) % 3) as 0 | 1 | 2;
+    const phase = hashExoUnitW51(seedHash, i + 5, 97) * Math.PI * 2;
+    const scale = Math.max(
+      0.84,
+      Math.min(1.18, baseScale + (hashExoUnitW51(seedHash, i + 19, 43) - 0.5) * 0.14)
+    );
+
+    placed.push({
+      id: `${exoId}_lm_${i + 1}`,
+      kind: palette.landmarkKind,
+      tileX: chosenX,
+      tileY: chosenY,
+      scale,
+      phase,
+      variant,
+    });
+  }
+
+  return placed;
+}
+
+/**
+ * Pure Read-Only Visual State Extractor for Wave 51 Active Exoplanet
+ * Atmosphere, Alien Sky Tints & Planetary Landmarks.
+ *
+ * Strictly zero state mutation. Reads `state.livingExpansion?.activeExoplanet`
+ * (supporting compact `{ id, name, worldNumber, dynastyName, vesselMode }`).
+ * Returns `null` immediately on ordinary World #1 homeworld colonies.
+ */
+export function resolveLiveExoplanetVisualState(
+  state: GameState
+): Wave51ResolvedExoplanetVisual | null {
+  if (!state) return null;
+
+  const rec = state as unknown as {
+    livingExpansion?: { activeExoplanet?: unknown };
+  };
+  const rawActive = rec.livingExpansion?.activeExoplanet;
+  if (!rawActive) return null;
+
+  const obj = unwrapActiveExoplanetW51(rawActive);
+  if (!obj) return null;
+
+  const exoId = normalizeExoplanetIdW51(
+    obj.id ?? obj.exoplanetId ?? obj.planetId ?? obj.name ?? obj.planetName
+  );
+  if (!exoId) return null;
+
+  const rawWorld = obj.worldNumber ?? obj.w;
+  let worldNumber = 2;
+  if (rawWorld !== undefined && rawWorld !== null) {
+    const parsed = Number(rawWorld);
+    if (!Number.isFinite(parsed) || Math.floor(parsed) < 2) {
+      return null;
+    }
+    worldNumber = Math.min(999, Math.floor(parsed));
+  }
+
+  const palette = WAVE51_EXOPLANET_PALETTES[exoId];
+  const rawName = obj.name ?? obj.planetName;
+  const resolvedName =
+    typeof rawName === 'string' && rawName.trim().length > 0 && !rawName.includes('_')
+      ? sanitizeLabelW51(rawName, palette.displayName, 28)
+      : palette.displayName;
+  const dynastyName = sanitizeLabelW51(obj.dynastyName ?? obj.dynasty, 'Starborn Dynasty', 28);
+  const originColonyName = sanitizeLabelW51(
+    obj.originColonyName ?? obj.origin,
+    'RimFront Prime',
+    28
+  );
+  const vesselMode = normalizeVesselModeW51(obj.vesselMode ?? obj.vessel);
+
+  const planetIdx = WAVE51_EXOPLANET_IDS.indexOf(exoId);
+  const seedHash =
+    ((planetIdx + 1) * 73856093) ^
+    (worldNumber * 19349663) ^
+    (Math.floor(finiteOr(Number(state.width), 32)) * 83492791);
+
+  const landmarks = buildExoplanetLandmarksReadOnlyW51(state, exoId, worldNumber, seedHash);
+
+  return {
+    id: exoId,
+    aliasId: palette.aliasId,
+    name: resolvedName,
+    worldNumber,
+    dynastyName,
+    vesselMode,
+    originColonyName,
+    badgeLabel: `World #${worldNumber} · ${resolvedName}`,
+    landmarkKind: palette.landmarkKind,
+    palette,
+    landmarks,
+    seedHash,
+  };
+}
+
+function drawVerdantGaiaFloralPod25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  variant: 0 | 1 | 2,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const sway = reducedMotion ? 0 : Math.sin(t * 1.45 + phase) * 1.6;
+  const pulse = reducedMotion ? 0.78 : 0.65 + 0.35 * Math.sin(t * 2.1 + phase);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Ground 2.5D elliptical drop shadow
+  ctx.fillStyle = 'rgba(4, 30, 22, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(3.5, 8.5, 16.5, 6.2, 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Soft bioluminescent ground halo (culled in lowPerf)
+  if (!lowPerf) {
+    const aura = ctx.createRadialGradient(sway * 0.4, -7, 2, sway * 0.4, -6, 26);
+    aura.addColorStop(0, `rgba(110, 231, 183, ${(0.34 * pulse).toFixed(3)})`);
+    aura.addColorStop(0.55, `rgba(16, 185, 129, ${(0.16 * pulse).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(sway * 0.4, -6, 26, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Mossy basal root cushion
+  ctx.fillStyle = '#064e3b';
+  ctx.beginPath();
+  ctx.ellipse(0, 5.2, 12.8, 5.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#047857';
+  ctx.beginPath();
+  ctx.ellipse(-1.4, 3.8, 10.2, 3.8, -0.05, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Three layered curving emerald sepal leaves cradling the luminous pod
+  const sepalSpread = variant === 1 ? 14.5 : variant === 2 ? 12.2 : 13.4;
+  ctx.fillStyle = '#059669';
+  ctx.beginPath();
+  ctx.moveTo(-4, 4);
+  ctx.quadraticCurveTo(-sepalSpread, -4, -7.5 + sway * 0.5, -15.5);
+  ctx.quadraticCurveTo(-2 + sway * 0.3, -9, 1, 3);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#047857';
+  ctx.beginPath();
+  ctx.moveTo(4, 4);
+  ctx.quadraticCurveTo(sepalSpread, -3.5, 8.2 + sway * 0.6, -14.8);
+  ctx.quadraticCurveTo(2.5 + sway * 0.3, -8.5, -1, 3);
+  ctx.closePath();
+  ctx.fill();
+
+  // Glowing translucent bioluminescent bulb core
+  const bulbX = sway * 0.55;
+  const bulbY = -9.5 - (variant === 2 ? 2.2 : 0);
+  ctx.fillStyle = '#10b981';
+  ctx.beginPath();
+  ctx.ellipse(bulbX, bulbY, 7.6, 10.4, sway * 0.03, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#34d399';
+  ctx.beginPath();
+  ctx.ellipse(bulbX - 1.1, bulbY - 1.0, 5.2, 7.6, sway * 0.03, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Luminous mint inner nectar chamber & golden stamen crown
+  ctx.fillStyle = '#a7f3d0';
+  ctx.beginPath();
+  ctx.ellipse(bulbX - 1.5, bulbY - 2.2, 2.9, 4.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath();
+  ctx.arc(bulbX, bulbY - 7.8, 2.4 + pulse * 0.55, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Front cradle petal & crisp rim highlight
+  ctx.fillStyle = '#065f46';
+  ctx.beginPath();
+  ctx.moveTo(-6.5, 4.2);
+  ctx.quadraticCurveTo(0, -5.5, 6.5, 4.2);
+  ctx.quadraticCurveTo(0, 7.4, -6.5, 4.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#6ee7b7';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.moveTo(bulbX - 4.4, bulbY - 4.5);
+  ctx.quadraticCurveTo(bulbX - 2.2, bulbY - 9.2, bulbX + 1.4, bulbY - 8.2);
+  ctx.stroke();
+
+  // Rising bioluminescent spore motes around pod crown (culled in lowPerf)
+  if (!lowPerf) {
+    const sporeCount = 3;
+    for (let i = 0; i < sporeCount; i++) {
+      const cycle = ((t * 0.38 + phase * 0.25 + i * 0.33) % 1 + 1) % 1;
+      const sx = bulbX + Math.sin(t * 1.9 + phase + i * 2.1) * (5.5 + i * 2.2);
+      const sy = bulbY - 9 - cycle * 15;
+      ctx.fillStyle = i % 2 === 0 ? '#a7f3d0' : '#fde047';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 1.35 * (1 - cycle * 0.4), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawCrystallineForgeSpire25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  variant: 0 | 1 | 2,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const shimmer = reducedMotion ? 0.8 : 0.58 + 0.42 * Math.sin(t * 2.6 + phase);
+  const spireH = variant === 1 ? 28 : variant === 2 ? 24 : 26;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Grounded elongated hexagonal drop shadow
+  ctx.fillStyle = 'rgba(22, 10, 38, 0.38)';
+  ctx.beginPath();
+  ctx.ellipse(5.0, 8.2, 17.5, 6.4, 0.14, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Warm geothermal fissure glow beneath crystal plinth (culled in lowPerf)
+  if (!lowPerf) {
+    const geoGlow = ctx.createRadialGradient(0, 3, 2, 0, 1, 24);
+    geoGlow.addColorStop(0, `rgba(251, 191, 36, ${(0.32 * shimmer).toFixed(3)})`);
+    geoGlow.addColorStop(0.55, `rgba(168, 85, 247, ${(0.18 * shimmer).toFixed(3)})`);
+    geoGlow.addColorStop(1, 'rgba(139, 92, 246, 0)');
+    ctx.fillStyle = geoGlow;
+    ctx.beginPath();
+    ctx.arc(0, 1, 24, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Dark volcanic mineral collar + warm magma seam
+  ctx.fillStyle = '#3b1f4a';
+  ctx.beginPath();
+  ctx.moveTo(-13, 5);
+  ctx.lineTo(-9, -1);
+  ctx.lineTo(8, -1.5);
+  ctx.lineTo(13.5, 5.2);
+  ctx.lineTo(4, 9.2);
+  ctx.lineTo(-7.5, 8.6);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(-7.5, 4.8);
+  ctx.lineTo(-1.2, 2.6);
+  ctx.lineTo(5.8, 5.0);
+  ctx.stroke();
+
+  // Left secondary amber-gold faceted crystal twin
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.moveTo(-11.5, 4.2);
+  ctx.lineTo(-13.8, -9.2);
+  ctx.lineTo(-8.8, -16.8);
+  ctx.lineTo(-4.8, 3.8);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#b45309';
+  ctx.beginPath();
+  ctx.moveTo(-8.8, -16.8);
+  ctx.lineTo(-5.0, -7.8);
+  ctx.lineTo(-4.8, 3.8);
+  ctx.lineTo(-8.6, 4.6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Right angled amethyst crystal shard
+  ctx.fillStyle = '#9333ea';
+  ctx.beginPath();
+  ctx.moveTo(4.2, 4.4);
+  ctx.lineTo(7.4, -12.6);
+  ctx.lineTo(12.2, -16.4);
+  ctx.lineTo(11.6, 4.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#5b21b6';
+  ctx.beginPath();
+  ctx.moveTo(12.2, -16.4);
+  ctx.lineTo(13.6, -5.2);
+  ctx.lineTo(11.6, 4.2);
+  ctx.lineTo(8.2, 5.0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Central tall 3-facet amethyst spire (left sunlit, center mid, right deep shadow)
+  ctx.fillStyle = '#a855f7';
+  ctx.beginPath();
+  ctx.moveTo(-6.2, 5.2);
+  ctx.lineTo(-4.8, -spireH * 0.62);
+  ctx.lineTo(0.2, -spireH);
+  ctx.lineTo(-0.4, 6.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#7c3aed';
+  ctx.beginPath();
+  ctx.moveTo(-0.4, 6.2);
+  ctx.lineTo(0.2, -spireH);
+  ctx.lineTo(5.6, -spireH * 0.58);
+  ctx.lineTo(4.2, 5.8);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#5b21b6';
+  ctx.beginPath();
+  ctx.moveTo(4.2, 5.8);
+  ctx.lineTo(5.6, -spireH * 0.58);
+  ctx.lineTo(7.4, 3.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Crisp specular facet ridge highlights
+  ctx.strokeStyle = '#f5d0fe';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(-4.6, -spireH * 0.6);
+  ctx.lineTo(0.2, -spireH);
+  ctx.lineTo(-0.2, -2.5);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#fef3c7';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.moveTo(-12.6, -8.8);
+  ctx.lineTo(-8.8, -16.8);
+  ctx.lineTo(-7.6, -4.5);
+  ctx.stroke();
+
+  // Specular apex star glint
+  const glintR = 2.1 + shimmer * 1.4;
+  ctx.strokeStyle = '#faf5ff';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.moveTo(0.2 - glintR, -spireH);
+  ctx.lineTo(0.2 + glintR, -spireH);
+  ctx.moveTo(0.2, -spireH - glintR);
+  ctx.lineTo(0.2, -spireH + glintR);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawArchonMonolithObelisk25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  variant: 0 | 1 | 2,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const pulse = reducedMotion ? 0.82 : 0.64 + 0.36 * Math.sin(t * 2.2 + phase);
+  const floatY = reducedMotion ? 0 : Math.sin(t * 1.5 + phase) * 1.4;
+  const obeliskH = variant === 1 ? 31 : variant === 2 ? 27 : 29;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Grounded trapezoid drop shadow
+  ctx.fillStyle = 'rgba(8, 16, 30, 0.42)';
+  ctx.beginPath();
+  ctx.ellipse(4.5, 8.8, 16.0, 6.0, 0.12, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Stepped circular alien plinth ring with cyan circuit inlay
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.0, 14.2, 5.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#0891b2';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.ellipse(0, 5.4, 11.0, 4.1, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Soft resonance aura behind upper obelisk (culled in lowPerf)
+  if (!lowPerf) {
+    const aura = ctx.createRadialGradient(0, -obeliskH * 0.52, 2, 0, -obeliskH * 0.52, 24);
+    aura.addColorStop(0, `rgba(34, 211, 238, ${(0.30 * pulse).toFixed(3)})`);
+    aura.addColorStop(0.6, `rgba(129, 140, 248, ${(0.14 * pulse).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(34, 211, 238, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -obeliskH * 0.52, 24, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Back half of tilted orbiting cyan rune ring
+  const ringY = -obeliskH * 0.56 + floatY * 0.5;
+  ctx.strokeStyle = `rgba(129, 140, 248, ${(0.55 * pulse).toFixed(3)})`;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.ellipse(0, ringY, 15.2, 5.0, -0.22, Math.PI, Math.PI * 2);
+  ctx.stroke();
+
+  // Tall beveled 3-face ancient obsidian obelisk
+  const topY = -obeliskH + floatY * 0.35;
+  // Left bevel face
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.moveTo(-6.6, 4.8);
+  ctx.lineTo(-4.4, topY + 5.5);
+  ctx.lineTo(0, topY);
+  ctx.lineTo(-2.6, 5.6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Center polished obsidian face
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.moveTo(-2.6, 5.6);
+  ctx.lineTo(-1.8, topY + 5.5);
+  ctx.lineTo(0, topY);
+  ctx.lineTo(2.4, topY + 5.5);
+  ctx.lineTo(3.4, 5.6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Right shadow bevel face
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.moveTo(3.4, 5.6);
+  ctx.lineTo(2.4, topY + 5.5);
+  ctx.lineTo(0, topY);
+  ctx.lineTo(6.4, 4.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Incised glowing cyan vertical rune conduit & 3 glyph ticks
+  ctx.strokeStyle = '#06b6d4';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0.2, 2.2);
+  ctx.lineTo(0.2, topY + 6.4);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#a5f3fc';
+  ctx.lineWidth = 0.95;
+  for (let g = 0; g < 3; g++) {
+    const gy = topY + 9.5 + g * 5.2;
+    ctx.beginPath();
+    ctx.moveTo(-2.0, gy);
+    ctx.lineTo(2.4, gy);
+    ctx.stroke();
+  }
+
+  // Front half of tilted orbiting cyan rune ring
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.ellipse(0, ringY, 15.2, 5.0, -0.22, 0, Math.PI);
+  ctx.stroke();
+
+  // Orbiting cyan rune nodes tracing the tilted elliptical orbit
+  const nodeCount = lowPerf ? 2 : 3;
+  const tilt = -0.22;
+  const cosT = Math.cos(tilt);
+  const sinT = Math.sin(tilt);
+  for (let k = 0; k < nodeCount; k++) {
+    const a = (reducedMotion ? 0.55 : t * 1.18) + phase + (k * Math.PI * 2) / nodeCount;
+    const lx = Math.cos(a) * 15.2;
+    const ly = Math.sin(a) * 5.0;
+    const nx = lx * cosT - ly * sinT;
+    const ny = ringY + lx * sinT + ly * cosT;
+    ctx.fillStyle = k === 0 ? '#a5f3fc' : '#67e8f9';
+    ctx.beginPath();
+    ctx.arc(nx, ny, 1.85, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawCrimsonFrontierMesaCrag25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  scale: number,
+  variant: 0 | 1 | 2,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const cragH = variant === 1 ? 23 : variant === 2 ? 19 : 21;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Grounded craggy drop shadow
+  ctx.fillStyle = 'rgba(36, 14, 6, 0.40)';
+  ctx.beginPath();
+  ctx.ellipse(5.5, 8.6, 19.5, 6.8, 0.1, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Dark basalt talus base skirt
+  ctx.fillStyle = '#292524';
+  ctx.beginPath();
+  ctx.moveTo(-17.5, 6.2);
+  ctx.lineTo(-14.2, -2.0);
+  ctx.lineTo(13.5, -1.6);
+  ctx.lineTo(17.8, 6.4);
+  ctx.lineTo(6.5, 10.2);
+  ctx.lineTo(-8.5, 9.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Secondary flanking basalt pinnacle spire on the east shoulder
+  ctx.fillStyle = '#44403c';
+  ctx.beginPath();
+  ctx.moveTo(6.8, 4.4);
+  ctx.lineTo(10.6, -12.8);
+  ctx.lineTo(14.8, -8.5);
+  ctx.lineTo(15.6, 4.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Mid stratified rust-ironstone cliff tier (sunlit west face + shaded east face)
+  ctx.fillStyle = '#9a3412';
+  ctx.beginPath();
+  ctx.moveTo(-14.2, 5.4);
+  ctx.lineTo(-11.4, -cragH * 0.58);
+  ctx.lineTo(1.8, -cragH * 0.62);
+  ctx.lineTo(1.2, 6.6);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#7c2d12';
+  ctx.beginPath();
+  ctx.moveTo(1.2, 6.6);
+  ctx.lineTo(1.8, -cragH * 0.62);
+  ctx.lineTo(10.2, -cragH * 0.52);
+  ctx.lineTo(11.6, 5.6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Sedimentary ochre strata ledges across the cliff face
+  ctx.strokeStyle = '#b45309';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(-12.6, -2.2);
+  ctx.lineTo(1.4, -3.0);
+  ctx.lineTo(10.4, -1.8);
+  ctx.moveTo(-11.8, -7.8);
+  ctx.lineTo(1.6, -8.5);
+  ctx.lineTo(9.6, -7.2);
+  ctx.stroke();
+
+  // Stepped flat-topped terracotta capstone plateau
+  ctx.fillStyle = '#c2410c';
+  ctx.beginPath();
+  ctx.moveTo(-10.8, -cragH * 0.56);
+  ctx.lineTo(-8.2, -cragH);
+  ctx.lineTo(6.4, -cragH + 1.2);
+  ctx.lineTo(9.2, -cragH * 0.54);
+  ctx.lineTo(1.8, -cragH * 0.48);
+  ctx.closePath();
+  ctx.fill();
+
+  // Sun-struck warm terracotta top rim bevel
+  ctx.fillStyle = '#ea580c';
+  ctx.beginPath();
+  ctx.moveTo(-8.2, -cragH);
+  ctx.lineTo(6.4, -cragH + 1.2);
+  ctx.lineTo(3.2, -cragH + 4.2);
+  ctx.lineTo(-9.0, -cragH + 3.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#fdba74';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.moveTo(-8.0, -cragH + 0.4);
+  ctx.lineTo(5.8, -cragH + 1.5);
+  ctx.stroke();
+
+  // Wind-swept ember sparks whipping across mesa crest (culled in lowPerf)
+  if (!lowPerf) {
+    for (let i = 0; i < 3; i++) {
+      const u = ((t * 0.55 + phase * 0.3 + i * 0.33) % 1 + 1) % 1;
+      const ex = -12 + u * 26;
+      const ey = -cragH - 2 + i * 3.8 - u * 4.5;
+      ctx.fillStyle = i % 2 === 0 ? '#fb923c' : '#fed7aa';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a standalone 2.5D volumetric planetary landmark for any of the 4
+ * Wave 51 Exoplanets with grounded drop shadows, distinct silhouette geometry,
+ * 0 NaN, balanced save/restore, and full lowPerf / reducedMotion support.
+ */
+export function drawExoplanetLandmark25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave51ExoplanetLandmarkOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const exoId = normalizeExoplanetIdW51(opts?.exoplanetId);
+  if (!exoId) return;
+
+  const scale = Math.max(0.4, Math.min(2.2, finiteOr(Number(opts.scale ?? 1), 1)));
+  const variant = ((Math.floor(finiteOr(Number(opts.variant ?? 0), 0)) % 3) + 3) % 3 as 0 | 1 | 2;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+
+  if (exoId === 'verdant_gaia') {
+    drawVerdantGaiaFloralPod25d(ctx, x, y, scale, variant, safeTime, phase, lowPerf, reducedMotion);
+  } else if (exoId === 'crystalline_forge') {
+    drawCrystallineForgeSpire25d(ctx, x, y, scale, variant, safeTime, phase, lowPerf, reducedMotion);
+  } else if (exoId === 'archon_relic_world') {
+    drawArchonMonolithObelisk25d(ctx, x, y, scale, variant, safeTime, phase, lowPerf, reducedMotion);
+  } else {
+    drawCrimsonFrontierMesaCrag25d(ctx, x, y, scale, variant, safeTime, phase, lowPerf, reducedMotion);
+  }
+}
+
+function drawExoplanetAtmosphericVeilW51(
+  ctx: CanvasRenderingContext2D,
+  visual: Wave51ResolvedExoplanetVisual,
+  viewLeft: number,
+  viewTop: number,
+  viewW: number,
+  viewH: number,
+  safeTime: number,
+  lowPerf: boolean
+): void {
+  if (!Number.isFinite(viewLeft) || !Number.isFinite(viewTop) || viewW <= 0 || viewH <= 0) return;
+  const { palette, id } = visual;
+
+  ctx.save();
+  if (lowPerf) {
+    // Low-perf mode: single cheap flat atmospheric tint with 0 gradients
+    ctx.fillStyle = palette.flatLowPerfTint;
+    ctx.fillRect(viewLeft, viewTop, viewW, viewH);
+    ctx.restore();
+    return;
+  }
+
+  // Primary volumetric alien sky tint gradient across the visible viewport
+  const skyGrad = ctx.createLinearGradient(viewLeft, viewTop, viewLeft, viewTop + viewH);
+  skyGrad.addColorStop(0, palette.skyVeilTop);
+  skyGrad.addColorStop(0.55, 'rgba(0, 0, 0, 0)');
+  skyGrad.addColorStop(1, palette.skyVeilBottom);
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(viewLeft, viewTop, viewW, viewH);
+
+  if (id === 'verdant_gaia') {
+    // Lush emerald canopy rim-light vignette + gentle diagonal sunlit jade canopy shafts
+    const cx = viewLeft + viewW * 0.5;
+    const cy = viewTop + viewH * 0.5;
+    const outerR = Math.max(viewW, viewH) * 0.68;
+    const rimGrad = ctx.createRadialGradient(cx, cy, outerR * 0.42, cx, cy, outerR);
+    rimGrad.addColorStop(0, 'rgba(16, 185, 129, 0)');
+    rimGrad.addColorStop(1, palette.rimTint);
+    ctx.fillStyle = rimGrad;
+    ctx.fillRect(viewLeft, viewTop, viewW, viewH);
+
+    ctx.fillStyle = 'rgba(167, 243, 208, 0.055)';
+    for (let s = 0; s < 3; s++) {
+      const drift = Math.sin(safeTime * 0.35 + s * 1.9) * 18;
+      const sx = viewLeft + viewW * (0.16 + s * 0.31) + drift;
+      ctx.beginPath();
+      ctx.moveTo(sx, viewTop);
+      ctx.lineTo(sx + viewW * 0.07, viewTop);
+      ctx.lineTo(sx - viewW * 0.05, viewTop + viewH * 0.72);
+      ctx.lineTo(sx - viewW * 0.11, viewTop + viewH * 0.72);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else if (id === 'crystalline_forge') {
+    // Warm geothermal shimmer bands undulating subtly across the volcanic atmosphere
+    for (let b = 0; b < 4; b++) {
+      const bandY = viewTop + viewH * (0.24 + b * 0.19);
+      const waveAmp = 8 + (b % 2) * 5;
+      const phase = safeTime * 1.1 + b * 1.45;
+      ctx.strokeStyle = b % 2 === 0 ? 'rgba(251, 191, 36, 0.13)' : 'rgba(192, 132, 252, 0.11)';
+      ctx.lineWidth = 5.5 - b * 0.6;
+      ctx.beginPath();
+      ctx.moveTo(viewLeft, bandY + Math.sin(phase) * waveAmp);
+      ctx.quadraticCurveTo(
+        viewLeft + viewW * 0.33,
+        bandY - Math.cos(phase + 0.8) * waveAmp * 1.35,
+        viewLeft + viewW * 0.66,
+        bandY + Math.sin(phase + 1.6) * waveAmp
+      );
+      ctx.quadraticCurveTo(
+        viewLeft + viewW * 0.84,
+        bandY - Math.sin(phase + 2.2) * waveAmp,
+        viewLeft + viewW,
+        bandY + Math.cos(phase + 2.8) * waveAmp * 0.8
+      );
+      ctx.stroke();
+    }
+  } else if (id === 'archon_relic_world') {
+    // Soft undulating aurora sky veil curtains across the upper viewport
+    for (let a = 0; a < 3; a++) {
+      const ribbonY = viewTop + viewH * (0.09 + a * 0.085);
+      const phase = safeTime * 0.75 + a * 1.8;
+      ctx.strokeStyle =
+        a === 0
+          ? 'rgba(34, 211, 238, 0.14)'
+          : a === 1
+            ? 'rgba(129, 140, 248, 0.11)'
+            : 'rgba(103, 232, 249, 0.10)';
+      ctx.lineWidth = 10 - a * 1.8;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(viewLeft - 10, ribbonY + Math.sin(phase) * 14);
+      ctx.bezierCurveTo(
+        viewLeft + viewW * 0.3,
+        ribbonY - 18 + Math.cos(phase + 0.7) * 12,
+        viewLeft + viewW * 0.68,
+        ribbonY + 20 + Math.sin(phase + 1.5) * 12,
+        viewLeft + viewW + 10,
+        ribbonY - 6 + Math.cos(phase + 2.3) * 10
+      );
+      ctx.stroke();
+    }
+  } else {
+    // Crimson Frontier: terracotta/ochre atmospheric dust veil & wind-sheared streaks
+    for (let d = 0; d < 4; d++) {
+      const drift = ((safeTime * (28 + d * 7) + d * 190) % (viewW + 160) + (viewW + 160)) % (viewW + 160);
+      const dx = viewLeft - 80 + drift;
+      const dy = viewTop + viewH * (0.14 + d * 0.21);
+      ctx.strokeStyle = d % 2 === 0 ? 'rgba(251, 146, 60, 0.12)' : 'rgba(180, 83, 9, 0.13)';
+      ctx.lineWidth = 4.5 + (d % 2) * 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(dx - 64, dy + 14);
+      ctx.lineTo(dx + 64, dy - 10);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawExoplanetAtmosphericMotesW51(
+  ctx: CanvasRenderingContext2D,
+  visual: Wave51ResolvedExoplanetVisual,
+  viewLeft: number,
+  viewTop: number,
+  viewW: number,
+  viewH: number,
+  safeTime: number,
+  lowPerf: boolean
+): void {
+  if (!Number.isFinite(viewLeft) || !Number.isFinite(viewTop) || viewW <= 0 || viewH <= 0) return;
+  const { palette, id, seedHash } = visual;
+  const count = lowPerf ? 6 : 16;
+
+  ctx.save();
+  for (let i = 0; i < count; i++) {
+    const u0 = hashExoUnitW51(seedHash, i + 1, 101);
+    const v0 = hashExoUnitW51(seedHash, i + 1, 211);
+    const spd = 0.65 + hashExoUnitW51(seedHash, i + 1, 307) * 0.85;
+    const sz = 1.6 + hashExoUnitW51(seedHash, i + 1, 409) * 1.9;
+    const phase = hashExoUnitW51(seedHash, i + 1, 503) * Math.PI * 2;
+
+    let mx = viewLeft + u0 * viewW;
+    let my = viewTop + v0 * viewH;
+
+    if (id === 'verdant_gaia') {
+      // Drifting rising emerald bioluminescent spore motes
+      const rawX = u0 * viewW + Math.sin(safeTime * 0.8 * spd + phase) * 26;
+      const rawY = v0 * viewH - safeTime * 11 * spd;
+      mx = viewLeft + (((rawX % viewW) + viewW) % viewW);
+      my = viewTop + (((rawY % viewH) + viewH) % viewH);
+
+      if (!lowPerf) {
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.24)';
+        ctx.beginPath();
+        ctx.arc(mx, my, sz * 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = i % 2 === 0 ? palette.motePrimary : palette.moteSecondary;
+      ctx.beginPath();
+      ctx.arc(mx, my, sz, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (id === 'crystalline_forge') {
+      // Rising amethyst & amber crystal glint motes (diamond facet silhouette)
+      const rawX = u0 * viewW + Math.cos(safeTime * 0.7 * spd + phase) * 16;
+      const rawY = v0 * viewH - safeTime * 14 * spd;
+      mx = viewLeft + (((rawX % viewW) + viewW) % viewW);
+      my = viewTop + (((rawY % viewH) + viewH) % viewH);
+
+      ctx.fillStyle = i % 2 === 0 ? palette.motePrimary : palette.moteSecondary;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - sz * 1.35);
+      ctx.lineTo(mx + sz * 0.9, my);
+      ctx.lineTo(mx, my + sz * 1.35);
+      ctx.lineTo(mx - sz * 0.9, my);
+      ctx.closePath();
+      ctx.fill();
+    } else if (id === 'archon_relic_world') {
+      // Hovering cyan rune motes drifting on aurora currents
+      const rawX = u0 * viewW + safeTime * 9 * spd;
+      const rawY = v0 * viewH + Math.sin(safeTime * 1.15 * spd + phase) * 18;
+      mx = viewLeft + (((rawX % viewW) + viewW) % viewW);
+      my = viewTop + (((rawY % viewH) + viewH) % viewH);
+
+      ctx.strokeStyle = i % 2 === 0 ? palette.motePrimary : palette.moteSecondary;
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.moveTo(mx - sz * 1.2, my);
+      ctx.lineTo(mx + sz * 1.2, my);
+      ctx.moveTo(mx, my - sz * 1.2);
+      ctx.lineTo(mx, my + sz * 1.2);
+      ctx.stroke();
+
+      ctx.fillStyle = palette.moteSecondary;
+      ctx.beginPath();
+      ctx.arc(mx, my, sz * 0.6, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Crimson Frontier: wind-swept diagonal ember motes
+      const rawX = u0 * viewW + safeTime * 36 * spd;
+      const rawY = v0 * viewH - safeTime * 10 * spd + Math.sin(safeTime * 1.6 + phase) * 8;
+      mx = viewLeft + (((rawX % viewW) + viewW) % viewW);
+      my = viewTop + (((rawY % viewH) + viewH) % viewH);
+
+      if (!lowPerf) {
+        ctx.strokeStyle = 'rgba(251, 146, 60, 0.42)';
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(mx - 7.5, my + 2.2);
+        ctx.lineTo(mx, my);
+        ctx.stroke();
+      }
+      ctx.fillStyle = i % 2 === 0 ? palette.motePrimary : palette.moteSecondary;
+      ctx.beginPath();
+      ctx.arc(mx, my, sz * 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp, compact `World #N · <PlanetName>` atmospheric crest badge
+ * centered at `(x, y)` in the current canvas coordinate space.
+ */
+export function drawExoplanetAtmosphericCrestBadge(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave51ExoplanetBadgeOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const exoId = normalizeExoplanetIdW51(opts?.exoplanetId);
+  if (!exoId) return;
+
+  const palette = WAVE51_EXOPLANET_PALETTES[exoId];
+  const worldNumber = Math.max(2, Math.floor(finiteOr(Number(opts.worldNumber), 2)));
+  const planetName = sanitizeLabelW51(opts.planetName, palette.displayName, 28);
+  const label = `World #${worldNumber} · ${planetName}`;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const starPulse = reducedMotion ? 1.0 : 0.9 + 0.1 * Math.sin(safeTime * 2.2);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.font = 'bold 11px sans-serif';
+  const measured =
+    typeof ctx.measureText === 'function' ? finiteOr(ctx.measureText(label).width, label.length * 6.4) : label.length * 6.4;
+  const pillW = Math.max(128, Math.min(280, measured + 34));
+  const pillH = 24;
+  const left = -pillW * 0.5;
+  const top = -pillH * 0.5;
+
+  // Compact translucent badge pill backdrop
+  ctx.fillStyle = palette.badgeBg;
+  ctx.strokeStyle = palette.badgeBorder;
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(left, top, pillW, pillH, 12);
+  } else {
+    ctx.rect(left, top, pillW, pillH);
+  }
+  ctx.fill();
+  ctx.stroke();
+
+  // Miniature 4-point planetary star crest icon on the left
+  const iconX = left + 13;
+  const iconY = 0;
+  const rOuter = 4.6 * starPulse;
+  const rInner = 1.7 * starPulse;
+  ctx.fillStyle = palette.badgeAccent;
+  ctx.beginPath();
+  for (let p = 0; p < 8; p++) {
+    const a = (p * Math.PI) / 4;
+    const r = p % 2 === 0 ? rOuter : rInner;
+    const px = iconX + Math.cos(a) * r;
+    const py = iconY + Math.sin(a) * r;
+    if (p === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  if (!lowPerf) {
+    ctx.strokeStyle = palette.badgeBorder;
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.ellipse(iconX, iconY, 6.4, 2.4, -0.35, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Crisp English planet label
+  ctx.fillStyle = palette.badgeText;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, left + 24, 0.5);
+  ctx.restore();
+}
+
+interface Wave51ResolvedView {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  viewLeft: number;
+  viewTop: number;
+  viewW: number;
+  viewH: number;
+  camX: number;
+  camY: number;
+  zoom: number;
+}
+
+function resolveExoplanetViewW51(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null
+): Wave51ResolvedView | null {
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+
+  if (!cam) {
+    const fullW = mapW * TILE_SIZE;
+    const fullH = mapH * TILE_SIZE;
+    return {
+      minX: 0,
+      maxX: mapW - 1,
+      minY: 0,
+      maxY: mapH - 1,
+      viewLeft: 0,
+      viewTop: 0,
+      viewW: fullW,
+      viewH: fullH,
+      camX: fullW * 0.5,
+      camY: fullH * 0.5,
+      zoom: 1.0,
+    };
+  }
+
+  const b = cam as Wave50CameraCullBounds;
+  // Reject explicitly provided non-finite coordinates so NaN cameras safely emit 0 ops
+  if (
+    (b.x !== undefined && !Number.isFinite(b.x)) ||
+    (b.y !== undefined && !Number.isFinite(b.y)) ||
+    (b.zoom !== undefined && (!Number.isFinite(b.zoom) || b.zoom <= 0)) ||
+    (b.minX !== undefined && !Number.isFinite(b.minX)) ||
+    (b.maxX !== undefined && !Number.isFinite(b.maxX)) ||
+    (b.minY !== undefined && !Number.isFinite(b.minY)) ||
+    (b.maxY !== undefined && !Number.isFinite(b.maxY))
+  ) {
+    return null;
+  }
+
+  const hasExplicitBounds =
+    typeof b.minX === 'number' &&
+    typeof b.maxX === 'number' &&
+    typeof b.minY === 'number' &&
+    typeof b.maxY === 'number';
+  const hasCenter = typeof b.x === 'number' && typeof b.y === 'number';
+  const zoom = Math.max(0.1, Math.min(8.0, finiteOr(Number(b.zoom ?? 1), 1)));
+
+  if (hasCenter) {
+    const screenW = Math.max(64, Math.min(4096, finiteOr(Number(b.width ?? ctx.canvas?.width ?? 960), 960)));
+    const screenH = Math.max(64, Math.min(4096, finiteOr(Number(b.height ?? ctx.canvas?.height ?? 640), 640)));
+    const viewW = screenW / zoom;
+    const viewH = screenH / zoom;
+    const camX = b.x as number;
+    const camY = b.y as number;
+    const viewLeft = camX - viewW * 0.5;
+    const viewTop = camY - viewH * 0.5;
+    const minX = hasExplicitBounds ? (b.minX as number) : Math.floor(viewLeft / TILE_SIZE) - 1;
+    const maxX = hasExplicitBounds ? (b.maxX as number) : Math.ceil((viewLeft + viewW) / TILE_SIZE) + 1;
+    const minY = hasExplicitBounds ? (b.minY as number) : Math.floor(viewTop / TILE_SIZE) - 1;
+    const maxY = hasExplicitBounds ? (b.maxY as number) : Math.ceil((viewTop + viewH) / TILE_SIZE) + 1;
+    if (maxX < 0 || minX > mapW - 1 || maxY < 0 || minY > mapH - 1) {
+      return null;
+    }
+    return { minX, maxX, minY, maxY, viewLeft, viewTop, viewW, viewH, camX, camY, zoom };
+  }
+
+  if (hasExplicitBounds) {
+    const minX = b.minX as number;
+    const maxX = b.maxX as number;
+    const minY = b.minY as number;
+    const maxY = b.maxY as number;
+    if (maxX < 0 || minX > mapW - 1 || maxY < 0 || minY > mapH - 1) {
+      return null;
+    }
+    const viewLeft = minX * TILE_SIZE;
+    const viewTop = minY * TILE_SIZE;
+    const viewW = Math.max(TILE_SIZE, (maxX - minX + 1) * TILE_SIZE);
+    const viewH = Math.max(TILE_SIZE, (maxY - minY + 1) * TILE_SIZE);
+    return {
+      minX,
+      maxX,
+      minY,
+      maxY,
+      viewLeft,
+      viewTop,
+      viewW,
+      viewH,
+      camX: viewLeft + viewW * 0.5,
+      camY: viewTop + viewH * 0.5,
+      zoom,
+    };
+  }
+
+  const fullW = mapW * TILE_SIZE;
+  const fullH = mapH * TILE_SIZE;
+  return {
+    minX: 0,
+    maxX: mapW - 1,
+    minY: 0,
+    maxY: mapH - 1,
+    viewLeft: 0,
+    viewTop: 0,
+    viewW: fullW,
+    viewH: fullH,
+    camX: fullW * 0.5,
+    camY: fullH * 0.5,
+    zoom,
+  };
+}
+
+/**
+ * Passive Wave 51 2.5D Volumetric Exoplanet Atmosphere, Alien Sky Tints &
+ * Planetary Landmarks renderer wired into `renderGame`.
+ *
+ * ZERO-COST NO-OP ON WORLD #1: when `resolveLiveExoplanetVisualState(state)`
+ * returns `null`, emits 0 canvas operations and 0 `save()`/`restore()` calls.
+ * When on World #2+ Exoplanet, renders distinct deterministic 2.5D volumetric
+ * planetary landmarks, alien sky tints, drifting atmospheric motes, and a
+ * zoom-gated compact `World #N · <PlanetName>` crest badge.
+ */
+export function drawLiveExoplanetAtmosphereAndLandmarks(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveExoplanetVisualState(state);
+  if (!visual) return;
+
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const margin = 1.5;
+
+  // 1. Camera-culled 2.5D Volumetric Planetary Landmarks
+  for (let i = 0; i < visual.landmarks.length; i++) {
+    const lm = visual.landmarks[i];
+    if (
+      lm.tileX < view.minX - margin ||
+      lm.tileX > view.maxX + margin ||
+      lm.tileY < view.minY - margin ||
+      lm.tileY > view.maxY + margin
+    ) {
+      continue;
+    }
+    drawExoplanetLandmark25d(
+      ctx,
+      (lm.tileX + 0.5) * TILE_SIZE,
+      (lm.tileY + 0.5) * TILE_SIZE,
+      {
+        exoplanetId: visual.id,
+        variant: lm.variant,
+        timeSec: safeTime,
+        phaseOffset: lm.phase,
+        scale: lm.scale,
+        lowPerf,
+        reducedMotion,
+      }
+    );
+  }
+
+  // 2. Volumetric Alien Sky Tint & Atmospheric Veil
+  drawExoplanetAtmosphericVeilW51(
+    ctx,
+    visual,
+    view.viewLeft,
+    view.viewTop,
+    view.viewW,
+    view.viewH,
+    safeTime,
+    lowPerf
+  );
+
+  // 3. Deterministic Drifting Exoplanet Atmospheric Motes
+  drawExoplanetAtmosphericMotesW51(
+    ctx,
+    visual,
+    view.viewLeft,
+    view.viewTop,
+    view.viewW,
+    view.viewH,
+    safeTime,
+    lowPerf
+  );
+
+  // 4. Compact `World #N · <PlanetName>` Atmospheric Crest Badge (zoom-gated)
+  if (
+    view.zoom >= WAVE51_EXOPLANET_BADGE_MIN_ZOOM &&
+    view.zoom <= WAVE51_EXOPLANET_BADGE_MAX_ZOOM
+  ) {
+    const invZoom = 1 / view.zoom;
+    const badgeX = view.camX;
+    const badgeY = view.viewTop + 34 * invZoom;
+    ctx.save();
+    ctx.translate(badgeX, badgeY);
+    ctx.scale(invZoom, invZoom);
+    drawExoplanetAtmosphericCrestBadge(ctx, 0, 0, {
+      worldNumber: visual.worldNumber,
+      planetName: visual.name,
+      exoplanetId: visual.id,
+      dynastyName: visual.dynastyName,
+      timeSec: safeTime,
+      lowPerf,
+      reducedMotion,
+    });
+    ctx.restore();
+  }
+}
+
 
 

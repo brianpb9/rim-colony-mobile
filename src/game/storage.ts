@@ -501,6 +501,94 @@ function tailCap<T>(arr: unknown, limit: number): T[] | unknown {
   return arr.length > limit ? arr.slice(-limit) : arr;
 }
 
+const ACTIVE_EXOPLANET_MAX_BYTES = 450;
+
+function compactActiveExoplanetForSave(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const src = raw as Record<string, unknown>;
+  const rawId = typeof src.id === 'string' ? src.id.trim() : '';
+  if (!rawId) return undefined;
+  const worldNum =
+    typeof src.worldNumber === 'number' && Number.isFinite(src.worldNumber)
+      ? Math.floor(src.worldNumber)
+      : 2;
+  if (worldNum < 2) return undefined;
+
+  const cleanStr = (val: unknown, fallback: string, maxLen: number): string => {
+    const s = typeof val === 'string' ? val.trim() : '';
+    return (s || fallback).slice(0, maxLen);
+  };
+  const cleanCount = (val: unknown): number =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+
+  let compactMods: Record<string, number> | undefined;
+  if (src.modifiers && typeof src.modifiers === 'object' && !Array.isArray(src.modifiers)) {
+    const modEntries = Object.entries(src.modifiers as Record<string, unknown>);
+    const nextMods: Record<string, number> = {};
+    let kept = 0;
+    for (const [k, v] of modEntries) {
+      if (kept >= 8) break;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        nextMods[k.slice(0, 22)] = Math.round(v * 100) / 100;
+        kept += 1;
+      }
+    }
+    if (kept > 0) compactMods = nextMods;
+  }
+
+  let compactGeo: Array<[number, number]> | undefined;
+  if (Array.isArray(src.geo)) {
+    const validGeo: Array<[number, number]> = [];
+    for (const entry of src.geo) {
+      if (validGeo.length >= 4) break;
+      if (
+        Array.isArray(entry) &&
+        entry.length >= 2 &&
+        typeof entry[0] === 'number' &&
+        Number.isFinite(entry[0]) &&
+        typeof entry[1] === 'number' &&
+        Number.isFinite(entry[1])
+      ) {
+        validGeo.push([Math.floor(entry[0]), Math.floor(entry[1])]);
+      }
+    }
+    if (validGeo.length > 0) compactGeo = validGeo;
+  }
+
+  const buildPayload = (
+    nameMax: number,
+    dynMax: number,
+    origMax: number,
+    includeMods: boolean,
+    includeGeo: boolean
+  ): Record<string, unknown> => ({
+    id: rawId.slice(0, 24),
+    name: cleanStr(src.name, rawId, nameMax),
+    worldNumber: worldNum,
+    dynastyName: cleanStr(src.dynastyName, 'Frontier Dynasty', dynMax),
+    vesselMode: cleanStr(src.vesselMode, 'modular_starship', 24),
+    originColonyName: cleanStr(src.originColonyName, 'New Horizon', origMax),
+    ...(includeMods && compactMods ? { modifiers: compactMods } : {}),
+    booksCarried: cleanCount(src.booksCarried),
+    blueprintsCarried: cleanCount(src.blueprintsCarried),
+    foundersCarried: cleanCount(src.foundersCarried),
+    androidsCarried: cleanCount(src.androidsCarried),
+    ...(includeGeo && compactGeo ? { geo: compactGeo } : {}),
+  });
+
+  let out = buildPayload(32, 28, 28, true, true);
+  if (getByteLength(JSON.stringify(out)) >= ACTIVE_EXOPLANET_MAX_BYTES) {
+    out = buildPayload(22, 18, 18, true, true);
+  }
+  if (getByteLength(JSON.stringify(out)) >= ACTIVE_EXOPLANET_MAX_BYTES) {
+    out = buildPayload(18, 14, 14, true, false);
+  }
+  if (getByteLength(JSON.stringify(out)) >= ACTIVE_EXOPLANET_MAX_BYTES) {
+    out = buildPayload(24, 20, 20, false, false);
+  }
+  return out;
+}
+
 function compactRuntimeBridgeMetadata(
   state: GameState,
   aggressivePrune: boolean
@@ -911,6 +999,49 @@ function compactRuntimeBridgeMetadata(
       }
     } else if (typeof le.offworld === 'string') {
       compactedLe.offworld = le.offworld;
+    }
+    if (
+      le.activeExoplanet &&
+      typeof le.activeExoplanet === 'object' &&
+      !Array.isArray(le.activeExoplanet)
+    ) {
+      const compactExo = compactActiveExoplanetForSave(le.activeExoplanet);
+      if (compactExo) {
+        compactedLe.activeExoplanet = compactExo;
+      }
+    }
+    if (
+      le.exoplanetRuntime &&
+      typeof le.exoplanetRuntime === 'object' &&
+      !Array.isArray(le.exoplanetRuntime)
+    ) {
+      const er = le.exoplanetRuntime as Record<string, unknown>;
+      const compactRt: Record<string, unknown> = {
+        v: 1,
+        d: typeof er.d === 'number' && Number.isFinite(er.d) ? Math.max(1, Math.floor(er.d)) : 1,
+        r: typeof er.r === 'number' && Number.isFinite(er.r) ? Math.max(0, Math.floor(er.r)) : 0,
+        vp: typeof er.vp === 'number' && Number.isFinite(er.vp) ? Math.max(0, Math.floor(er.vp)) : 0,
+      };
+      if (typeof er.m === 'string' && er.m.trim().length > 0) {
+        compactRt.m = er.m.trim().slice(0, 28);
+      }
+      compactedLe.exoplanetRuntime = compactRt;
+    }
+    if (le.alienTech && typeof le.alienTech === 'object' && !Array.isArray(le.alienTech)) {
+      const at = le.alienTech as Record<string, unknown>;
+      const compactAt: Record<string, unknown> = {
+        ...at,
+        ...(Array.isArray(at.decodedBlueprints)
+          ? { decodedBlueprints: at.decodedBlueprints.slice(0, 14) }
+          : {}),
+        ...(Array.isArray(at.xenoAndroids)
+          ? { xenoAndroids: at.xenoAndroids.slice(0, 6) }
+          : {}),
+        ...(Array.isArray(at.androids) ? { androids: at.androids.slice(0, 6) } : {}),
+      };
+      if (getByteLength(JSON.stringify(compactAt)) <= 1200) {
+        compactedLe.alienTech = compactAt;
+      }
     }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
@@ -2535,6 +2666,24 @@ export function archiveColonyLegacy(
 // ---------------------------------------------------------------------------
 // Backwards-Compatible Wrappers for Legacy Callers
 // ---------------------------------------------------------------------------
+
+export function serializeGameState(state: GameState, aggressivePrune = false): string {
+  const payload = JSON.stringify(buildCompactPayload(state, aggressivePrune));
+  if (!aggressivePrune && payload.length > 100 * 1024) {
+    return JSON.stringify(buildCompactPayload(state, true));
+  }
+  return payload;
+}
+
+export function deserializeGameState(raw: string): LoadedSaveState | null {
+  return parseAndValidateRaw(raw);
+}
+
+export function loadGame(colonyId?: string): LoadedSaveState | null {
+  return typeof colonyId === 'string' && colonyId.trim().length > 0
+    ? loadSaveSlot(colonyId.trim())
+    : loadSaveGame();
+}
 
 export function saveGameState(state: GameState, _slot?: number): boolean {
   return saveGame(state).ok;

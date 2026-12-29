@@ -87,6 +87,7 @@ try {
     format: 'esm',
     target: 'node22',
     outfile: outFile,
+    loader: { '.css': 'empty' },
     sourcemap: 'inline',
     logLevel: 'silent',
   });

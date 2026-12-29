@@ -11,6 +11,7 @@ import {
   Flame,
   GraduationCap,
   Hammer,
+  Orbit,
   Rocket,
   Shield,
   Snowflake,
@@ -55,6 +56,15 @@ import {
   type CivilizationStageNumber,
   type CivilizationStageProgress,
 } from '../game/systems/civilizationMissionDirector';
+import {
+  DEFAULT_HOME_PLANET_NAME,
+  EXOPLANET_CATALOG,
+  deserializeOffworldMigration,
+  type ExoplanetId,
+  type ExoplanetWorldModifiers,
+  type LaunchVesselMode,
+  type OffworldMigrationState,
+} from '../game/systems/offworldMigration';
 import type { GameState, Pawn, SkillKey } from '../game/types';
 
 export type CivilizationEraId =
@@ -1071,6 +1081,497 @@ export function buildWave49CivMasterplanViewModel(state: GameState): Wave49CivMa
   };
 }
 
+export type Wave51PlanetaryModifierId =
+  | 'crop_fertility'
+  | 'ore_geothermal'
+  | 'xeno_decoding'
+  | 'frontier_threat';
+
+export interface Wave51PlanetaryModifierBadge {
+  id: Wave51PlanetaryModifierId;
+  label: 'Crop Fertility' | 'Ore & Geothermal' | 'Xeno-Decoding' | 'Frontier Threat';
+  valueLabel: string;
+  tone: 'emerald' | 'amber' | 'violet' | 'rose' | 'neutral';
+  detail: string;
+}
+
+export interface Wave51ExoplanetHudViewModel {
+  worldNumber: number;
+  worldBadge: string;
+  exoplanetId: ExoplanetId | null;
+  planetName: string;
+  tagline: string;
+  isExoplanet: boolean;
+  dynastyName: string;
+  vesselLabel: string;
+  originColonyName: string | null;
+  modifierBadges: Wave51PlanetaryModifierBadge[];
+  foundersCarried: number;
+  androidsCarried: number;
+  booksCarried: number;
+  blueprintsCarried: number;
+  totalWorldsAscended: number;
+  summaryLine: string;
+}
+
+interface RawWave51ActiveExoplanet {
+  id?: unknown;
+  exoplanetId?: unknown;
+  name?: unknown;
+  planetName?: unknown;
+  worldNumber?: unknown;
+  dynastyName?: unknown;
+  vesselMode?: unknown;
+  originColonyName?: unknown;
+  modifiers?: Partial<ExoplanetWorldModifiers> | null;
+  foundersCarried?: unknown;
+  androidsCarried?: unknown;
+  booksCarried?: unknown;
+  blueprintsCarried?: unknown;
+  worldsAscended?: unknown;
+  totalWorldsAscended?: unknown;
+}
+
+interface StateWithWave51LivingExpansion {
+  livingExpansion?: {
+    activeExoplanet?: unknown;
+    offworld?: unknown;
+  };
+  wave50Offworld?: unknown;
+}
+
+const WAVE51_EXOPLANET_ALIASES: Readonly<Record<string, ExoplanetId>> = Object.freeze({
+  verdant_gaia: 'verdant_gaia',
+  verdant_gaia_iv: 'verdant_gaia',
+  crystalline_forge: 'crystalline_forge',
+  crystalline_forge_ix: 'crystalline_forge',
+  archon_relic_world: 'archon_relic_world',
+  archon_prime: 'archon_relic_world',
+  crimson_frontier: 'crimson_frontier',
+});
+
+const WAVE51_EXOPLANET_NAME_MAP: Readonly<Record<string, ExoplanetId>> = Object.freeze({
+  'verdant gaia-iv': 'verdant_gaia',
+  'verdant gaia iv': 'verdant_gaia',
+  'crystalline forge-ix': 'crystalline_forge',
+  'crystalline forge ix': 'crystalline_forge',
+  'archon prime': 'archon_relic_world',
+  'crimson frontier': 'crimson_frontier',
+});
+
+const WAVE51_HUD_VESSEL_LABELS: Readonly<Record<LaunchVesselMode, string>> = Object.freeze({
+  none: 'Frontier Homeworld',
+  modular_starship: 'Modular Starship',
+  xeno_drive_gravship: 'Xeno-Drive Gravship',
+  dual_fleet: 'Dual Starship & Gravship Fleet',
+});
+
+function wave51HudSafeInt(value: unknown, fallback = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function wave51HudSafeNum(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function wave51HudSanitizeText(value: unknown, fallback: string, maxLen = 48): string {
+  if (typeof value !== 'string') return fallback;
+  const cleaned = value
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\b([a-z]+)_([a-z0-9_]+)\b/gi, (_m, a: string, b: string) =>
+      `${a}_${b}`
+        .split('_')
+        .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ''))
+        .join(' ')
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned ? cleaned.slice(0, maxLen) : fallback;
+}
+
+function wave51HudNormalizeExoplanetId(rawId: unknown, rawName?: unknown): ExoplanetId | null {
+  if (typeof rawId === 'string') {
+    const key = rawId.trim().toLowerCase();
+    if (key in WAVE51_EXOPLANET_ALIASES) return WAVE51_EXOPLANET_ALIASES[key];
+    if (key in WAVE51_EXOPLANET_NAME_MAP) return WAVE51_EXOPLANET_NAME_MAP[key];
+  }
+  if (typeof rawName === 'string') {
+    const nameKey = rawName.trim().toLowerCase();
+    if (nameKey in WAVE51_EXOPLANET_NAME_MAP) return WAVE51_EXOPLANET_NAME_MAP[nameKey];
+  }
+  return null;
+}
+
+function wave51HudDecodeOffworld(raw: unknown): OffworldMigrationState | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeOffworldMigration(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      try {
+        const rawStr = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+        return deserializeOffworldMigration(rawStr);
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.dc) && Array.isArray(obj.st)) {
+      try {
+        return deserializeOffworldMigration(JSON.stringify(obj));
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.daughterColonies) && Array.isArray(obj.legacyArchive)) {
+      return obj as unknown as OffworldMigrationState;
+    }
+  }
+  return null;
+}
+
+function wave51HudVesselLabel(raw: unknown, isExoplanet: boolean): string {
+  if (!isExoplanet) return 'Frontier Homeworld';
+  if (typeof raw === 'string') {
+    const key = raw.trim().toLowerCase() as LaunchVesselMode;
+    if (key in WAVE51_HUD_VESSEL_LABELS && key !== 'none') {
+      return WAVE51_HUD_VESSEL_LABELS[key];
+    }
+  }
+  return 'Interstellar Ark';
+}
+
+function buildWave51ModifierBadges(
+  exoplanetId: ExoplanetId | null,
+  rawModifiers?: Partial<ExoplanetWorldModifiers> | null
+): Wave51PlanetaryModifierBadge[] {
+  if (!exoplanetId) {
+    return [
+      {
+        id: 'crop_fertility',
+        label: 'Crop Fertility',
+        valueLabel: '1.00× Baseline',
+        tone: 'neutral',
+        detail: 'Standard homeworld growing cadence and temperate soil yield.',
+      },
+      {
+        id: 'ore_geothermal',
+        label: 'Ore & Geothermal',
+        valueLabel: '1.00× Baseline',
+        tone: 'neutral',
+        detail: 'Standard steel seams, stone outcrops, and geothermal fissures.',
+      },
+      {
+        id: 'xeno_decoding',
+        label: 'Xeno-Decoding',
+        valueLabel: 'Standard Signal',
+        tone: 'neutral',
+        detail: 'Baseline alien signal recovery from homeworld salvage.',
+      },
+      {
+        id: 'frontier_threat',
+        label: 'Frontier Threat',
+        valueLabel: '1.00× Standard',
+        tone: 'neutral',
+        detail: 'Standard frontier raid scaling and seasonal pressure.',
+      },
+    ];
+  }
+
+  const base = EXOPLANET_CATALOG[exoplanetId].worldModifiers;
+  const richSoil = wave51HudSafeNum(rawModifiers?.richSoilMultiplier, base.richSoilMultiplier);
+  const mineral = wave51HudSafeNum(rawModifiers?.mineralMultiplier, base.mineralMultiplier);
+  const geoBonus = wave51HudSafeInt(rawModifiers?.geothermalBonus, base.geothermalBonus);
+  const ruinDensity = wave51HudSafeNum(rawModifiers?.alienRuinDensity, base.alienRuinDensity);
+  const threatScale = wave51HudSafeNum(rawModifiers?.threatScale, base.threatScale);
+
+  const soilPct = Math.round((richSoil - 1) * 100);
+  const cropBadge: Wave51PlanetaryModifierBadge =
+    soilPct > 0
+      ? {
+          id: 'crop_fertility',
+          label: 'Crop Fertility',
+          valueLabel: `+${soilPct}% Rich Soil`,
+          tone: 'emerald',
+          detail: 'Enriched exoplanet loam accelerates active planted crop growth.',
+        }
+      : soilPct < 0
+        ? {
+            id: 'crop_fertility',
+            label: 'Crop Fertility',
+            valueLabel: `${soilPct}% Harsh Soil`,
+            tone: 'amber',
+            detail: 'Arid or frozen crust demands insulated farms and greenhouse planning.',
+          }
+        : {
+            id: 'crop_fertility',
+            label: 'Crop Fertility',
+            valueLabel: '1.00× Standard',
+            tone: 'neutral',
+            detail: 'Balanced frontier soil suitable for standard crop rotations.',
+          };
+
+  const minPct = Math.round((mineral - 1) * 100);
+  const oreValue =
+    minPct > 0 && geoBonus > 0
+      ? `+${minPct}% Ore · +${geoBonus} Geo`
+      : minPct > 0
+        ? `+${minPct}% Ore Veins`
+        : geoBonus > 0
+          ? `+${geoBonus} Geo Vents`
+          : '1.00× Baseline';
+  const oreBadge: Wave51PlanetaryModifierBadge = {
+    id: 'ore_geothermal',
+    label: 'Ore & Geothermal',
+    valueLabel: oreValue,
+    tone: minPct > 0 || geoBonus > 0 ? 'amber' : 'neutral',
+    detail:
+      minPct > 0 || geoBonus > 0
+        ? 'Dense surface mineral seams and extra geothermal vents fuel heavy industry.'
+        : 'Baseline mineral veins and geothermal activity across landing ridges.',
+  };
+
+  const xenoBadge: Wave51PlanetaryModifierBadge =
+    exoplanetId === 'archon_relic_world' || ruinDensity >= 1.5
+      ? {
+          id: 'xeno_decoding',
+          label: 'Xeno-Decoding',
+          valueLabel: '+25% Vault Boost',
+          tone: 'violet',
+          detail: 'Dormant Archon monoliths accelerate active Xeno-Decoding projects.',
+        }
+      : ruinDensity >= 0.5
+        ? {
+            id: 'xeno_decoding',
+            label: 'Xeno-Decoding',
+            valueLabel: `Elevated Ruins (${ruinDensity.toFixed(1)}×)`,
+            tone: 'violet',
+            detail: 'Scattered border relics emit steady high-band xeno telemetry.',
+          }
+        : {
+            id: 'xeno_decoding',
+            label: 'Xeno-Decoding',
+            valueLabel: `Trace Signals (${ruinDensity.toFixed(2)}×)`,
+            tone: 'neutral',
+            detail: 'Sparse frontier relics yield occasional xeno-decoding leads.',
+          };
+
+  const threatPct = Math.round((threatScale - 1) * 100);
+  const threatBadge: Wave51PlanetaryModifierBadge =
+    threatScale >= 1.5
+      ? {
+          id: 'frontier_threat',
+          label: 'Frontier Threat',
+          valueLabel: `${threatScale.toFixed(2)}× Extreme`,
+          tone: 'rose',
+          detail: 'Veteran border warlords and orbital storms test fortified citadels.',
+        }
+      : threatScale >= 1.25
+        ? {
+            id: 'frontier_threat',
+            label: 'Frontier Threat',
+            valueLabel: `${threatScale.toFixed(2)}× High`,
+            tone: 'rose',
+            detail: 'Heightened hostile incursions guard ancient exoplanet vaults.',
+          }
+        : threatPct > 0
+          ? {
+              id: 'frontier_threat',
+              label: 'Frontier Threat',
+              valueLabel: `+${threatPct}% Elevated`,
+              tone: 'amber',
+              detail: 'Territorial apex wildlife and frontier raiders keep garrisons sharp.',
+            }
+          : {
+              id: 'frontier_threat',
+              label: 'Frontier Threat',
+              valueLabel: '1.00× Standard',
+              tone: 'neutral',
+              detail: 'Standard frontier threat cadence.',
+            };
+
+  return [cropBadge, oreBadge, xenoBadge, threatBadge];
+}
+
+/**
+ * Pure zero-mutation Wave 51 Active Exoplanet Civilization HUD view model.
+ * Reads `state.livingExpansion?.activeExoplanet` and `state.livingExpansion?.offworld`
+ * across all 4 Exoplanets from `EXOPLANET_CATALOG` plus clean World #1 Homeworld state.
+ */
+export function buildWave51ExoplanetHudViewModel(state: GameState): Wave51ExoplanetHudViewModel {
+  const host = (state ?? {}) as GameState & StateWithWave51LivingExpansion;
+  const activeRaw = host.livingExpansion?.activeExoplanet as
+    | RawWave51ActiveExoplanet
+    | null
+    | undefined;
+  const activeObj =
+    activeRaw && typeof activeRaw === 'object' && !Array.isArray(activeRaw)
+      ? activeRaw
+      : null;
+
+  const offworld = wave51HudDecodeOffworld(
+    host.livingExpansion?.offworld ?? host.wave50Offworld
+  );
+  const latestArchive =
+    offworld && Array.isArray(offworld.legacyArchive) && offworld.legacyArchive.length > 0
+      ? offworld.legacyArchive[offworld.legacyArchive.length - 1]
+      : null;
+
+  const activeExoId = activeObj
+    ? wave51HudNormalizeExoplanetId(
+        activeObj.id ?? activeObj.exoplanetId,
+        activeObj.name ?? activeObj.planetName
+      )
+    : null;
+  const offworldExoId = offworld
+    ? wave51HudNormalizeExoplanetId(
+        offworld.currentExoplanetId ?? latestArchive?.destinationExoplanetId,
+        offworld.currentPlanetName ?? latestArchive?.destinationPlanetName
+      )
+    : null;
+
+  const activeWorldNum = activeObj
+    ? wave51HudSafeInt(activeObj.worldNumber, activeExoId ? 2 : 1)
+    : 1;
+  const offworldWorldNum = offworld
+    ? Math.max(
+        wave51HudSafeInt(offworld.worldNumber, 1),
+        latestArchive ? wave51HudSafeInt(latestArchive.worldNumber, 1) + 1 : 1
+      )
+    : 1;
+  const offworldMigrations = offworld
+    ? Math.max(
+        wave51HudSafeInt(offworld.totalMigrationsCompleted, 0),
+        Array.isArray(offworld.legacyArchive) ? offworld.legacyArchive.length : 0
+      )
+    : 0;
+
+  const rawWorldNumber = Math.max(1, activeWorldNum, offworldWorldNum);
+  const isExoplanet =
+    activeExoId !== null || rawWorldNumber >= 2 || offworldMigrations >= 1;
+
+  const exoplanetId: ExoplanetId | null = isExoplanet
+    ? activeExoId ?? offworldExoId ?? 'verdant_gaia'
+    : null;
+  const worldNumber = isExoplanet ? Math.max(2, rawWorldNumber) : 1;
+  const spec = exoplanetId ? EXOPLANET_CATALOG[exoplanetId] : null;
+
+  const planetName = spec ? spec.name : DEFAULT_HOME_PLANET_NAME;
+  const tagline = spec ? spec.tagline : 'Frontier Homeworld · Founding Generation';
+
+  const cleanColonyName = wave51HudSanitizeText(host.colonyName, 'Frontier Pioneers', 36);
+  const dynastyName = wave51HudSanitizeText(
+    isExoplanet
+      ? activeObj?.dynastyName ?? latestArchive?.foundingDynastyName ?? cleanColonyName
+      : cleanColonyName,
+    isExoplanet ? 'Frontier Dynasty' : 'Frontier Pioneers',
+    36
+  );
+
+  const vesselLabel = wave51HudVesselLabel(
+    activeObj?.vesselMode ?? latestArchive?.vesselMode,
+    isExoplanet
+  );
+
+  const originColonyRaw = activeObj?.originColonyName ?? latestArchive?.colonyName;
+  const originColonyName =
+    isExoplanet && typeof originColonyRaw === 'string' && originColonyRaw.trim()
+      ? wave51HudSanitizeText(originColonyRaw, '', 36) || null
+      : null;
+
+  const foundersCarried = isExoplanet
+    ? activeObj && activeObj.foundersCarried !== undefined
+      ? wave51HudSafeInt(activeObj.foundersCarried, 0)
+      : latestArchive && Array.isArray(latestArchive.departedFounderNames)
+        ? latestArchive.departedFounderNames.length
+        : 0
+    : 0;
+
+  const androidsCarried = isExoplanet
+    ? activeObj && activeObj.androidsCarried !== undefined
+      ? wave51HudSafeInt(activeObj.androidsCarried, 0)
+      : latestArchive
+        ? wave51HudSafeInt(latestArchive.androidCount, 0)
+        : 0
+    : 0;
+
+  const booksCarried = isExoplanet
+    ? activeObj && activeObj.booksCarried !== undefined
+      ? wave51HudSafeInt(activeObj.booksCarried, 0)
+      : latestArchive
+        ? wave51HudSafeInt(latestArchive.knowledgeBookCount, 0)
+        : 0
+    : 0;
+
+  const blueprintsCarried = isExoplanet
+    ? activeObj && activeObj.blueprintsCarried !== undefined
+      ? wave51HudSafeInt(activeObj.blueprintsCarried, 0)
+      : latestArchive && Array.isArray(latestArchive.alienBlueprintsCarried)
+        ? latestArchive.alienBlueprintsCarried.length
+        : 0
+    : 0;
+
+  const totalWorldsAscended = isExoplanet
+    ? Math.max(
+        worldNumber - 1,
+        offworldMigrations,
+        activeObj ? wave51HudSafeInt(activeObj.worldsAscended ?? activeObj.totalWorldsAscended, 0) : 0
+      )
+    : 0;
+
+  const modifierBadges = buildWave51ModifierBadges(
+    exoplanetId,
+    activeObj?.modifiers ?? null
+  );
+
+  const worldBadge = `World #${worldNumber}`;
+  const summaryLine = isExoplanet
+    ? `${worldBadge} · ${planetName} · ${dynastyName} (${vesselLabel}) · ${totalWorldsAscended} ${totalWorldsAscended === 1 ? 'World' : 'Worlds'} Ascended`
+    : `${worldBadge} · ${planetName} · Frontier Homeworld`;
+
+  return {
+    worldNumber,
+    worldBadge,
+    exoplanetId,
+    planetName,
+    tagline,
+    isExoplanet,
+    dynastyName,
+    vesselLabel,
+    originColonyName,
+    modifierBadges,
+    foundersCarried,
+    androidsCarried,
+    booksCarried,
+    blueprintsCarried,
+    totalWorldsAscended,
+    summaryLine,
+  };
+}
+
+function wave51ModifierToneClass(tone: Wave51PlanetaryModifierBadge['tone']): string {
+  switch (tone) {
+    case 'emerald':
+      return 'bg-[#163128]/90 border-[#71BD88]/50 text-[#D9F9E6]';
+    case 'amber':
+      return 'bg-[#2B2214]/90 border-[#E8AD55]/45 text-[#FCE3B4]';
+    case 'violet':
+      return 'bg-[#211E3A]/90 border-[#A882F5]/50 text-[#EDE6FF]';
+    case 'rose':
+      return 'bg-[#331D19]/90 border-[#D97757]/55 text-[#FFD8C9]';
+    default:
+      return 'bg-[#152026]/85 border-white/10 text-[#C3D3D5]';
+  }
+}
+
 function tierBadgeClass(tier: ToolQualityTier): string {
   if (tier >= 3) return 'bg-[#E8AD55]/25 text-[#FFD584] border-[#E8AD55]/60';
   if (tier === 2) return 'bg-[#71BD88]/20 text-[#9BE3B2] border-[#71BD88]/50';
@@ -1392,18 +1893,24 @@ export function EraForgeRoadmapModal({
   onClose,
   onChange,
   initialTab = 'era',
+  onSelectExoplanetFocus,
+  onOpenOffworldAtlas,
 }: {
   state: GameState;
   open: boolean;
   onClose: () => void;
   onChange: () => void;
   initialTab?: 'era' | 'prosthetics' | 'chains';
+  onSelectExoplanetFocus?: (exoplanetId: ExoplanetId | null) => void;
+  onOpenOffworldAtlas?: () => void;
 }) {
   const [tab, setTab] = useState<'era' | 'prosthetics' | 'chains'>(initialTab);
+  const [showWorldBrief, setShowWorldBrief] = useState(false);
   if (!open) return null;
 
   const vm = buildCivilizationEraViewModel(state);
   const civMasterplan = buildWave49CivMasterplanViewModel(state);
+  const exoHud = buildWave51ExoplanetHudViewModel(state);
 
   return (
     <div
@@ -1464,6 +1971,152 @@ export function EraForgeRoadmapModal({
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
           {tab === 'era' && (
             <>
+              {/* Wave 51: Active Exoplanet Civilization & Interstellar Legacy HUD */}
+              <section
+                data-testid="wave51-exoplanet-hud-card"
+                aria-label="Active Exoplanet Civilization and Planetary Modifiers"
+                className={`rounded-xl p-3 space-y-2.5 min-w-0 overflow-hidden border ${
+                  exoHud.isExoplanet
+                    ? 'bg-gradient-to-br from-[#1C2638] via-[#15222C] to-[#111A21] border-[#E8AD55]/45'
+                    : 'bg-gradient-to-br from-[#18252C] via-[#141F25] to-[#11191D] border-white/15'
+                }`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2 min-w-0">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                      <span
+                        data-testid="wave51-hud-world-badge"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase tracking-wider whitespace-nowrap shrink-0 ${
+                          exoHud.isExoplanet
+                            ? 'bg-[#E8AD55]/20 border-[#E8AD55]/60 text-[#FFD584]'
+                            : 'bg-[#26353A]/85 border-white/15 text-[#D2E2E4]'
+                        }`}
+                      >
+                        <Orbit size={11} aria-hidden="true" className="shrink-0" />
+                        <span>{exoHud.worldBadge}</span>
+                      </span>
+                      <strong className="text-xs text-[#F7F1E5] break-words min-w-0">
+                        {exoHud.planetName}
+                      </strong>
+                      <span className="px-2 py-0.5 rounded-md bg-black/35 border border-white/10 text-[10px] font-bold text-[#9BE3B2] whitespace-nowrap shrink-0">
+                        {exoHud.isExoplanet
+                          ? `${exoHud.totalWorldsAscended} ${exoHud.totalWorldsAscended === 1 ? 'World' : 'Worlds'} Ascended`
+                          : 'Frontier Homeworld'}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-[#C8D8DA] leading-snug break-words">
+                      <span className="font-semibold text-[#F1EDE2]">{exoHud.dynastyName}</span>
+                      {' · '}
+                      <span>{exoHud.vesselLabel}</span>
+                      {exoHud.originColonyName ? ` · Departed ${exoHud.originColonyName}` : ''}
+                    </p>
+                    <p className="text-[10px] text-[#9EB5B8] leading-snug break-words">
+                      {exoHud.tagline}
+                    </p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5 shrink-0">
+                    {onSelectExoplanetFocus && (
+                      <button
+                        type="button"
+                        data-testid="wave51-select-exoplanet-focus-btn"
+                        onClick={() => onSelectExoplanetFocus(exoHud.exoplanetId)}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-[11px] font-bold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                      >
+                        <Orbit size={13} aria-hidden="true" />
+                        <span>{exoHud.isExoplanet ? 'Focus Exoplanet' : 'Inspect Homeworld'}</span>
+                      </button>
+                    )}
+                    {onOpenOffworldAtlas && (
+                      <button
+                        type="button"
+                        data-testid="wave51-open-offworld-atlas-btn"
+                        onClick={onOpenOffworldAtlas}
+                        className="min-h-[44px] px-3 rounded-xl rim-btn-brass text-[11px] font-bold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                      >
+                        <Rocket size={13} aria-hidden="true" />
+                        <span>Off-World Atlas</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="wave51-exoplanet-brief-toggle"
+                      aria-expanded={showWorldBrief}
+                      onClick={() => setShowWorldBrief((prev) => !prev)}
+                      className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-[11px] font-bold inline-flex items-center justify-center gap-1.5 shrink-0 whitespace-nowrap"
+                    >
+                      <Sparkles size={13} aria-hidden="true" />
+                      <span>{showWorldBrief ? 'Hide Brief' : 'World Brief'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Planetary Modifier Badges */}
+                <div
+                  data-testid="wave51-planetary-modifiers-grid"
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0"
+                >
+                  {exoHud.modifierBadges.map((mod) => (
+                    <div
+                      key={mod.id}
+                      data-testid={`wave51-modifier-${mod.id.replace(/_/g, '-')}`}
+                      className={`rounded-lg px-2.5 py-1.5 border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0 ${wave51ModifierToneClass(mod.tone)}`}
+                    >
+                      <span className="text-[11px] font-semibold break-words min-w-0">
+                        {mod.label}
+                      </span>
+                      <span className="rf-nums text-[10px] font-extrabold whitespace-nowrap shrink-0">
+                        {mod.valueLabel}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Carried Interstellar Heirlooms Strip */}
+                <div
+                  data-testid="wave51-carried-heirlooms-strip"
+                  className="rounded-lg bg-[#101A1F]/90 border border-white/10 px-2.5 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0"
+                >
+                  {exoHud.isExoplanet ? (
+                    <>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#FFD584] whitespace-nowrap shrink-0">
+                        Carried Heirlooms
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="px-2 py-0.5 rounded bg-[#1E2E36] border border-white/10 text-[10px] font-bold rf-nums text-[#E8F1F2] whitespace-nowrap shrink-0">
+                          Founders {exoHud.foundersCarried}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-[#1E2E36] border border-white/10 text-[10px] font-bold rf-nums text-[#A5F3FC] whitespace-nowrap shrink-0">
+                          Androids {exoHud.androidsCarried}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-[#1E2E36] border border-white/10 text-[10px] font-bold rf-nums text-[#FFD584] whitespace-nowrap shrink-0">
+                          Books {exoHud.booksCarried}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-[#27203B] border border-[#A882F5]/40 text-[10px] font-bold rf-nums text-[#E6DAFF] whitespace-nowrap shrink-0">
+                          Alien Tech {exoHud.blueprintsCarried}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-[11px] text-[#A8BCBE] leading-snug break-words min-w-0">
+                      Founding homeworld colony. Construct a Modular Starship or Xeno-Drive Gravship to carry Founders, Androids, Books, and Alien Tech to a new exoplanet.
+                    </p>
+                  )}
+                </div>
+
+                {showWorldBrief && (
+                  <div
+                    data-testid="wave51-world-brief-details"
+                    className="rounded-lg bg-[#0F181D]/95 border border-white/10 p-2.5 space-y-1 min-w-0"
+                  >
+                    {exoHud.modifierBadges.map((mod) => (
+                      <p key={mod.id} className="text-[11px] text-[#B8CACC] leading-snug break-words">
+                        <strong className="text-[#F1EDE2]">{mod.label}:</strong> {mod.detail}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </section>
+
               {/* Wave 49: 7-Stage Civilization Mission, Master City Grid, Schoolhouse & Alien Facilities */}
               <section
                 data-testid="wave49-civ-mission-city-panel"

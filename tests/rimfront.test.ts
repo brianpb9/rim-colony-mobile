@@ -289,6 +289,10 @@ import { runWave50LiveOffworldBridgeTests } from './wave50LiveOffworldBridge.tes
 import { runWave50OffworldColoniesUiTests } from './wave50OffworldColoniesUi.test';
 import { runWave50RendererOffworldFxTests } from './wave50RendererOffworldFx.test';
 import { runWave50LlmAutoExpansionTests } from './wave50LlmAutoExpansion.test';
+import { runWave51ExoplanetNewWorldTests } from './wave51ExoplanetNewWorld.test';
+import { runWave51LiveExoplanetBridgeTests } from './wave51LiveExoplanetBridge.test';
+import { runWave51RendererExoplanetFxTests } from './wave51RendererExoplanetFx.test';
+import { runWave51ExoplanetLegacyUiTests } from './wave51ExoplanetLegacyUi.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6166,6 +6170,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 337 (Wave 50 Mobile Daughter Colonies Founding/Upgrade/Defense & Off-World Exoplanet Migration Launch UI in WorldModal — >=44px & Zero Mutation)',fn:async()=>{const r=await runWave50OffworldColoniesUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 338 (Wave 50 2.5D Daughter Colony Supply Shuttles, Frontier Raid Distress Beacons & Off-World Warp Launch FX in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=await runWave50RendererOffworldFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 339 (Wave 50 Leader LLM & Autopilot Daughter Colony Defense, Autonomous Outpost Chartering & Off-World Readiness in adviser.ts & autoIndustry.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave50LlmAutoExpansionTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 340 (Wave 51 Real Playable New-World Exoplanet Colony Engine in mapGen.ts — 4 Exoplanets Terrain/Biome Modifiers, Dynasty/Android/Book/Blueprint Carryover & Zero Freebies)',fn:async()=>{const r=await runWave51ExoplanetNewWorldTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 341 (Wave 51 Live Active Exoplanet Daily World Modifiers & Legacy Save Continuity in liveRuntimeBridge.ts & storage.ts — World #1 Isolation, <105KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave51LiveExoplanetBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 342 (Wave 51 2.5D Volumetric Exoplanet Atmosphere, Alien Sky Tints & Planetary Landmarks in renderer.ts — World #1 No-Op, 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=await runWave51RendererExoplanetFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 343 (Wave 51 Interstellar Legacy TitleDashboard Banner & Active Exoplanet HUD in EraForgeRoadmapModal — SSR Verified, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave51ExoplanetLegacyUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

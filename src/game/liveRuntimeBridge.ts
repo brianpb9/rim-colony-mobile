@@ -129,6 +129,7 @@ import type {
   FactionId,
   GameState,
   Pawn,
+  Structure,
   TechId,
   Tile,
 } from './types';
@@ -359,6 +360,7 @@ import {
   type DaughterFounderInput,
   type ExecuteOffworldMigrationResult,
   type ExoplanetId,
+  type ExoplanetWorldModifiers,
   type FoundDaughterColonyResult,
   type InterstellarLegacyRecord,
   type LaunchVesselMode,
@@ -872,6 +874,12 @@ export interface LivingExpansionStorage {
   storyteller?: CompactLiveDynamicStorytellerSave;
   /** Compact Live Frontier Daughter Colonies & Off-World Planet Migration save (strictly Day 12+, < 1.4 KB). */
   offworld?: CompactLiveOffworldSave;
+  /** Compact active Exoplanet profile (< 450 B, strictly absent on World #1 homeworld). */
+  activeExoplanet?: ActiveExoplanetRecord;
+  /** Compact Wave 51 daily Exoplanet modifier cursor & Crimson Frontier valor tracking (< 90 B, strictly absent on World #1). */
+  exoplanetRuntime?: CompactLiveExoplanetRuntimeSave;
+  /** Compact carried Alien Tech lineage record written on New-World Exoplanet landing. */
+  alienTech?: Record<string, unknown>;
 }
 
 export interface CompactWave32LifeSave {
@@ -18694,6 +18702,842 @@ export function stepLiveOffworldMigrationDaily(
 }
 
 // ============================================================================
+// Wave 51 Track 2 — Live Active Exoplanet World Modifiers & Legacy Continuity
+//
+// Strictly isolated from World #1 ordinary homeworlds (0 work, 0 mutations when
+// livingExpansion.activeExoplanet is absent or worldNumber < 2).
+// Idempotent once-per-day deterministic modifier step (exact 30Hz === 60Hz parity,
+// zero unseeded RNG, zero freebies, zero enemy nerfs, 100% plain English).
+// CRITICAL ESM RULE: All top-level constants use literal numbers (never
+// imported constants) and never import mapGen.ts to prevent Rollup TDZ cycles.
+// ============================================================================
+
+export const LIVE_EXOPLANET_SAVE_VERSION = 1;
+export const LIVE_EXOPLANET_MAX_SAVE_BYTES = 450;
+export const LIVE_EXOPLANET_GAIA_CROP_BOOST = 0.14;
+export const LIVE_EXOPLANET_GAIA_MOOD_UPLIFT = 1;
+export const LIVE_EXOPLANET_GAIA_MOOD_CAP = 94;
+export const LIVE_EXOPLANET_FORGE_RESEARCH_BONUS = 14;
+export const LIVE_EXOPLANET_FORGE_DRILL_BOOST = 0.2;
+export const LIVE_EXOPLANET_FORGE_ORDER_BOOST = 1.25;
+export const LIVE_EXOPLANET_ARCHON_DECODE_BONUS_DAYS = 0.25;
+export const LIVE_EXOPLANET_CRIMSON_TENSION_STEP = 3;
+export const LIVE_EXOPLANET_CRIMSON_TENSION_CAP = 88;
+export const LIVE_EXOPLANET_CRIMSON_VALOR_PER_RAID = 25;
+
+export type LiveExoplanetId =
+  | ExoplanetId
+  | 'verdant_gaia_iv'
+  | 'crystalline_forge_ix'
+  | 'archon_prime';
+
+export interface ActiveExoplanetRecord {
+  id: LiveExoplanetId;
+  name: string;
+  worldNumber: number;
+  dynastyName: string;
+  vesselMode: LaunchVesselMode | string;
+  originColonyName: string;
+  modifiers?: Partial<ExoplanetWorldModifiers>;
+  booksCarried: number;
+  blueprintsCarried: number;
+  foundersCarried: number;
+  androidsCarried: number;
+  geo?: Array<[number, number]>;
+}
+
+export interface CompactLiveExoplanetRuntimeSave {
+  v: 1;
+  /** Last integer day on which Wave 51 Exoplanet daily world modifiers stepped. */
+  d: number;
+  /** Last observed state.raidsDefeated count for Crimson Frontier valor prestige tracking. */
+  r: number;
+  /** Cumulative Crimson Frontier valor prestige awarded from real raid victories. */
+  vp: number;
+  /** Compact summary marker of the latest daily planetary effect. */
+  m?: string;
+}
+
+export interface LiveExoplanetHeirloomCounts {
+  foundersCarried: number;
+  androidsCarried: number;
+  booksCarried: number;
+  blueprintsCarried: number;
+}
+
+export interface LiveExoplanetWorldSnapshot {
+  id: LiveExoplanetId;
+  canonicalId: ExoplanetId;
+  name: string;
+  tagline: string;
+  worldNumber: number;
+  dynastyName: string;
+  vesselMode: LaunchVesselMode | string;
+  vesselLabel: string;
+  originColonyName: string;
+  modifiers: ExoplanetWorldModifiers;
+  heirlooms: LiveExoplanetHeirloomCounts;
+  foundersCarried: number;
+  androidsCarried: number;
+  booksCarried: number;
+  blueprintsCarried: number;
+  dailyModifierLabel: string;
+  dailyModifierSummary: string;
+  lastModifierDay: number;
+  valorPrestigeEarned: number;
+  threatRating: 1 | 2 | 3 | 4 | 5;
+  activeExoplanetBytes: number;
+}
+
+export interface LiveExoplanetDailyStepResult {
+  day: number;
+  id: LiveExoplanetId;
+  canonicalId: ExoplanetId;
+  planetName: string;
+  worldNumber: number;
+  cropsAccelerated: number;
+  moodUpliftedColonists: number;
+  forgeResearchCredited: number;
+  forgeResearchTechId: TechId | null;
+  forgeResearchUnlocked: boolean;
+  forgeDrillBoosted: boolean;
+  forgeSmelterAccelerated: boolean;
+  forgeOrdersAdvanced: number;
+  archonDecodeBonusDays: number;
+  archonDecodeCompleted: boolean;
+  archonUnlockedBlueprintId: AlienBlueprintId | null;
+  crimsonTensionDelta: number;
+  crimsonNewRaidVictories: number;
+  crimsonValorPrestigeAwarded: number;
+  totalValorPrestigeEarned: number;
+  dailySummary: string;
+  activeExoplanetBytes: number;
+}
+
+function normalizeLiveExoplanetId(rawId: unknown): ExoplanetId | null {
+  if (typeof rawId !== 'string') return null;
+  const key = rawId.trim().toLowerCase();
+  if (key === 'verdant_gaia' || key === 'verdant_gaia_iv') return 'verdant_gaia';
+  if (key === 'crystalline_forge' || key === 'crystalline_forge_ix') return 'crystalline_forge';
+  if (key === 'archon_relic_world' || key === 'archon_prime') return 'archon_relic_world';
+  if (key === 'crimson_frontier') return 'crimson_frontier';
+  return null;
+}
+
+function readActiveExoplanetRecordReadOnly(
+  s: GameState
+): { raw: ActiveExoplanetRecord; canonicalId: ExoplanetId; worldNumber: number } | null {
+  if (!s || typeof s !== 'object') return null;
+  const aug = s as BridgeAugmentedState;
+  const candidate = aug.livingExpansion?.activeExoplanet;
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return null;
+  }
+  const rec = candidate as unknown as Record<string, unknown>;
+  const canonicalId = normalizeLiveExoplanetId(rec.id);
+  if (!canonicalId) {
+    return null;
+  }
+  const rawWorld = rec.worldNumber;
+  const worldNumber =
+    typeof rawWorld === 'number' && Number.isFinite(rawWorld) ? Math.floor(rawWorld) : 2;
+  if (worldNumber < 2) {
+    return null;
+  }
+  return {
+    raw: candidate,
+    canonicalId,
+    worldNumber,
+  };
+}
+
+function resolveExoplanetVesselLabel(mode: unknown): string {
+  if (mode === 'dual_fleet') return 'Modular Starship and Xeno-Drive Gravship Fleet';
+  if (mode === 'xeno_drive_gravship') return 'Xeno-Drive Gravship';
+  if (mode === 'modular_starship') return 'Modular Starship';
+  if (typeof mode === 'string' && mode.trim().length > 0 && mode !== 'none') {
+    return toPlainOffworldEnglish(mode, 36);
+  }
+  return 'Interstellar Ark Vessel';
+}
+
+function getExoplanetDailyModifierCopy(
+  canonicalId: ExoplanetId,
+  valorPrestigeEarned: number
+): { label: string; summary: string } {
+  if (canonicalId === 'verdant_gaia') {
+    return {
+      label: 'Lush Biosphere Growth',
+      summary:
+        'Accelerates actively planted crops (+14% daily growth) and lifts awake colonists with gentle frontier wonder (+1 mood).',
+    };
+  }
+  if (canonicalId === 'crystalline_forge') {
+    return {
+      label: 'Crystalline Vein Resonance',
+      summary:
+        'Accelerates active industrial metallurgy research, powered deep drills, smelters, and forge orders when real workshops operate.',
+    };
+  }
+  if (canonicalId === 'archon_relic_world') {
+    return {
+      label: 'Archon Monolith Signal',
+      summary:
+        'Accelerates active powered Xeno-Decoding projects by +25% daily progress through ancient monolith harmonic resonance.',
+    };
+  }
+  const valorNote =
+    valorPrestigeEarned > 0
+      ? ` Earned +${valorPrestigeEarned} Valor Prestige from frontier victories.`
+      : '';
+  return {
+    label: 'Crimson Frontier Pressure',
+    summary: `Heightened orbital warband pressure (+3 daily raid tension) with +25 Valor Prestige tracked for every real raid victory.${valorNote}`,
+  };
+}
+
+function countOperationalExoplanetStructure(
+  s: GameState,
+  type: Exclude<Structure['type'], 'wood_floor' | 'stone_floor'>
+): number {
+  const tiles = getColonyIndex(s).structureTiles[type] ?? [];
+  let count = 0;
+  for (let i = 0; i < tiles.length; i += 1) {
+    const t = tiles[i];
+    if (!t?.structure || t.structure.type !== type) continue;
+    if (t.structure.hp <= 0 || t.structure.brokenDown) continue;
+    if ((t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    count += 1;
+  }
+  return count;
+}
+
+function isCrystallineIndustrialTech(techId: TechId): boolean {
+  return (
+    techId === 'metallurgy' ||
+    techId === 'stonecutting' ||
+    techId === 'armory' ||
+    techId === 'electricity' ||
+    techId === 'precision_turrets' ||
+    techId === 'starship'
+  );
+}
+
+function recordExoplanetThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    day: number;
+    aiCategory: AiThoughtCategory;
+    emitChronicle: boolean;
+    newsCategory?: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(opts.day));
+  const hour = Math.max(
+    0,
+    Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 8))
+  );
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainOffworldEnglish(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainOffworldEnglish(opts.title, 96);
+  const cleanHeadline = toPlainOffworldEnglish(opts.headline, 190);
+  const cleanSituation = toPlainOffworldEnglish(opts.situation, 170);
+  const cleanDecision = toPlainOffworldEnglish(opts.decision, 130);
+  const cleanOutcome = toPlainOffworldEnglish(opts.outcome, 170);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'exoplanet-survey-director',
+    actorName: 'Exoplanet Survey Director AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 94, chosen: true },
+      {
+        label: 'Ignore planetary telemetry and apply baseline homeworld assumptions',
+        score: 24,
+        rejectedReason: 'Adapting daily colony operations to real exoplanet conditions improves long-term resilience',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'exoplanet-survey-director',
+    speakerName: 'Exoplanet Survey Director AI',
+    speakerRole: 'Planetary Ecology AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+
+  if (opts.emitChronicle) {
+    announceWave32Chronicle(
+      s,
+      cleanTitle,
+      cleanHeadline,
+      opts.newsCategory ?? 'ring',
+      opts.plan
+    );
+  }
+}
+
+/**
+ * Pure read-only zero-mutation snapshot of the active World #2+ Exoplanet colony.
+ * Returns `null` on ordinary World #1 homeworld colonies (0 work, 0 mutations).
+ */
+export function getLiveExoplanetWorldSnapshot(
+  s: GameState
+): LiveExoplanetWorldSnapshot | null {
+  const active = readActiveExoplanetRecordReadOnly(s);
+  if (!active) {
+    return null;
+  }
+
+  const { raw, canonicalId, worldNumber } = active;
+  const spec = EXOPLANET_CATALOG[canonicalId];
+  const aug = s as BridgeAugmentedState;
+  const runtime = aug.livingExpansion?.exoplanetRuntime;
+  const lastModifierDay =
+    runtime && typeof runtime.d === 'number' && Number.isFinite(runtime.d)
+      ? Math.max(0, Math.floor(runtime.d))
+      : 0;
+  const valorPrestigeEarned =
+    runtime && typeof runtime.vp === 'number' && Number.isFinite(runtime.vp)
+      ? Math.max(0, Math.floor(runtime.vp))
+      : 0;
+
+  const planetName =
+    typeof raw.name === 'string' && raw.name.trim().length > 0 && !raw.name.includes('_')
+      ? raw.name.trim().slice(0, 32)
+      : spec.name;
+  const dynastyName =
+    typeof raw.dynastyName === 'string' && raw.dynastyName.trim().length > 0
+      ? toPlainOffworldEnglish(raw.dynastyName, 28)
+      : 'Frontier Dynasty';
+  const originColonyName =
+    typeof raw.originColonyName === 'string' && raw.originColonyName.trim().length > 0
+      ? toPlainOffworldEnglish(raw.originColonyName, 28)
+      : 'New Horizon';
+  const vesselMode =
+    typeof raw.vesselMode === 'string' && raw.vesselMode.trim().length > 0
+      ? raw.vesselMode.trim()
+      : 'modular_starship';
+  const vesselLabel = resolveExoplanetVesselLabel(vesselMode);
+
+  const cleanCount = (val: unknown): number =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, Math.floor(val)) : 0;
+  const foundersCarried = cleanCount(raw.foundersCarried);
+  const androidsCarried = cleanCount(raw.androidsCarried);
+  const booksCarried = cleanCount(raw.booksCarried);
+  const blueprintsCarried = cleanCount(raw.blueprintsCarried);
+
+  const rawMods = raw.modifiers ?? {};
+  const pickMod = (val: unknown, fallback: number): number =>
+    typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+  const modifiers: ExoplanetWorldModifiers = {
+    richSoilMultiplier: pickMod(rawMods.richSoilMultiplier, spec.worldModifiers.richSoilMultiplier),
+    mineralMultiplier: pickMod(rawMods.mineralMultiplier, spec.worldModifiers.mineralMultiplier),
+    geothermalBonus: pickMod(rawMods.geothermalBonus, spec.worldModifiers.geothermalBonus),
+    wildlifeDensity: pickMod(rawMods.wildlifeDensity, spec.worldModifiers.wildlifeDensity),
+    threatScale: pickMod(rawMods.threatScale, spec.worldModifiers.threatScale),
+    alienRuinDensity: pickMod(rawMods.alienRuinDensity, spec.worldModifiers.alienRuinDensity),
+  };
+
+  const copy = getExoplanetDailyModifierCopy(canonicalId, valorPrestigeEarned);
+  const activeExoplanetBytes = getOffworldUtf8Bytes(JSON.stringify(raw));
+
+  return {
+    id: raw.id,
+    canonicalId,
+    name: planetName,
+    tagline: spec.tagline,
+    worldNumber,
+    dynastyName,
+    vesselMode,
+    vesselLabel,
+    originColonyName,
+    modifiers,
+    heirlooms: {
+      foundersCarried,
+      androidsCarried,
+      booksCarried,
+      blueprintsCarried,
+    },
+    foundersCarried,
+    androidsCarried,
+    booksCarried,
+    blueprintsCarried,
+    dailyModifierLabel: copy.label,
+    dailyModifierSummary: copy.summary,
+    lastModifierDay,
+    valorPrestigeEarned,
+    threatRating: spec.threatRating,
+    activeExoplanetBytes,
+  };
+}
+
+/**
+ * Idempotent once-per-day deterministic modifier step for World #2+ Exoplanet colonies.
+ * - STRICT HOMEWORLD ISOLATION: returns `null` immediately with ZERO work and ZERO
+ *   mutation whenever `livingExpansion.activeExoplanet` is absent or `worldNumber < 2`.
+ * - Exact `30Hz === 60Hz` parity via integer-day cursor (`livingExpansion.exoplanetRuntime.d`).
+ * - Zero freebies and zero enemy nerfs across all 4 Exoplanets.
+ */
+export function stepLiveExoplanetWorldDaily(
+  s: GameState
+): LiveExoplanetDailyStepResult | null {
+  const active = readActiveExoplanetRecordReadOnly(s);
+  if (!active) {
+    return null;
+  }
+  if (s.gameOver || s.victory || s.care?.active) {
+    return null;
+  }
+
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const existingRuntime = aug.livingExpansion?.exoplanetRuntime;
+  const lastDay =
+    existingRuntime && typeof existingRuntime.d === 'number' && Number.isFinite(existingRuntime.d)
+      ? Math.floor(existingRuntime.d)
+      : 0;
+
+  // O(1) per-integer-day idempotency guard (guarantees exact 30Hz === 60Hz parity)
+  if (day <= lastDay) {
+    return null;
+  }
+
+  const { raw, canonicalId, worldNumber } = active;
+  const spec = EXOPLANET_CATALOG[canonicalId];
+  const planetName =
+    typeof raw.name === 'string' && raw.name.trim().length > 0 && !raw.name.includes('_')
+      ? raw.name.trim().slice(0, 32)
+      : spec.name;
+
+  let cropsAccelerated = 0;
+  let moodUpliftedColonists = 0;
+  let forgeResearchCredited = 0;
+  let forgeResearchTechId: TechId | null = null;
+  let forgeResearchUnlocked = false;
+  let forgeDrillBoosted = false;
+  let forgeSmelterAccelerated = false;
+  let forgeOrdersAdvanced = 0;
+  let archonDecodeBonusDays = 0;
+  let archonDecodeCompleted = false;
+  let archonUnlockedBlueprintId: AlienBlueprintId | null = null;
+  let crimsonTensionDelta = 0;
+  let crimsonNewRaidVictories = 0;
+  let crimsonValorPrestigeAwarded = 0;
+
+  const prevObservedRaids =
+    existingRuntime && typeof existingRuntime.r === 'number' && Number.isFinite(existingRuntime.r)
+      ? Math.max(0, Math.floor(existingRuntime.r))
+      : 0;
+  let nextObservedRaids = prevObservedRaids;
+  let nextValorPrestige =
+    existingRuntime && typeof existingRuntime.vp === 'number' && Number.isFinite(existingRuntime.vp)
+      ? Math.max(0, Math.floor(existingRuntime.vp))
+      : 0;
+  let dailySummary = '';
+  let runtimeMarker = 'idle';
+
+  // ── 1. Verdant Gaia-IV: Planted Crop Growth (+0.14 <= 1.0) & Gentle Mood Wonder (+1) ──
+  if (canonicalId === 'verdant_gaia') {
+    if (Array.isArray(s.tiles)) {
+      for (let y = 0; y < s.height; y += 1) {
+        const row = s.tiles[y];
+        if (!Array.isArray(row)) continue;
+        for (let x = 0; x < s.width; x += 1) {
+          const t = row[x];
+          if (
+            t &&
+            (t.natural === 'crop_rice' || Boolean(t.crop)) &&
+            typeof t.cropGrowth === 'number' &&
+            Number.isFinite(t.cropGrowth) &&
+            t.cropGrowth > 0 &&
+            t.cropGrowth < 1 &&
+            !(t.fire && t.fire > 0)
+          ) {
+            t.cropGrowth = Math.min(
+              1,
+              Math.round((t.cropGrowth + LIVE_EXOPLANET_GAIA_CROP_BOOST) * 1000) / 1000
+            );
+            cropsAccelerated += 1;
+          }
+        }
+      }
+    }
+
+    for (const p of s.pawns ?? []) {
+      if (
+        p.faction === 'colony' &&
+        !p.dead &&
+        !p.downed &&
+        isAtCamp(p) &&
+        p.job?.type !== 'sleep' &&
+        (p.mood ?? 70) < LIVE_EXOPLANET_GAIA_MOOD_CAP
+      ) {
+        p.mood = Math.min(
+          LIVE_EXOPLANET_GAIA_MOOD_CAP,
+          Math.round((p.mood ?? 70) + LIVE_EXOPLANET_GAIA_MOOD_UPLIFT)
+        );
+        moodUpliftedColonists += 1;
+      }
+    }
+
+    runtimeMarker = `gaia:${cropsAccelerated}:${moodUpliftedColonists}`;
+    dailySummary =
+      cropsAccelerated > 0
+        ? `${planetName} fertile biosphere accelerated ${cropsAccelerated} planted crop ${cropsAccelerated === 1 ? 'plot' : 'plots'} (+14% growth) and lifted ${moodUpliftedColonists} awake ${moodUpliftedColonists === 1 ? 'colonist' : 'colonists'} (+1 mood wonder).`
+        : `${planetName} lush atmosphere lifted ${moodUpliftedColonists} awake ${moodUpliftedColonists === 1 ? 'colonist' : 'colonists'} (+1 mood wonder); sow crop fields to harness the fertile loam.`;
+
+    recordExoplanetThoughtAndChronicle(s, {
+      day,
+      aiCategory: 'economy',
+      emitChronicle: false,
+      title: `${planetName} Biosphere Report`,
+      headline: dailySummary,
+      plan: `w51-exoplanet-gaia-d${day}`,
+      situation: `Day ${day} World #${worldNumber} survey tracked ${cropsAccelerated} growing crop plots across ${planetName}.`,
+      decision: `Channel ${planetName} rich soil vitality into actively planted frontier plots`,
+      outcome: dailySummary,
+    });
+  }
+
+  // ── 2. Crystalline Forge-IX: Active Industrial Research & Powered Smelter/Drill/Forge Boost ──
+  else if (canonicalId === 'crystalline_forge') {
+    const power = getColonyPower(s);
+    const gridPowered = power.powered && s.weather?.type !== 'solar_flare';
+    const forgeCount = countOperationalExoplanetStructure(s, 'forge');
+    const stonecutterCount = countOperationalExoplanetStructure(s, 'stonecutter');
+    const researchBenchCount = countOperationalExoplanetStructure(s, 'research_bench');
+    const electricSmelterCount = gridPowered
+      ? countOperationalExoplanetStructure(s, 'electric_smelter')
+      : 0;
+    const machiningCount = gridPowered
+      ? countOperationalExoplanetStructure(s, 'machining_table')
+      : 0;
+    const deepDrillCount = gridPowered ? countOperationalExoplanetStructure(s, 'deep_drill') : 0;
+    const fabricationCount = gridPowered
+      ? countOperationalExoplanetStructure(s, 'fabrication_bench')
+      : 0;
+    const xenoForgeCount = gridPowered ? countOperationalExoplanetStructure(s, 'xeno_forge') : 0;
+
+    const activeWorkshopCount =
+      forgeCount +
+      stonecutterCount +
+      electricSmelterCount +
+      machiningCount +
+      deepDrillCount +
+      fabricationCount +
+      xenoForgeCount;
+    const hasIndustrialBase =
+      activeWorkshopCount > 0 || (gridPowered && researchBenchCount > 0);
+
+    const effectParts: string[] = [];
+
+    if (hasIndustrialBase) {
+      // A. Active steel/ore/industrial research progress boost (ONLY when explicitly active & unlocked=false)
+      const activeTech = s.research?.activeTech ?? null;
+      if (
+        activeTech &&
+        isCrystallineIndustrialTech(activeTech) &&
+        !s.research.unlocked[activeTech]
+      ) {
+        const def = TECH_TREE.find((t) => t.id === activeTech);
+        if (def) {
+          const prev = Math.max(0, Number(s.research.progress[activeTech] ?? 0));
+          const next = Math.min(def.cost, prev + LIVE_EXOPLANET_FORGE_RESEARCH_BONUS);
+          const gained = Math.max(0, next - prev);
+          if (gained > 0) {
+            s.research.progress[activeTech] = next;
+            forgeResearchCredited = gained;
+            forgeResearchTechId = activeTech;
+            if (next >= def.cost) {
+              s.research.unlocked[activeTech] = true;
+              forgeResearchUnlocked = true;
+              if (s.research.activeTech === activeTech) {
+                s.research.activeTech = null;
+              }
+            }
+            effectParts.push(
+              `+${gained} research progress toward ${def.name}${forgeResearchUnlocked ? ' (completed)' : ''}`
+            );
+          }
+        }
+      }
+
+      // B. Powered Deep Drill accumulator acceleration (zero free ore directly spawned)
+      if (deepDrillCount > 0) {
+        const prevAcc =
+          typeof s.deepDrillAccumulator === 'number' &&
+          Number.isFinite(s.deepDrillAccumulator) &&
+          s.deepDrillAccumulator >= 0
+            ? s.deepDrillAccumulator
+            : 0;
+        const nextAcc = Math.min(
+          0.95,
+          Math.round((prevAcc + LIVE_EXOPLANET_FORGE_DRILL_BOOST) * 1000) / 1000
+        );
+        if (nextAcc > prevAcc) {
+          s.deepDrillAccumulator = nextAcc;
+          forgeDrillBoosted = true;
+          effectParts.push('accelerated powered Deep Drill vein extraction');
+        }
+      }
+
+      // C. Powered Electric Smelter thermal cycling boost (zero free steel)
+      if (
+        electricSmelterCount > 0 &&
+        typeof s.smelterCooldownUntil === 'number' &&
+        Number.isFinite(s.smelterCooldownUntil) &&
+        s.smelterCooldownUntil > s.gameTime
+      ) {
+        const remaining = s.smelterCooldownUntil - s.gameTime;
+        s.smelterCooldownUntil = Math.round((s.gameTime + remaining * 0.6) * 100) / 100;
+        forgeSmelterAccelerated = true;
+        effectParts.push('accelerated Electric Smelter thermal cycling');
+      }
+
+      // D. Operational Forge queued metalworking order progress boost (zero free items)
+      if (forgeCount > 0 && Array.isArray(s.productionQueue?.orders)) {
+        for (const order of s.productionQueue.orders) {
+          if (
+            order &&
+            (order.product === 'tools' || order.product === 'picks') &&
+            typeof order.work === 'number' &&
+            Number.isFinite(order.work) &&
+            order.work >= 0 &&
+            order.work < 4.75
+          ) {
+            order.work = Math.min(
+              4.75,
+              Math.round((order.work + LIVE_EXOPLANET_FORGE_ORDER_BOOST) * 100) / 100
+            );
+            forgeOrdersAdvanced += 1;
+            effectParts.push('advanced queued Forge metalwork');
+            break;
+          }
+        }
+      }
+    }
+
+    runtimeMarker = `forge:${forgeResearchCredited}:${forgeDrillBoosted ? 1 : 0}:${forgeSmelterAccelerated ? 1 : 0}:${forgeOrdersAdvanced}`;
+    if (effectParts.length > 0) {
+      dailySummary = `${planetName} crystalline vein resonance ${effectParts.join(', ')} across active colony workshops.`;
+    } else if (hasIndustrialBase) {
+      dailySummary = `${planetName} crystalline ore veins resonated beneath operational workshops; assign metallurgy research or powered smelting to harness the surge.`;
+    } else {
+      dailySummary = `${planetName} mineral seams lie dormant until real workshops and grid power come online (zero unworked bonus).`;
+    }
+
+    recordExoplanetThoughtAndChronicle(s, {
+      day,
+      aiCategory: forgeResearchCredited > 0 ? 'research' : 'economy',
+      emitChronicle: hasIndustrialBase,
+      newsCategory: 'ring',
+      title: `Crystalline Vein Resonance: ${planetName}`,
+      headline: dailySummary,
+      plan: `w51-exoplanet-forge-d${day}`,
+      situation: `Day ${day} World #${worldNumber} industrial sensors monitored crystalline ore veins on ${planetName}.`,
+      decision: hasIndustrialBase
+        ? `Route crystalline geothermal resonance through active workshops on ${planetName}`
+        : `Stand by until powered workshops are built on ${planetName}`,
+      outcome: dailySummary,
+    });
+  }
+
+  // ── 3. Archon Prime: +25% Daily Xeno-Decoding Progress (ONLY When Active Project Exists) ──
+  else if (canonicalId === 'archon_relic_world') {
+    const alienPersisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+    const alienSt = decodeCompactAlienAscensionFromSave(alienPersisted);
+    const lab = resolveColonyResearchLabAndScientist(s);
+    const alienMods = alienSt ? getAlienAscensionModifiers(alienSt, 'spacer') : null;
+    const labOnline =
+      lab.hasResearchLab &&
+      (lab.labPowered || Boolean(alienMods && alienMods.cleanPowerWatts > 0));
+
+    if (alienSt && alienSt.activeDecoding && labOnline) {
+      const targetId = alienSt.activeDecoding.blueprintId;
+      const def = ALIEN_BLUEPRINT_CATALOG[targetId];
+      const scientistName = toPlainOffworldEnglish(alienSt.activeDecoding.scientistName, 24);
+      const prevProgress = alienSt.activeDecoding.progressDays;
+      const nextProgress = Math.min(
+        alienSt.activeDecoding.durationDays,
+        Math.round((prevProgress + LIVE_EXOPLANET_ARCHON_DECODE_BONUS_DAYS) * 100) / 100
+      );
+      archonDecodeBonusDays = Math.max(0, Math.round((nextProgress - prevProgress) * 100) / 100);
+
+      if (archonDecodeBonusDays > 0) {
+        alienSt.activeDecoding.progressDays = nextProgress;
+        if (nextProgress >= alienSt.activeDecoding.durationDays) {
+          if (!alienSt.unlockedTechs.includes(targetId)) {
+            alienSt.unlockedTechs.push(targetId);
+          }
+          const unlockLine = `Day ${day}: Ancient monolith signal on ${planetName} helped ${scientistName} finish decoding ${def.name}!`;
+          alienSt.chronicle.push({ day, kind: 'unlocked', text: unlockLine });
+          if (alienSt.chronicle.length > 24) {
+            alienSt.chronicle.splice(0, alienSt.chronicle.length - 24);
+          }
+          alienSt.activeDecoding = null;
+          archonDecodeCompleted = true;
+          archonUnlockedBlueprintId = targetId;
+          dailySummary = unlockLine;
+        } else {
+          const pct = Math.min(
+            99,
+            Math.round((nextProgress / Math.max(1, alienSt.activeDecoding.durationDays)) * 100)
+          );
+          dailySummary = `Ancient Archon monolith signal on ${planetName} accelerated ${scientistName} on ${def.name} by +25% daily decode progress (${nextProgress.toFixed(2)} of ${alienSt.activeDecoding.durationDays} days, ${pct}% complete).`;
+        }
+        setLiveAlienAscensionState(s, alienSt);
+      }
+    }
+
+    if (!dailySummary) {
+      dailySummary =
+        alienSt && alienSt.activeDecoding
+          ? `Ancient Archon monolith signal pulsed across ${planetName}, awaiting a powered research lab to accelerate active decoding.`
+          : `Ancient Archon monolith signal hummed across ${planetName} ruins; start a Xeno-Decoding project in a powered lab to gain +25% daily decode speed.`;
+    }
+
+    runtimeMarker = `archon:${Math.round(archonDecodeBonusDays * 100)}:${archonDecodeCompleted ? 1 : 0}`;
+    recordExoplanetThoughtAndChronicle(s, {
+      day,
+      aiCategory: 'research',
+      emitChronicle: archonDecodeCompleted,
+      newsCategory: 'ring',
+      title: archonDecodeCompleted
+        ? `Archon Monolith Breakthrough: ${planetName}`
+        : `Archon Monolith Signal: ${planetName}`,
+      headline: dailySummary,
+      plan: `w51-exoplanet-archon-d${day}`,
+      situation: `Day ${day} World #${worldNumber} xeno-sensors logged ancient Archon monolith transmissions on ${planetName}.`,
+      decision:
+        archonDecodeBonusDays > 0
+          ? `Sync active Xeno-Decoding optics with the ${planetName} monolith signal (+25% daily progress)`
+          : `Record passive Archon monolith telemetry on ${planetName} without fabricating unresearched blueprints`,
+      outcome: dailySummary,
+    });
+  }
+
+  // ── 4. Crimson Frontier: Heightened Raid Tension & Real Raid-Victory Valor Prestige ──
+  else if (canonicalId === 'crimson_frontier') {
+    if (!s.directorState) {
+      s.directorState = {
+        directorId: s.directorId ?? 'vera',
+        tension: 12,
+        lastThreatAt: 0,
+        lastGoodAt: 0,
+        raidMemory: { lastFailedAtTrap: false, lastFailedAtTurret: false, raidsCount: 0 },
+      };
+    }
+    const prevTension = Number.isFinite(s.directorState.tension) ? s.directorState.tension : 12;
+    const nextTension = Math.min(
+      LIVE_EXOPLANET_CRIMSON_TENSION_CAP,
+      Math.max(0, Math.round(prevTension + LIVE_EXOPLANET_CRIMSON_TENSION_STEP))
+    );
+    crimsonTensionDelta = Math.max(0, nextTension - Math.round(prevTension));
+    s.directorState.tension = nextTension;
+
+    const currentRaidsDefeated = Math.max(0, Math.floor(s.raidsDefeated ?? 0));
+    crimsonNewRaidVictories = Math.max(0, currentRaidsDefeated - prevObservedRaids);
+    nextObservedRaids = Math.max(prevObservedRaids, currentRaidsDefeated);
+
+    if (crimsonNewRaidVictories > 0) {
+      crimsonValorPrestigeAwarded =
+        crimsonNewRaidVictories * LIVE_EXOPLANET_CRIMSON_VALOR_PER_RAID;
+      nextValorPrestige += crimsonValorPrestigeAwarded;
+
+      const persistedOffworld = aug.livingExpansion?.offworld ?? aug.wave50Offworld;
+      const decodedOffworld = decodeCompactOffworldFromSave(persistedOffworld);
+      if (decodedOffworld) {
+        decodedOffworld.totalLegacyPrestige =
+          Math.max(0, Math.floor(decodedOffworld.totalLegacyPrestige)) +
+          crimsonValorPrestigeAwarded;
+        setLiveOffworldMigrationState(s, decodedOffworld);
+      }
+    }
+
+    runtimeMarker = `crimson:${crimsonTensionDelta}:${nextValorPrestige}`;
+    dailySummary =
+      crimsonValorPrestigeAwarded > 0
+        ? `${planetName} recorded ${crimsonNewRaidVictories} hard-won raid ${crimsonNewRaidVictories === 1 ? 'victory' : 'victories'} (+${crimsonValorPrestigeAwarded} Valor Prestige; ${nextValorPrestige} total) as frontier warband pressure rose to tension ${nextTension}.`
+        : `${planetName} orbital storms and hostile warbands raised frontier threat pressure to tension ${nextTension} (full-strength raiders; hold the perimeter to earn Valor Prestige).`;
+
+    recordExoplanetThoughtAndChronicle(s, {
+      day,
+      aiCategory: 'defense',
+      emitChronicle: crimsonValorPrestigeAwarded > 0,
+      newsCategory: 'ring',
+      title:
+        crimsonValorPrestigeAwarded > 0
+          ? `Crimson Frontier Valor: +${crimsonValorPrestigeAwarded} Prestige`
+          : `Crimson Frontier Threat Watch`,
+      headline: dailySummary,
+      plan: `w51-exoplanet-crimson-d${day}`,
+      situation: `Day ${day} World #${worldNumber} perimeter radar tracked heightened hostile warband movements across ${planetName}.`,
+      decision:
+        crimsonValorPrestigeAwarded > 0
+          ? `Archive +${crimsonValorPrestigeAwarded} Valor Prestige for surviving ${planetName} raids at full difficulty`
+          : `Maintain hardened perimeter readiness under rising ${planetName} threat pressure`,
+      outcome: dailySummary,
+    });
+  }
+
+  const exp = ensureLivingExpansionStorage(s);
+  exp.exoplanetRuntime = {
+    v: LIVE_EXOPLANET_SAVE_VERSION,
+    d: day,
+    r: nextObservedRaids,
+    vp: nextValorPrestige,
+    m: runtimeMarker.slice(0, 28),
+  };
+
+  return {
+    day,
+    id: raw.id,
+    canonicalId,
+    planetName,
+    worldNumber,
+    cropsAccelerated,
+    moodUpliftedColonists,
+    forgeResearchCredited,
+    forgeResearchTechId,
+    forgeResearchUnlocked,
+    forgeDrillBoosted,
+    forgeSmelterAccelerated,
+    forgeOrdersAdvanced,
+    archonDecodeBonusDays,
+    archonDecodeCompleted,
+    archonUnlockedBlueprintId,
+    crimsonTensionDelta,
+    crimsonNewRaidVictories,
+    crimsonValorPrestigeAwarded,
+    totalValorPrestigeEarned: nextValorPrestige,
+    dailySummary,
+    activeExoplanetBytes: getOffworldUtf8Bytes(JSON.stringify(raw)),
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -18852,6 +19696,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5q. Wave 50 Track 1: Day-12+ Live Frontier Daughter Colonies & Off-World Planet Migration Bridge
   //     (strictly untouched on Day 1-11; steps tributes/raids only once daughter colonies or ascended worlds exist)
   stepLiveOffworldMigrationDaily(s);
+
+  // 5r. Wave 51 Track 2: Live Active Exoplanet World Modifiers & Legacy Continuity Bridge
+  //     (strictly 0-work / 0-mutation no-op on World #1 ordinary homeworlds; idempotent once per day on World #2+)
+  stepLiveExoplanetWorldDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
