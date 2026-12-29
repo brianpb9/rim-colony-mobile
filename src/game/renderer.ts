@@ -3,7 +3,6 @@ import { cropOf, cropPlan, crops, fieldSoil } from './fieldCrops';
 import { zoneTargets, type ZonePreview } from './zones';
 import { pawnAnchor } from './character/rest';
 import { readyToHarvest } from './harvest';
-import { drawWildlife } from './character/wildlife';
 import { isResting, restJobLabel } from './character/rest';
 import { ROOM_PREFABS, STRUCTURES, TILE_SIZE, WEAPONS } from './constants';
 import { CharacterAppearance, resolveAppearance } from './character/appearance';
@@ -1282,65 +1281,19 @@ function drawNatural(
   }
 
   if (tile.natural === 'crop_rice') {
-    const g = tile.cropGrowth;
-    const stalkH = 5 + g * 12;
-    const sway = reducedMotion || lowPerf ? 0 : Math.sin(animTime * 2.2 + tile.x * 0.8 + tile.y) * 1.4;
     const ripe = readyToHarvest(tile);
-    if (tile.crop) {
-      const id=cropOf(tile);
-      for (let i=0;i<3;i++) {
-        const x=px+9+i*11, y=py+33-(i%2)*5;
-        const tip=y-Math.round(stalkH*(id==='maize'?1.43:id==='potato'||id==='sweetpotato'||id==='squash'||id==='berries'?.61:1));
-        ctx.fillStyle='#563c2e';
-        ctx.fillRect(x-5,y-3,11,4);
-        ctx.fillStyle=id==='berries'?'#245639':'#386538';
-        ctx.fillRect(x-1,tip,3,y-tip);
-        const w=id==='beans'||id==='yarrow'?4:6;
-        ctx.fillRect(x-w,tip+2,w,5);
-        ctx.fillRect(x+1,tip-1,w,6);
-        ctx.fillStyle=id==='maize'?'#a7c954':'#75b850';
-        ctx.fillRect(x-w,tip+1,w-1,3);
-        ctx.fillRect(x+1,tip-1,w,3);
-        if (g<.48) continue;
-        ctx.fillStyle=ripe?crops[id].color:'#9db774';
-        if (id==='potato'||id==='sweetpotato'||id==='squash') {
-          ctx.fillRect(x-5,y-2,5,3);
-          ctx.fillRect(x+2,y-4,4,4);
-        } else if (id==='berries'||id==='tomato') {
-          ctx.fillRect(x-5,tip+2,3,3);
-          ctx.fillRect(x+1,tip-3,3,3);
-          ctx.fillRect(x+4,tip+3,3,3);
-        } else if (id==='cotton'||id==='yarrow'||id==='flax') {
-          ctx.fillRect(x-4,tip-3,8,5);
-          ctx.fillRect(x-2,tip-5,4,8);
-          if(ripe){ctx.fillStyle='#fff';ctx.fillRect(x-2,tip-3,3,2);}
-        } else {
-          ctx.fillRect(x-4,tip+2,3,id==='beans'?7:9);
-          ctx.fillRect(x+2,tip,3,6);
-          if(ripe){ctx.fillStyle='#fcf6a4';ctx.fillRect(x-4,tip+3,1,4);}
-        }
-      }
-      return;
-    }
-    ctx.strokeStyle = ripe ? '#eab308' : g > 0.5 ? '#4ade80' : '#86efac';
-    ctx.lineWidth = 2;
-    for (let i = 0; i < 4; i++) {
-      const rx = px + 7.5 + i * 8.2;
-      const baseY = py + TILE_SIZE - 7 - (i % 2) * 3;
-      const tipX = rx + (ripe ? 2.5 : 0.6) + sway * (0.6 + g * 0.4);
-      const tipY = baseY - stalkH;
-      ctx.beginPath();
-      ctx.moveTo(rx, baseY);
-      ctx.quadraticCurveTo(rx + sway * 0.4, baseY - stalkH * 0.55, tipX, tipY);
-      ctx.stroke();
-
-      if (ripe) {
-        ctx.fillStyle = '#fde047';
-        ctx.beginPath();
-        ctx.ellipse(tipX + 1.2, tipY + 1, 2.2, 1.2, 0.45, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
+    const id = tile.crop ? cropOf(tile) : null;
+    drawVolumetricCrop25d(ctx, px, py, {
+      cropId: id,
+      growth: tile.cropGrowth,
+      ripe,
+      cropColor: id ? crops[id].color : '#eab308',
+      time: animTime,
+      tileX: tile.x,
+      tileY: tile.y,
+      lowPerf,
+      reducedMotion,
+    });
   }
 }
 
@@ -1919,120 +1872,42 @@ function drawStructure(
       break;
     }
     case 'sandbag':
-      drawBuildingShadow(ctx, px + 4, py + 10, TILE_SIZE - 8, TILE_SIZE - 17, 6);
-      ctx.fillStyle = '#8b724b';
-      ctx.beginPath();
-      ctx.roundRect(px + 4, py + 10, TILE_SIZE - 8, TILE_SIZE - 18, 6);
-      ctx.fill();
-      ctx.fillStyle = '#c9b084';
-      ctx.strokeStyle = '#5c4b30';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(px + 6, py + 8, 13, 12, 4);
-      ctx.roundRect(px + 20, py + 8, 13, 12, 4);
-      ctx.roundRect(px + 12, py + 17, 16, 11, 4);
-      ctx.fill();
-      ctx.stroke();
+      drawSandbagBarricade25d(ctx, px, py, {
+        variant: 'sandbag',
+        lowPerf,
+        seed: tileHash(tile.x, tile.y),
+      });
       break;
     case 'spike_trap':
-      ctx.fillStyle = '#334155';
-      ctx.fillRect(px + 5, py + 5, TILE_SIZE - 10, TILE_SIZE - 10);
-      ctx.fillStyle = '#cbd5e1';
-      for (let i = 0; i < SPIKE_OFFSETS.length; i++) {
-        const sx = SPIKE_OFFSETS[i][0];
-        const sy = SPIKE_OFFSETS[i][1];
-        ctx.beginPath();
-        ctx.moveTo(px + sx, py + sy - 5);
-        ctx.lineTo(px + sx + 3.5, py + sy + 3);
-        ctx.lineTo(px + sx - 3.5, py + sy + 3);
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(px + 5, py + 5, TILE_SIZE - 10, TILE_SIZE - 10);
+      drawSpikeTrapOrIed25d(ctx, px, py, {
+        variant: 'spike_trap',
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+      });
       break;
     case 'table': {
-      drawBuildingShadow(ctx, px + 4, py + 9, TILE_SIZE - 8, TILE_SIZE - 17, 4);
-      // Tucked timber benches
-      ctx.fillStyle = '#6b3812';
-      ctx.beginPath();
-      ctx.roundRect(px + 12, py + 2.5, 16, 5.5, 2);
-      ctx.roundRect(px + 12, py + TILE_SIZE - 8, 16, 5.5, 2);
-      ctx.fill();
-      // Grained honey-wood tabletop
-      ctx.fillStyle = '#a46828';
-      ctx.beginPath();
-      ctx.roundRect(px + 4, py + 8.5, TILE_SIZE - 8, TILE_SIZE - 17, 4);
-      ctx.fill();
-      ctx.fillStyle = 'rgba(254, 240, 138, 0.22)';
-      ctx.fillRect(px + 6, py + 10, TILE_SIZE - 12, 2.4);
-      ctx.strokeStyle = 'rgba(69, 26, 3, 0.35)';
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.moveTo(px + 5, cy - 1);
-      ctx.lineTo(px + TILE_SIZE - 5, cy - 1);
-      ctx.moveTo(px + 5, cy + 4);
-      ctx.lineTo(px + TILE_SIZE - 5, cy + 4);
-      ctx.stroke();
-      ctx.strokeStyle = '#451a03';
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.roundRect(px + 4, py + 8.5, TILE_SIZE - 8, TILE_SIZE - 17, 4);
-      ctx.stroke();
-
-      // A temporary work mat, vise and blank replace the place setting only
-      // while a builder is physically working on a tabletop order.
-      if (state.weaponOrders?.items?.length && state.pawns.some(p =>
-          p.job.type === 'craft_weapon' && p.job.targetX === tile.x && p.job.targetY === tile.y &&
-          !p.dead && !p.downed && !p.awayOnExpeditionId && !p.path.length &&
-          Math.hypot(tile.x + .5 - p.x, tile.y + .5 - p.y) <= 1.55)) {
-        ctx.fillStyle = '#263941';
-        ctx.beginPath();
-        ctx.roundRect(px + 7, cy - 7, 26, 14, 2);
-        ctx.fill();
-        ctx.fillStyle = '#965623';
-        ctx.fillRect(px + 9, cy - 2, 12, 4);
-        ctx.fillStyle = '#f3b84b';
-        ctx.fillRect(px + 10, cy - 1.5, 9, 1);
-        ctx.fillStyle = '#b2c0cc';
-        ctx.fillRect(px + 18, cy - 1.5, 13, 3);
-        ctx.fillStyle = '#f2f5ea';
-        ctx.fillRect(px + 18, cy - 1.5, 13, 1);
-        ctx.fillStyle = '#8095a6';
-        ctx.fillRect(px + 17, cy - 5, 7, 3.5);
-        ctx.fillRect(px + 17, cy + 1.5, 7, 3.5);
-        ctx.fillStyle = '#e3a44d';
-        ctx.fillRect(px + 20, cy + 5, 1.5, 3);
-        ctx.fillRect(px + 17.5, cy + 8, 6.5, 1.5);
-        break;
-      }
-
-      // Lived-in frontier tableware (ceramic mug & wooden plate or warm candle)
-      const th = tileHash(tile.x, tile.y);
-      ctx.fillStyle = '#e7dec8';
-      ctx.beginPath();
-      ctx.arc(px + 12, cy, 3.2, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#b45309';
-      ctx.beginPath();
-      ctx.arc(px + 12, cy, 1.8, 0, Math.PI * 2);
-      ctx.fill();
-      if (th > 0.45) {
-        // Warm brass tabletop candle
-        ctx.fillStyle = '#fef3c7';
-        ctx.fillRect(px + 25.5, cy - 2.5, 3, 4.5);
-        ctx.fillStyle = '#fbbf24';
-        ctx.beginPath();
-        ctx.arc(px + 27, cy - 3.6, 1.7, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        // Frontier tin mug
-        ctx.fillStyle = '#cbd5e1';
-        ctx.beginPath();
-        ctx.arc(px + 27, cy + 1, 2.3, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      const craftingWeapon = Boolean(
+        state.weaponOrders?.items?.length &&
+          state.pawns.some(
+            (p) =>
+              p.job.type === 'craft_weapon' &&
+              p.job.targetX === tile.x &&
+              p.job.targetY === tile.y &&
+              !p.dead &&
+              !p.downed &&
+              !p.awayOnExpeditionId &&
+              !p.path.length &&
+              Math.hypot(tile.x + 0.5 - p.x, tile.y + 0.5 - p.y) <= 1.55
+          )
+      );
+      drawVolumetricTable25d(ctx, px, py, {
+        lowPerf,
+        seed: tileHash(tile.x, tile.y),
+        time: animTime,
+        reducedMotion,
+        craftingWeapon,
+      });
       break;
     }
     case 'shelf': {
@@ -3020,37 +2895,14 @@ function drawStructure(
           aimAngle = Math.atan2(h.y - (tile.y + 0.5), h.x - (tile.x + 0.5));
         }
       }
-      ctx.fillStyle = 'rgba(0,0,0,0.3)';
-      ctx.beginPath();
-      ctx.ellipse(cx + 1.5, cy + 4, 13, 11, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#0f172a';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 12.5, 0, Math.PI * 2);
-      ctx.fill();
-      const ringColor = !powered
-        ? '#ef4444'
-        : state.research.unlocked.precision_turrets
-          ? '#fbbf24'
-          : '#38bdf8';
-      ctx.strokeStyle = ringColor;
-      ctx.lineWidth = 2;
-      ctx.stroke();
-
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(aimAngle);
-      ctx.fillStyle = '#94a3b8';
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.2;
-      ctx.fillRect(0, -3, 15, 6);
-      ctx.strokeRect(0, -3, 15, 6);
-      ctx.restore();
-
-      ctx.fillStyle = ringColor;
-      ctx.beginPath();
-      ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
-      ctx.fill();
+      drawDefenseTurret25d(ctx, px, py, {
+        aimAngle,
+        powered,
+        precisionUnlocked: Boolean(state.research.unlocked.precision_turrets),
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+      });
       break;
     }
     case 'mortar': {
@@ -3064,33 +2916,12 @@ function drawStructure(
           aimAngle = Math.atan2(h.y - (tile.y + 0.5), h.x - (tile.x + 0.5));
         }
       }
-      drawBuildingShadow(ctx, px + 3, py + 3, TILE_SIZE - 6, TILE_SIZE - 5, 6);
-      ctx.fillStyle = '#365314';
-      ctx.beginPath();
-      ctx.roundRect(px + 3, py + 3, TILE_SIZE - 6, TILE_SIZE - 6, 6);
-      ctx.fill();
-      ctx.fillStyle = 'rgba(255,255,255,0.14)';
-      ctx.fillRect(px + 6, py + 4.5, TILE_SIZE - 12, 2);
-      ctx.strokeStyle = '#1a2e05';
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(aimAngle);
-      ctx.fillStyle = '#475569';
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.4;
-      ctx.fillRect(-4, -5, 20, 10);
-      ctx.strokeRect(-4, -5, 20, 10);
-      ctx.fillStyle = '#f97316';
-      ctx.fillRect(12, -3.5, 4, 7);
-      ctx.restore();
-
-      ctx.fillStyle = '#94a3b8';
-      ctx.beginPath();
-      ctx.arc(cx, cy, 5, 0, Math.PI * 2);
-      ctx.fill();
+      drawDefenseMortar25d(ctx, px, py, {
+        aimAngle,
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+      });
       break;
     }
   }
@@ -4940,14 +4771,27 @@ function drawPawnBody(
     ctx.stroke();
     ctx.lineCap = 'butt';
 
-    // Animated little paws
+    // Soft 2.5D ground contact shadow beneath hound paws
+    if (!lowPerf) {
+      ctx.fillStyle = 'rgba(11, 17, 20, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(0, 7.6, 10.6, 3.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Four articulated trotting paws (back shaded pair + front sunlit pair)
+    ctx.fillStyle = '#92400e';
+    ctx.beginPath();
+    ctx.ellipse(-5.8 - trot * 0.85, 6.2 + bob, 2.2, 1.7, 0, 0, Math.PI * 2);
+    ctx.ellipse(3.0 + trot * 0.85, 6.2 + bob, 2.2, 1.7, 0, 0, Math.PI * 2);
+    ctx.fill();
     ctx.fillStyle = '#b45309';
     ctx.beginPath();
-    ctx.ellipse(-4.5 + trot, 6.2 + bob, 2.3, 1.8, 0, 0, Math.PI * 2);
-    ctx.ellipse(4.5 - trot, 6.2 + bob, 2.3, 1.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(-4.0 + trot, 6.4 + bob - Math.max(0, trot * 0.28), 2.3, 1.8, 0, 0, Math.PI * 2);
+    ctx.ellipse(4.8 - trot, 6.4 + bob - Math.max(0, -trot * 0.28), 2.3, 1.8, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Hound torso with lighter cream chest/belly
+    // Volumetric 3D hound torso with shaded belly & warm sunlit dorsal fur rim
     ctx.fillStyle = '#d97706';
     ctx.strokeStyle = '#1e1208';
     ctx.lineWidth = 1.25;
@@ -4955,6 +4799,12 @@ function drawPawnBody(
     ctx.ellipse(0, 1 + bob, 9.5, 5.6, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
+    if (!lowPerf) {
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.ellipse(-0.6, -2.0 + bob, 6.8, 2.0, -0.05, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.fillStyle = '#fde68a';
     ctx.beginPath();
     ctx.ellipse(2.5, 3.2 + bob, 5.5, 2.6, 0, 0, Math.PI * 2);
@@ -5098,7 +4948,7 @@ function drawPawnBody(
       ctx.restore();
     }
   } else if (pawn.faction === 'animal' || pawn.faction === 'wildlife') {
-    drawWildlife(ctx, pawn, animTime, reducedMotion || lowPerf);
+    drawVolumetricWildAnimal25d(ctx, pawn, animTime, lowPerf, reducedMotion);
   } else {
     // 2.5D Stylized Frontier Pawn synced with resolveAppearance(pawn) + equipped apparel layers
     const app = getPawnAppearance(pawn);
@@ -17896,17 +17746,18 @@ export function drawLivestockSprite(
   ctx.scale(dir, 1);
 
   if (species === 'chicken') {
-    // Tiny cream-russet hen with red comb & bobbing beak
+    // Volumetric 3D cream-russet hen with articulated walking legs, red comb & bobbing beak
     const headDrop = safeDip * 2.4;
+    const stride = safeBob * 1.65;
 
-    // Slender orange legs
+    // Slender articulated orange legs bobbing with stride
     ctx.strokeStyle = '#d97706';
     ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.moveTo(-1.8, 2.2);
-    ctx.lineTo(-2.1, 6.2);
+    ctx.lineTo(-2.1 + stride * 0.65, 6.2 - Math.max(0, stride * 0.4));
     ctx.moveTo(1.6, 2.2);
-    ctx.lineTo(1.9, 6.2);
+    ctx.lineTo(1.9 - stride * 0.65, 6.2 - Math.max(0, -stride * 0.4));
     ctx.stroke();
 
     // Perked russet tail feathers
@@ -17918,7 +17769,7 @@ export function drawLivestockSprite(
     ctx.closePath();
     ctx.fill();
 
-    // Plump cream-russet hen body
+    // Plump cream-russet hen body with 3D underside shadow & warm top highlight
     ctx.fillStyle = '#f5e6c8';
     ctx.strokeStyle = '#451a03';
     ctx.lineWidth = 1.05;
@@ -17926,6 +17777,13 @@ export function drawLivestockSprite(
     ctx.ellipse(-0.4, 0.4 + safeBob, 5.6, 4.1, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
+
+    if (!lowPerf) {
+      ctx.fillStyle = 'rgba(120, 53, 15, 0.20)';
+      ctx.beginPath();
+      ctx.ellipse(-0.4, 2.3 + safeBob, 4.4, 1.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     // Russet wing saddle
     ctx.fillStyle = '#c26b2a';
@@ -17966,16 +17824,19 @@ export function drawLivestockSprite(
     ctx.arc(hx + 1.0, hy - 0.5, 0.65, 0, Math.PI * 2);
     ctx.fill();
   } else if (species === 'goat') {
-    // Warm tan frontier goat with curved horns & stub tail
+    // Warm tan frontier goat with articulated walking legs, 3D fur shading, curved horns & stub tail
     const headDrop = safeDip * 3.2;
+    const stride = safeBob * 2.1;
 
-    // Four nimble tan legs with dark hooves
+    // Four nimble articulated tan legs with dark hooves bobbing with stride
     const legXs = [-5.4, -2.2, 2.2, 5.0];
     for (let i = 0; i < legXs.length; i++) {
-      ctx.fillStyle = i % 2 === 0 ? '#b8864b' : '#d6a76c';
-      ctx.fillRect(legXs[i] - 1.0, 1.8, 2.0, 5.6);
+      const swing = i === 0 || i === 3 ? stride : -stride;
+      const lift = Math.max(0, swing * 0.42);
+      ctx.fillStyle = i % 2 === 0 ? '#a1733b' : '#d6a76c';
+      ctx.fillRect(legXs[i] - 1.0 + swing * 0.55, 1.8 - lift * 0.3, 2.0, 5.6 - lift * 0.5);
       ctx.fillStyle = '#292524';
-      ctx.fillRect(legXs[i] - 1.1, 6.2, 2.2, 1.6);
+      ctx.fillRect(legXs[i] - 1.1 + swing * 0.55, 6.2 - lift, 2.2, 1.6);
     }
 
     // Perky uplifted stub tail
@@ -17990,7 +17851,7 @@ export function drawLivestockSprite(
     ctx.fill();
     ctx.stroke();
 
-    // Warm tan frontier torso
+    // Warm tan volumetric 3D frontier torso
     ctx.fillStyle = '#d6a76c';
     ctx.strokeStyle = '#451a03';
     ctx.lineWidth = 1.15;
@@ -17999,8 +17860,12 @@ export function drawLivestockSprite(
     ctx.fill();
     ctx.stroke();
 
-    // Soft warm-tan dorsal highlight
+    // 3D underside belly shading + warm dorsal rim highlight
     if (!lowPerf) {
+      ctx.fillStyle = 'rgba(120, 53, 15, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(-0.5, 1.9 + safeBob, 6.0, 1.6, 0, 0, Math.PI * 2);
+      ctx.fill();
       ctx.fillStyle = '#ecc896';
       ctx.beginPath();
       ctx.ellipse(-0.5, -2.5 + safeBob, 5.4, 1.7, 0, 0, Math.PI * 2);
@@ -18048,14 +17913,17 @@ export function drawLivestockSprite(
     ctx.arc(hx + 3.6, hy + 0.8, 0.9, 0, Math.PI * 2);
     ctx.fill();
   } else if (species === 'sheep') {
-    // Fluffy cream wool coat with charcoal face & ears
+    // Fluffy volumetric 3D cream wool coat with articulated legs, charcoal face & ears
     const headDrop = safeDip * 2.8;
+    const stride = safeBob * 1.9;
 
-    // Charcoal legs
+    // Articulated charcoal legs bobbing with stride
     const legXs = [-5.0, -2.0, 2.0, 4.8];
     for (let i = 0; i < legXs.length; i++) {
-      ctx.fillStyle = '#27272a';
-      ctx.fillRect(legXs[i] - 1.1, 2.0, 2.2, 5.4);
+      const swing = i === 0 || i === 3 ? stride : -stride;
+      const lift = Math.max(0, swing * 0.4);
+      ctx.fillStyle = i % 2 === 0 ? '#18181b' : '#27272a';
+      ctx.fillRect(legXs[i] - 1.1 + swing * 0.5, 2.0 - lift * 0.3, 2.2, 5.4 - lift * 0.5);
     }
 
     // Fluffy multi-lobe cream wool fleece body
@@ -18067,8 +17935,12 @@ export function drawLivestockSprite(
     ctx.fill();
     ctx.stroke();
 
-    // Secondary fluffy wool cloud puffs (culled cleanly in lowPerf)
+    // Volumetric wool underside shadow + sunlit cloud puffs (culled cleanly in lowPerf)
     if (!lowPerf) {
+      ctx.fillStyle = 'rgba(120, 113, 108, 0.24)';
+      ctx.beginPath();
+      ctx.ellipse(-0.4, 2.4 + safeBob, 7.0, 2.0, 0, 0, Math.PI * 2);
+      ctx.fill();
       const puffs: ReadonlyArray<readonly [number, number, number]> = [
         [-5.2, -2.6, 3.4],
         [-1.0, -3.6, 3.8],
@@ -18087,12 +17959,10 @@ export function drawLivestockSprite(
     // Charcoal sheep face & drooping ears
     const hx = 7.2;
     const hy = -1.6 + safeBob + headDrop;
-    // Drooping charcoal ear behind/beside crown
     ctx.fillStyle = '#18181b';
     ctx.beginPath();
     ctx.ellipse(hx - 2.3, hy - 0.5, 2.4, 1.25, -0.55, 0, Math.PI * 2);
     ctx.fill();
-    // Charcoal muzzle/head
     ctx.fillStyle = '#27272a';
     ctx.strokeStyle = '#09090b';
     ctx.lineWidth = 1;
@@ -18100,27 +17970,28 @@ export function drawLivestockSprite(
     ctx.ellipse(hx, hy, 3.7, 3.1, 0.25, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-    // Cream wool forelock tuft atop forehead
     ctx.fillStyle = '#fffdf7';
     ctx.beginPath();
     ctx.arc(hx - 1.0, hy - 2.6, 2.0, 0, Math.PI * 2);
     ctx.fill();
-    // Expressive bright eye glint
     ctx.fillStyle = '#f8fafc';
     ctx.beginPath();
     ctx.arc(hx + 1.3, hy - 0.6, 0.85, 0, Math.PI * 2);
     ctx.fill();
   } else {
-    // `muffalo`: iconic blue-white woolly pack muffalo with dark horns!
+    // `muffalo`: iconic volumetric 3D blue-white woolly pack muffalo with articulated stride & dark horns
     const headDrop = safeDip * 2.5;
+    const stride = safeBob * 1.8;
 
-    // Sturdy dark legs
+    // Sturdy articulated dark legs with heavy hooves bobbing with motion
     const legXs = [-7.8, -3.4, 2.8, 6.8];
     for (let i = 0; i < legXs.length; i++) {
-      ctx.fillStyle = '#1e293b';
-      ctx.fillRect(legXs[i] - 1.5, 2.2, 3.0, 6.2);
+      const swing = i === 0 || i === 3 ? stride : -stride;
+      const lift = Math.max(0, swing * 0.38);
+      ctx.fillStyle = i % 2 === 0 ? '#1e293b' : '#334155';
+      ctx.fillRect(legXs[i] - 1.5 + swing * 0.5, 2.2 - lift * 0.25, 3.0, 6.2 - lift * 0.4);
       ctx.fillStyle = '#0f172a';
-      ctx.fillRect(legXs[i] - 1.6, 7.0, 3.2, 1.8);
+      ctx.fillRect(legXs[i] - 1.6 + swing * 0.5, 7.0 - lift, 3.2, 1.8);
     }
 
     // Broad blue-white woolly muffalo body
@@ -18148,6 +18019,11 @@ export function drawLivestockSprite(
       ctx.beginPath();
       ctx.arc(-5.6, -3.8 + safeBob, 3.6, 0, Math.PI * 2);
       ctx.arc(5.4, -3.4 + safeBob, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      // Warm frost rim highlight atop shoulder hump
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(1.4, -6.5 + safeBob, 4.6, 1.35, -0.08, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -29724,6 +29600,7 @@ export interface Wave43ChildSchoolingVisualEntry {
   trait: string;
   anchorX: number;
   anchorY: number;
+  daysToAdult?: number;
 }
 
 export interface Wave43InnovationHologramVisualEntry {
@@ -29757,6 +29634,11 @@ export interface Wave43ChildSchoolingSpriteOptions {
   lowPerf?: boolean;
   reducedMotion?: boolean;
   phaseOffset?: number;
+  activity?: Wave46ChildActivityKind;
+  daysToAdult?: number;
+  stridePhase?: number;
+  facing?: 1 | -1;
+  name?: string;
 }
 
 export interface Wave43InnovationHologramOptions {
@@ -29957,6 +29839,20 @@ export function resolveLiveDynastyInnovVisual(
         x: schoolBase.x + (i % 3) * 1.4 - 0.7,
         y: schoolBase.y + Math.floor(i / 3) * 1.4 + 0.6,
       };
+      const rawDaysToAdult = Number(
+        item.daysToAdult ?? item.daysRemaining ?? item.dta ?? Number.NaN
+      );
+      const computedDays =
+        stage === 'infant'
+          ? 10
+          : stage === 'child'
+            ? Math.max(2, Math.round(7 - (schooling / 100) * 3))
+            : stage === 'apprentice'
+              ? Math.max(1, Math.round(4 - (schooling / 100) * 3))
+              : 1;
+      const daysToAdult = Number.isFinite(rawDaysToAdult)
+        ? Math.max(0, Math.round(rawDaysToAdult))
+        : computedDays;
       children.push({
         id: String(item.id ?? item.i ?? `child-${i}`),
         name: String(item.name ?? item.n ?? `Apprentice ${i + 1}`),
@@ -29965,6 +29861,7 @@ export function resolveLiveDynastyInnovVisual(
         trait: String(item.trait ?? item.tr ?? item.inheritedTrait ?? 'Curious'),
         anchorX: anchor.x,
         anchorY: anchor.y,
+        daysToAdult,
       });
     }
   }
@@ -30213,159 +30110,343 @@ export function drawChildSchoolingSprite25d(
   const reducedMotion = Boolean(opts.reducedMotion);
   const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
   const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const activity: Wave46ChildActivityKind = opts.activity ?? 'study_desk';
+  const facing: 1 | -1 = opts.facing === -1 ? -1 : 1;
 
-  const bob = reducedMotion ? 0 : Math.sin(t * 3.4 + phase) * 0.9;
+  const isRoaming = activity !== 'study_desk';
+  const stridePhase = reducedMotion
+    ? 0
+    : opts.stridePhase !== undefined && Number.isFinite(opts.stridePhase)
+      ? opts.stridePhase
+      : isRoaming
+        ? t * 6.8 + phase
+        : 0;
+  const strideSwing = reducedMotion ? 0 : isRoaming ? Math.sin(stridePhase) * 3.1 : 0;
+  const strideLiftA = reducedMotion ? 0 : isRoaming ? Math.max(0, Math.sin(stridePhase)) * 1.4 : 0;
+  const strideLiftB = reducedMotion ? 0 : isRoaming ? Math.max(0, -Math.sin(stridePhase)) * 1.4 : 0;
+  const bob = reducedMotion
+    ? 0
+    : isRoaming
+      ? -Math.abs(Math.sin(stridePhase)) * (activity === 'courtyard_play' ? 2.0 : 1.25)
+      : Math.sin(t * 3.4 + phase) * 0.85;
   const lanternPulse = reducedMotion ? 0.85 : 0.74 + 0.22 * Math.sin(t * 4.1 + phase);
   const scale =
     stage === 'infant' ? 0.78 : stage === 'child' ? 0.92 : stage === 'apprentice' ? 1.02 : 1.08;
-  const tunicColor =
+
+  const tunicBase =
     stage === 'infant'
-      ? '#fbcfe8'
+      ? '#f9a8d4'
       : stage === 'child'
-        ? '#60a5fa'
+        ? '#3b82f6'
         : stage === 'apprentice'
-          ? '#34d399'
-          : '#a78bfa';
+          ? '#10b981'
+          : '#8b5cf6';
+  const tunicShadow =
+    stage === 'infant'
+      ? '#db2777'
+      : stage === 'child'
+        ? '#1d4ed8'
+        : stage === 'apprentice'
+          ? '#047857'
+          : '#6d28d9';
+  const tunicRim =
+    stage === 'infant'
+      ? '#fce7f3'
+      : stage === 'child'
+        ? '#93c5fd'
+        : stage === 'apprentice'
+          ? '#6ee7b7'
+          : '#c4b5fd';
+
+  const defaultDays =
+    stage === 'infant'
+      ? 10
+      : stage === 'child'
+        ? Math.max(2, Math.round(7 - (schooling / 100) * 3))
+        : stage === 'apprentice'
+          ? Math.max(1, Math.round(4 - (schooling / 100) * 3))
+          : 1;
+  const daysToAdult = Math.max(
+    0,
+    Math.round(finiteOr(opts.daysToAdult ?? defaultDays, defaultDays))
+  );
+  const stageLabel =
+    stage === 'infant'
+      ? 'Infant'
+      : stage === 'child'
+        ? 'Child'
+        : stage === 'apprentice'
+          ? 'Apprentice'
+          : 'Youth';
 
   ctx.save();
   ctx.translate(px, py);
 
-  // 1. Grounded 2.5D shadow beneath desk + miniature scholar
+  // 1. Soft 2.5D ground contact shadow
   ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
   ctx.beginPath();
-  ctx.ellipse(0, 5.2, 12.5, 4.6, 0, 0, Math.PI * 2);
+  ctx.ellipse(
+    activity === 'study_desk' ? 0.5 : 0,
+    5.4,
+    activity === 'study_desk' ? 13.0 : 8.2,
+    activity === 'study_desk' ? 4.8 : 3.4,
+    0,
+    0,
+    Math.PI * 2
+  );
   ctx.fill();
 
-  // 2. Miniature Mentor Study Desk (right side) & Brass Desk Lantern
-  ctx.fillStyle = '#78350f';
-  ctx.fillRect(2.0, -2.5, 10.5, 6.2);
-  ctx.fillStyle = '#b45309';
-  ctx.fillRect(1.5, -4.2, 11.5, 2.6);
-  ctx.strokeStyle = '#451a03';
-  ctx.lineWidth = 0.8;
-  ctx.strokeRect(1.5, -4.2, 11.5, 2.6);
-
-  // Mentor desk lantern
-  const lx = 9.8;
-  const ly = -7.2;
-  if (!lowPerf) {
-    const grad = ctx.createRadialGradient(lx, ly, 0.8, lx, ly, 11.5);
-    grad.addColorStop(0, `rgba(251, 191, 36, ${(0.45 * lanternPulse).toFixed(3)})`);
-    grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
-    ctx.fillStyle = grad;
+  // 2. When studying at desk, render 3D extruded wooden mentor desk + brass lantern
+  if (activity === 'study_desk') {
+    // Shaded desk legs & front apron
+    ctx.fillStyle = '#451a03';
+    ctx.fillRect(2.2, -1.8, 10.6, 5.8);
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(2.8, -1.8, 9.4, 4.4);
+    // Beveled 3D desk tabletop
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.85;
     ctx.beginPath();
-    ctx.arc(lx, ly, 11.5, 0, Math.PI * 2);
+    ctx.roundRect(1.5, -4.6, 11.8, 3.2, 1.0);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(2.2, -4.1, 10.2, 0.9);
+
+    // Mentor brass desk lantern
+    const lx = 9.8;
+    const ly = -7.6;
+    if (!lowPerf) {
+      const grad = ctx.createRadialGradient(lx, ly, 0.8, lx, ly, 11.5);
+      grad.addColorStop(0, `rgba(251, 191, 36, ${(0.45 * lanternPulse).toFixed(3)})`);
+      grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(lx, ly, 11.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(lx - 1.9, ly + 1.8, 3.8, 1.3);
+    ctx.fillStyle = '#fbbf24';
+    ctx.fillRect(lx - 1.4, ly - 1.4, 2.8, 3.2);
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(lx - 0.7, ly - 0.8, 1.4, 2.0);
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.moveTo(lx - 2.3, ly - 1.4);
+    ctx.lineTo(lx, ly - 3.3);
+    ctx.lineTo(lx + 2.3, ly - 1.4);
+    ctx.closePath();
     ctx.fill();
   }
-  ctx.fillStyle = '#334155';
-  ctx.fillRect(lx - 1.9, ly + 1.8, 3.8, 1.3);
-  ctx.fillStyle = '#fbbf24';
-  ctx.fillRect(lx - 1.4, ly - 1.4, 2.8, 3.2);
-  ctx.fillStyle = '#fef08a';
-  ctx.fillRect(lx - 0.7, ly - 0.8, 1.4, 2.0);
+
+  // 3. Volumetric 2.5D Living Child / Apprentice Character
+  ctx.save();
+  ctx.translate(activity === 'study_desk' ? -4.5 : 0, 2.2 + bob);
+  ctx.scale(facing * scale, scale);
+
+  // Articulated walking legs & boots (swing smoothly during roaming stride)
   ctx.fillStyle = '#1e293b';
   ctx.beginPath();
-  ctx.moveTo(lx - 2.3, ly - 1.4);
-  ctx.lineTo(lx, ly - 3.3);
-  ctx.lineTo(lx + 2.3, ly - 1.4);
-  ctx.closePath();
+  ctx.roundRect(-3.3 - strideSwing * 0.55, -2.0 - strideLiftA, 2.5, 3.8, 0.9);
   ctx.fill();
-
-  // 3. Miniature Child / Apprentice 2.5D Sprite (left of desk)
-  ctx.save();
-  ctx.translate(-4.5, 2.2 + bob);
-  ctx.scale(scale, scale);
-
-  // Shoes / legs
   ctx.fillStyle = '#334155';
-  ctx.fillRect(-3.0, -1.8, 2.2, 2.8);
-  ctx.fillRect(0.8, -1.8, 2.2, 2.8);
-
-  // Tunic body (distinctly compact & rounded compared to adult pawns)
-  ctx.fillStyle = tunicColor;
   ctx.beginPath();
-  ctx.roundRect(-4.2, -9.2, 8.4, 7.8, 2.6);
+  ctx.roundRect(0.8 + strideSwing * 0.55, -2.0 - strideLiftB, 2.5, 3.8, 0.9);
   ctx.fill();
+  // Little leather boot caps
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(-3.4 - strideSwing * 0.55, 0.9 - strideLiftA, 2.7, 1.1);
+  ctx.fillRect(0.7 + strideSwing * 0.55, 0.9 - strideLiftB, 2.7, 1.1);
+
+  // 3D Shaded Tunic Body (base + right-side depth shadow + warm sunlit top-left rim)
+  ctx.fillStyle = tunicBase;
+  ctx.beginPath();
+  ctx.roundRect(-4.5, -9.6, 9.0, 8.2, 2.8);
+  ctx.fill();
+  // Right-side volumetric depth shading
+  ctx.fillStyle = tunicShadow;
+  ctx.beginPath();
+  ctx.roundRect(1.1, -9.4, 3.2, 7.8, 2.0);
+  ctx.fill();
+  // Warm top-left rim highlight
+  if (!lowPerf) {
+    ctx.fillStyle = tunicRim;
+    ctx.beginPath();
+    ctx.roundRect(-3.7, -8.9, 2.4, 5.4, 1.2);
+    ctx.fill();
+  }
   ctx.strokeStyle = '#1e293b';
-  ctx.lineWidth = 0.8;
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.roundRect(-4.5, -9.6, 9.0, 8.2, 2.8);
   ctx.stroke();
 
-  // Apprentice sash or young_adult scholar collar
+  // Apprentice sash or scholar collar
   if (stage === 'apprentice' || stage === 'young_adult') {
     ctx.strokeStyle = '#f59e0b';
-    ctx.lineWidth = 1.25;
+    ctx.lineWidth = 1.3;
     ctx.beginPath();
-    ctx.moveTo(-3.4, -8.5);
-    ctx.lineTo(3.4, -2.5);
+    ctx.moveTo(-3.6, -8.8);
+    ctx.lineTo(3.6, -2.4);
     ctx.stroke();
+  } else {
+    // Warm cream collar trim
+    ctx.fillStyle = '#fef3c7';
+    ctx.fillRect(-2.4, -9.4, 4.8, 1.4);
   }
 
-  // Expressive miniature head
+  // 3D Shaded Head & Hair Volume
   ctx.fillStyle = '#fed7aa';
   ctx.beginPath();
-  ctx.arc(0, -13.2, 4.1, 0, Math.PI * 2);
+  ctx.arc(0, -13.5, 4.3, 0, Math.PI * 2);
   ctx.fill();
+  // Subtle volumetric lower-right cheek shading
+  ctx.fillStyle = 'rgba(180, 83, 9, 0.22)';
+  ctx.beginPath();
+  ctx.arc(1.1, -12.6, 3.3, -0.2, Math.PI * 0.85);
+  ctx.fill();
+  // Warm sunlit forehead specular highlight
+  if (!lowPerf) {
+    ctx.fillStyle = 'rgba(255, 251, 235, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(-1.4, -14.9, 1.4, 0.9, -0.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.strokeStyle = '#78350f';
-  ctx.lineWidth = 0.7;
+  ctx.lineWidth = 0.75;
+  ctx.beginPath();
+  ctx.arc(0, -13.5, 4.3, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Hair tuft / scholar cap
+  // Layered 3D Hair Volume / Scholar Cap
   ctx.fillStyle = stage === 'young_adult' ? '#1e293b' : '#78350f';
   ctx.beginPath();
-  ctx.arc(0, -14.5, 4.0, Math.PI * 1.05, Math.PI * 1.95);
+  ctx.arc(0, -14.6, 4.3, Math.PI * 1.02, Math.PI * 1.98);
   ctx.fill();
+  // Hair crown highlight
+  if (!lowPerf) {
+    ctx.fillStyle = stage === 'young_adult' ? '#475569' : '#b45309';
+    ctx.beginPath();
+    ctx.ellipse(-1.1, -16.7, 2.0, 0.85, -0.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
   if (stage === 'young_adult') {
-    // Graduation cap board + golden tassel
     ctx.fillStyle = '#1e293b';
-    ctx.fillRect(-4.6, -18.2, 9.2, 1.5);
+    ctx.fillRect(-4.8, -18.6, 9.6, 1.6);
     ctx.strokeStyle = '#f59e0b';
     ctx.lineWidth = 1.0;
     ctx.beginPath();
-    ctx.moveTo(3.8, -17.4);
-    ctx.lineTo(4.8, -14.2);
+    ctx.moveTo(3.8, -17.6);
+    ctx.lineTo(4.9, -14.2);
     ctx.stroke();
   }
 
-  // Eyes
+  // Expressive eyes & rosy cheeks
   ctx.fillStyle = '#0f172a';
-  ctx.fillRect(-1.8, -13.6, 1.1, 1.3);
-  ctx.fillRect(0.9, -13.6, 1.1, 1.3);
+  ctx.fillRect(-1.7, -13.9, 1.1, 1.35);
+  ctx.fillRect(1.0, -13.9, 1.1, 1.35);
+  if (!lowPerf) {
+    ctx.fillStyle = 'rgba(251, 113, 133, 0.45)';
+    ctx.beginPath();
+    ctx.arc(-2.4, -12.3, 0.85, 0, Math.PI * 2);
+    ctx.arc(2.4, -12.3, 0.85, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
-  // Held Chalk Slate Board (angled toward the desk)
-  ctx.fillStyle = '#1e293b';
-  ctx.fillRect(2.4, -8.6, 6.2, 5.0);
-  ctx.strokeStyle = '#92400e';
-  ctx.lineWidth = 0.95;
-  ctx.strokeRect(2.4, -8.6, 6.2, 5.0);
-  // Chalk glyphs on slate
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 0.8;
-  ctx.beginPath();
-  ctx.moveTo(3.4, -7.0);
-  ctx.lineTo(7.4, -7.0);
-  ctx.moveTo(3.4, -5.2);
-  ctx.lineTo(6.4, -5.2);
-  ctx.stroke();
+  // Activity-specific 3D handheld props
+  if (activity === 'light_errands') {
+    // Carrying a small tied 3D wooden timber bundle gripped in both hands
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    ctx.roundRect(1.4, -7.8, 6.8, 4.2, 1.4);
+    ctx.fill();
+    ctx.fillStyle = '#a16207';
+    ctx.fillRect(1.8, -7.4, 5.8, 1.3);
+    ctx.fillRect(1.8, -5.6, 5.8, 1.3);
+    // Bright cut log ends
+    ctx.fillStyle = '#fde68a';
+    ctx.beginPath();
+    ctx.arc(8.1, -6.7, 1.0, 0, Math.PI * 2);
+    ctx.arc(8.1, -4.9, 1.0, 0, Math.PI * 2);
+    ctx.fill();
+    // Twine binding strap
+    ctx.strokeStyle = '#fef3c7';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(4.7, -8.0);
+    ctx.lineTo(4.7, -3.4);
+    ctx.stroke();
+  } else if (activity === 'courtyard_play') {
+    // Playful rolling wooden hoop toy
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(5.8, -4.2, 2.7, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (activity === 'mentor_shadow') {
+    // Small wooden field notebook held while shadowing mentor
+    ctx.fillStyle = '#fef3c7';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 0.85;
+    ctx.fillRect(2.4, -7.8, 4.8, 4.2);
+    ctx.strokeRect(2.4, -7.8, 4.8, 4.2);
+  } else {
+    // Study desk: Held 3D Chalk Slate Board
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(2.4, -8.6, 6.2, 5.0);
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 0.95;
+    ctx.strokeRect(2.4, -8.6, 6.2, 5.0);
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(3.4, -7.0);
+    ctx.lineTo(7.4, -7.0);
+    ctx.moveTo(3.4, -5.2);
+    ctx.lineTo(6.4, -5.2);
+    ctx.stroke();
+  }
 
   ctx.restore();
 
-  // 4. Compact Schooling Progress Bar above desk (0..100%)
-  const barW = 16;
+  // 4. Crisp Age-Stage + Days-to-Adult Badge Pill & Schooling Progress Bar
+  const badgeText = `${stageLabel} · ${daysToAdult}d`;
+  const pillW = Math.max(28, badgeText.length * 4.2 + 6);
+  const pillH = 9.5;
+  const pillX = -pillW * 0.5;
+  const pillY = -30.5;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+  ctx.strokeStyle = tunicRim;
+  ctx.lineWidth = 0.75;
+  ctx.beginPath();
+  ctx.roundRect(pillX, pillY, pillW, pillH, 3.2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = 'bold 7.2px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(badgeText, 0, pillY + 7.1);
+
+  // Compact Schooling Progress Bar beneath age badge (0..100%)
+  const barW = 18;
   const barH = 2.6;
-  const barX = -8;
-  const barY = -20.5;
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+  const barX = -9;
+  const barY = -19.8;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.74)';
   ctx.fillRect(barX, barY, barW, barH);
   ctx.fillStyle = schooling >= 85 ? '#f59e0b' : '#38bdf8';
   ctx.fillRect(barX + 0.5, barY + 0.5, ((barW - 1) * schooling) / 100, barH - 1);
 
-  // 5. Subtle floating study spark (culled in lowPerf)
+  // 5. Subtle floating activity/study spark (culled in lowPerf)
   if (!lowPerf) {
     const sparkCycle = reducedMotion ? 0.4 : (((t * 0.6 + phase * 0.3) % 1) + 1) % 1;
-    const sx = 4.5 + Math.sin(sparkCycle * Math.PI * 2) * 3.0;
+    const sx = (activity === 'study_desk' ? 4.5 : 0) + Math.sin(sparkCycle * Math.PI * 2) * 3.0;
     const sy = -11.5 - sparkCycle * 7.5;
     ctx.globalAlpha = (1 - sparkCycle) * 0.85;
-    ctx.fillStyle = '#67e8f9';
+    ctx.fillStyle = activity === 'courtyard_play' ? '#fde047' : '#67e8f9';
     ctx.beginPath();
     ctx.arc(sx, sy, 1.15, 0, Math.PI * 2);
     ctx.fill();
@@ -30579,19 +30660,29 @@ export function drawLiveDynastyInnovFx(
   for (let i = 0; i < visual.children.length; i++) {
     const c = visual.children[i];
     if (!inView(c.anchorX, c.anchorY)) continue;
-    drawChildSchoolingSprite25d(
-      ctx,
-      (c.anchorX + 0.5) * TILE_SIZE,
-      (c.anchorY + 0.5) * TILE_SIZE,
-      {
-        stage: c.stage,
-        schooling: c.schooling,
-        time: safeAnimT,
-        lowPerf,
-        reducedMotion,
-        phaseOffset: i * 1.15,
-      }
+    const phase = i * 1.15;
+    const motion = computeLivingChildMotion25d(
+      c.anchorX,
+      c.anchorY,
+      safeAnimT,
+      phase,
+      c.stage,
+      c.schooling,
+      reducedMotion
     );
+    drawChildSchoolingSprite25d(ctx, motion.worldX, motion.worldY, {
+      stage: c.stage,
+      schooling: c.schooling,
+      time: safeAnimT,
+      lowPerf,
+      reducedMotion,
+      phaseOffset: phase,
+      activity: motion.activity,
+      daysToAdult: c.daysToAdult,
+      stridePhase: motion.stridePhase,
+      facing: motion.facing,
+      name: c.name,
+    });
   }
 
   for (let i = 0; i < visual.innovations.length; i++) {
@@ -31678,6 +31769,1457 @@ export function drawLiveMaritimeShipsFx(
       );
     }
   }
+}
+
+// ============================================================================
+// Wave 46 Track 1: Full 2.5D Volumetric Isometric Overhaul
+// (Living Moving Children, Sandbags & Barricades, Spike Traps & IEDs,
+//  Tables & Benches, Crops & Plants, Defense Turrets & Mortars, Wild Animals)
+// Deterministic, 0 NaN, balanced save/restore, lowPerf & reducedMotion aware.
+// ============================================================================
+
+export type Wave46ChildActivityKind =
+  | 'courtyard_play'
+  | 'mentor_shadow'
+  | 'light_errands'
+  | 'study_desk';
+
+export const WAVE46_CHILD_ACTIVITY_KINDS: readonly Wave46ChildActivityKind[] = [
+  'courtyard_play',
+  'mentor_shadow',
+  'light_errands',
+  'study_desk',
+] as const;
+
+export interface Wave46LivingChildMotion {
+  worldX: number;
+  worldY: number;
+  facing: 1 | -1;
+  stridePhase: number;
+  strideAmp: number;
+  bob: number;
+  activity: Wave46ChildActivityKind;
+  isMoving: boolean;
+}
+
+export interface Wave46SandbagBarricadeOptions {
+  variant?: 'sandbag' | 'barricade';
+  lowPerf?: boolean;
+  seed?: number;
+}
+
+export interface Wave46SpikeTrapIedOptions {
+  variant?: 'spike_trap' | 'ied';
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave46VolumetricTableOptions {
+  lowPerf?: boolean;
+  seed?: number;
+  time?: number;
+  reducedMotion?: boolean;
+  craftingWeapon?: boolean;
+}
+
+export interface Wave46VolumetricCropOptions {
+  cropId?: string | null;
+  growth: number;
+  ripe: boolean;
+  cropColor?: string;
+  time?: number;
+  tileX?: number;
+  tileY?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave46DefenseTurretOptions {
+  aimAngle?: number;
+  powered?: boolean;
+  precisionUnlocked?: boolean;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave46DefenseMortarOptions {
+  aimAngle?: number;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+/**
+ * Pure deterministic living-motion planner for colony children & apprentices.
+ * Roams smoothly between courtyard play, mentor shadowing, light errands
+ * (carrying a wooden bundle), and study desk without ever freezing as a flat icon.
+ */
+export function computeLivingChildMotion25d(
+  anchorX: number,
+  anchorY: number,
+  animTime: number,
+  phaseOffset = 0,
+  stage: Wave43ChildGrowthStage = 'child',
+  schooling = 45,
+  reducedMotion = false
+): Wave46LivingChildMotion {
+  const safeAx = finiteOr(anchorX, 0);
+  const safeAy = finiteOr(anchorY, 0);
+  const safePhase = finiteOr(phaseOffset, 0);
+  const safeSchool = Math.max(0, Math.min(100, finiteOr(schooling, 45)));
+
+  if (reducedMotion) {
+    const baseActivity: Wave46ChildActivityKind =
+      stage === 'infant'
+        ? 'courtyard_play'
+        : safeSchool >= 50
+          ? 'study_desk'
+          : 'light_errands';
+    return {
+      worldX: (safeAx + 0.5) * TILE_SIZE,
+      worldY: (safeAy + 0.5) * TILE_SIZE,
+      facing: 1,
+      stridePhase: 0,
+      strideAmp: 0,
+      bob: 0,
+      activity: baseActivity,
+      isMoving: false,
+    };
+  }
+
+  const t = finiteOr(animTime, 0);
+  // Deterministic 4-phase activity cycle (~7.5s per activity, staggered by phaseOffset)
+  const cycleSec = 30.0;
+  const cyclePos = (((t + safePhase * 4.3) % cycleSec) + cycleSec) % cycleSec;
+  const slot = Math.floor((cyclePos / cycleSec) * 4) % 4;
+  const activity: Wave46ChildActivityKind =
+    stage === 'infant'
+      ? slot % 2 === 0
+        ? 'courtyard_play'
+        : 'mentor_shadow'
+      : WAVE46_CHILD_ACTIVITY_KINDS[slot];
+
+  const speed =
+    activity === 'courtyard_play'
+      ? 1.15
+      : activity === 'light_errands'
+        ? 0.82
+        : activity === 'mentor_shadow'
+          ? 0.68
+          : 0.25;
+  const radiusX =
+    activity === 'courtyard_play'
+      ? 0.72
+      : activity === 'light_errands'
+        ? 0.88
+        : activity === 'mentor_shadow'
+          ? 0.54
+          : 0.08;
+  const radiusY =
+    activity === 'courtyard_play'
+      ? 0.46
+      : activity === 'light_errands'
+        ? 0.34
+        : activity === 'mentor_shadow'
+          ? 0.42
+          : 0.05;
+
+  const angle = t * speed + safePhase * 1.9;
+  const offX = Math.sin(angle) * radiusX;
+  const offY = Math.sin(angle * 2) * 0.5 * radiusY + Math.cos(angle * 0.85) * radiusY * 0.5;
+  const velX = Math.cos(angle) * radiusX * speed;
+  const facing: 1 | -1 = velX >= -0.02 ? 1 : -1;
+  const isMoving = activity !== 'study_desk';
+  const strideFreq = activity === 'courtyard_play' ? 8.4 : activity === 'light_errands' ? 6.4 : 5.2;
+  const stridePhase = isMoving ? t * strideFreq + safePhase * 2.3 : 0;
+  const strideAmp = isMoving ? (activity === 'courtyard_play' ? 1.0 : 0.85) : 0;
+  const bob = isMoving
+    ? -Math.abs(Math.sin(stridePhase)) * (activity === 'courtyard_play' ? 2.1 : 1.35)
+    : Math.sin(t * 3.2 + safePhase) * 0.65;
+
+  return {
+    worldX: (safeAx + 0.5 + offX) * TILE_SIZE,
+    worldY: (safeAy + 0.5 + offY) * TILE_SIZE,
+    facing,
+    stridePhase,
+    strideAmp,
+    bob,
+    activity,
+    isMoving,
+  };
+}
+
+/**
+ * Draws a single volumetric 3D burlap sandbag pillow with extruded lower face,
+ * warm sunlit top bevel, stitched seam, and tied corner ears.
+ */
+function drawSingleBurlapSack25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  lowPerf: boolean
+): void {
+  // Lower extruded dark burlap face
+  ctx.fillStyle = '#6f5838';
+  ctx.beginPath();
+  ctx.roundRect(x, y + 2.2, w, h, 3.8);
+  ctx.fill();
+
+  // Main warm burlap pillow body
+  ctx.fillStyle = '#bfa374';
+  ctx.strokeStyle = '#4a3a23';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h - 0.6, 3.8);
+  ctx.fill();
+  ctx.stroke();
+
+  // Sunlit top-left beveled crown highlight
+  ctx.fillStyle = '#dec69b';
+  ctx.beginPath();
+  ctx.roundRect(x + 1.6, y + 1.1, w - 3.6, Math.max(2.2, h * 0.34), 2.2);
+  ctx.fill();
+
+  // Tied burlap corner ears
+  ctx.fillStyle = '#9c8256';
+  ctx.fillRect(x - 1.1, y + h * 0.32, 1.8, 2.6);
+  ctx.fillRect(x + w - 0.7, y + h * 0.32, 1.8, 2.6);
+
+  // Stitched center seam + woven burlap ticks (culled in lowPerf)
+  ctx.strokeStyle = 'rgba(74, 58, 35, 0.55)';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(x + 2.2, y + h * 0.52);
+  ctx.lineTo(x + w - 2.2, y + h * 0.52);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.strokeStyle = 'rgba(255, 248, 225, 0.36)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    for (let sx = x + 3.4; sx < x + w - 2.6; sx += 3.2) {
+      ctx.moveTo(sx, y + h * 0.38);
+      ctx.lineTo(sx, y + h * 0.66);
+    }
+    ctx.stroke();
+  }
+}
+
+/**
+ * 2.5D Volumetric Sandbags & Timber-Steel Barricades.
+ * Stacked 3D burlap sacks with stitched seams, beveled shading & soft ground shadow.
+ */
+export function drawSandbagBarricade25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave46SandbagBarricadeOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const variant = opts.variant ?? 'sandbag';
+  const lowPerf = Boolean(opts.lowPerf);
+  const seed = finiteOr(opts.seed ?? 0.5, 0.5);
+
+  ctx.save();
+
+  // Soft 2.5D ground contact shadow
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(px + TILE_SIZE * 0.5 + 1.2, py + TILE_SIZE - 8.2, 16.8, 7.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (variant === 'barricade') {
+    // 3D angled timber-and-steel defensive barricade with sandbag ballast
+    // Rear diagonal support struts
+    ctx.fillStyle = '#4a2c12';
+    ctx.fillRect(px + 8, py + 22, 3.6, 10);
+    ctx.fillRect(px + TILE_SIZE - 11.6, py + 22, 3.6, 10);
+
+    // Extruded front timber barricade wall
+    ctx.fillStyle = '#5c3616';
+    ctx.beginPath();
+    ctx.roundRect(px + 4, py + 14, TILE_SIZE - 8, 16, 3);
+    ctx.fill();
+
+    // Beveled top timber rail
+    ctx.fillStyle = '#9a612c';
+    ctx.strokeStyle = '#3b210b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(px + 3.5, py + 9.5, TILE_SIZE - 7, 13.5, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    // Sunlit top bevel highlight
+    ctx.fillStyle = '#c98a4b';
+    ctx.fillRect(px + 5.5, py + 10.8, TILE_SIZE - 11, 2.4);
+
+    // Horizontal plank seams
+    ctx.strokeStyle = 'rgba(59, 33, 11, 0.55)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(px + 4.5, py + 15.5);
+    ctx.lineTo(px + TILE_SIZE - 4.5, py + 15.5);
+    ctx.moveTo(px + 4.5, py + 19.5);
+    ctx.lineTo(px + TILE_SIZE - 4.5, py + 19.5);
+    ctx.stroke();
+
+    // Riveted steel reinforcement bands
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(px + 9, py + 9.5, 4.2, 19.5);
+    ctx.fillRect(px + TILE_SIZE - 13.2, py + 9.5, 4.2, 19.5);
+    if (!lowPerf) {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(px + 10.4, py + 11.5, 1.4, 1.4);
+      ctx.fillRect(px + 10.4, py + 22.5, 1.4, 1.4);
+      ctx.fillRect(px + TILE_SIZE - 11.8, py + 11.5, 1.4, 1.4);
+      ctx.fillRect(px + TILE_SIZE - 11.8, py + 22.5, 1.4, 1.4);
+    }
+
+    // Front ballast burlap sack
+    drawSingleBurlapSack25d(ctx, px + 11, py + 22.5, 18, 8.2, lowPerf);
+  } else {
+    // Stacked 3D burlap sandbag berm: recessed earthen base + 2 lower sacks + 1 crest sack
+    ctx.fillStyle = '#5c4930';
+    ctx.beginPath();
+    ctx.roundRect(px + 4, py + 15, TILE_SIZE - 8, 16, 6);
+    ctx.fill();
+
+    // Back-row foundation sacks
+    drawSingleBurlapSack25d(ctx, px + 4.5, py + 13.5, 15.2, 11.2, lowPerf);
+    drawSingleBurlapSack25d(ctx, px + 20.3, py + 13.5, 15.2, 11.2, lowPerf);
+
+    // Front-lower staggered sacks for 2.5D volume
+    const jitter = (seed - 0.5) * 1.2;
+    drawSingleBurlapSack25d(ctx, px + 6.0 + jitter, py + 20.0, 14.4, 9.6, lowPerf);
+    drawSingleBurlapSack25d(ctx, px + 19.6 + jitter * 0.6, py + 20.0, 14.4, 9.6, lowPerf);
+
+    // Cast shadow of top crest sack onto lower tier
+    if (!lowPerf) {
+      ctx.fillStyle = 'rgba(28, 20, 10, 0.32)';
+      ctx.beginPath();
+      ctx.ellipse(px + TILE_SIZE * 0.5, py + 19.2, 10.5, 4.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Elevated top crest sack bridging the lower rows
+    drawSingleBurlapSack25d(ctx, px + 10.5, py + 7.6, 19.0, 11.2, lowPerf);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Recessed Spike Traps & IEDs.
+ * Recessed 2.5D pit frame with depth shadow, angled 3D steel/wood spikes & metallic specular glint.
+ */
+export function drawSpikeTrapOrIed25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave46SpikeTrapIedOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const variant = opts.variant ?? 'spike_trap';
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+
+  ctx.save();
+
+  // Outer ground rim shadow
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.30)';
+  ctx.beginPath();
+  ctx.roundRect(px + 4.5, py + 6.5, TILE_SIZE - 8, TILE_SIZE - 9, 3.5);
+  ctx.fill();
+
+  // Beveled timber/steel outer pit collar
+  ctx.fillStyle = '#5c4028';
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.roundRect(px + 4, py + 4, TILE_SIZE - 8, TILE_SIZE - 8, 3);
+  ctx.fill();
+  ctx.stroke();
+
+  // Sunlit top-left collar bevel
+  ctx.fillStyle = '#8b623f';
+  ctx.fillRect(px + 5, py + 4.8, TILE_SIZE - 10, 2.0);
+  ctx.fillRect(px + 4.8, py + 5, 2.0, TILE_SIZE - 10);
+
+  // Recessed dark 2.5D pit cavity
+  const pitX = px + 7;
+  const pitY = py + 7;
+  const pitW = TILE_SIZE - 14;
+  const pitH = TILE_SIZE - 14;
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(pitX, pitY, pitW, pitH);
+
+  // North & west recessed pit wall depth shadow (2.5D inset illusion)
+  ctx.fillStyle = '#0b1120';
+  ctx.fillRect(pitX, pitY, pitW, 4.2);
+  ctx.fillRect(pitX, pitY, 3.4, pitH);
+
+  // Recessed floor slats
+  if (!lowPerf) {
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(pitX + 2, pitY + pitH * 0.36);
+    ctx.lineTo(pitX + pitW - 2, pitY + pitH * 0.36);
+    ctx.moveTo(pitX + 2, pitY + pitH * 0.68);
+    ctx.lineTo(pitX + pitW - 2, pitY + pitH * 0.68);
+    ctx.stroke();
+  }
+
+  if (variant === 'ied') {
+    const cx = px + TILE_SIZE * 0.5;
+    const cy = py + TILE_SIZE * 0.5;
+    // Recessed steel pressure plate
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.roundRect(cx - 8.5, cy - 6.5, 17, 13, 2.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // 3D riveted explosive canister shell
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 2.2, 6.2, 3.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 0.5, 6.2, 3.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.stroke();
+
+    // Specular metallic highlight arc on canister
+    ctx.fillStyle = '#e2e8f0';
+    ctx.beginPath();
+    ctx.ellipse(cx - 1.8, cy - 1.6, 2.4, 1.0, -0.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Coiled copper/brass tripwire leads
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx - 5.5, cy);
+    ctx.lineTo(pitX + 1.5, pitY + 2.5);
+    ctx.moveTo(cx + 5.5, cy);
+    ctx.lineTo(pitX + pitW - 1.5, pitY + pitH - 2.5);
+    ctx.stroke();
+
+    // Pulsing amber-orange armed indicator LED
+    const pulse = reducedMotion ? 0.85 : 0.55 + 0.45 * Math.sin(t * 5.2);
+    ctx.fillStyle = `rgba(249, 115, 22, ${pulse.toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 0.5, 2.0, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(cx - 0.4, cy - 0.9, 0.75, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // 5 angled 3D steel-and-wood spikes with cast floor shadows & metallic specular glint
+    const glintPulse = reducedMotion ? 0.85 : 0.65 + 0.35 * Math.sin(t * 3.8);
+    for (let i = 0; i < SPIKE_OFFSETS.length; i++) {
+      const sx = px + SPIKE_OFFSETS[i][0];
+      const sy = py + SPIKE_OFFSETS[i][1];
+
+      // Cast spike shadow onto recessed pit floor
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.55)';
+      ctx.beginPath();
+      ctx.moveTo(sx + 1.5, sy + 2.8);
+      ctx.lineTo(sx + 5.8, sy + 0.5);
+      ctx.lineTo(sx - 2.5, sy + 3.8);
+      ctx.closePath();
+      ctx.fill();
+
+      // Wood/iron mounting collar base
+      ctx.fillStyle = '#78350f';
+      ctx.beginPath();
+      ctx.ellipse(sx, sy + 2.6, 3.6, 1.7, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Left shaded steel facet
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 6.6);
+      ctx.lineTo(sx - 3.3, sy + 2.6);
+      ctx.lineTo(sx, sy + 3.4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Right sunlit steel facet
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 6.6);
+      ctx.lineTo(sx + 3.3, sy + 2.6);
+      ctx.lineTo(sx, sy + 3.4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Crisp metallic edge outline
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 6.6);
+      ctx.lineTo(sx + 3.3, sy + 2.6);
+      ctx.lineTo(sx, sy + 3.4);
+      ctx.lineTo(sx - 3.3, sy + 2.6);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Metallic specular glint at spike tip
+      ctx.fillStyle = `rgba(255, 255, 255, ${glintPulse.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx + 0.4, sy - 5.2, 1.05, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Subtle amber-rust hazard corner brackets
+    ctx.strokeStyle = 'rgba(249, 115, 22, 0.65)';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(px + 4.5, py + 9.5);
+    ctx.lineTo(px + 4.5, py + 4.5);
+    ctx.lineTo(px + 9.5, py + 4.5);
+    ctx.moveTo(px + TILE_SIZE - 9.5, py + TILE_SIZE - 4.5);
+    ctx.lineTo(px + TILE_SIZE - 4.5, py + TILE_SIZE - 4.5);
+    ctx.lineTo(px + TILE_SIZE - 4.5, py + TILE_SIZE - 9.5);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Volumetric Tables & Benches.
+ * Extruded 3D planked tabletop, beveled front lip, shaded legs with floor drop shadow,
+ * tucked 2.5D benches, and detailed tabletop props (dishes/candle/mug or active weapon vise).
+ */
+export function drawVolumetricTable25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave46VolumetricTableOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const seed = finiteOr(opts.seed ?? 0.5, 0.5);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const craftingWeapon = Boolean(opts.craftingWeapon);
+  const cy = py + TILE_SIZE * 0.5;
+
+  ctx.save();
+
+  // 1. Soft floor drop shadow beneath table & tucked benches
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.32)';
+  ctx.beginPath();
+  ctx.roundRect(px + 5.5, py + 12.5, TILE_SIZE - 8, TILE_SIZE - 15.5, 4.5);
+  ctx.fill();
+
+  // 2. Top tucked 2.5D timber bench (behind table)
+  ctx.fillStyle = '#4a250b';
+  ctx.beginPath();
+  ctx.roundRect(px + 11, py + 4.2, 18, 4.6, 1.5);
+  ctx.fill();
+  ctx.fillStyle = '#854d1e';
+  ctx.strokeStyle = '#3b1d08';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.roundRect(px + 11, py + 2.2, 18, 4.2, 1.5);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#b47436';
+  ctx.fillRect(px + 12.2, py + 2.9, 15.6, 1.1);
+
+  // 3. Bottom tucked 2.5D timber bench (in front of table, with extruded legs & front lip)
+  ctx.fillStyle = '#3b1d08';
+  ctx.fillRect(px + 12.5, py + TILE_SIZE - 5.2, 2.4, 3.6);
+  ctx.fillRect(px + 25.1, py + TILE_SIZE - 5.2, 2.4, 3.6);
+  ctx.fillStyle = '#5c2e0e';
+  ctx.beginPath();
+  ctx.roundRect(px + 11, py + TILE_SIZE - 7.4, 18, 4.2, 1.5);
+  ctx.fill();
+  ctx.fillStyle = '#8c5120';
+  ctx.strokeStyle = '#3b1d08';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.roundRect(px + 11, py + TILE_SIZE - 9.2, 18, 3.8, 1.5);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#bd7b3a';
+  ctx.fillRect(px + 12.2, py + TILE_SIZE - 8.5, 15.6, 1.1);
+
+  // 4. Four shaded extruded 3D table legs
+  ctx.fillStyle = '#3b1d08';
+  ctx.fillRect(px + 6.2, py + 25.5, 3.2, 6.2);
+  ctx.fillRect(px + TILE_SIZE - 9.4, py + 25.5, 3.2, 6.2);
+  ctx.fillStyle = '#5c2e0e';
+  ctx.fillRect(px + 6.8, py + 25.5, 1.6, 5.8);
+  ctx.fillRect(px + TILE_SIZE - 8.8, py + 25.5, 1.6, 5.8);
+
+  // 5. Extruded 3D tabletop front thickness lip / beveled apron
+  ctx.fillStyle = '#5c3110';
+  ctx.strokeStyle = '#3b1d08';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.roundRect(px + 3.5, py + 11.2, TILE_SIZE - 7, TILE_SIZE - 16.2, 3.8);
+  ctx.fill();
+  ctx.stroke();
+
+  // 6. Grained 3D planked honey-oak tabletop surface
+  ctx.fillStyle = '#a96b2b';
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(px + 3.5, py + 7.4, TILE_SIZE - 7, TILE_SIZE - 17.4, 3.8);
+  ctx.fill();
+  ctx.stroke();
+
+  // Warm sunlit beveled top-left rim highlight
+  ctx.fillStyle = 'rgba(254, 240, 138, 0.30)';
+  ctx.fillRect(px + 5.5, py + 8.6, TILE_SIZE - 11, 2.2);
+
+  // Plank seams & subtle wood grain (grain culled in lowPerf)
+  ctx.strokeStyle = 'rgba(69, 26, 3, 0.38)';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(px + 4.5, py + 13.4);
+  ctx.lineTo(px + TILE_SIZE - 4.5, py + 13.4);
+  ctx.moveTo(px + 4.5, py + 19.2);
+  ctx.lineTo(px + TILE_SIZE - 4.5, py + 19.2);
+  ctx.moveTo(px + 4.5, py + 24.8);
+  ctx.lineTo(px + TILE_SIZE - 4.5, py + 24.8);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.strokeStyle = 'rgba(254, 243, 199, 0.16)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(px + 7, py + 15.8);
+    ctx.lineTo(px + 18, py + 15.8);
+    ctx.moveTo(px + 21, py + 21.8);
+    ctx.lineTo(px + 32, py + 21.8);
+    ctx.stroke();
+  }
+
+  // 7. Tabletop props: active weapon-crafting vise OR 3D frontier tableware
+  if (craftingWeapon) {
+    ctx.fillStyle = '#263941';
+    ctx.beginPath();
+    ctx.roundRect(px + 7, cy - 8.2, 26, 14, 2);
+    ctx.fill();
+    ctx.fillStyle = '#965623';
+    ctx.fillRect(px + 9, cy - 3.2, 12, 4);
+    ctx.fillStyle = '#f3b84b';
+    ctx.fillRect(px + 10, cy - 2.7, 9, 1);
+    ctx.fillStyle = '#b2c0cc';
+    ctx.fillRect(px + 18, cy - 2.7, 13, 3);
+    ctx.fillStyle = '#f2f5ea';
+    ctx.fillRect(px + 18, cy - 2.7, 13, 1);
+    ctx.fillStyle = '#8095a6';
+    ctx.fillRect(px + 17, cy - 6.2, 7, 3.5);
+    ctx.fillRect(px + 17, cy + 0.3, 7, 3.5);
+    ctx.fillStyle = '#e3a44d';
+    ctx.fillRect(px + 20, cy + 3.8, 1.5, 3);
+    ctx.fillRect(px + 17.5, cy + 6.8, 6.5, 1.5);
+  } else {
+    // 3D stoneware plate with cast shadow & hearty stew center
+    ctx.fillStyle = 'rgba(30, 18, 6, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(px + 12.6, cy - 0.6, 3.9, 3.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e7dec8';
+    ctx.strokeStyle = '#78716c';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.ellipse(px + 12.0, cy - 1.4, 3.8, 3.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#b45309';
+    ctx.beginPath();
+    ctx.ellipse(px + 12.0, cy - 1.5, 2.2, 1.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillRect(px + 10.6, cy - 2.4, 1.2, 0.8);
+    }
+
+    if (seed > 0.45) {
+      // 3D brass candlestick + wax pillar + flickering warm flame
+      const flicker = reducedMotion ? 1 : 0.88 + 0.14 * Math.sin(t * 7.2 + seed * 9);
+      ctx.fillStyle = '#92400e';
+      ctx.beginPath();
+      ctx.ellipse(px + 27.2, cy + 0.2, 3.0, 1.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef3c7';
+      ctx.fillRect(px + 25.8, cy - 4.4, 2.8, 4.6);
+      if (!lowPerf) {
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.26)';
+        ctx.beginPath();
+        ctx.arc(px + 27.2, cy - 5.6, 4.6 * flicker, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.ellipse(px + 27.2, cy - 5.5, 1.35 * flicker, 2.0 * flicker, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(px + 27.2, cy - 5.2, 0.7, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // 3D beveled tin mug with handle & metallic specular glint
+      ctx.fillStyle = 'rgba(30, 18, 6, 0.28)';
+      ctx.beginPath();
+      ctx.ellipse(px + 27.6, cy + 0.8, 2.8, 1.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.arc(px + 29.4, cy - 1.2, 1.3, -Math.PI * 0.5, Math.PI * 0.5);
+      ctx.stroke();
+      ctx.fillStyle = '#94a3b8';
+      ctx.fillRect(px + 24.8, cy - 2.6, 4.6, 3.6);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.ellipse(px + 27.1, cy - 2.6, 2.3, 1.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#78350f';
+      ctx.beginPath();
+      ctx.ellipse(px + 27.1, cy - 2.6, 1.5, 0.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Volumetric Crops & Plants.
+ * Multi-layered 3D tilled soil furrows, volumetric stalks/leaves/wheat/berries
+ * per growth stage, and deterministic wind sway.
+ */
+export function drawVolumetricCrop25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave46VolumetricCropOptions
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const g = Math.max(0, Math.min(1, finiteOr(opts.growth, 0.5)));
+  const ripe = Boolean(opts.ripe);
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const tx = finiteOr(opts.tileX ?? 0, 0);
+  const ty = finiteOr(opts.tileY ?? 0, 0);
+  const cropId = opts.cropId ?? null;
+  const produceColor = opts.cropColor ?? '#eab308';
+
+  const sway = reducedMotion || lowPerf ? 0 : Math.sin(t * 2.3 + tx * 0.8 + ty * 0.65) * (1.0 + g * 1.1);
+  const stalkH = 5.5 + g * 12.5;
+
+  ctx.save();
+
+  // 1. Multi-layered 3D tilled soil furrows (shadowed trough + earthen mound + sunlit crest)
+  for (let row = 0; row < 3; row++) {
+    const ry = py + 11.5 + row * 9.5;
+    // Shadowed furrow trough
+    ctx.fillStyle = '#3b261a';
+    ctx.beginPath();
+    ctx.roundRect(px + 3, ry + 1.8, TILE_SIZE - 6, 4.2, 2);
+    ctx.fill();
+    // Raised earthen soil ridge
+    ctx.fillStyle = '#5e3f2b';
+    ctx.beginPath();
+    ctx.roundRect(px + 3.5, ry - 0.8, TILE_SIZE - 7, 4.4, 2);
+    ctx.fill();
+    // Sunlit soil top crest
+    ctx.fillStyle = '#7c563d';
+    ctx.fillRect(px + 5, ry - 0.3, TILE_SIZE - 10, 1.4);
+  }
+
+  // 2. Volumetric 3D stalks, shaded back leaves, sunlit front leaves & species produce
+  if (cropId) {
+    const heightMul =
+      cropId === 'maize'
+        ? 1.38
+        : cropId === 'potato' || cropId === 'sweetpotato' || cropId === 'squash' || cropId === 'berries'
+          ? 0.66
+          : 1.0;
+
+    for (let i = 0; i < 3; i++) {
+      const bx = px + 9.5 + i * 10.5;
+      const by = py + 31.5 - (i % 2) * 5.2;
+      const h = stalkH * heightMul;
+      const tipX = bx + sway * (0.55 + g * 0.45);
+      const tipY = by - h;
+
+      // Ground contact shadow beneath plant clump
+      ctx.fillStyle = 'rgba(20, 14, 8, 0.30)';
+      ctx.beginPath();
+      ctx.ellipse(bx + 0.8, by + 0.8, 5.2, 2.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shaded back leaves (depth layer)
+      ctx.fillStyle = cropId === 'berries' ? '#1e4b31' : '#285934';
+      ctx.beginPath();
+      ctx.ellipse(bx - 3.6 + sway * 0.3, tipY + h * 0.42, 4.6, 2.1, -0.45, 0, Math.PI * 2);
+      ctx.ellipse(bx + 3.8 + sway * 0.3, tipY + h * 0.38, 4.6, 2.1, 0.45, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Curved 3D stalk stem
+      ctx.strokeStyle = cropId === 'berries' ? '#245639' : '#3d703b';
+      ctx.lineWidth = 2.2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.quadraticCurveTo(bx + sway * 0.35, by - h * 0.52, tipX, tipY);
+      ctx.stroke();
+
+      // Sunlit front leaves (volumetric highlight layer)
+      ctx.fillStyle = cropId === 'maize' ? '#a3cc52' : '#74b84e';
+      ctx.beginPath();
+      ctx.ellipse(tipX - 2.6, tipY + 2.8, 4.0, 1.75, -0.35, 0, Math.PI * 2);
+      ctx.ellipse(tipX + 2.8, tipY + 1.8, 4.2, 1.75, 0.35, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (g < 0.45) continue;
+
+      // Species-specific 3D volumetric produce
+      const fruitFill = ripe ? produceColor : '#9db774';
+      if (cropId === 'potato' || cropId === 'sweetpotato' || cropId === 'squash') {
+        ctx.fillStyle = fruitFill;
+        ctx.beginPath();
+        ctx.ellipse(bx - 2.8, by - 1.2, 3.2, 2.1, -0.2, 0, Math.PI * 2);
+        ctx.ellipse(bx + 3.0, by - 2.0, 2.9, 2.0, 0.25, 0, Math.PI * 2);
+        ctx.fill();
+        if (!lowPerf && ripe) {
+          ctx.fillStyle = 'rgba(255, 251, 235, 0.55)';
+          ctx.beginPath();
+          ctx.ellipse(bx - 3.3, by - 1.9, 1.2, 0.65, -0.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (cropId === 'berries' || cropId === 'tomato') {
+        const pts: ReadonlyArray<readonly [number, number]> = [
+          [tipX - 3.2, tipY + 3.0],
+          [tipX + 1.6, tipY - 0.6],
+          [tipX + 3.6, tipY + 3.4],
+        ];
+        for (let b = 0; b < pts.length; b++) {
+          ctx.fillStyle = fruitFill;
+          ctx.beginPath();
+          ctx.arc(pts[b][0], pts[b][1], 2.05, 0, Math.PI * 2);
+          ctx.fill();
+          if (!lowPerf) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.65)';
+            ctx.beginPath();
+            ctx.arc(pts[b][0] - 0.55, pts[b][1] - 0.65, 0.65, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      } else if (cropId === 'cotton' || cropId === 'yarrow' || cropId === 'flax') {
+        ctx.fillStyle = fruitFill;
+        ctx.beginPath();
+        ctx.arc(tipX - 2.2, tipY + 0.2, 2.4, 0, Math.PI * 2);
+        ctx.arc(tipX + 2.0, tipY + 0.4, 2.3, 0, Math.PI * 2);
+        ctx.arc(tipX, tipY - 1.8, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+        if (ripe && !lowPerf) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(tipX - 0.4, tipY - 2.0, 1.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else {
+        // Maize ears / beans / grain panicles with sunlit highlight
+        ctx.fillStyle = fruitFill;
+        ctx.beginPath();
+        ctx.ellipse(tipX - 2.2, tipY + 4.2, 1.8, cropId === 'beans' ? 3.4 : 4.2, -0.22, 0, Math.PI * 2);
+        ctx.ellipse(tipX + 2.4, tipY + 2.8, 1.7, 3.2, 0.24, 0, Math.PI * 2);
+        ctx.fill();
+        if (ripe && !lowPerf) {
+          ctx.fillStyle = '#fef9c3';
+          ctx.fillRect(tipX - 2.8, tipY + 2.6, 1.1, 3.4);
+        }
+      }
+    }
+  } else {
+    // Classic golden rice / wheat stalks with volumetric multi-layer sheaves & drooping panicles
+    for (let i = 0; i < 4; i++) {
+      const rx = px + 7.2 + i * 8.4;
+      const baseY = py + TILE_SIZE - 7.2 - (i % 2) * 3.2;
+      const tipX = rx + (ripe ? 2.6 : 0.7) + sway * (0.65 + g * 0.45);
+      const tipY = baseY - stalkH;
+
+      // Ground tuft shadow
+      ctx.fillStyle = 'rgba(20, 14, 8, 0.26)';
+      ctx.beginPath();
+      ctx.ellipse(rx, baseY + 0.6, 3.2, 1.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Shaded back blade
+      ctx.strokeStyle = ripe ? '#a16207' : '#2e6b3a';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(rx - 1.2, baseY);
+      ctx.quadraticCurveTo(rx - 2.8 + sway * 0.3, baseY - stalkH * 0.45, tipX - 2.2, tipY + 2.5);
+      ctx.stroke();
+
+      // Main sunlit stalk
+      ctx.strokeStyle = ripe ? '#eab308' : g > 0.5 ? '#4ade80' : '#86efac';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(rx, baseY);
+      ctx.quadraticCurveTo(rx + sway * 0.4, baseY - stalkH * 0.55, tipX, tipY);
+      ctx.stroke();
+
+      if (ripe) {
+        // Volumetric drooping golden wheat/rice ear with highlight
+        ctx.fillStyle = '#ca8a04';
+        ctx.beginPath();
+        ctx.ellipse(tipX + 1.4, tipY + 1.4, 2.5, 1.35, 0.48, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.ellipse(tipX + 1.0, tipY + 0.8, 2.3, 1.15, 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        if (!lowPerf) {
+          ctx.fillStyle = '#fef9c3';
+          ctx.beginPath();
+          ctx.arc(tipX + 0.4, tipY + 0.3, 0.75, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Volumetric Defense Turret.
+ * 3D armored pedestal, status ring, rotating gun housing with side ammo drum,
+ * dual-shaded barrel, and metallic specular highlight.
+ */
+export function drawDefenseTurret25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave46DefenseTurretOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const aimAngle = finiteOr(opts.aimAngle ?? -Math.PI / 2, -Math.PI / 2);
+  const powered = opts.powered ?? true;
+  const precisionUnlocked = Boolean(opts.precisionUnlocked);
+  const lowPerf = Boolean(opts.lowPerf);
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.5;
+  const ringColor = !powered ? '#ef4444' : precisionUnlocked ? '#fbbf24' : '#38bdf8';
+
+  ctx.save();
+
+  // 1. Soft elliptical ground contact shadow
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.6, cy + 5.8, 14.5, 11.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. 3D Extruded armored pedestal base skirt
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 3.2, 13.4, 10.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Pedestal armored mid-deck
+  ctx.fillStyle = '#334155';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 0.4, 12.6, 10.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Upper beveled turret ring & status glow ring
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.arc(cx, cy - 0.8, 9.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = ringColor;
+  ctx.lineWidth = 1.85;
+  ctx.stroke();
+
+  // Pedestal corner anchor rivets (culled in lowPerf)
+  if (!lowPerf) {
+    ctx.fillStyle = '#94a3b8';
+    const rivets: ReadonlyArray<readonly [number, number]> = [
+      [cx - 8.8, cy - 5.2],
+      [cx + 8.8, cy - 5.2],
+      [cx - 8.8, cy + 4.8],
+      [cx + 8.8, cy + 4.8],
+    ];
+    for (let i = 0; i < rivets.length; i++) {
+      ctx.beginPath();
+      ctx.arc(rivets[i][0], rivets[i][1], 1.15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 3. Rotating 3D gun turret housing, side ammo drum & specular barrel
+  ctx.save();
+  ctx.translate(cx, cy - 1.2);
+  ctx.rotate(aimAngle);
+
+  // Side-mounted cylindrical ammo drum + brass feed chute
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.roundRect(-5.5, 4.2, 8.6, 4.8, 2.0);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(-2.5, 3.0, 3.2, 1.8);
+
+  // Armored receiver housing (shaded lower + lit upper bevel)
+  ctx.fillStyle = '#475569';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.roundRect(-7.5, -5.2, 13.5, 10.4, 3.0);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#64748b';
+  ctx.fillRect(-5.8, -4.2, 10.2, 3.2);
+
+  // Extruded 3D steel gun barrel with metallic specular ridge & muzzle brake
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(5.2, -2.6, 11.8, 5.2);
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(5.2, -2.6, 11.8, 2.8);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(6.0, -1.9, 9.8, 1.0);
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.0;
+  ctx.strokeRect(5.2, -2.6, 11.8, 5.2);
+
+  // Flared muzzle brake
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(15.8, -3.4, 2.6, 6.8);
+  if (!lowPerf) {
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(16.2, -2.4, 1.5, 1.2);
+  }
+
+  ctx.restore();
+
+  // 4. Central 3D optical sensor dome with specular catchlight
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.arc(cx, cy - 1.2, 4.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = ringColor;
+  ctx.beginPath();
+  ctx.arc(cx, cy - 1.4, 3.4, 0, Math.PI * 2);
+  ctx.fill();
+  if (!lowPerf) {
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(cx - 1.1, cy - 2.4, 1.0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Volumetric Defense Mortar.
+ * 3D armored baseplate, sandbagged recoil cradle, rotating mortar elevation tube
+ * with metallic specular highlight & side HE ammo drum.
+ */
+export function drawDefenseMortar25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave46DefenseMortarOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const aimAngle = finiteOr(opts.aimAngle ?? -Math.PI / 3, -Math.PI / 3);
+  const lowPerf = Boolean(opts.lowPerf);
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.5;
+
+  ctx.save();
+
+  // 1. Soft ground contact shadow
+  ctx.fillStyle = 'rgba(11, 17, 20, 0.36)';
+  ctx.beginPath();
+  ctx.roundRect(px + 4.2, py + 6.8, TILE_SIZE - 6.4, TILE_SIZE - 8.2, 6);
+  ctx.fill();
+
+  // 2. Extruded 3D olive-drab armored steel baseplate (dark lower lip + beveled top deck)
+  ctx.fillStyle = '#1a2e05';
+  ctx.beginPath();
+  ctx.roundRect(px + 3, py + 6.2, TILE_SIZE - 6, TILE_SIZE - 9.2, 5.5);
+  ctx.fill();
+
+  ctx.fillStyle = '#365314';
+  ctx.strokeStyle = '#1a2e05';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.roundRect(px + 3, py + 2.8, TILE_SIZE - 6, TILE_SIZE - 9.8, 5.5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Sunlit top bevel edge
+  ctx.fillStyle = '#4d7c0f';
+  ctx.fillRect(px + 6.5, py + 4.2, TILE_SIZE - 13, 2.2);
+
+  // Side HE ammo drum / racked mortar shells on left deck
+  ctx.fillStyle = '#292524';
+  ctx.beginPath();
+  ctx.roundRect(px + 5.2, py + 19.5, 7.2, 9.2, 2);
+  ctx.fill();
+  ctx.fillStyle = '#f97316';
+  ctx.beginPath();
+  ctx.arc(px + 7.4, py + 22.2, 1.5, 0, Math.PI * 2);
+  ctx.arc(px + 10.4, py + 22.2, 1.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fbbf24';
+  ctx.fillRect(px + 6.4, py + 23.8, 2.0, 3.6);
+  ctx.fillRect(px + 9.4, py + 23.8, 2.0, 3.6);
+
+  // Turntable recoil ring
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.arc(cx, cy - 0.5, 9.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // 3. Rotating 3D mortar elevation trunnion & heavy elevation barrel
+  ctx.save();
+  ctx.translate(cx, cy - 1.0);
+  ctx.rotate(aimAngle);
+
+  // Trunnion elevation yoke arms
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(-6.5, -6.8, 8.5, 13.6);
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.0;
+  ctx.strokeRect(-6.5, -6.8, 8.5, 13.6);
+
+  // Shaded 3D mortar elevation tube (lower dark steel + mid steel + bright specular ridge)
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.roundRect(-4.5, -5.2, 21.0, 10.4, 2.6);
+  ctx.fill();
+  ctx.fillStyle = '#64748b';
+  ctx.beginPath();
+  ctx.roundRect(-4.0, -5.0, 20.0, 5.4, 2.2);
+  ctx.fill();
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillRect(-2.5, -3.9, 16.5, 1.6);
+
+  // Heat-dissipation reinforcement bands
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(2.0, -5.4, 2.2, 10.8);
+  ctx.fillRect(8.5, -5.4, 2.2, 10.8);
+
+  // High-visibility orange muzzle collar & recessed dark bore rim
+  ctx.fillStyle = '#f97316';
+  ctx.fillRect(12.6, -4.4, 3.4, 8.8);
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.ellipse(16.4, 0, 1.8, 4.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.roundRect(-4.5, -5.2, 21.0, 10.4, 2.6);
+  ctx.stroke();
+
+  ctx.restore();
+
+  // 4. Breech cap hub with specular glint
+  ctx.fillStyle = '#64748b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.arc(cx, cy - 1.0, 4.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  if (!lowPerf) {
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(cx - 1.3, cy - 2.2, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Volumetric Wild Animals (Deer, Wolf, Boar / Frontier Wildlife).
+ * Volumetric 3D shaded fur bodies, head/ears/antlers/horns/tail, articulated
+ * walking legs bobbing with motion, and soft ground contact shadows.
+ */
+export function drawVolumetricWildAnimal25d(
+  ctx: CanvasRenderingContext2D,
+  pawn: Pawn,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const safeT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const isMoving = Array.isArray(pawn.path) && pawn.path.length > 0;
+  const stridePhase = reducedMotion
+    ? 0
+    : isMoving
+      ? finiteOr(pawn.bobPhase, safeT * 6.5) * 1.5
+      : safeT * 2.2 + (pawn.id?.length ?? 0) * 0.7;
+  const stride = reducedMotion ? 0 : Math.sin(stridePhase) * (isMoving ? 3.2 : 0.45);
+  const bodyBob = reducedMotion ? 0 : -Math.abs(Math.sin(stridePhase)) * (isMoving ? 1.5 : 0.35);
+  const speciesRaw = String(
+    (pawn as unknown as { species?: string }).species ?? pawn.name ?? 'deer'
+  ).toLowerCase();
+  const isWolf = speciesRaw.includes('wolf') || speciesRaw.includes('warg') || speciesRaw.includes('cougar');
+  const facing: 1 | -1 = Number.isFinite(pawn.facing) && pawn.facing < 0 ? -1 : 1;
+
+  ctx.save();
+
+  // 1. Soft 2.5D ground contact shadow
+  if (!lowPerf) {
+    ctx.fillStyle = 'rgba(11, 17, 20, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(0, 7.6, isWolf ? 11.5 : 12.2, 4.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.scale(facing, 1);
+
+  if (isWolf) {
+    // 2.5D Volumetric Timber Wolf: articulated prowling legs, shaded charcoal-silver pelt, bushy tail, pointed ears
+    const legPairs: ReadonlyArray<readonly [number, number, string]> = [
+      [-6.2, -stride * 0.85, '#334155'],
+      [4.2, stride * 0.85, '#334155'],
+      [-4.2, stride, '#64748b'],
+      [6.4, -stride, '#64748b'],
+    ];
+    for (let i = 0; i < legPairs.length; i++) {
+      const lx = legPairs[i][0];
+      const swing = legPairs[i][1];
+      ctx.strokeStyle = legPairs[i][2];
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(lx, 1.5 + bodyBob);
+      ctx.lineTo(lx + swing * 0.7, 7.2 - Math.max(0, swing * 0.25));
+      ctx.stroke();
+    }
+    ctx.lineCap = 'butt';
+
+    // Bushy volumetric tail
+    const tailWag = reducedMotion ? 0 : Math.sin(safeT * 4.5) * 1.4;
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.moveTo(-8.2, -0.4 + bodyBob);
+    ctx.quadraticCurveTo(-13.5, -2.8 + bodyBob + tailWag, -15.2, 1.4 + bodyBob + tailWag);
+    ctx.quadraticCurveTo(-11.8, 3.2 + bodyBob, -7.8, 1.8 + bodyBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Volumetric 3D wolf torso (shaded charcoal underside + mid slate + silver dorsal ruff)
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(0, -0.4 + bodyBob, 10.2, 5.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Underbelly cream-slate shading
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.ellipse(1.2, 2.2 + bodyBob, 6.8, 2.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sunlit silver dorsal fur highlight
+    if (!lowPerf) {
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath();
+      ctx.ellipse(-0.4, -3.2 + bodyBob, 7.2, 1.9, -0.05, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Pointed lupine ears
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(6.4, -4.6 + bodyBob);
+    ctx.lineTo(5.2, -9.8 + bodyBob);
+    ctx.lineTo(8.8, -5.8 + bodyBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(9.2, -4.8 + bodyBob);
+    ctx.lineTo(10.6, -9.6 + bodyBob);
+    ctx.lineTo(11.6, -4.5 + bodyBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Sculpted wolf head & snout
+    ctx.fillStyle = '#64748b';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.ellipse(9.2, -2.5 + bodyBob, 4.8, 3.6, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.ellipse(12.6, -1.6 + bodyBob, 2.6, 1.7, 0.12, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(14.5, -2.0 + bodyBob, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+    // Amber predator eye
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(10.4, -3.4 + bodyBob, 1.05, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // 2.5D Volumetric Frontier Stag / Deer: articulated slender legs, russet shaded torso, branching antlers
+    const legPairs: ReadonlyArray<readonly [number, number, string]> = [
+      [-6.0, -stride * 0.9, '#7c3f1d'],
+      [4.0, stride * 0.9, '#7c3f1d'],
+      [-4.0, stride, '#b45d2a'],
+      [6.2, -stride, '#b45d2a'],
+    ];
+    for (let i = 0; i < legPairs.length; i++) {
+      const lx = legPairs[i][0];
+      const swing = legPairs[i][1];
+      ctx.strokeStyle = legPairs[i][2];
+      ctx.lineWidth = 2.0;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(lx, 1.2 + bodyBob);
+      ctx.lineTo(lx + swing * 0.75, 7.6 - Math.max(0, swing * 0.25));
+      ctx.stroke();
+      ctx.fillStyle = '#1c1917';
+      ctx.fillRect(lx + swing * 0.75 - 1.1, 6.8 - Math.max(0, swing * 0.25), 2.2, 1.4);
+    }
+    ctx.lineCap = 'butt';
+
+    // Flicking white-tipped deer tail
+    const flick = reducedMotion ? 0 : Math.sin(safeT * 5.0) * 1.1;
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.ellipse(-9.8, -1.8 + bodyBob + flick * 0.4, 2.2, 1.35, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Volumetric 3D russet deer torso
+    ctx.fillStyle = '#c56d3a';
+    ctx.strokeStyle = '#3b1f14';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(-0.5, -0.8 + bodyBob, 9.6, 5.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm cream underbelly & sunlit dorsal highlight
+    ctx.fillStyle = '#fde6b1';
+    ctx.beginPath();
+    ctx.ellipse(0.4, 2.0 + bodyBob, 6.6, 1.9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      ctx.fillStyle = '#ea9850';
+      ctx.beginPath();
+      ctx.ellipse(-0.8, -3.4 + bodyBob, 6.6, 1.7, -0.06, 0, Math.PI * 2);
+      ctx.fill();
+      // Subtle fawn spots
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(-4.2, -2.0 + bodyBob, 0.85, 0, Math.PI * 2);
+      ctx.arc(-1.4, -2.6 + bodyBob, 0.85, 0, Math.PI * 2);
+      ctx.arc(1.2, -1.8 + bodyBob, 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Graceful neck & sculpted stag head
+    ctx.fillStyle = '#c56d3a';
+    ctx.strokeStyle = '#3b1f14';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.ellipse(6.8, -4.6 + bodyBob, 3.0, 4.6, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    const hx = 9.2;
+    const hy = -7.6 + bodyBob;
+    ctx.fillStyle = '#d47c44';
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, 4.0, 2.8, 0.12, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Leaf-shaped deer ear
+    ctx.fillStyle = '#984931';
+    ctx.beginPath();
+    ctx.ellipse(hx - 2.6, hy - 2.2, 2.3, 1.1, -0.65, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Branching 3D antlers with ivory highlight tips
+    ctx.strokeStyle = '#d6c3a5';
+    ctx.lineWidth = 1.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(hx - 0.8, hy - 2.4);
+    ctx.lineTo(hx - 2.6, hy - 7.8);
+    ctx.lineTo(hx - 5.2, hy - 9.8);
+    ctx.moveTo(hx - 2.2, hy - 6.0);
+    ctx.lineTo(hx + 0.4, hy - 8.4);
+    ctx.moveTo(hx + 0.6, hy - 2.4);
+    ctx.lineTo(hx + 2.2, hy - 7.6);
+    ctx.lineTo(hx + 4.4, hy - 9.4);
+    ctx.stroke();
+    ctx.lineCap = 'butt';
+
+    // Dark nose & bright eye
+    ctx.fillStyle = '#1c1917';
+    ctx.beginPath();
+    ctx.arc(hx + 3.4, hy + 0.4, 1.0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(hx + 1.2, hy - 0.6, 0.9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
 }
 
 

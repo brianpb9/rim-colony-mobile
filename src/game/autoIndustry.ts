@@ -15,7 +15,7 @@ import {
   type KitKind, type Pattern, type Tailoring,
 } from './character/wardrobe';
 import { getColonyIndex } from './colonyIndex';
-import { STRUCTURES, WEAPONS } from './constants';
+import { STRUCTURES, TECH_TREE, WEAPONS } from './constants';
 import {
   applyToolAtTile,
   craftChemfuelAtRefinery,
@@ -116,7 +116,16 @@ import {
   getArtisanContractInventoryCount,
   getOpenArtisanContracts,
 } from './world/livingWorld';
-import type { GameState, Pawn, Tile, RoleType, StructureType } from './types';
+import {
+  chooseNextMissionTech,
+  clearCivilizationMissionState,
+  detectAndBreakWorkStalls,
+  evaluateCivilizationMission,
+  type CivilizationMissionEvaluation,
+  type MissionTechRecommendation,
+  type WorkStallWatchdogResult,
+} from './systems/civilizationMissionDirector';
+import type { GameState, Pawn, Tile, RoleType, StructureType, TechId } from './types';
 
 type Tool=KitKind;
 type Site={x:number;y:number;decision:string;ready?:true};
@@ -187,6 +196,7 @@ const siegeSortieCooldown=new WeakMap<GameState,number>();
 const siegeFortifyCooldown=new WeakMap<GameState,number>();
 const innovFundCooldown=new WeakMap<GameState,number>();
 const childSchoolingCooldown=new WeakMap<GameState,number>();
+const civMissionTechCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -236,6 +246,8 @@ export function releaseIndustry(s:GameState) {
   siegeFortifyCooldown.delete(s);
   innovFundCooldown.delete(s);
   childSchoolingCooldown.delete(s);
+  civMissionTechCooldown.delete(s);
+  clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -3401,6 +3413,144 @@ export function stepAutonomousInnovationAndDynasty(
   return { acted: false, reason: 'nothing_needed_or_buffered' };
 }
 
+export const AUTO_CIV_MISSION_MIN_DAY = 10;
+export const AUTO_CIV_MISSION_TECH_COOLDOWN_SEC = 10;
+
+export interface AutoCivilizationMissionResult {
+  acted: boolean;
+  kind?: 'select_mission_tech';
+  reason?: string;
+  mission?: CivilizationMissionEvaluation;
+  techRecommendation?: MissionTechRecommendation;
+  selectedTechId?: TechId;
+  note?: string;
+}
+
+/**
+ * Wave 46 Track 2 — Anti-Stuck Chopping / Mining / Farming Watchdog wrapper for Autopilot.
+ * Strictly respects Suite 61 silence (`permitted(s)` required) and spends zero resources.
+ */
+export function stepAutonomousWorkStallWatchdog(s: GameState): WorkStallWatchdogResult {
+  if (s.gameOver || s.victory || !permitted(s)) {
+    return {
+      checkedPawns: 0,
+      stallsBroken: 0,
+      reassignedCount: 0,
+      activeBlacklistCount: 0,
+      events: [],
+    };
+  }
+  return detectAndBreakWorkStalls(s);
+}
+
+/**
+ * Wave 46 Track 2 — Civilization Mission Tech Completion Strategist in autoIndustry.ts.
+ * Strictly gated to Day 10+ (Day 1-9 untouched), safe camp, empty weaponQueue,
+ * no active housing recovery, no winter parka swap needed, non-manual research desk,
+ * and never overwrites an already-valid in-progress research selection.
+ */
+export function stepAutonomousCivilizationMission(
+  s: GameState
+): AutoCivilizationMissionResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (unsafe(s)) {
+    return { acted: false, reason: 'unsafe' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, reason: 'trader_care' };
+  }
+  if (s.day < AUTO_CIV_MISSION_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+  if (
+    s.autonomy?.projects?.some(
+      (p) => p.goal === 'dorm' && (p.status === 'gathering' || p.status === 'building')
+    )
+  ) {
+    return { acted: false, reason: 'housing_recovery_active' };
+  }
+
+  const air = getAmbientTemperature(s);
+  const coldSeason = air <= 9 || s.season === 'winter' || s.season === 'autumn';
+  const needsWarmCoat =
+    coldSeason &&
+    s.pawns.some(
+      (p) =>
+        local(p) &&
+        !p.layerLocked &&
+        (!p.worn || p.worn.pattern === 'wrap' || p.worn.condition <= 25)
+    );
+  if (needsWarmCoat) {
+    return { acted: false, reason: 'winter_parka_shield' };
+  }
+
+  if (s.autonomy?.policy.overrides.desk === 'manual') {
+    return { acted: false, reason: 'desk_manual' };
+  }
+
+  const index = getColonyIndex(s);
+  if ((index.structureCounts.research_bench ?? 0) === 0) {
+    return { acted: false, reason: 'no_research_bench' };
+  }
+
+  const mission = evaluateCivilizationMission(s);
+  const techRecommendation = chooseNextMissionTech(s);
+
+  const activeId = s.research.activeTech;
+  if (activeId && !s.research.unlocked[activeId]) {
+    const activeDef = TECH_TREE.find((t) => t.id === activeId);
+    const activePrereqsMet =
+      Boolean(activeDef) &&
+      !(activeDef!.requires ?? []).some((req) => !s.research.unlocked[req]);
+    if (activePrereqsMet) {
+      return {
+        acted: false,
+        reason: 'active_tech_in_progress',
+        mission,
+        techRecommendation,
+      };
+    }
+  }
+
+  if (s.gameTime < (civMissionTechCooldown.get(s) ?? -Infinity)) {
+    return {
+      acted: false,
+      reason: 'cooldown',
+      mission,
+      techRecommendation,
+    };
+  }
+
+  if (!techRecommendation.techId) {
+    return {
+      acted: false,
+      reason: 'all_core_techs_unlocked',
+      mission,
+      techRecommendation,
+    };
+  }
+
+  s.research.activeTech = techRecommendation.techId;
+  civMissionTechCooldown.set(s, s.gameTime + AUTO_CIV_MISSION_TECH_COOLDOWN_SEC);
+  const note = `Stage ${mission.stage} (${mission.stageTitle}): queued ${techRecommendation.techName ?? techRecommendation.techId} at the research desk.`;
+  return {
+    acted: true,
+    kind: 'select_mission_tech',
+    mission,
+    techRecommendation,
+    selectedTechId: techRecommendation.techId,
+    note,
+  };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -3410,6 +3560,7 @@ export function stepAutoIndustry(s:GameState) {
     stepPassiveBatches(s,elapsed);
   }
   if(!permitted(s))return;
+  const stallWatch=stepAutonomousWorkStallWatchdog(s);
   if(prev && prev.next>s.gameTime) {
     prev.lastTime=s.gameTime;
     if(prev.candidate)assign(s,prev);
@@ -3488,6 +3639,12 @@ export function stepAutoIndustry(s:GameState) {
   const innovDyn=stepAutonomousInnovationAndDynasty(s);
   if(innovDyn.acted && innovDyn.note){
     r.note=innovDyn.note;
+  }
+  const civMission=stepAutonomousCivilizationMission(s);
+  if(civMission.acted && civMission.note){
+    r.note=civMission.note;
+  } else if(stallWatch.stallsBroken>0){
+    r.note=`Cleared ${stallWatch.stallsBroken} stalled gathering shift${stallWatch.stallsBroken===1?'':'s'} to keep supplies moving.`;
   }
   // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
   // (or immediately if any quota was 1-tap `!` boosted, or weapons-only when an adult is still unarmed).

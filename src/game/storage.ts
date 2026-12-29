@@ -822,6 +822,9 @@ function compactRuntimeBridgeMetadata(
     if (le.maritimePolitics && typeof le.maritimePolitics === 'object') {
       compactedLe.maritimePolitics = le.maritimePolitics;
     }
+    if (le.alienAscension && typeof le.alienAscension === 'object') {
+      compactedLe.alienAscension = le.alienAscension;
+    }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -838,6 +841,7 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.cityQuarters) out.wave42CityQuarters = undefined;
     if (compactedLe.dynastyInnov) out.wave43DynastyInnov = undefined;
     if (compactedLe.maritimePolitics) out.wave45MaritimePolitics = undefined;
+    if (compactedLe.alienAscension) out.wave46AlienAscension = undefined;
   }
 
   return out;

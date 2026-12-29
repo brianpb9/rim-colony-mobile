@@ -258,6 +258,44 @@ import {
   type VikingParleyRejectReason,
 } from './systems/maritimeTradePolitics';
 import {
+  ALIEN_BLUEPRINT_CATALOG,
+  ALIEN_CIVIC_IDS,
+  ALIEN_SALVAGE_CATALOG,
+  ALIEN_SALVAGE_IDS,
+  ALIEN_TRANSPORT_IDS,
+  ascendColonistToAndroid,
+  buildAlienAscensionAiMindDigest,
+  constructAlienCivicMarvel,
+  constructAlienTransport,
+  craftAlienEquipment,
+  createAlienTechAscensionState,
+  createEmptySalvagePool,
+  deserializeAlienTechAscension,
+  formatAlienAscensionChronicleDigest,
+  getAlienAscensionModifiers,
+  rollRaidAlienSalvageDiscovery,
+  serializeAlienTechAscension,
+  startXenoDecoding,
+  stepXenoDecodingDaily,
+  type ActiveXenoDecoding,
+  type AlienAscensionModifiers,
+  type AlienBlueprintId,
+  type AlienCivicId,
+  type AlienEquipmentId,
+  type AlienSalvageId,
+  type AlienSalvagePool,
+  type AlienTechAscensionState,
+  type AlienTransportId,
+  type AscendColonistResult,
+  type AscendedXenoAndroid,
+  type ColonyMaterialPool,
+  type RaidAlienDiscoveryResult,
+  type RaidSalvageProvenance,
+  type RivalVaultTier,
+  type StepXenoDecodingResult,
+  type XenoActionResult,
+} from './systems/alienTechAscension';
+import {
   assignColonyCleaner,
   computeColonyCivicPride,
   createArchitectCleanerNightlifeState,
@@ -747,6 +785,8 @@ export interface LivingExpansionStorage {
   dynastyInnov?: CompactLiveDynastyInnovSave;
   /** Compact Live Maritime Galleons, Viking Sea-Raiders & Norland Market Shocks save (strictly Day 10+, < 1.2 KB). */
   maritimePolitics?: CompactLiveMaritimePoliticsSave;
+  /** Compact Live Alien Salvage, Xeno-Decoding Lab & Ascension save (strictly Day 10+, < 1.2 KB). */
+  alienAscension?: CompactLiveAlienAscensionSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -986,6 +1026,7 @@ type BridgeAugmentedState = GameState & {
   wave42CityQuarters?: CompactLiveCityQuartersSave;
   wave43DynastyInnov?: CompactLiveDynastyInnovSave;
   wave45MaritimePolitics?: CompactLiveMaritimePoliticsSave;
+  wave46AlienAscension?: CompactLiveAlienAscensionSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -3982,6 +4023,7 @@ export function setLiveOffensiveAssault(
   assault: TacticalAssaultState | null
 ): TacticalAssaultState | null {
   const cache = getExpansionCache(s);
+  const prevStatus = cache.offensiveAssault?.status;
   if (!assault) {
     cache.offensiveAssault = null;
     cache.offensiveAssaultSourceRef = undefined;
@@ -3997,6 +4039,21 @@ export function setLiveOffensiveAssault(
   exp.offensiveAssault = compact;
   cache.offensiveAssault = assault;
   cache.offensiveAssaultSourceRef = compact;
+
+  // Wave 46 Track 4: Hook Offensive Raid victory transition into Alien Crash Journey salvage discovery (Day >= 10)
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (
+    day >= LIVE_ALIEN_ASCENSION_START_DAY &&
+    assault.status === 'victory_secured' &&
+    prevStatus !== 'victory_secured'
+  ) {
+    triggerLiveRaidAlienSalvageDiscovery(s, {
+      raidSucceeded: true,
+      sourceFactionName: assault.map?.factionName ?? 'Rival Stronghold',
+      rivalTechTier: day >= 24 ? 'spacer' : 'industrial',
+    });
+  }
+
   return assault;
 }
 
@@ -4111,6 +4168,12 @@ export function compactLivingExpansionMetadata(
         decoded.colonyBooks,
         aggressivePrune
       );
+    }
+  }
+  if (exp.alienAscension) {
+    const decoded = decodeCompactAlienAscensionFromSave(exp.alienAscension);
+    if (decoded) {
+      out.alienAscension = encodeCompactAlienAscensionForSave(decoded, aggressivePrune);
     }
   }
 
@@ -12789,10 +12852,18 @@ function stepLiveWave42CityQuarters(s: GameState, clock: BridgeRuntimeClock): vo
 
 export const LIVE_DYNASTY_START_DAY = 12;
 export const LIVE_INNOVATION_START_DAY = 14;
+export const LIVE_CHILD_ADULT_GRADUATION_DAYS = 8;
 export const LIVE_DYNASTY_INNOV_SAVE_VERSION = 1 as const;
 const LIVE_DYNASTY_INNOV_MAX_BYTES = 1200;
 
 export type DynastyChildStage = 'infant' | 'child' | 'apprentice' | 'young_adult';
+export type DynastyChildActivity =
+  | 'playing_courtyard'
+  | 'shadowing_mentor'
+  | 'light_errands'
+  | 'schooling_desk';
+export type DynastyChildGrowthPhase = 'infant' | 'child' | 'apprentice' | 'adult';
+export type DynastyChildRoamingZone = 'courtyard' | 'workshop' | 'home';
 export type ColonyInnovationStatus = 'proposed' | 'in_progress' | 'completed';
 export type ColonyInnovationDomain =
   | 'energy'
@@ -12832,6 +12903,16 @@ export interface CompactDynastyChildEntry {
   m?: string;
   mn?: string;
   gd?: number;
+  /** Wave 46: compact daily activity index (0..3). */
+  ac?: 0 | 1 | 2 | 3;
+  /** Wave 46: deterministic roaming tile X coordinate. */
+  x?: number;
+  /** Wave 46: deterministic roaming tile Y coordinate. */
+  y?: number;
+  /** Wave 46: spawned real adult colonist Pawn.id on Day 8+ graduation. */
+  ap?: string;
+  /** Wave 46: integer day when child graduated into a real working adult colonist. */
+  ad?: number;
 }
 
 export interface CompactColonyInnovationEntry {
@@ -12883,6 +12964,19 @@ export interface LiveDynastyChildView {
   mentorId: string | null;
   mentorName: string | null;
   graduatedDay: number | null;
+  /** Wave 46: Living & moving child daily activity. */
+  activity: DynastyChildActivity;
+  activityLabel: string;
+  /** Wave 46: Deterministic roaming map coordinates near courtyard/workshop/home. */
+  x: number;
+  y: number;
+  roamingZone: DynastyChildRoamingZone;
+  /** Wave 46: Explicit 8-day growth timeline: Infant (0-2) -> Child (2-5) -> Apprentice (5-8) -> Adult (8+). */
+  growthPhase: DynastyChildGrowthPhase;
+  growthDaysRemaining: number;
+  adultGraduationDay: number | null;
+  adultPawnId: string | null;
+  graduatedToAdult: boolean;
 }
 
 export interface LiveColonyInnovationView {
@@ -13073,6 +13167,265 @@ function computeChildStageRank(schoolingPct: number): 0 | 1 | 2 | 3 {
   return 0;
 }
 
+const DYNASTY_CHILD_ACTIVITIES: readonly DynastyChildActivity[] = [
+  'playing_courtyard',
+  'shadowing_mentor',
+  'light_errands',
+  'schooling_desk',
+];
+
+const DYNASTY_CHILD_ACTIVITY_LABELS: Readonly<Record<DynastyChildActivity, string>> = {
+  playing_courtyard: 'Playing in Courtyard',
+  shadowing_mentor: 'Shadowing Mentor',
+  light_errands: 'Running Light Errands',
+  schooling_desk: 'Studying at Schooling Desk',
+};
+
+const DYNASTY_TRAIT_DESCRIPTIONS: Readonly<Record<string, string>> = {
+  'Quick Learner': 'Absorbs frontier research and new skills rapidly.',
+  Steadfast: 'Stays calm under pressure and excels at heavy construction and mining.',
+  'Nimble Hands': 'Deft workshop hands that speed building and field repairs.',
+  'Keen Eye': 'Sharp frontier aim suited for perimeter defense and scouting.',
+  'Warm Heart': 'Uplifts colony morale and cares steadily for injured neighbors.',
+  'Iron Will': 'Endures long frontier shifts with strong resilience.',
+};
+
+function childActivityIndexToId(code: number | undefined): DynastyChildActivity {
+  const clamped = Math.max(0, Math.min(3, Math.floor(code ?? 0)));
+  return DYNASTY_CHILD_ACTIVITIES[clamped];
+}
+
+function childActivityToRoamingZone(activity: DynastyChildActivity): DynastyChildRoamingZone {
+  if (activity === 'shadowing_mentor' || activity === 'schooling_desk') return 'workshop';
+  if (activity === 'light_errands') return 'home';
+  return 'courtyard';
+}
+
+function computeChildGrowthPhase(
+  ageDays: number,
+  graduatedToAdult: boolean
+): DynastyChildGrowthPhase {
+  if (graduatedToAdult || ageDays >= LIVE_CHILD_ADULT_GRADUATION_DAYS) return 'adult';
+  if (ageDays >= 5) return 'apprentice';
+  if (ageDays >= 2) return 'child';
+  return 'infant';
+}
+
+function findColonyChildAnchors(s: GameState): {
+  courtyard: { x: number; y: number };
+  workshop: { x: number; y: number };
+  home: { x: number; y: number };
+} {
+  const cx = Math.max(3, Math.min((s.width || 40) - 4, Math.floor((s.width || 40) / 2)));
+  const cy = Math.max(3, Math.min((s.height || 40) - 4, Math.floor((s.height || 40) / 2)));
+  let courtyard = { x: cx, y: cy };
+  let workshop = { x: Math.min((s.width || 40) - 3, cx + 2), y: Math.max(2, cy - 2) };
+  let home = { x: Math.max(2, cx - 3), y: Math.max(2, cy - 2) };
+  let foundCourtyard = false;
+  let foundWorkshop = false;
+  let foundHome = false;
+
+  const tiles = s.tiles;
+  if (Array.isArray(tiles)) {
+    for (let y = 1; y < tiles.length - 1; y++) {
+      const row = tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 1; x < row.length - 1; x++) {
+        const stType = row[x]?.structure?.type;
+        if (!stType) continue;
+        if (!foundCourtyard && (stType === 'hearth_cafe' || stType === 'table' || stType === 'campfire')) {
+          courtyard = { x, y };
+          foundCourtyard = true;
+        } else if (!foundWorkshop && (stType === 'research_bench' || stType === 'forge' || stType === 'machining_table')) {
+          workshop = { x, y };
+          foundWorkshop = true;
+        } else if (!foundHome && stType === 'bed') {
+          home = { x, y };
+          foundHome = true;
+        }
+        if (foundCourtyard && foundWorkshop && foundHome) break;
+      }
+      if (foundCourtyard && foundWorkshop && foundHome) break;
+    }
+  }
+  return { courtyard, workshop, home };
+}
+
+function computeDeterministicChildActivityAndPos(
+  s: GameState,
+  child: CompactDynastyChildEntry,
+  day: number,
+  bucketSec: number,
+  anchors: {
+    courtyard: { x: number; y: number };
+    workshop: { x: number; y: number };
+    home: { x: number; y: number };
+  }
+): { ac: 0 | 1 | 2 | 3; x: number; y: number } {
+  const ageDays = Math.max(0, day - child.bd);
+  const moveStep = Math.floor(Math.max(0, bucketSec) / 4);
+  const activitySeed = hashStringSeed(
+    `${s.colonyName || 'New Horizon'}|kid_act|${child.id}|${day}|${Math.floor(Math.max(0, bucketSec) / 12)}`
+  );
+
+  let ac: 0 | 1 | 2 | 3 = 0;
+  if (ageDays < 2) {
+    ac = activitySeed % 3 === 0 ? 2 : 0; // playing_courtyard or light_errands near home
+  } else if (ageDays < 5) {
+    const childPool: readonly (0 | 2 | 3)[] = [0, 3, 2];
+    ac = childPool[activitySeed % childPool.length];
+  } else {
+    const appPool: readonly (0 | 1 | 2 | 3)[] = [1, 3, 2, 0];
+    ac = appPool[activitySeed % appPool.length];
+  }
+
+  // If graduated to a real working adult pawn, follow the live pawn's tile coordinates
+  if (child.ap) {
+    const liveAdult = (s.pawns ?? []).find((p) => p.id === child.ap && !p.dead);
+    if (liveAdult) {
+      return {
+        ac,
+        x: Math.max(1, Math.min((s.width || 40) - 2, Math.round(liveAdult.x))),
+        y: Math.max(1, Math.min((s.height || 40) - 2, Math.round(liveAdult.y))),
+      };
+    }
+  }
+
+  let anchor = anchors.courtyard;
+  if (ac === 1) {
+    const mentorPawn = child.m
+      ? (s.pawns ?? []).find((p) => p.id === child.m && !p.dead && !p.downed)
+      : undefined;
+    anchor = mentorPawn
+      ? { x: Math.round(mentorPawn.x), y: Math.round(mentorPawn.y) }
+      : anchors.workshop;
+  } else if (ac === 3) {
+    anchor = anchors.workshop;
+  } else if (ac === 2) {
+    anchor = anchors.home;
+  }
+
+  const posSeed = hashStringSeed(`${child.id}|roam|${day}|${moveStep}|${ac}`);
+  const dx = (posSeed % 5) - 2; // -2..+2
+  const dy = ((posSeed >>> 3) % 5) - 2; // -2..+2
+  const maxX = Math.max(2, (s.width || 40) - 2);
+  const maxY = Math.max(2, (s.height || 40) - 2);
+  const x = Math.max(1, Math.min(maxX, anchor.x + dx));
+  const y = Math.max(1, Math.min(maxY, anchor.y + dy));
+  return { ac, x, y };
+}
+
+function spawnGraduatedDynastyAdultPawn(
+  s: GameState,
+  child: CompactDynastyChildEntry,
+  day: number
+): Pawn {
+  const pawnId = `dyn-${child.id}`.slice(0, 14);
+  const existingPawn = (s.pawns ?? []).find((p) => p.id === pawnId);
+  if (existingPawn) {
+    return existingPawn;
+  }
+
+  const colonyPawns = (s.pawns ?? []).filter((p) => p.faction === 'colony');
+  const parentA = colonyPawns.find((p) => sanitizePlainLabel(p.name, 16) === child.pa);
+  const parentB = colonyPawns.find((p) => sanitizePlainLabel(p.name, 16) === child.pb);
+  const mentor = child.m ? colonyPawns.find((p) => p.id === child.m) : undefined;
+  const template = parentA ?? parentB ?? mentor ?? colonyPawns[0];
+
+  const inheritSkill = (key: keyof Pawn['skills'], base: number): number => {
+    const vals: number[] = [];
+    if (parentA?.skills?.[key] !== undefined) vals.push(parentA.skills[key]);
+    if (parentB?.skills?.[key] !== undefined) vals.push(parentB.skills[key]);
+    if (mentor?.skills?.[key] !== undefined) vals.push(mentor.skills[key]);
+    if (vals.length === 0) return base;
+    const avg = Math.round(vals.reduce((sum, v) => sum + v, 0) / vals.length);
+    return Math.max(3, Math.min(12, avg));
+  };
+
+  const skills: Pawn['skills'] = {
+    shooting: inheritSkill('shooting', 5),
+    melee: inheritSkill('melee', 5),
+    construction: inheritSkill('construction', 6),
+    mining: inheritSkill('mining', 5),
+    growing: inheritSkill('growing', 5),
+    cooking: inheritSkill('cooking', 5),
+    medical: inheritSkill('medical', 4),
+    intellectual: inheritSkill('intellectual', 6),
+  };
+
+  if (child.tr === 'Quick Learner') skills.intellectual = Math.min(14, skills.intellectual + 2);
+  else if (child.tr === 'Steadfast') skills.mining = Math.min(14, skills.mining + 2);
+  else if (child.tr === 'Nimble Hands') skills.construction = Math.min(14, skills.construction + 2);
+  else if (child.tr === 'Keen Eye') skills.shooting = Math.min(14, skills.shooting + 2);
+  else if (child.tr === 'Warm Heart') skills.medical = Math.min(14, skills.medical + 2);
+  else if (child.tr === 'Iron Will') skills.melee = Math.min(14, skills.melee + 2);
+
+  const cx = Math.floor((s.width || 40) / 2);
+  const cy = Math.floor((s.height || 40) / 2);
+  const spawnX = typeof child.x === 'number' && Number.isFinite(child.x) ? child.x : cx;
+  const spawnY = typeof child.y === 'number' && Number.isFinite(child.y) ? child.y : cy;
+
+  const familyIds: string[] = [];
+  if (parentA) familyIds.push(parentA.id);
+  if (parentB && !familyIds.includes(parentB.id)) familyIds.push(parentB.id);
+
+  const graduatedPawn: Pawn = {
+    id: pawnId,
+    name: child.n,
+    faction: 'colony',
+    x: spawnX,
+    y: spawnY,
+    hp: 100,
+    maxHp: 100,
+    bleeding: 0,
+    downed: false,
+    dead: false,
+    age: 18,
+    isYouth: false,
+    familyIds,
+    mentorId: child.m,
+    backstory: `Raised in the colony by ${child.pa} and ${child.pb}${child.mn ? `, mentored by ${child.mn}` : ''}.`,
+    skinColor: template?.skinColor ?? '#e0b899',
+    shirtColor: template?.shirtColor ?? '#3b82f6',
+    hairColor: template?.hairColor ?? '#3f2a1d',
+    food: 88,
+    rest: 88,
+    joy: 80,
+    social: 80,
+    comfort: 75,
+    mood: 84,
+    targetMood: 84,
+    thoughts: [],
+    memories: [],
+    mentalBreakUntil: 0,
+    trait: child.tr,
+    traitDesc:
+      DYNASTY_TRAIT_DESCRIPTIONS[child.tr] ?? 'Raised in the colony with strong frontier instincts.',
+    skills,
+    roles: {
+      builder: true,
+      miner: true,
+      grower: true,
+      cook: true,
+      doctor: skills.medical >= 5,
+      hauler: true,
+      researcher: skills.intellectual >= 6,
+    },
+    weapon: 'knife',
+    hasArmor: false,
+    drafted: false,
+    attackCooldown: 0,
+    inCover: false,
+    path: [],
+    job: { type: 'idle', label: 'Ready for colony work' },
+    facing: 1,
+    bobPhase: 0,
+  };
+
+  s.pawns.push(graduatedPawn);
+  return graduatedPawn;
+}
+
 function encodeCompactDynastyInnovForSave(
   raw: CompactLiveDynastyInnovSave
 ): CompactLiveDynastyInnovSave {
@@ -13118,6 +13471,21 @@ function encodeCompactDynastyInnovForSave(
       }
       if (typeof entry.gd === 'number' && Number.isFinite(entry.gd) && entry.gd >= 1) {
         item.gd = Math.floor(entry.gd);
+      }
+      if (typeof entry.ac === 'number' && Number.isFinite(entry.ac)) {
+        item.ac = Math.max(0, Math.min(3, Math.floor(entry.ac))) as 0 | 1 | 2 | 3;
+      }
+      if (typeof entry.x === 'number' && Number.isFinite(entry.x)) {
+        item.x = Math.max(0, Math.floor(entry.x));
+      }
+      if (typeof entry.y === 'number' && Number.isFinite(entry.y)) {
+        item.y = Math.max(0, Math.floor(entry.y));
+      }
+      if (typeof entry.ap === 'string' && entry.ap.length > 0) {
+        item.ap = entry.ap.slice(0, 16);
+      }
+      if (typeof entry.ad === 'number' && Number.isFinite(entry.ad) && entry.ad >= 1) {
+        item.ad = Math.floor(entry.ad);
       }
       return item;
     }),
@@ -13311,15 +13679,22 @@ export function getLiveDynastyInnovSnapshot(s: GameState): LiveDynastyInnovSnaps
     venue: entry.v,
   }));
 
+  const defaultCx = Math.max(1, Math.floor((s.width || 40) / 2));
+  const defaultCy = Math.max(1, Math.floor((s.height || 40) / 2));
   const children: LiveDynastyChildView[] = (persisted?.c ?? []).map((entry) => {
     const rank = Math.max(0, Math.min(3, Math.floor(entry.st))) as 0 | 1 | 2 | 3;
+    const ageDays = Math.max(0, day - entry.bd);
+    const activity = childActivityIndexToId(entry.ac);
+    const adultPawnId = typeof entry.ap === 'string' && entry.ap.length > 0 ? entry.ap : null;
+    const graduatedToAdult = Boolean(adultPawnId);
+    const growthPhase = computeChildGrowthPhase(ageDays, graduatedToAdult);
     return {
       id: entry.id,
       name: entry.n,
       parentAName: entry.pa,
       parentBName: entry.pb,
       birthDay: entry.bd,
-      ageDays: Math.max(0, day - entry.bd),
+      ageDays,
       stage: childRankToStage(rank),
       stageRank: rank,
       stageLabel: childRankToLabel(rank),
@@ -13328,6 +13703,18 @@ export function getLiveDynastyInnovSnapshot(s: GameState): LiveDynastyInnovSnaps
       mentorId: entry.m ?? null,
       mentorName: entry.mn ?? null,
       graduatedDay: typeof entry.gd === 'number' ? entry.gd : null,
+      activity,
+      activityLabel: DYNASTY_CHILD_ACTIVITY_LABELS[activity],
+      x: typeof entry.x === 'number' && Number.isFinite(entry.x) ? entry.x : defaultCx,
+      y: typeof entry.y === 'number' && Number.isFinite(entry.y) ? entry.y : defaultCy,
+      roamingZone: childActivityToRoamingZone(activity),
+      growthPhase,
+      growthDaysRemaining: graduatedToAdult
+        ? 0
+        : Math.max(0, LIVE_CHILD_ADULT_GRADUATION_DAYS - ageDays),
+      adultGraduationDay: typeof entry.ad === 'number' ? entry.ad : null,
+      adultPawnId,
+      graduatedToAdult,
     };
   });
 
@@ -13630,41 +14017,69 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
     }
 
     // 2. Existing Child/Apprentice Growth & Schooling Progression (infant -> child -> apprentice -> young_adult)
+    //    + Wave 46: Day 8+ graduation into a REAL working Adult Colonist on s.pawns
     for (const child of nextState.c) {
-      if (child.st >= 3 && child.sc >= 100) continue;
       if (day <= child.bd) continue;
 
-      const mentor = pickDeterministicMentor(aliveAdults, [child.pa, child.pb]);
-      if (mentor && !child.m) {
-        child.m = mentor.id;
-        child.mn = mentor.name;
+      if (!(child.st >= 3 && child.sc >= 100)) {
+        const mentor = pickDeterministicMentor(aliveAdults, [child.pa, child.pb]);
+        if (mentor && !child.m) {
+          child.m = mentor.id;
+          child.mn = mentor.name;
+        }
+
+        const prevStage = child.st;
+        let gain = 20 + (child.m ? 5 : 0) + (hasSchoolDesk ? 5 : 0);
+        // Guarantee smooth progression through every stage (infant -> child -> apprentice -> young_adult)
+        if (prevStage === 0) {
+          gain = Math.min(gain, 25);
+        } else if (prevStage === 1) {
+          gain = Math.min(gain, 35);
+        }
+        child.sc = Math.min(100, child.sc + gain);
+        child.st = computeChildStageRank(child.sc);
+
+        if (prevStage < 3 && child.st === 3) {
+          child.gd = day;
+          nextState.tg += 1;
+          const mentorLabel = child.mn ?? 'Colony Mentors';
+          recordDynastyInnovThoughtAndChronicle(s, {
+            actorId: 'colony_dynasty_steward',
+            actorName: 'Dynasty Chronicler AI',
+            category: 'research',
+            title: `Schooling Graduation: ${child.n}`,
+            headline: `${child.n} (${child.pa} & ${child.pb}) completed 100% schooling under ${mentorLabel} and came of age as a young adult with the ${child.tr} trait.`,
+            plan: `w43_grad_${child.id}_${day}`,
+            situation: `Day ${day} apprentice ${child.n} reached 100% schooling under mentor ${mentorLabel}.`,
+            decision: `Certify ${child.n} as a young adult frontier citizen`,
+            outcome: `${child.n} graduated with inherited trait ${child.tr} (total graduations: ${nextState.tg}).`,
+          });
+        }
       }
 
-      const prevStage = child.st;
-      let gain = 20 + (child.m ? 5 : 0) + (hasSchoolDesk ? 5 : 0);
-      // Guarantee smooth progression through every stage (infant -> child -> apprentice -> young_adult)
-      if (prevStage === 0) {
-        gain = Math.min(gain, 25);
-      } else if (prevStage === 1) {
-        gain = Math.min(gain, 35);
-      }
-      child.sc = Math.min(100, child.sc + gain);
-      child.st = computeChildStageRank(child.sc);
-
-      if (prevStage < 3 && child.st === 3) {
-        child.gd = day;
-        nextState.tg += 1;
+      // Wave 46: Explicit 8-day timeline -> Graduate into a REAL working Adult Colonist on Day 8+
+      const ageDays = Math.max(0, day - child.bd);
+      if (ageDays >= LIVE_CHILD_ADULT_GRADUATION_DAYS && !child.ap) {
+        const adultPawn = spawnGraduatedDynastyAdultPawn(s, child, day);
+        child.ap = adultPawn.id;
+        child.ad = day;
+        if (child.st < 3) {
+          child.st = 3;
+          child.sc = 100;
+          child.gd = child.gd ?? day;
+          nextState.tg += 1;
+        }
         const mentorLabel = child.mn ?? 'Colony Mentors';
         recordDynastyInnovThoughtAndChronicle(s, {
           actorId: 'colony_dynasty_steward',
           actorName: 'Dynasty Chronicler AI',
           category: 'research',
-          title: `Schooling Graduation: ${child.n}`,
-          headline: `${child.n} (${child.pa} & ${child.pb}) completed 100% schooling under ${mentorLabel} and came of age as a young adult with the ${child.tr} trait.`,
-          plan: `w43_grad_${child.id}_${day}`,
-          situation: `Day ${day} apprentice ${child.n} reached 100% schooling under mentor ${mentorLabel}.`,
-          decision: `Certify ${child.n} as a young adult frontier citizen`,
-          outcome: `${child.n} graduated with inherited trait ${child.tr} (total graduations: ${nextState.tg}).`,
+          title: `Adult Colonist Graduation: ${child.n}`,
+          headline: `${child.n} (child of ${child.pa} and ${child.pb}) completed the 8-day apprenticeship under ${mentorLabel} and joined the colony workforce as a full adult colonist with the ${child.tr} trait.`,
+          plan: `w46_adult_grad_${child.id}_${day}`,
+          situation: `Day ${day} colony youth ${child.n} reached Day 8 adulthood after living and learning across the settlement.`,
+          decision: `Induct ${child.n} into the active adult colonist roster with inherited traits and skills`,
+          outcome: `${child.n} is now an active working adult colonist (construction ${adultPawn.skills.construction}, intellectual ${adultPawn.skills.intellectual}).`,
         });
       }
     }
@@ -13792,6 +14207,17 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
           }
         }
       }
+    }
+  }
+
+  // Wave 46: Deterministic 1s-bucket living & moving child activity + roaming coordinates
+  if (nextState.c.length > 0) {
+    const anchors = findColonyChildAnchors(s);
+    for (const child of nextState.c) {
+      const motion = computeDeterministicChildActivityAndPos(s, child, day, bucketSec, anchors);
+      child.ac = motion.ac;
+      child.x = motion.x;
+      child.y = motion.y;
     }
   }
 
@@ -14620,6 +15046,797 @@ export function stepMaritimeTradePoliticsDaily(
 }
 
 // ============================================================================
+// Wave 46 Track 4 — Live Alien Salvage, Xeno-Decoding Lab & Ascension Bridge
+//
+// Strictly lazy-initialized on Day >= 10 (100% untouched on Day 1-9 so legacy
+// and early-day saves remain bit-for-bit identical).
+// Deterministic 30Hz === 60Hz parity, zero non-seeded RNG, compact < 1.2 KB
+// save under livingExpansion.alienAscension (+ wave46AlienAscension mirror
+// deduplicated in storage.ts).
+// CRITICAL ESM RULE: All top-level constants use literal numbers (never
+// imported constants) to guarantee zero Rollup circular TDZ issues.
+// ============================================================================
+
+export const LIVE_ALIEN_ASCENSION_START_DAY = 10;
+export const LIVE_ALIEN_ASCENSION_SAVE_VERSION = 1;
+export const LIVE_ALIEN_ASCENSION_MAX_SAVE_BYTES = 1180;
+
+export interface CompactLiveAlienAscensionSave {
+  v: 1;
+  /** Last integer day evaluated by the live alien ascension bridge. */
+  d: number;
+  /** Compact serialized AlienTechAscensionState object (strictly < 1.2 KB). */
+  p: Record<string, unknown>;
+}
+
+export interface LiveRaidAlienSalvageOptions {
+  raidSucceeded?: boolean;
+  sourceFactionName?: string;
+  rivalTechTier?: RivalVaultTier;
+  raidPowerScore?: number;
+  raidIndex?: number;
+  /** Optional deterministic vault breach guarantee when raid victory opens an ancient vault. */
+  forceVaultBreach?: boolean;
+}
+
+export interface LiveRaidAlienDiscoveryResult extends RaidAlienDiscoveryResult {
+  tooEarly?: boolean;
+}
+
+export interface LiveAlienAscensionSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  salvage: AlienSalvagePool;
+  totalSalvageCount: number;
+  unlockedTechs: AlienBlueprintId[];
+  activeDecoding: ActiveXenoDecoding | null;
+  craftedEquipment: Record<AlienEquipmentId, number>;
+  androids: AscendedXenoAndroid[];
+  builtTransports: Record<AlienTransportId, number>;
+  builtCivics: Record<AlienCivicId, number>;
+  provenance: RaidSalvageProvenance[];
+  modifiers: AlienAscensionModifiers;
+  totalRaidsDiscovered: number;
+  dryRaidStreak: number;
+  totalEurekas: number;
+  totalGlitches: number;
+  chronicleDigest: string;
+  aiMindDigest: string;
+  saveBytes: number;
+}
+
+function toPlainAlienEnglish(text: string, maxLen = 180): string {
+  return sanitizePlainLabel(text.replace(/_/g, ' '), maxLen);
+}
+
+function deriveAlienAscensionSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x46b8d21f) >>> 0) || 4604;
+}
+
+function readColonyAlienMaterials(s: GameState): ColonyMaterialPool {
+  return {
+    steel: Math.max(0, Math.floor(s.resources.steel ?? 0)),
+    silver: Math.max(0, Math.floor(s.resources.silver ?? 0)),
+    component: Math.max(0, Math.floor(s.resources.component ?? 0)),
+  };
+}
+
+function applyColonyAlienMaterials(s: GameState, pool: ColonyMaterialPool): void {
+  s.resources.steel = Math.max(0, Math.floor(pool.steel));
+  s.resources.silver = Math.max(0, Math.floor(pool.silver));
+  s.resources.component = Math.max(0, Math.floor(pool.component));
+}
+
+function encodeCompactAlienAscensionForSave(
+  st: AlienTechAscensionState,
+  aggressivePrune = false
+): CompactLiveAlienAscensionSave {
+  const maxEntries = aggressivePrune ? 1 : 2;
+  const trimmed: AlienTechAscensionState = {
+    ...st,
+    provenance: st.provenance.slice(-maxEntries).map((p) => ({
+      ...p,
+      sourceFaction: toPlainAlienEnglish(p.sourceFaction, 20),
+      chronicleLine: toPlainAlienEnglish(p.chronicleLine, 72),
+    })),
+    chronicle: st.chronicle.slice(-maxEntries).map((c) => ({
+      ...c,
+      text: toPlainAlienEnglish(c.text, 72),
+    })),
+  };
+
+  const payloadObj = JSON.parse(serializeAlienTechAscension(trimmed)) as Record<string, unknown>;
+  const wrapped: CompactLiveAlienAscensionSave = {
+    v: LIVE_ALIEN_ASCENSION_SAVE_VERSION,
+    d: Math.max(1, Math.floor(st.day)),
+    p: payloadObj,
+  };
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  if (bytes > LIVE_ALIEN_ASCENSION_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch)) {
+    while (bytes > LIVE_ALIEN_ASCENSION_MAX_SAVE_BYTES && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > LIVE_ALIEN_ASCENSION_MAX_SAVE_BYTES && Array.isArray(payloadObj.pr)) {
+    while (bytes > LIVE_ALIEN_ASCENSION_MAX_SAVE_BYTES && payloadObj.pr.length > 0) {
+      payloadObj.pr.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  return wrapped;
+}
+
+function decodeCompactAlienAscensionFromSave(
+  saved: CompactLiveAlienAscensionSave | undefined
+): AlienTechAscensionState | null {
+  if (!saved || typeof saved !== 'object' || !saved.p) return null;
+  try {
+    const rawStr = typeof saved.p === 'string' ? saved.p : JSON.stringify(saved.p);
+    return deserializeAlienTechAscension(rawStr);
+  } catch {
+    return null;
+  }
+}
+
+function setLiveAlienAscensionState(
+  s: GameState,
+  st: AlienTechAscensionState
+): CompactLiveAlienAscensionSave {
+  const compact = encodeCompactAlienAscensionForSave(st, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.alienAscension = compact;
+  (s as BridgeAugmentedState).wave46AlienAscension = compact;
+  return compact;
+}
+
+function resolveColonyResearchLabAndScientist(s: GameState): {
+  hasResearchLab: boolean;
+  labPowered: boolean;
+  scientistName: string;
+  scientistIntellectual: number;
+} {
+  const idx = getColonyIndex(s);
+  const hasResearchLab =
+    (idx.structureCounts.research_bench ?? 0) > 0 ||
+    (idx.structureCounts.multi_analyzer ?? 0) > 0 ||
+    (idx.structureCounts.fabrication_bench ?? 0) > 0;
+  const power = getColonyPower(s);
+  const labPowered =
+    power.generated > 0 ||
+    (s.batteryCharge ?? 0) > 0 ||
+    (idx.structureCounts.solar_panel ?? 0) > 0 ||
+    (idx.structureCounts.geothermal_generator ?? 0) > 0 ||
+    (idx.structureCounts.wood_generator ?? 0) > 0 ||
+    (idx.structureCounts.chemfuel_generator ?? 0) > 0 ||
+    (idx.structureCounts.wind_turbine ?? 0) > 0 ||
+    (idx.structureCounts.vanometric_cell ?? 0) > 0;
+
+  const alive = (s.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed)
+    .sort((a, b) => (b.skills?.intellectual ?? 0) - (a.skills?.intellectual ?? 0) || a.id.localeCompare(b.id));
+  const lead = alive[0];
+  return {
+    hasResearchLab,
+    labPowered,
+    scientistName: toPlainAlienEnglish(lead?.name ?? 'Lead Scientist', 24),
+    scientistIntellectual: Math.max(0, Math.floor(lead?.skills?.intellectual ?? 8)),
+  };
+}
+
+function pickColonyEngineerName(s: GameState, fallback: string): string {
+  const alive = (s.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed)
+    .sort((a, b) => (b.skills?.construction ?? 0) - (a.skills?.construction ?? 0) || a.id.localeCompare(b.id));
+  return toPlainAlienEnglish(alive[0]?.name ?? fallback, 24);
+}
+
+function recordAlienAscensionThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    aiCategory: AiThoughtCategory;
+    newsCategory: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainAlienEnglish(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainAlienEnglish(opts.title, 96);
+  const cleanHeadline = toPlainAlienEnglish(opts.headline, 180);
+  const cleanSituation = toPlainAlienEnglish(opts.situation, 160);
+  const cleanDecision = toPlainAlienEnglish(opts.decision, 120);
+  const cleanOutcome = toPlainAlienEnglish(opts.outcome, 160);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'xeno_decoding_director',
+    actorName: 'Xeno-Decoding Director AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 94, chosen: true },
+      {
+        label: 'Seal recovered off-world artifacts in storage untouched',
+        score: 22,
+        rejectedReason: 'Controlled Xeno-Decoding Lab study unlocks decisive late-game resilience',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'xeno_decoding_director',
+    speakerName: 'Xeno-Decoding Director AI',
+    speakerRole: 'Xeno-Lab Director AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: mayor.id ?? 'colony_steward',
+    speakerName: leaderName,
+    speakerRole: 'Leader AI',
+    targetName: 'Xeno-Decoding Director AI',
+    intent: 'approval',
+    message: cleanOutcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, cleanTitle, cleanHeadline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only snapshot of Wave 46 Live Alien Salvage, Xeno-Decoding Lab
+ * & Civilization Ascension state. Strictly never mutates `s` on Day 1-9 or any day.
+ */
+export function getLiveAlienAscensionSnapshot(s: GameState): LiveAlienAscensionSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+  const decoded = decodeCompactAlienAscensionFromSave(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+
+  if (!decoded) {
+    const emptyState = createAlienTechAscensionState(4604, day);
+    return {
+      initialized: false,
+      unlocked: day >= LIVE_ALIEN_ASCENSION_START_DAY,
+      unlockDay: LIVE_ALIEN_ASCENSION_START_DAY,
+      day,
+      lastEvaluatedDay: 0,
+      salvage: createEmptySalvagePool(),
+      totalSalvageCount: 0,
+      unlockedTechs: [],
+      activeDecoding: null,
+      craftedEquipment: { ...emptyState.craftedEquipment },
+      androids: [],
+      builtTransports: { ...emptyState.builtTransports },
+      builtCivics: { ...emptyState.builtCivics },
+      provenance: [],
+      modifiers: getAlienAscensionModifiers(emptyState, 'spacer'),
+      totalRaidsDiscovered: 0,
+      dryRaidStreak: 0,
+      totalEurekas: 0,
+      totalGlitches: 0,
+      chronicleDigest: `Alien Salvage vaults unlock on Day ${LIVE_ALIEN_ASCENSION_START_DAY} via successful Offensive Raids (currently Day ${day}).`,
+      aiMindDigest: `Xeno-Decoding Lab stands by until Day ${LIVE_ALIEN_ASCENSION_START_DAY} when Offensive Raids can uncover off-world Alien Crash Journey relics.`,
+      saveBytes: 0,
+    };
+  }
+
+  const totalSalvageCount = ALIEN_SALVAGE_IDS.reduce(
+    (sum, id) => sum + Math.max(0, decoded.salvage[id] ?? 0),
+    0
+  );
+  const saveBytes = persisted
+    ? new TextEncoder().encode(JSON.stringify(encodeCompactAlienAscensionForSave(decoded, false))).length
+    : 0;
+
+  return {
+    initialized: true,
+    unlocked: true,
+    unlockDay: LIVE_ALIEN_ASCENSION_START_DAY,
+    day,
+    lastEvaluatedDay: persisted ? persisted.d : decoded.day,
+    salvage: { ...decoded.salvage },
+    totalSalvageCount,
+    unlockedTechs: [...decoded.unlockedTechs],
+    activeDecoding: decoded.activeDecoding ? { ...decoded.activeDecoding } : null,
+    craftedEquipment: { ...decoded.craftedEquipment },
+    androids: decoded.androids.map((a) => ({ ...a })),
+    builtTransports: { ...decoded.builtTransports },
+    builtCivics: { ...decoded.builtCivics },
+    provenance: decoded.provenance.map((p) => ({ ...p, artifacts: [...p.artifacts] })),
+    modifiers: getAlienAscensionModifiers(decoded, 'spacer'),
+    totalRaidsDiscovered: decoded.totalRaidsDiscovered,
+    dryRaidStreak: decoded.dryRaidStreak,
+    totalEurekas: decoded.totalEurekas,
+    totalGlitches: decoded.totalGlitches,
+    chronicleDigest: formatAlienAscensionChronicleDigest(decoded, 4),
+    aiMindDigest: buildAlienAscensionAiMindDigest(decoded),
+    saveBytes,
+  };
+}
+
+/**
+ * Hooks into Offensive Raid victories for Alien Crash Journey storytelling.
+ * Strictly untouched on Day 1-9. Awards 1-2 rare Alien Salvage Artifacts on
+ * vault breach and logs vivid plain-English Chronicle & AI Mind entries.
+ */
+export function triggerLiveRaidAlienSalvageDiscovery(
+  s: GameState,
+  opts: LiveRaidAlienSalvageOptions = {}
+): LiveRaidAlienDiscoveryResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (day < LIVE_ALIEN_ASCENSION_START_DAY && !persisted) {
+    return {
+      discovered: false,
+      artifactsAwarded: [],
+      provenance: null,
+      chronicleLine: null,
+      reason: `Alien vault salvage discoveries unlock on Day ${LIVE_ALIEN_ASCENSION_START_DAY} or later.`,
+      tooEarly: true,
+    };
+  }
+
+  const raidSucceeded = opts.raidSucceeded !== false;
+  if (!raidSucceeded) {
+    return {
+      discovered: false,
+      artifactsAwarded: [],
+      provenance: null,
+      chronicleLine: null,
+      reason: 'Offensive raid did not succeed; rival vault remained sealed.',
+    };
+  }
+
+  const st =
+    decodeCompactAlienAscensionFromSave(persisted) ??
+    createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+  const factionName = toPlainAlienEnglish(opts.sourceFactionName ?? 'Rival Stronghold', 30);
+  const tier: RivalVaultTier = opts.rivalTechTier ?? (day >= 20 ? 'spacer' : 'industrial');
+  const powerScore = opts.raidPowerScore ?? Math.max(120, (s.pawns?.length ?? 4) * 35);
+
+  let raidIdx = opts.raidIndex ?? st.totalRaidsDiscovered + st.dryRaidStreak;
+  let result = rollRaidAlienSalvageDiscovery(st, {
+    raidDay: day,
+    raidSucceeded: true,
+    sourceFactionName: factionName,
+    rivalTechTier: tier,
+    raidPowerScore: powerScore,
+    raidIndex: raidIdx,
+  });
+
+  if (!result.discovered && opts.forceVaultBreach) {
+    for (let attempt = 1; attempt <= 12 && !result.discovered; attempt++) {
+      raidIdx += 1;
+      result = rollRaidAlienSalvageDiscovery(st, {
+        raidDay: day,
+        raidSucceeded: true,
+        sourceFactionName: factionName,
+        rivalTechTier: 'ancient',
+        raidPowerScore: Math.max(220, powerScore),
+        raidIndex: raidIdx,
+      });
+    }
+  }
+
+  setLiveAlienAscensionState(s, st);
+
+  if (result.discovered && result.chronicleLine) {
+    const names = result.artifactsAwarded.map((id) => ALIEN_SALVAGE_CATALOG[id].name).join(' and ');
+    recordAlienAscensionThoughtAndChronicle(s, {
+      aiCategory: 'research',
+      newsCategory: 'ring',
+      title: `Alien Salvage Recovered: ${names}`,
+      headline: result.chronicleLine,
+      plan: `w46_alien_salvage_${day}_${st.totalRaidsDiscovered}`,
+      situation: `Day ${day} victorious offensive raid against ${factionName} breached a sealed off-world crash vault.`,
+      decision: `Secure ${names} for the Xeno-Decoding Lab vault`,
+      outcome: buildAlienAscensionAiMindDigest(st),
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Paid live action to begin multi-day Xeno-Decoding Lab reverse-engineering
+ * of an alien blueprint using real colony Steel, Silver, Components & Alien Salvage.
+ */
+export function startLiveXenoDecoding(
+  s: GameState,
+  techId: AlienBlueprintId
+): XenoActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (day < LIVE_ALIEN_ASCENSION_START_DAY && !persisted) {
+    return {
+      ok: false,
+      reason: `Xeno-Decoding Lab unlocks on Day ${LIVE_ALIEN_ASCENSION_START_DAY} after raid salvage discovery.`,
+    };
+  }
+
+  const st =
+    decodeCompactAlienAscensionFromSave(persisted) ??
+    createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+  const lab = resolveColonyResearchLabAndScientist(s);
+  const materials = readColonyAlienMaterials(s);
+
+  const res = startXenoDecoding(st, techId, {
+    day,
+    hasResearchLab: lab.hasResearchLab,
+    scientistName: lab.scientistName,
+    scientistIntellectual: lab.scientistIntellectual,
+    materials,
+  });
+
+  if (res.ok) {
+    applyColonyAlienMaterials(s, materials);
+    setLiveAlienAscensionState(s, st);
+    const def = ALIEN_BLUEPRINT_CATALOG[techId];
+    recordAlienAscensionThoughtAndChronicle(s, {
+      aiCategory: 'research',
+      newsCategory: 'ring',
+      title: `Xeno-Decoding Started: ${def.name}`,
+      headline: res.chronicleLine ?? `${lab.scientistName} began reverse-engineering ${def.name} in the Xeno-Decoding Lab.`,
+      plan: `w46_xeno_decode_start_${techId}_${day}`,
+      situation: `Day ${day} Xeno-Decoding Lab committed real colony reserves and Alien Salvage to ${def.name}.`,
+      decision: `Reverse-engineer ${def.name} over ${def.decodeDays} days`,
+      outcome: buildAlienAscensionAiMindDigest(st),
+    });
+  }
+
+  return res;
+}
+
+/**
+ * Paid live action to forge a decoded Alien Weapon or Adaptive Phase Exo-Armor
+ * using real colony materials & Alien Salvage.
+ */
+export function forgeLiveAlienGear(
+  s: GameState,
+  itemId: AlienEquipmentId
+): XenoActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (day < LIVE_ALIEN_ASCENSION_START_DAY && !persisted) {
+    return {
+      ok: false,
+      reason: `Alien armory fabrication unlocks on Day ${LIVE_ALIEN_ASCENSION_START_DAY}.`,
+    };
+  }
+
+  const st =
+    decodeCompactAlienAscensionFromSave(persisted) ??
+    createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+  const materials = readColonyAlienMaterials(s);
+  const builderName = pickColonyEngineerName(s, 'Master Armorer');
+
+  const res = craftAlienEquipment(st, itemId, {
+    day,
+    materials,
+    builderName,
+  });
+
+  if (res.ok) {
+    applyColonyAlienMaterials(s, materials);
+    setLiveAlienAscensionState(s, st);
+    const def = ALIEN_BLUEPRINT_CATALOG[itemId];
+    recordAlienAscensionThoughtAndChronicle(s, {
+      aiCategory: 'defense',
+      newsCategory: 'ring',
+      title: `Alien Gear Forged: ${def.name}`,
+      headline: res.chronicleLine ?? `${builderName} forged ${def.name} from reverse-engineered alien alloys.`,
+      plan: `w46_alien_gear_${itemId}_${day}_${st.craftedEquipment[itemId]}`,
+      situation: `Day ${day} colony armory fabricated ${def.name} using verified Alien Salvage and colony metals.`,
+      decision: `Commission ${def.name} for frontier defense squads`,
+      outcome: buildAlienAscensionAiMindDigest(st),
+    });
+  }
+
+  return res;
+}
+
+/**
+ * Paid live action to ascend a living colonist into a Xeno-Android Chassis
+ * with Ideoligion cultural reaction, bleeding/infection immunity & +28% efficiency.
+ */
+export function ascendLiveColonistToAndroid(
+  s: GameState,
+  pawnId: string
+): AscendColonistResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (day < LIVE_ALIEN_ASCENSION_START_DAY && !persisted) {
+    return {
+      ok: false,
+      reason: `Xeno-Android Body Ascension unlocks on Day ${LIVE_ALIEN_ASCENSION_START_DAY}.`,
+      android: null,
+      ideoligionReaction: null,
+    };
+  }
+
+  const pawn = (s.pawns ?? []).find((p) => p.id === pawnId && p.faction === 'colony' && !p.dead);
+  if (!pawn) {
+    return {
+      ok: false,
+      reason: 'Selected colonist is not available for Xeno-Android Body Ascension.',
+      android: null,
+      ideoligionReaction: null,
+    };
+  }
+
+  const st =
+    decodeCompactAlienAscensionFromSave(persisted) ??
+    createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+  const idx = getColonyIndex(s);
+  const hasMedicalOrCyberLab =
+    (idx.structureCounts.research_bench ?? 0) > 0 ||
+    (idx.structureCounts.fabrication_bench ?? 0) > 0 ||
+    (idx.structureCounts.multi_analyzer ?? 0) > 0 ||
+    (idx.structureCounts.drug_lab ?? 0) > 0 ||
+    (idx.structureCounts.bed ?? 0) > 0;
+  const materials = readColonyAlienMaterials(s);
+  const colonyCreed = aug.livingExpansion?.ideoligion?.colonyCreed;
+
+  const res = ascendColonistToAndroid(st, {
+    colonistId: pawn.id,
+    colonistName: pawn.name,
+    day,
+    hasMedicalOrCyberLab,
+    materials,
+    colonyCreed,
+  });
+
+  if (res.ok && res.android) {
+    applyColonyAlienMaterials(s, materials);
+    pawn.bleeding = 0;
+    pawn.illness = null;
+    pawn.hasBionic = true;
+    pawn.epithet = 'Xeno-Android';
+    if (res.ideoligionReaction) {
+      const moodDelta = Math.max(-10, Math.min(12, res.ideoligionReaction.colonyMoraleDelta));
+      for (const p of s.pawns ?? []) {
+        if (p.faction === 'colony' && !p.dead) {
+          p.mood = Math.max(15, Math.min(100, (p.mood ?? 70) + moodDelta));
+        }
+      }
+    }
+    setLiveAlienAscensionState(s, st);
+    recordAlienAscensionThoughtAndChronicle(s, {
+      aiCategory: 'faith',
+      newsCategory: 'ring',
+      title: `Xeno-Android Ascension: ${res.android.colonistName}`,
+      headline: res.chronicleLine ?? `${res.android.colonistName} ascended into a Xeno-Android chassis.`,
+      plan: `w46_android_${pawn.id}_${day}`,
+      situation: `Day ${day} cybernetic surgery transitioned ${res.android.colonistName} into a synthetic Xeno-Android chassis.`,
+      decision: `Complete Xeno-Android Body Ascension for ${res.android.colonistName}`,
+      outcome: res.ideoligionReaction?.chronicleLine ?? buildAlienAscensionAiMindDigest(st),
+    });
+  }
+
+  return res;
+}
+
+/**
+ * Paid live action to build a decoded Alien Transport (Anti-Grav Skimmer,
+ * Phase-Gate Teleporter, Xeno-Drive Gravship) or Alien Civic Marvel
+ * (Dream Dome, Zero-G Arena, Empathic Spire, 5000W Zero-Point Generator,
+ * Bio-Alloy Wall, Molecular Synth-Kitchen).
+ */
+export function buildLiveAlienStructure(
+  s: GameState,
+  structureId: AlienTransportId | AlienCivicId
+): XenoActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (day < LIVE_ALIEN_ASCENSION_START_DAY && !persisted) {
+    return {
+      ok: false,
+      reason: `Alien infrastructure construction unlocks on Day ${LIVE_ALIEN_ASCENSION_START_DAY}.`,
+    };
+  }
+
+  const st =
+    decodeCompactAlienAscensionFromSave(persisted) ??
+    createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+  const materials = readColonyAlienMaterials(s);
+  const builderName = pickColonyEngineerName(s, 'Chief Engineer');
+
+  const isTransport = (ALIEN_TRANSPORT_IDS as readonly string[]).includes(structureId);
+  const isCivic = (ALIEN_CIVIC_IDS as readonly string[]).includes(structureId);
+  if (!isTransport && !isCivic) {
+    return { ok: false, reason: 'Unknown alien structure blueprint requested.' };
+  }
+
+  const res = isTransport
+    ? constructAlienTransport(st, structureId as AlienTransportId, { day, materials, builderName })
+    : constructAlienCivicMarvel(st, structureId as AlienCivicId, { day, materials, builderName });
+
+  if (res.ok) {
+    applyColonyAlienMaterials(s, materials);
+    setLiveAlienAscensionState(s, st);
+    const def = ALIEN_BLUEPRINT_CATALOG[structureId];
+    recordAlienAscensionThoughtAndChronicle(s, {
+      aiCategory: 'economy',
+      newsCategory: 'ring',
+      title: `Alien Marvel Built: ${def.name}`,
+      headline: res.chronicleLine ?? `${builderName} completed ${def.name}.`,
+      plan: `w46_alien_struct_${structureId}_${day}`,
+      situation: `Day ${day} colony engineers assembled ${def.name} using reverse-engineered alien blueprints.`,
+      decision: `Bring ${def.name} online for the settlement`,
+      outcome: buildAlienAscensionAiMindDigest(st),
+    });
+  }
+
+  return res;
+}
+
+/**
+ * Daily deterministic live stepper for Wave 46 Alien Salvage, Xeno-Decoding Lab
+ * & Ascension modifiers. Strictly untouched on Day 1-9; idempotent per integer day
+ * so 30Hz === 60Hz parity holds bit-for-bit.
+ */
+export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (day < LIVE_ALIEN_ASCENSION_START_DAY && !persisted) {
+    return null;
+  }
+
+  const isFirstInit = !persisted;
+  if (!isFirstInit && persisted && day <= persisted.d) {
+    return null;
+  }
+
+  const st =
+    decodeCompactAlienAscensionFromSave(persisted) ??
+    createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+
+  let stepResult: StepXenoDecodingResult | null = null;
+  const lab = resolveColonyResearchLabAndScientist(s);
+  const modsBefore = getAlienAscensionModifiers(st, 'spacer');
+  const labPowered = lab.labPowered || modsBefore.cleanPowerWatts > 0;
+
+  // Step active multi-day Xeno-Decoding project for each elapsed integer day
+  const startDay = isFirstInit ? day : Math.max(st.day + 1, persisted ? persisted.d + 1 : day);
+  for (let d = startDay; d <= day; d++) {
+    st.day = d;
+    if (st.activeDecoding) {
+      const res = stepXenoDecodingDaily(st, {
+        day: d,
+        hasResearchLab: lab.hasResearchLab,
+        labPowered,
+        scientistIntellectual: lab.scientistIntellectual,
+      });
+      stepResult = res;
+      if (res.completed && res.unlockedBlueprintId) {
+        const def = ALIEN_BLUEPRINT_CATALOG[res.unlockedBlueprintId];
+        recordAlienAscensionThoughtAndChronicle(s, {
+          aiCategory: 'research',
+          newsCategory: 'ring',
+          title: `Xeno-Decoding Breakthrough: ${def.name}`,
+          headline: res.chronicleLine ?? `Xeno-Decoding Lab unlocked ${def.name} for colony production.`,
+          plan: `w46_xeno_unlocked_${res.unlockedBlueprintId}_${d}`,
+          situation: `Day ${d} Xeno-Decoding Lab completed reverse-engineering ${def.name}.`,
+          decision: `Certify ${def.name} blueprint for colony fabrication`,
+          outcome: buildAlienAscensionAiMindDigest(st),
+        });
+      } else if ((res.outcome === 'eureka' || res.outcome === 'glitch') && res.chronicleLine) {
+        recordAlienAscensionThoughtAndChronicle(s, {
+          aiCategory: 'research',
+          newsCategory: 'ring',
+          title:
+            res.outcome === 'eureka'
+              ? 'Xeno-Decoding Lab Eureka'
+              : 'Xeno-Decoding Lab Calibration Glitch',
+          headline: res.chronicleLine,
+          plan: `w46_xeno_${res.outcome}_${d}`,
+          situation: `Day ${d} reverse-engineering cycle recorded a ${res.outcome} event.`,
+          decision:
+            res.outcome === 'eureka'
+              ? 'Accelerate alien blueprint decoding using harmonic cipher insight'
+              : 'Stabilize containment relays and resume lab decoding safely',
+          outcome: buildAlienAscensionAiMindDigest(st),
+        });
+      }
+    }
+  }
+
+  // Apply balanced capped daily Alien Ascension modifiers to live colony state
+  const mods = getAlienAscensionModifiers(st, 'spacer');
+
+  // 1. Zero-Point Generator clean power top-up for colony batteries
+  if (mods.cleanPowerWatts > 0) {
+    const idx = getColonyIndex(s);
+    const batteryCount = idx.structureCounts.battery ?? 0;
+    if (batteryCount > 0) {
+      const maxCharge = batteryCount * 400;
+      const topUp = Math.min(200, Math.round(mods.cleanPowerWatts / 50));
+      s.batteryCharge = Math.min(maxCharge, (s.batteryCharge ?? 0) + topUp);
+    }
+  }
+
+  // 2. Alien Civic Marvels mood & harmony lift (gentle capped lift toward 95)
+  if (mods.colonyMoodBonus > 0) {
+    const dailyLift = Math.min(4, Math.max(1, Math.round(mods.colonyMoodBonus / 4)));
+    for (const p of s.pawns ?? []) {
+      if (p.faction === 'colony' && !p.dead && (p.mood ?? 70) < 95) {
+        p.mood = Math.min(95, (p.mood ?? 70) + dailyLift);
+      }
+    }
+  }
+
+  // 3. Bio-Alloy Wall overnight self-healing (capped by wallSelfHealPerDayPct)
+  if (mods.wallSelfHealPerDayPct > 0 && Array.isArray(s.tiles)) {
+    const healFrac = Math.min(0.35, mods.wallSelfHealPerDayPct / 100);
+    for (const row of s.tiles) {
+      if (!Array.isArray(row)) continue;
+      for (const tile of row) {
+        const stObj = tile?.structure;
+        if (
+          stObj &&
+          (stObj.type === 'wood_wall' || stObj.type === 'stone_wall') &&
+          stObj.hp < stObj.maxHp
+        ) {
+          stObj.hp = Math.min(stObj.maxHp, stObj.hp + Math.max(1, Math.ceil(stObj.maxHp * healFrac)));
+        }
+      }
+    }
+  }
+
+  // 4. Xeno-Android colonists maintain bleeding & infection immunity daily
+  if (st.androids.length > 0) {
+    const androidIds = new Set(st.androids.map((a) => a.colonistId));
+    for (const p of s.pawns ?? []) {
+      if (p.faction === 'colony' && !p.dead && androidIds.has(p.id)) {
+        p.bleeding = 0;
+        p.illness = null;
+      }
+    }
+  }
+
+  setLiveAlienAscensionState(s, st);
+  return stepResult;
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -14766,6 +15983,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5n. Wave 45 Track 2: Day-10+ Live Maritime Galleons, Viking Sea-Raiders & Norland
   //     Market Shocks Bridge (strictly untouched on Day 1-9)
   stepMaritimeTradePoliticsDaily(s);
+
+  // 5o. Wave 46 Track 4: Day-10+ Live Alien Salvage, Xeno-Decoding Lab & Ascension Bridge
+  //     (strictly untouched on Day 1-9; advances decoding & applies capped daily modifiers)
+  stepLiveAlienTechDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

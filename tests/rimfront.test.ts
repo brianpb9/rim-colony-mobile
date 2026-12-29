@@ -269,6 +269,10 @@ import { runWave45AlienTechAscensionTests } from './wave45AlienTechAscension.tes
 import { runWave45LiveMaritimeBridgeTests } from './wave45LiveMaritimeBridge.test';
 import { runWave45RendererMaritimeShipsTests } from './wave45RendererMaritimeShips.test';
 import { runWave45MaritimePortUiTests } from './wave45MaritimePortUi.test';
+import { runWave46RendererVolumetric25dTests } from './wave46RendererVolumetric25d.test';
+import { runWave46TechCivMissionTests } from './wave46TechCivMission.test';
+import { runWave46DynamicStorytellerTests } from './wave46DynamicStoryteller.test';
+import { runWave46LiveAlienKidsBridgeTests } from './wave46LiveAlienKidsBridge.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6126,6 +6130,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 317 (Wave 45 Live Maritime Galleons, Viking Sea-Raiders & Norland Market Shocks Bridge — Day 10+, 528B Payload, <116KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave45LiveMaritimeBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 318 (Wave 45 2.5D Maritime Merchant Galleons, Viking Longships & Climate Shock FX in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=runWave45RendererMaritimeShipsTests();if(r.failed>0)throw new Error(`Wave 45 2.5D Maritime failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 45 2.5D Maritime Ships verified (${r.passed} assertions, fully deterministic, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 319 (Wave 45 Mobile Maritime Harbor, Viking Sea-Raid Parley & Norland Market Speculation UI in WorldModal — >=44px & Zero Mutation)',fn:async()=>{const r=await runWave45MaritimePortUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 320 (Wave 46 2.5D Volumetric Visual Overhaul in renderer.ts — Living Moving Kids, Sandbags, Traps/IEDs, Tables, Crops, Turrets/Mortars & Animals)',fn:async()=>{const r=runWave46RendererVolumetric25dTests();if(r.failed>0)throw new Error(`Wave 46 2.5D Volumetric failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 46 2.5D Volumetric Visual Overhaul verified (${r.passed} assertions, fully deterministic, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 321 (Wave 46 7-Stage Civilization Mission Director, Anti-Stuck Chopping/Mining Watchdog & Tech Completion Strategist in autoIndustry.ts)',fn:async()=>{const r=await runWave46TechCivMissionTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 322 (Wave 46 Dynamic Storyteller & Surprise Events Engine — 13 RimWorld/Norland Archetypes, Zero Freebies & <2.5KB Save)',fn:async()=>{const r=await runWave46DynamicStorytellerTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 323 (Wave 46 Live Alien Salvage, Xeno-Decoding Lab & Living Moving Children 8-Day Adult Graduation Bridge — <116KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave46LiveAlienKidsBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {
