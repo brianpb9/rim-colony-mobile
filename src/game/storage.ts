@@ -1151,28 +1151,52 @@ function compactRuntimeBridgeMetadata(
       compactedLe.federation = aggressivePrune
         ? {
             ...fed,
-            ...(Array.isArray(fed.ch) ? { ch: tailCap(fed.ch, 2) } : {}),
+            ...(Array.isArray(fed.cr) ? { cr: tailCap(fed.cr, 2) } : {}),
             ...(Array.isArray(fed.rc) ? { rc: tailCap(fed.rc, 2) } : {}),
           }
         : fed;
     }
     if (le.structuresTemp && typeof le.structuresTemp === 'object') {
-      compactedLe.structuresTemp = le.structuresTemp;
+      const stTemp = le.structuresTemp as Record<string, unknown>;
+      compactedLe.structuresTemp =
+        aggressivePrune && Array.isArray(stTemp.c)
+          ? { ...stTemp, c: tailCap(stTemp.c, 2) }
+          : stTemp;
     }
     if (le.commsOrbital && typeof le.commsOrbital === 'object') {
       const co = le.commsOrbital as Record<string, unknown>;
-      compactedLe.commsOrbital = aggressivePrune && Array.isArray(co.ch)
-        ? { ...co, ch: tailCap(co.ch, 1) }
+      compactedLe.commsOrbital = aggressivePrune
+        ? {
+            ...co,
+            ...(Array.isArray(co.ch) ? { ch: tailCap(co.ch, 1) } : {}),
+            ...(Array.isArray(co.c) ? { c: tailCap(co.c, 2) } : {}),
+            ...(Array.isArray(co.tr) ? { tr: tailCap(co.tr, 2) } : {}),
+            ...(Array.isArray(co.fc) ? { fc: tailCap(co.fc, 2) } : {}),
+            ...(Array.isArray(co.pm) ? { pm: tailCap(co.pm, 2) } : {}),
+          }
         : co;
     }
     if (le.anomalyOdyssey && typeof le.anomalyOdyssey === 'object') {
       const ao = le.anomalyOdyssey as Record<string, unknown>;
-      compactedLe.anomalyOdyssey = aggressivePrune && Array.isArray(ao.ch)
-        ? { ...ao, ch: tailCap(ao.ch, 1) }
+      compactedLe.anomalyOdyssey = aggressivePrune
+        ? {
+            ...ao,
+            ...(Array.isArray(ao.ch) ? { ch: tailCap(ao.ch, 1) } : {}),
+            ...(Array.isArray(ao.inc) ? { inc: tailCap(ao.inc, 1) } : {}),
+            ...(Array.isArray(ao.exp) ? { exp: tailCap(ao.exp, 1) } : {}),
+          }
         : ao;
     }
     if (le.norlandCourt && typeof le.norlandCourt === 'object') {
-      compactedLe.norlandCourt = le.norlandCourt;
+      const nc = le.norlandCourt as Record<string, unknown>;
+      compactedLe.norlandCourt = aggressivePrune
+        ? {
+            ...nc,
+            ...(Array.isArray(nc.ch) ? { ch: tailCap(nc.ch, 1) } : {}),
+            ...(Array.isArray(nc.dp) ? { dp: tailCap(nc.dp, 4) } : {}),
+            ...(Array.isArray(nc.b) ? { b: tailCap(nc.b, 4) } : {}),
+          }
+        : nc;
     }
     if (le.strategicSiege && typeof le.strategicSiege === 'object') {
       compactedLe.strategicSiege = le.strategicSiege;
@@ -1187,8 +1211,15 @@ function compactRuntimeBridgeMetadata(
       const mp = le.maritimePolitics as Record<string, unknown>;
       const mpPayload = mp.p as Record<string, unknown> | undefined;
       compactedLe.maritimePolitics =
-        aggressivePrune && mpPayload && typeof mpPayload === 'object' && Array.isArray(mpPayload.ch)
-          ? { ...mp, p: { ...mpPayload, ch: tailCap(mpPayload.ch, 1) } }
+        aggressivePrune && mpPayload && typeof mpPayload === 'object'
+          ? {
+              ...mp,
+              p: {
+                ...mpPayload,
+                ...(Array.isArray(mpPayload.ch) ? { ch: tailCap(mpPayload.ch, 1) } : {}),
+                ...(Array.isArray(mpPayload.al) ? { al: tailCap(mpPayload.al, 2) } : {}),
+              },
+            }
           : mp;
     }
     if (le.alienAscension && typeof le.alienAscension === 'object') {
@@ -1225,14 +1256,14 @@ function compactRuntimeBridgeMetadata(
           p: {
             ...owPayload,
             ...(Array.isArray(owPayload.ch) ? { ch: tailCap(owPayload.ch, 1) } : {}),
-            ...(Array.isArray(owPayload.la) ? { la: tailCap(owPayload.la, 3) } : {}),
+            ...(Array.isArray(owPayload.la) ? { la: tailCap(owPayload.la, 2) } : {}),
           },
         };
       } else if (aggressivePrune && (Array.isArray(ow.ch) || Array.isArray(ow.la))) {
         compactedLe.offworld = {
           ...ow,
           ...(Array.isArray(ow.ch) ? { ch: tailCap(ow.ch, 1) } : {}),
-          ...(Array.isArray(ow.la) ? { la: tailCap(ow.la, 3) } : {}),
+          ...(Array.isArray(ow.la) ? { la: tailCap(ow.la, 2) } : {}),
         };
       } else {
         compactedLe.offworld = ow;
@@ -1283,6 +1314,25 @@ function compactRuntimeBridgeMetadata(
         compactedLe.alienTech = compactAt;
       }
     }
+    if (
+      le.exoplanetCarryover &&
+      typeof le.exoplanetCarryover === 'object' &&
+      !Array.isArray(le.exoplanetCarryover)
+    ) {
+      const ec = le.exoplanetCarryover as Record<string, unknown>;
+      const compactEc: Record<string, unknown> = {
+        ...ec,
+        ...(Array.isArray(ec.decodedBlueprints)
+          ? { decodedBlueprints: ec.decodedBlueprints.slice(0, 14) }
+          : {}),
+        ...(Array.isArray(ec.carriedAlienBlueprints)
+          ? { carriedAlienBlueprints: ec.carriedAlienBlueprints.slice(0, 14) }
+          : {}),
+      };
+      if (getByteLength(JSON.stringify(compactEc)) <= 1200) {
+        compactedLe.exoplanetCarryover = compactEc;
+      }
+    }
     if (le.townMemoirs !== undefined) {
       const compactTm = compactTownMemoirsForSave(le.townMemoirs, aggressivePrune);
       if (compactTm !== undefined) {
@@ -1295,6 +1345,356 @@ function compactRuntimeBridgeMetadata(
         compactedLe.rivalGeopolitics = compactRg;
       }
     }
+
+    // Wave 56 Track 3: Enforce strict < 9.6 KB (< 10 KB) livingExpansion save budget across all 20+ subsystems
+    let leBytes = getByteLength(JSON.stringify(compactedLe));
+    if (aggressivePrune || leBytes > 7600) {
+      const livingColonyIds = new Set<string>();
+      for (const p of state.pawns ?? []) {
+        if (p.faction === 'colony' && !p.dead) livingColonyIds.add(p.id);
+      }
+      const hasLivingColony = livingColonyIds.size > 0;
+
+      if (compactedLe.ideoligion && typeof compactedLe.ideoligion === 'object' && !Array.isArray(compactedLe.ideoligion)) {
+        const idObj = compactedLe.ideoligion as Record<string, unknown>;
+        const rawCols = idObj.colonists as Record<string, Record<string, unknown>> | undefined;
+        if (rawCols && typeof rawCols === 'object') {
+          const nextCols: Record<string, Record<string, unknown>> = {};
+          for (const [cid, cf] of Object.entries(rawCols)) {
+            if (!cf || typeof cf !== 'object') continue;
+            if (hasLivingColony && !livingColonyIds.has(cid)) continue;
+            nextCols[cid] = {
+              ...cf,
+              ...(typeof cf.certainty === 'number' ? { certainty: Math.round(cf.certainty) } : {}),
+              ...(typeof cf.worshipNeed === 'number' ? { worshipNeed: Math.round(cf.worshipNeed) } : {}),
+            };
+          }
+          const nextMat =
+            idObj.matriarch && typeof idObj.matriarch === 'object'
+              ? {
+                  ...(idObj.matriarch as Record<string, unknown>),
+                  ...(((idObj.matriarch as { activeProphecy?: { resolved?: boolean } }).activeProphecy?.resolved)
+                    ? { activeProphecy: null }
+                    : {}),
+                }
+              : idObj.matriarch;
+          compactedLe.ideoligion = {
+            ...idObj,
+            colonists: nextCols,
+            matriarch: nextMat,
+          };
+        }
+      }
+
+      if (
+        compactedLe.domesticEconomy &&
+        typeof compactedLe.domesticEconomy === 'object' &&
+        !Array.isArray(compactedLe.domesticEconomy)
+      ) {
+        const deObj = compactedLe.domesticEconomy as Record<string, unknown>;
+        const rawWallets = deObj.wallets as Record<string, number> | undefined;
+        if (rawWallets && typeof rawWallets === 'object') {
+          const nextWallets: Record<string, number> = {};
+          for (const [wid, bal] of Object.entries(rawWallets)) {
+            if (!Number.isFinite(bal)) continue;
+            if (hasLivingColony && !livingColonyIds.has(wid)) continue;
+            nextWallets[wid] = Math.max(0, Math.round(bal));
+          }
+          compactedLe.domesticEconomy = { ...deObj, wallets: nextWallets };
+        }
+      }
+
+      if (compactedLe.dynastyInnov && typeof compactedLe.dynastyInnov === 'object' && !Array.isArray(compactedLe.dynastyInnov)) {
+        const di = compactedLe.dynastyInnov as Record<string, unknown>;
+        compactedLe.dynastyInnov = {
+          ...di,
+          ...(Array.isArray(di.m) ? { m: tailCap(di.m, 2) } : {}),
+          ...(Array.isArray(di.c) ? { c: tailCap(di.c, 3) } : {}),
+          ...(Array.isArray(di.i) ? { i: tailCap(di.i, 3) } : {}),
+        };
+      }
+
+      if (compactedLe.grandWorld && typeof compactedLe.grandWorld === 'object' && !Array.isArray(compactedLe.grandWorld)) {
+        const gwObj = compactedLe.grandWorld as Record<string, unknown>;
+        if (Array.isArray(gwObj.ch) && gwObj.ch.length > 1) {
+          compactedLe.grandWorld = { ...gwObj, ch: tailCap(gwObj.ch, 1) };
+        }
+      }
+      if (compactedLe.federation && typeof compactedLe.federation === 'object' && !Array.isArray(compactedLe.federation)) {
+        const fObj = compactedLe.federation as Record<string, unknown>;
+        compactedLe.federation = {
+          ...fObj,
+          ...(Array.isArray(fObj.cr) ? { cr: tailCap(fObj.cr, 2) } : {}),
+          ...(Array.isArray(fObj.rc) ? { rc: tailCap(fObj.rc, 2) } : {}),
+          ...(Array.isArray(fObj.vt) ? { vt: tailCap(fObj.vt, 2) } : {}),
+        };
+      }
+      if (compactedLe.structuresTemp && typeof compactedLe.structuresTemp === 'object' && !Array.isArray(compactedLe.structuresTemp)) {
+        const sObj = compactedLe.structuresTemp as Record<string, unknown>;
+        if (Array.isArray(sObj.c) && sObj.c.length > 2) {
+          compactedLe.structuresTemp = { ...sObj, c: tailCap(sObj.c, 2) };
+        }
+      }
+      if (compactedLe.commsOrbital && typeof compactedLe.commsOrbital === 'object' && !Array.isArray(compactedLe.commsOrbital)) {
+        const cObj = compactedLe.commsOrbital as Record<string, unknown>;
+        compactedLe.commsOrbital = {
+          ...cObj,
+          ...(Array.isArray(cObj.c) ? { c: tailCap(cObj.c, 2) } : {}),
+          ...(Array.isArray(cObj.tr) ? { tr: tailCap(cObj.tr, 2) } : {}),
+          ...(Array.isArray(cObj.fc) ? { fc: tailCap(cObj.fc, 2) } : {}),
+          ...(Array.isArray(cObj.pm) ? { pm: tailCap(cObj.pm, 2) } : {}),
+        };
+      }
+      if (compactedLe.norlandCourt && typeof compactedLe.norlandCourt === 'object' && !Array.isArray(compactedLe.norlandCourt)) {
+        const ncObj = compactedLe.norlandCourt as Record<string, unknown>;
+        compactedLe.norlandCourt = {
+          ...ncObj,
+          ...(Array.isArray(ncObj.ch) ? { ch: tailCap(ncObj.ch, 1) } : {}),
+          ...(Array.isArray(ncObj.dp) ? { dp: tailCap(ncObj.dp, 4) } : {}),
+          ...(Array.isArray(ncObj.b) ? { b: tailCap(ncObj.b, 4) } : {}),
+        };
+      }
+      if (compactedLe.townMemoirs !== undefined) {
+        compactedLe.townMemoirs = compactTownMemoirsForSave(compactedLe.townMemoirs, true);
+      }
+      if (compactedLe.rivalGeopolitics !== undefined) {
+        compactedLe.rivalGeopolitics = compactRivalGeopoliticsForSave(compactedLe.rivalGeopolitics, true);
+      }
+
+      leBytes = getByteLength(JSON.stringify(compactedLe));
+      // Stage 2 history-only trim if STILL > 9200 B
+      if (leBytes > 9200) {
+        if (compactedLe.ideoligion && typeof compactedLe.ideoligion === 'object' && !Array.isArray(compactedLe.ideoligion)) {
+          const idObj = compactedLe.ideoligion as Record<string, unknown>;
+          const creed = idObj.colonyCreed;
+          const cols = idObj.colonists as Record<string, Record<string, unknown>> | undefined;
+          if (cols && typeof cols === 'object') {
+            const nextCols: Record<string, Record<string, unknown>> = {};
+            let keptDefault = 0;
+            for (const [cid, cf] of Object.entries(cols).sort((a, b) => a[0].localeCompare(b[0]))) {
+              const special = Boolean(cf.role) || cf.creedId !== creed;
+              if (special) {
+                nextCols[cid] = cf;
+              } else if (keptDefault < 4) {
+                keptDefault += 1;
+                nextCols[cid] = cf;
+              }
+            }
+            compactedLe.ideoligion = { ...idObj, colonists: nextCols };
+          }
+        }
+        if (compactedLe.domesticEconomy && typeof compactedLe.domesticEconomy === 'object' && !Array.isArray(compactedLe.domesticEconomy)) {
+          const deObj = compactedLe.domesticEconomy as Record<string, unknown>;
+          const wallets = deObj.wallets as Record<string, number> | undefined;
+          if (wallets && typeof wallets === 'object') {
+            const nextWallets: Record<string, number> = {};
+            for (const [wid, bal] of Object.entries(wallets)) {
+              if (Number.isFinite(bal) && bal > 0) nextWallets[wid] = Math.round(bal);
+            }
+            compactedLe.domesticEconomy = { ...deObj, wallets: nextWallets };
+          }
+        }
+        if (compactedLe.dynastyInnov && typeof compactedLe.dynastyInnov === 'object' && !Array.isArray(compactedLe.dynastyInnov)) {
+          const di = compactedLe.dynastyInnov as Record<string, unknown>;
+          compactedLe.dynastyInnov = {
+            ...di,
+            ...(Array.isArray(di.m) ? { m: tailCap(di.m, 1) } : {}),
+            ...(Array.isArray(di.c) ? { c: tailCap(di.c, 3) } : {}),
+            ...(Array.isArray(di.i) ? { i: tailCap(di.i, 2) } : {}),
+          };
+        }
+        if (compactedLe.federation && typeof compactedLe.federation === 'object' && !Array.isArray(compactedLe.federation)) {
+          const fObj = compactedLe.federation as Record<string, unknown>;
+          compactedLe.federation = {
+            ...fObj,
+            ...(Array.isArray(fObj.cr) ? { cr: tailCap(fObj.cr, 1) } : {}),
+            ...(Array.isArray(fObj.rc) ? { rc: tailCap(fObj.rc, 1) } : {}),
+            ...(Array.isArray(fObj.vt) ? { vt: tailCap(fObj.vt, 1) } : {}),
+          };
+        }
+        if (compactedLe.structuresTemp && typeof compactedLe.structuresTemp === 'object' && !Array.isArray(compactedLe.structuresTemp)) {
+          const sObj = compactedLe.structuresTemp as Record<string, unknown>;
+          if (Array.isArray(sObj.c)) compactedLe.structuresTemp = { ...sObj, c: tailCap(sObj.c, 1) };
+        }
+        if (compactedLe.commsOrbital && typeof compactedLe.commsOrbital === 'object' && !Array.isArray(compactedLe.commsOrbital)) {
+          const cObj = compactedLe.commsOrbital as Record<string, unknown>;
+          compactedLe.commsOrbital = {
+            ...cObj,
+            ...(Array.isArray(cObj.c) ? { c: tailCap(cObj.c, 1) } : {}),
+            ...(Array.isArray(cObj.tr) ? { tr: tailCap(cObj.tr, 1) } : {}),
+            ...(Array.isArray(cObj.fc) ? { fc: tailCap(cObj.fc, 1) } : {}),
+            ...(Array.isArray(cObj.pm) ? { pm: tailCap(cObj.pm, 1) } : {}),
+          };
+        }
+        if (compactedLe.anomalyOdyssey && typeof compactedLe.anomalyOdyssey === 'object' && !Array.isArray(compactedLe.anomalyOdyssey)) {
+          const aObj = compactedLe.anomalyOdyssey as Record<string, unknown>;
+          compactedLe.anomalyOdyssey = {
+            ...aObj,
+            ...(Array.isArray(aObj.ch) ? { ch: tailCap(aObj.ch, 1) } : {}),
+            ...(Array.isArray(aObj.inc) ? { inc: tailCap(aObj.inc, 1) } : {}),
+            ...(Array.isArray(aObj.exp) ? { exp: tailCap(aObj.exp, 1) } : {}),
+          };
+        }
+        if (compactedLe.norlandCourt && typeof compactedLe.norlandCourt === 'object' && !Array.isArray(compactedLe.norlandCourt)) {
+          const ncObj = compactedLe.norlandCourt as Record<string, unknown>;
+          compactedLe.norlandCourt = {
+            ...ncObj,
+            ...(Array.isArray(ncObj.dp) ? { dp: tailCap(ncObj.dp, 2) } : {}),
+            ...(Array.isArray(ncObj.ch) ? { ch: tailCap(ncObj.ch, 1) } : {}),
+          };
+        }
+        if (compactedLe.townMemoirs && typeof compactedLe.townMemoirs === 'object' && !Array.isArray(compactedLe.townMemoirs)) {
+          const tm = compactedLe.townMemoirs as Record<string, unknown>;
+          const tp = tm.p as Record<string, unknown> | undefined;
+          if (tp && typeof tp === 'object') {
+            const nextTp: Record<string, unknown> = {
+              ...tp,
+              ...(Array.isArray(tp.ch) ? { ch: tailCap(tp.ch, 1) } : {}),
+              ...(Array.isArray(tp.mh) ? { mh: (tp.mh as unknown[]).slice(0, 4) } : {}),
+            };
+            if (Array.isArray(tp.lm)) {
+              nextTp.lm = (tp.lm as unknown[]).slice(0, 8).map((row) => {
+                if (!Array.isArray(row) || !Array.isArray(row[5])) return row;
+                const nextRow = [...row];
+                nextRow[5] = (row[5] as unknown[]).slice(0, 2).map((ch) =>
+                  Array.isArray(ch) && typeof ch[2] === 'string' && ch[2].length > 16
+                    ? [ch[0], ch[1], ch[2].slice(0, 16).trim()]
+                    : ch
+                );
+                return nextRow;
+              });
+            }
+            compactedLe.townMemoirs = { ...tm, p: nextTp };
+          }
+        }
+        leBytes = getByteLength(JSON.stringify(compactedLe));
+      }
+
+      // Final Stage 2B chronicle/history-only safety guard if still > 9500 B
+      if (leBytes > 9500) {
+        const trimHistorySteps: Array<() => void> = [
+          () => {
+            const sObj = compactedLe.structuresTemp as Record<string, unknown> | undefined;
+            if (sObj && Array.isArray(sObj.c)) compactedLe.structuresTemp = { ...sObj, c: [] };
+          },
+          () => {
+            const aObj = compactedLe.anomalyOdyssey as Record<string, unknown> | undefined;
+            if (aObj && Array.isArray(aObj.ch)) compactedLe.anomalyOdyssey = { ...aObj, ch: [] };
+          },
+          () => {
+            const stObj = compactedLe.storyteller as { p?: Record<string, unknown> } | undefined;
+            if (stObj?.p && Array.isArray(stObj.p.ch)) compactedLe.storyteller = { ...stObj, p: { ...stObj.p, ch: [] } };
+          },
+          () => {
+            const mpObj = compactedLe.maritimePolitics as { p?: Record<string, unknown> } | undefined;
+            if (mpObj?.p && Array.isArray(mpObj.p.ch)) compactedLe.maritimePolitics = { ...mpObj, p: { ...mpObj.p, ch: [] } };
+          },
+          () => {
+            const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
+            if (cObj && Array.isArray(cObj.c)) compactedLe.commsOrbital = { ...cObj, c: [] };
+          },
+          () => {
+            const ncObj = compactedLe.norlandCourt as Record<string, unknown> | undefined;
+            if (ncObj && Array.isArray(ncObj.ch)) {
+              const nextNc = { ...ncObj };
+              delete nextNc.ch;
+              compactedLe.norlandCourt = nextNc;
+            }
+          },
+          () => {
+            const rgObj = compactedLe.rivalGeopolitics as { p?: Record<string, unknown> } | undefined;
+            if (rgObj?.p && Array.isArray(rgObj.p.am)) compactedLe.rivalGeopolitics = { ...rgObj, p: { ...rgObj.p, am: [] } };
+          },
+          () => {
+            const rgObj = compactedLe.rivalGeopolitics as { p?: Record<string, unknown> } | undefined;
+            if (rgObj?.p && Array.isArray(rgObj.p.ch)) compactedLe.rivalGeopolitics = { ...rgObj, p: { ...rgObj.p, ch: [] } };
+          },
+          () => {
+            const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
+            if (tmObj?.p && Array.isArray(tmObj.p.ch)) compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, ch: [] } };
+          },
+          () => {
+            const owObj = compactedLe.offworld as { p?: Record<string, unknown> } | undefined;
+            if (owObj?.p && Array.isArray(owObj.p.ch)) compactedLe.offworld = { ...owObj, p: { ...owObj.p, ch: [] } };
+          },
+          () => {
+            const fObj = compactedLe.federation as Record<string, unknown> | undefined;
+            if (fObj && Array.isArray(fObj.cr)) compactedLe.federation = { ...fObj, cr: [] };
+          },
+          () => {
+            const gwObj = compactedLe.grandWorld as Record<string, unknown> | undefined;
+            if (gwObj && Array.isArray(gwObj.ch)) compactedLe.grandWorld = { ...gwObj, ch: [] };
+          },
+          () => {
+            const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
+            if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [], fc: [], pm: [] };
+          },
+          () => {
+            const aObj = compactedLe.anomalyOdyssey as Record<string, unknown> | undefined;
+            if (aObj) compactedLe.anomalyOdyssey = { ...aObj, inc: [], exp: [] };
+          },
+          () => {
+            const mpObj = compactedLe.maritimePolitics as { p?: Record<string, unknown> } | undefined;
+            if (mpObj?.p && Array.isArray(mpObj.p.al)) compactedLe.maritimePolitics = { ...mpObj, p: { ...mpObj.p, al: [] } };
+          },
+          () => {
+            const fObj = compactedLe.federation as Record<string, unknown> | undefined;
+            if (fObj) compactedLe.federation = { ...fObj, rc: [], vt: [] };
+          },
+          () => {
+            const ncObj = compactedLe.norlandCourt as Record<string, unknown> | undefined;
+            if (ncObj) {
+              const nextNc = { ...ncObj };
+              delete nextNc.dp;
+              if (Array.isArray(nextNc.m) && typeof nextNc.d === 'number') {
+                nextNc.m = (nextNc.m as Array<{ e?: number }>).filter((md) => (md?.e ?? 0) >= (nextNc.d as number));
+              }
+              compactedLe.norlandCourt = nextNc;
+            }
+          },
+          () => {
+            const di = compactedLe.dynastyInnov as Record<string, unknown> | undefined;
+            if (di) {
+              compactedLe.dynastyInnov = {
+                ...di,
+                m: [],
+                ...(Array.isArray(di.i) ? { i: tailCap(di.i, 1) } : {}),
+              };
+            }
+          },
+          () => {
+            const idObj = compactedLe.ideoligion as Record<string, unknown> | undefined;
+            const cols = idObj?.colonists as Record<string, Record<string, unknown>> | undefined;
+            if (idObj && cols && typeof cols === 'object') {
+              const creed = idObj.colonyCreed;
+              const nextCols: Record<string, Record<string, unknown>> = {};
+              let kept = 0;
+              for (const [cid, cf] of Object.entries(cols).sort((a, b) => a[0].localeCompare(b[0]))) {
+                if (Boolean(cf.role) || cf.creedId !== creed) {
+                  nextCols[cid] = cf;
+                } else if (kept < 2) {
+                  kept += 1;
+                  nextCols[cid] = cf;
+                }
+              }
+              compactedLe.ideoligion = { ...idObj, colonists: nextCols };
+            }
+          },
+          () => {
+            const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
+            if (tmObj?.p && Array.isArray(tmObj.p.lm) && tmObj.p.lm.length > 2) {
+              compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, lm: tmObj.p.lm.slice(0, 2) } };
+            }
+          },
+        ];
+        for (const step of trimHistorySteps) {
+          step();
+          leBytes = getByteLength(JSON.stringify(compactedLe));
+          if (leBytes <= 9200) break;
+        }
+      }
+    }
+
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -1393,13 +1793,13 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       ? {
           autonomy: {
             ...state.autonomy,
-            ...(Array.isArray(state.autonomy.projects) && state.autonomy.projects.length > 5
+            ...(Array.isArray(state.autonomy.projects) && state.autonomy.projects.length > 2
               ? {
                   projects: [
                     ...state.autonomy.projects.filter((pr) => pr.status !== 'used' && pr.status !== 'cancelled'),
                     ...state.autonomy.projects
                       .filter((pr) => pr.status === 'used' || pr.status === 'cancelled')
-                      .slice(-2),
+                      .slice(-1),
                   ],
                 }
               : {}),
@@ -1446,50 +1846,131 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
           ),
         }
       : {}),
-    pawns: state.pawns.map((p) => ({
-      ...p,
-      path: [],
-      speechBubble: null,
-      lastDecisionTrace: undefined,
-      thoughts: Array.isArray(p.thoughts)
-        ? p.thoughts.filter((t) => !Number.isFinite(t.expiresAt) || t.expiresAt > state.gameTime)
-        : p.thoughts,
-      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 4 : 16)
-        ? p.memories.slice(-(aggressivePrune ? 4 : 16))
-        : p.memories,
-      ...(() => {
-        if (!aggressivePrune) return {};
-        const pRec = p as {
-          psych?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] };
-          psychology?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] };
-        };
-        const outPsych: Record<string, unknown> = {};
-        if (pRec.psych && typeof pRec.psych === 'object') {
-          const trimShort =
-            Array.isArray(pRec.psych.shortTermMemories) && pRec.psych.shortTermMemories.length > 2;
-          const trimCore =
-            Array.isArray(pRec.psych.coreMemories) && pRec.psych.coreMemories.length > 3;
-          if (trimShort || trimCore) {
-            outPsych.psych = {
-              ...pRec.psych,
-              ...(trimShort ? { shortTermMemories: pRec.psych.shortTermMemories!.slice(0, 2) } : {}),
-              ...(trimCore ? { coreMemories: pRec.psych.coreMemories!.slice(0, 3) } : {}),
-            };
+    pawns: state.pawns.map((p) => {
+      // Wave 56 Track 3: Non-colony pawns (wildlife/raider/trader/visitor/animal/pet) omit transient
+      // verbose psychology & history fields during serialization while preserving 100% of position,
+      // HP, faction, weapon, armor, equipment, bodyParts, skills, roles, and lossless reload.
+      if (p.faction !== 'colony') {
+        const activeRoles: Record<string, boolean> = {};
+        if (p.roles && typeof p.roles === 'object') {
+          for (const [rk, rv] of Object.entries(p.roles)) {
+            if (rv) activeRoles[rk] = true;
           }
         }
-        if (
-          pRec.psychology &&
-          Array.isArray(pRec.psychology.shortTermMemories) &&
-          pRec.psychology.shortTermMemories.length > 4
-        ) {
-          outPsych.psychology = {
-            ...pRec.psychology,
-            shortTermMemories: pRec.psychology.shortTermMemories.slice(0, 4),
+        const round1 = (v: unknown) =>
+          typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10) / 10 : v;
+        const leanNonColony = {
+          ...p,
+          path: [],
+          speechBubble: null,
+          bobPhase: 0,
+          facing: typeof p.facing === 'number' && Number.isFinite(p.facing) ? Math.round(p.facing * 10) / 10 : p.facing,
+          food: round1(p.food),
+          rest: round1(p.rest),
+          mood: round1(p.mood),
+          targetMood: round1(p.targetMood),
+          joy: round1(p.joy),
+          social: round1(p.social),
+          comfort: round1(p.comfort),
+          roles: activeRoles,
+          lastDecisionTrace: undefined,
+          thoughts: [],
+          memories: [],
+          psych: undefined,
+          psychology: undefined,
+          practice: undefined,
+          lifeStats: undefined,
+          lastWorkReason: undefined,
+          inspiration: undefined,
+          passions: undefined,
+          priorities: undefined,
+          origin: undefined,
+        };
+        return leanNonColony as typeof p;
+      }
+
+      const activeThoughts = Array.isArray(p.thoughts)
+        ? p.thoughts.filter((t) => !Number.isFinite(t.expiresAt) || t.expiresAt > state.gameTime)
+        : p.thoughts;
+      const cappedThoughts =
+        aggressivePrune && Array.isArray(activeThoughts) && activeThoughts.length > 6
+          ? activeThoughts
+              .map((t, idx) => ({ t, idx }))
+              .sort(
+                (a, b) =>
+                  Math.abs(b.t.moodDelta ?? 0) - Math.abs(a.t.moodDelta ?? 0) ||
+                  (Number.isFinite(b.t.expiresAt) ? b.t.expiresAt : Number.MAX_SAFE_INTEGER) -
+                    (Number.isFinite(a.t.expiresAt) ? a.t.expiresAt : Number.MAX_SAFE_INTEGER) ||
+                  a.idx - b.idx
+              )
+              .slice(0, 6)
+              .map((entry) => entry.t)
+          : activeThoughts;
+
+      const round1 = (v: unknown) =>
+        typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10) / 10 : v;
+      const round2 = (v: unknown) =>
+        typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 100) / 100 : v;
+      return {
+        ...p,
+        ...(aggressivePrune
+          ? {
+              x: round2(p.x) as number,
+              y: round2(p.y) as number,
+              facing: round1(p.facing) as number,
+              bobPhase: 0,
+              hp: round1(p.hp) as number,
+              food: round1(p.food) as number,
+              rest: round1(p.rest) as number,
+              mood: round1(p.mood) as number,
+              targetMood: round1(p.targetMood) as number,
+              joy: round1(p.joy) as number,
+              social: round1(p.social) as number,
+              comfort: round1(p.comfort) as number,
+              bleeding: round2(p.bleeding) as number,
+            }
+          : {}),
+        path: [],
+        speechBubble: null,
+        lastDecisionTrace: undefined,
+        thoughts: cappedThoughts,
+        memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 4 : 16)
+          ? p.memories.slice(-(aggressivePrune ? 4 : 16))
+          : p.memories,
+        ...(() => {
+          if (!aggressivePrune) return {};
+          const pRec = p as {
+            psych?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] };
+            psychology?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] };
           };
-        }
-        return outPsych;
-      })(),
-    })),
+          const outPsych: Record<string, unknown> = {};
+          if (pRec.psych && typeof pRec.psych === 'object') {
+            const trimShort =
+              Array.isArray(pRec.psych.shortTermMemories) && pRec.psych.shortTermMemories.length > 2;
+            const trimCore =
+              Array.isArray(pRec.psych.coreMemories) && pRec.psych.coreMemories.length > 3;
+            if (trimShort || trimCore) {
+              outPsych.psych = {
+                ...pRec.psych,
+                ...(trimShort ? { shortTermMemories: pRec.psych.shortTermMemories!.slice(0, 2) } : {}),
+                ...(trimCore ? { coreMemories: pRec.psych.coreMemories!.slice(0, 3) } : {}),
+              };
+            }
+          }
+          if (
+            pRec.psychology &&
+            Array.isArray(pRec.psychology.shortTermMemories) &&
+            pRec.psychology.shortTermMemories.length > 4
+          ) {
+            outPsych.psychology = {
+              ...pRec.psychology,
+              shortTermMemories: pRec.psychology.shortTermMemories.slice(0, 4),
+            };
+          }
+          return outPsych;
+        })(),
+      };
+    }),
   };
 }
 

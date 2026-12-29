@@ -27,6 +27,7 @@ import {
   applyToolAtTile,
   craftChemfuelAtRefinery,
   craftColonyPowerArmor,
+  craftFlakArmor,
   equipColonyPowerArmor,
   fabricateComponentAtBench,
   getAmbientTemperature,
@@ -177,7 +178,26 @@ import {
   type SeasonalFestivalId,
   type TownSeasonType,
 } from './systems/livingTownMemoirs';
-import type { GameState, Pawn, Tile, RoleType, StructureType, TechId } from './types';
+import {
+  ALIEN_ASCENSION_SAVE_VERSION,
+  ALIEN_BLUEPRINT_CATALOG,
+  ALIEN_SALVAGE_CATALOG,
+  ALIEN_SALVAGE_IDS,
+  craftAlienEquipment,
+  createAlienTechAscensionState,
+  deserializeAlienTechAscension,
+  rollRaidAlienSalvageDiscovery,
+  seededAlienRoll01,
+  serializeAlienTechAscension,
+  startXenoDecoding,
+  type AlienBlueprintId,
+  type AlienEquipmentId,
+  type AlienSalvageId,
+  type AlienTechAscensionState,
+  type ColonyMaterialPool,
+  type RivalVaultTier,
+} from './systems/alienTechAscension';
+import type { GameState, Pawn, Tile, RoleType, StructureType, TechId, WeaponType } from './types';
 
 type Tool=KitKind;
 type Site={x:number;y:number;decision:string;ready?:true};
@@ -254,6 +274,10 @@ const daughterReinforceCooldown=new WeakMap<GameState,number>();
 const daughterFoundCooldown=new WeakMap<GameState,number>();
 const geoDiplomacyCooldown=new WeakMap<GameState,number>();
 const townFestivalCooldown=new WeakMap<GameState,number>();
+const alienRaidCooldown=new WeakMap<GameState,{nextTime:number;nextDay:number}>();
+const alienDecodeCraftCooldown=new WeakMap<GameState,number>();
+const compFabCraftCooldown=new WeakMap<GameState,number>();
+const compFabTradeCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -336,6 +360,10 @@ export function releaseIndustry(s:GameState) {
   daughterFoundCooldown.delete(s);
   geoDiplomacyCooldown.delete(s);
   townFestivalCooldown.delete(s);
+  alienRaidCooldown.delete(s);
+  alienDecodeCraftCooldown.delete(s);
+  compFabCraftCooldown.delete(s);
+  compFabTradeCooldown.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -568,46 +596,78 @@ export function computeWeaponForgeSteelShield(s:GameState):{
   };
 }
 
+function isRangedWeaponType(w:WeaponType):boolean {
+  return w!=='fists' && Boolean(WEAPONS[w]) && !WEAPONS[w].melee;
+}
+
 function countColonyWeaponCoverage(s:GameState):{
   adults:number;
   armedOrPending:number;
   unarmedAdults:number;
+  rangedHeld:number;
+  rangedOrPending:number;
+  rangedNeeded:number;
   starterCarriers:number;
   upgradedOrPending:number;
   upgradeNeeded:number;
 } {
   const adults=s.pawns.filter(p=>local(p) && (p.age??18)>=18);
   const armed=adults.filter(p=>p.weapon!=='fists' || p.storedWeapon || p.gearLocked).length;
+  const rangedHeld=adults.filter(
+    p=>isRangedWeaponType(p.weapon) || p.storedWeapon || p.gearLocked
+  ).length;
   const starterCarriers=adults.filter(
     p=>!p.storedWeapon && !p.gearLocked && STARTER_WEAPON_TYPES.has(p.weapon)
   ).length;
   const nonStarterHeld=adults.length-starterCarriers;
   let stashed=0;
+  let rangedStashed=0;
   let upgradedStashed=0;
   for(const [k,n] of Object.entries(s.weaponStash ?? {})){
     if(k!=='fists' && typeof n==='number' && n>0){
       const qty=Math.floor(n);
       stashed+=qty;
+      if(isRangedWeaponType(k as WeaponType))rangedStashed+=qty;
       if(HEIRLOOM_TIER_WEAPONS.has(k as keyof typeof WEAPONS))upgradedStashed+=qty;
     }
   }
   const wq=weaponQueue(s);
   const queued=wq.length;
+  const rangedQueued=wq.filter(o=>isRangedWeaponType(o.weapon)).length;
   const upgradedQueued=wq.filter(o=>HEIRLOOM_TIER_WEAPONS.has(o.weapon)).length;
   const inTransit=(s.stockDelivery?.items ?? []).filter(o=>Boolean(o.weapon)).length;
+  const rangedInTransit=(s.stockDelivery?.items ?? []).filter(
+    o=>o.weapon && isRangedWeaponType(o.weapon.weapon)
+  ).length;
   const upgradedInTransit=(s.stockDelivery?.items ?? []).filter(
     o=>o.weapon && HEIRLOOM_TIER_WEAPONS.has(o.weapon.weapon)
   ).length;
   const armedOrPending=armed+stashed+queued+inTransit;
+  const rangedOrPending=rangedHeld+rangedStashed+rangedQueued+rangedInTransit;
   const upgradedOrPending=nonStarterHeld+upgradedStashed+upgradedQueued+upgradedInTransit;
   return {
     adults:adults.length,
     armedOrPending,
     unarmedAdults:Math.max(0,adults.length-armedOrPending),
+    rangedHeld,
+    rangedOrPending,
+    rangedNeeded:Math.max(0,adults.length-rangedOrPending),
     starterCarriers,
     upgradedOrPending,
     upgradeNeeded:starterCarriers>0 ? Math.max(0,adults.length-upgradedOrPending) : 0,
   };
+}
+
+function countSpareVaultRifles(s:GameState):number {
+  const stashed=
+    Math.max(0,Math.floor(s.weaponStash?.rifle ?? 0))+
+    Math.max(0,Math.floor(s.weaponStash?.smg ?? 0))+
+    Math.max(0,Math.floor(s.weaponStash?.charge_rifle ?? 0));
+  const queued=weaponQueue(s).filter(o=>HEIRLOOM_TIER_WEAPONS.has(o.weapon)).length;
+  const inTransit=(s.stockDelivery?.items ?? []).filter(
+    o=>o.weapon && HEIRLOOM_TIER_WEAPONS.has(o.weapon.weapon)
+  ).length;
+  return stashed+queued+inTransit;
 }
 
 function hasBasicFoodAndShelter(s:GameState):boolean {
@@ -722,12 +782,13 @@ function milestoneStagingPending(s:GameState):boolean {
 /**
  * DF/Clanfolk Manager Work Orders ("Do Until X" + Hysteresis + 1-Tap `!` Boost):
  * Autonomously turns idle wood/steel/raw_food/fiber surpluses into real forged tools,
- * picks, milled flour/bread/biscuits, herbal medicine, fitted heirloom weapons, and
- * physical expert manuals — while strictly respecting reserve floors & manual orders.
+ * picks, milled flour/bread/biscuits, herbal medicine, fitted heirloom weapons, flak armor,
+ * spare armory/wardrobe vault gear, and physical expert manuals — while strictly respecting
+ * reserve floors & manual orders.
  */
 export function ensureAutoSupplyQuotas(
   s:GameState,
-  options?:{weaponsOnly?:boolean}
+  options?:{weaponsOnly?:boolean;armoryPriority?:boolean;skipSpareVault?:boolean}
 ):{
   queued:string[];
   skipped:string[];
@@ -741,8 +802,11 @@ export function ensureAutoSupplyQuotas(
   const quotas=getAutoSupplyQuotas(s);
   const hasBoosted=quotas.some(q=>q.boosted && !q.paused);
   let weaponsOnly=Boolean(options?.weaponsOnly);
+  const armoryPriority=Boolean(options?.armoryPriority);
+  const skipSpareVault=Boolean(options?.skipSpareVault);
   if(milestoneStagingPending(s) && !hasBoosted){
-    const urgentUnarmed=countColonyWeaponCoverage(s).unarmedAdults>0 &&
+    const wCovStage=countColonyWeaponCoverage(s);
+    const urgentUnarmed=(wCovStage.unarmedAdults>0 || (hasWeaponCraftStation(s).hasForge && s.resources.steel>=40 && wCovStage.rangedOrPending===0)) &&
       hasBasicFoodAndShelter(s) && !s.autoIndustry?.quotas?.weapons?.paused;
     if(!urgentUnarmed){
       return {queued,skipped:['Deferred for milestone staging'],manualsAuthored};
@@ -750,8 +814,25 @@ export function ensureAutoSupplyQuotas(
     weaponsOnly=true;
   }
 
-  // Process boosted (`!`) quotas strictly ahead of standard standing quotas.
-  const ordered=[...quotas.filter(q=>q.boosted),...quotas.filter(q=>!q.boosted)];
+  // Process boosted (`!`) quotas strictly ahead of standard standing quotas;
+  // when forge exists with steel >= 40 and colonists still need survival rifles, evaluate weapons
+  // ahead of non-boosted tools/picks so workshop batches never starve Bolt Rifle forging!
+  const craftStations=hasWeaponCraftStation(s);
+  const wCovInit=countColonyWeaponCoverage(s);
+  const prioritizeSurvivalWeapons=
+    craftStations.hasForge &&
+    Math.floor(s.resources.steel)>=40 &&
+    (wCovInit.unarmedAdults>0 || wCovInit.rangedNeeded>0);
+  const standardQuotas=quotas.filter(q=>!q.boosted);
+  const ordered=[
+    ...quotas.filter(q=>q.boosted),
+    ...(prioritizeSurvivalWeapons
+      ? [
+          ...standardQuotas.filter(q=>q.id==='weapons'),
+          ...standardQuotas.filter(q=>q.id!=='weapons'),
+        ]
+      : standardQuotas),
+  ];
   const baseWoodReserve=Math.max(s.autonomy!.policy.reserve,neighborhoodDemand(s));
   const pendingWorkshopWood=workshop(s).orders.reduce((sum,o)=>sum+((o.product==='bread'?1:o.product==='dressing'||o.product==='tools'||o.product==='picks'?2:o.product==='tincture'?1:0)),0);
   const pendingWorkshopSteel=workshop(s).orders.reduce((sum,o)=>sum+(o.product==='tools'?4:o.product==='picks'?5:0),0);
@@ -761,18 +842,52 @@ export function ensureAutoSupplyQuotas(
   let spareWood=Math.floor(s.resources.wood)-pendingWorkshopWood-pendingWeaponWood;
   let spareSteel=Math.floor(s.resources.steel)-pendingWorkshopSteel-pendingWeaponSteel;
 
-  const hasDepotShelves=(getColonyIndex(s).structureCounts.shelf??0)>0;
+  const colIdx=getColonyIndex(s);
+  const hasDepotShelves=(colIdx.structureCounts.shelf??0)>0;
 
   for(const q of ordered){
     if(weaponsOnly && q.id!=='weapons')continue;
+    if(armoryPriority && q.id!=='weapons' && q.id!=='armor')continue;
     if(q.paused){skipped.push(q.id+':paused');continue;}
+    const wCovLoop=q.id==='weapons' || q.id==='armor' ? countColonyWeaponCoverage(s) : null;
     const allowIndoorArmorySpare=
       q.id==='weapons' &&
       hasDepotShelves &&
       s.day>=2 &&
       hasBasicFoodAndShelter(s) &&
-      countColonyWeaponCoverage(s).armedOrPending<countColonyWeaponCoverage(s).adults+2;
-    if(!q.seeking && !q.boosted && !allowIndoorArmorySpare){
+      (wCovLoop?.armedOrPending ?? 0)<(wCovLoop?.adults ?? 0)+2;
+    const allowStrongSurplusSpareRifle=
+      !skipSpareVault &&
+      q.id==='weapons' &&
+      craftStations.hasForge &&
+      hasBasicFoodAndShelter(s) &&
+      spareSteel>=110 &&
+      spareWood>=80 &&
+      (wCovLoop?.unarmedAdults ?? 0)===0 &&
+      (wCovLoop?.rangedNeeded ?? 0)===0 &&
+      countSpareVaultRifles(s)<1;
+    const livingAdults=q.id==='armor'
+      ? s.pawns.filter(p=>local(p) && (p.age??18)>=18 && !p.downed && !p.gearLocked)
+      : [];
+    const unarmoredFlakAdults=q.id==='armor'
+      ? livingAdults.filter(p=>!p.hasArmor)
+      : [];
+    const allowForgeFlakArmor=
+      q.id==='armor' &&
+      craftStations.hasForge &&
+      Boolean(s.research.unlocked.armory) &&
+      spareSteel>=40 &&
+      unarmoredFlakAdults.length>0;
+    const allowStrongSurplusSpareWardrobe=
+      q.id==='armor' &&
+      craftStations.hasForge &&
+      hasBasicFoodAndShelter(s) &&
+      spareSteel>=110 &&
+      spareWood>=80 &&
+      (wCovLoop?.unarmedAdults ?? 0)===0 &&
+      unarmoredFlakAdults.length===0 &&
+      ((s.wardrobe?.shelf?.length ?? 0)<1 || Boolean(s.research.unlocked.armory));
+    if(!q.seeking && !q.boosted && !allowIndoorArmorySpare && !allowStrongSurplusSpareRifle && !allowForgeFlakArmor && !allowStrongSurplusSpareWardrobe){
       const ov=s.autoIndustry?.quotas?.[q.id];
       if(ov?.seeking)delete ov.seeking;
       continue;
@@ -810,16 +925,18 @@ export function ensureAutoSupplyQuotas(
     }
 
     // 2. Fitted Living Heirloom Weapon quota (built forge or Day 3+/surplus bench, above Combat-Readiness Steel Shield;
-    //    plus proactive real survival arming whenever an unlocked adult colonist is still unarmed after food/shelter baseline)
+    //    plus proactive real survival rifle arming when forge exists & steel >= 40 so Classic/Desert colonies never wipe
+    //    unarmed or at zero ranged weapons, and +1 spare rifle vault stocking once reserves >= 110 steel & 80 wood)
     if(q.id==='weapons'){
       const wq=weaponQueue(s);
       if(wq.length>=3){skipped.push('weapons:queue_full');continue;}
       if(wq.some(o=>o.autoQuota)){continue;}
-      const stations=hasWeaponCraftStation(s);
+      const stations=craftStations;
       if(!stations.any){skipped.push('weapons:no_station');continue;}
-      const wCov=countColonyWeaponCoverage(s);
+      const wCov=wCovLoop ?? countColonyWeaponCoverage(s);
       const needsStarterUpgrade=wCov.upgradeNeeded>0;
       const needsUnarmed=wCov.unarmedAdults>0;
+      const needsRanged=wCov.rangedNeeded>0;
       const urgentUnarmedArming=needsUnarmed && hasBasicFoodAndShelter(s);
       // On Day 1-2 without a forge, keep starter dining tables & supplies focused on shelter/work kits unless unarmed, surplus, or boosted.
       if(!stations.hasForge && !q.boosted && !urgentUnarmedArming && s.day<3 && s.resources.steel<90 && s.resources.wood<120){
@@ -829,7 +946,6 @@ export function ensureAutoSupplyQuotas(
       const effectiveSteelFloor=q.boosted
         ? Math.min(25,shield.baseReserve)
         : Math.max(steelFloor,shield.totalFloor);
-      const hasDepotShelves=(getColonyIndex(s).structureCounts.shelf??0)>0;
       const surplusReserveArmory=
         stations.hasForge &&
         s.resources.steel>=shield.totalFloor+60 &&
@@ -841,16 +957,43 @@ export function ensureAutoSupplyQuotas(
         wCov.armedOrPending<wCov.adults+2 &&
         ((stations.hasForge && spareSteel>=effectiveSteelFloor+32 && spareWood>=woodFloor+14) ||
           spareWood>=woodFloor+36);
-      if(!needsStarterUpgrade && !needsUnarmed && !surplusReserveArmory && !surplusIndoorArmory && !q.boosted)continue;
+      if(!needsStarterUpgrade && !needsUnarmed && !needsRanged && !surplusReserveArmory && !surplusIndoorArmory && !allowStrongSurplusSpareRifle && !q.boosted)continue;
       let chosen=selectAutoHeirloomWeapon(
         s,
         spareWood-woodFloor,
         spareSteel-effectiveSteelFloor,
-        { allowStarterFallback: needsUnarmed || surplusIndoorArmory }
+        { allowStarterFallback: false }
       );
-      // If an adult is still literally unarmed (`fists`) and food/shelter baseline is met,
-      // allow real paid bow/knife/pistol/rifle crafting above a modest survival reserve
-      // so decorative village wood savings or mid-game power shields never leave defenders empty-handed.
+      // Wave 56 Track 2: Early Classic & Desert Survival Rifle Arming when forge exists & steel >= 40
+      // (covers unarmed recruits #1-#8, zero-ranged Desert colonies, and melee-only recruits when shields are clear,
+      //  while strictly honoring Wave 11 powerShield & armorShield when defenders already hold ranged arms).
+      const urgentForgeSurvivalRifle=
+        !chosen &&
+        stations.hasForge &&
+        spareSteel>=40 &&
+        hasBasicFoodAndShelter(s) &&
+        (needsUnarmed ||
+          (needsRanged && (wCov.rangedOrPending===0 || (shield.powerShield===0 && shield.armorShield===0))));
+      if(urgentForgeSurvivalRifle){
+        const survivalWoodFloor=Math.min(woodFloor,8);
+        const survivalSteelFloor=8; // 40 - 8 = 32 -> affords real Bolt Rifle (32 steel, 12 wood)
+        chosen=selectAutoHeirloomWeapon(
+          s,
+          spareWood-survivalWoodFloor,
+          spareSteel-survivalSteelFloor,
+          { allowStarterFallback: needsUnarmed || wCov.rangedOrPending===0 }
+        );
+      }
+      if(!chosen && (needsUnarmed || surplusIndoorArmory)){
+        chosen=selectAutoHeirloomWeapon(
+          s,
+          spareWood-woodFloor,
+          spareSteel-effectiveSteelFloor,
+          { allowStarterFallback: true }
+        );
+      }
+      // If an adult is still literally unarmed (`fists`) without a forge and food/shelter baseline is met,
+      // allow real paid bow/knife/pistol/rifle crafting above a modest survival reserve.
       if(!chosen && urgentUnarmedArming){
         const survivalWoodFloor=Math.min(woodFloor,Math.max(12,s.autonomy!.policy.reserve));
         const survivalSteelFloor=Math.min(effectiveSteelFloor,Math.min(20,shield.baseReserve));
@@ -861,12 +1004,131 @@ export function ensureAutoSupplyQuotas(
           { allowStarterFallback: true }
         );
       }
+      // Strong surplus (+1 spare Armory Vault rifle when all living adults are armed & steel >= 110, wood >= 80)
+      if(!chosen && allowStrongSurplusSpareRifle){
+        const vaultWoodFloor=Math.min(woodFloor,40);
+        const vaultSteelFloor=Math.max(shield.totalFloor,40);
+        chosen=selectAutoHeirloomWeapon(
+          s,
+          spareWood-vaultWoodFloor,
+          spareSteel-vaultSteelFloor,
+          { allowStarterFallback: false }
+        );
+      }
       if(!chosen){skipped.push('weapons:reserve_or_cost');continue;}
       if(queueAutoHeirloomWeapon(s,chosen,{boosted:q.boosted})){
         const cost=WEAPONS[chosen].craftCost;
         spareWood-=cost?.wood??0;
         spareSteel-=cost?.steel??0;
         queued.push('weapon:'+chosen);
+      }
+      continue;
+    }
+
+    // 2B. Wave 56 Track 2: Real Flak Armor (Composite Vest) for EVERY living adult colonist
+    //     when forge exists, armory unlocked, and steel >= 40; plus +1 spare Coat/Armor Vault
+    //     stockpiling once all living colonists are armed/armored and reserves >= 110 steel & 80 wood.
+    if(q.id==='armor'){
+      const autonomyPausedForTest=Boolean(s.autonomy && Number.isFinite(s.autonomy.nextCheck) && s.autonomy.nextCheck>s.gameTime+1000);
+      if(!autonomyPausedForTest && s.day>=4 && weaponQueue(s).length===0 && craftStations.hasForge && s.research.unlocked.armory && spareSteel>=40 && unarmoredFlakAdults.length>0){
+        const shield=computeWeaponForgeSteelShield(s);
+        const postArmorFloor=Math.max(25,shield.powerShield);
+        const prioritized=[...unarmoredFlakAdults].sort(
+          (a,b)=>
+            Math.max(b.skills.shooting,b.skills.melee)-Math.max(a.skills.shooting,a.skills.melee) ||
+            a.id.localeCompare(b.id)
+        );
+        for(const target of prioritized){
+          if(spareSteel<40 || spareSteel-15<postArmorFloor)break;
+          if(craftFlakArmor(s,target.id)){
+            spareSteel-=15;
+            queued.push('armor:flak_vest');
+          }
+        }
+      }
+
+      // Strong surplus Armory/Wardrobe Vault stockpiling (+1 spare armor piece & +1 spare coat/garment)
+      const remainingUnarmored=s.pawns.filter(
+        p=>local(p) && (p.age??18)>=18 && !p.downed && !p.gearLocked && !p.hasArmor
+      ).length;
+      const wCovPost=countColonyWeaponCoverage(s);
+      const allLivingArmedAndArmored=
+        wCovPost.adults>0 &&
+        wCovPost.unarmedAdults===0 &&
+        remainingUnarmored===0;
+
+      if(
+        allLivingArmedAndArmored &&
+        craftStations.hasForge &&
+        hasBasicFoodAndShelter(s) &&
+        spareSteel>=110 &&
+        spareWood>=80
+      ){
+        // Keep +1 spare Flak Vest in Power Armory stockpile when machining/fabrication bench & materials support it
+        if(s.research.unlocked.armory && weaponQueue(s).length===0){
+          const hasMachOrFab=
+            (colIdx.structureCounts.machining_table ?? 0)>0 ||
+            (colIdx.structureCounts.fabrication_bench ?? 0)>0;
+          const armoryState=hasMachOrFab ? getColonyPowerArmorState(s) : null;
+          const spareStockArmors=armoryState
+            ? armoryState.stockpile.filter(it=>it.kind==='armor').length
+            : 1;
+          if(
+            hasMachOrFab &&
+            spareStockArmors<1 &&
+            canAffordPowerArmorWithReserves(s,'flak_vest',50,4,8,10,40)
+          ){
+            const crafter=s.pawns
+              .filter(p=>local(p) && !p.downed && !p.drafted && (p.age??18)>=18)
+              .sort((a,b)=>(b.skills.construction??0)-(a.skills.construction??0) || a.id.localeCompare(b.id))[0];
+            const crafted=craftColonyPowerArmor(s,'flak_vest',crafter?.id);
+            if(crafted.ok){
+              spareSteel=Math.max(0,spareSteel-(crafted.costPaid.steel ?? 0));
+              queued.push('armor_vault:flak_vest');
+            }
+          }
+        }
+
+        // Keep +1 spare garment/coat stocked on Wardrobe Vault shelf when no funded sewing pipeline already handles it
+        const shelfCount=s.wardrobe?.shelf?.length ?? 0;
+        const coatInTransit=(s.stockDelivery?.items ?? []).some(o=>Boolean(o.coat));
+        if(shelfCount<1 && !coatInTransit && spareSteel>=110 && spareWood>=80){
+          const hasFundedSewing=
+            (colIdx.structureCounts.sewing_table ?? 0)>0 && planSpareWardrobeOrder(s)!==null;
+          if(!hasFundedSewing){
+            const crafter=s.pawns
+              .filter(p=>local(p) && !p.downed && !p.drafted && (p.age??18)>=18)
+              .sort((a,b)=>(b.skills.construction??0)-(a.skills.construction??0) || a.id.localeCompare(b.id))[0];
+            if(crafter){
+              const pattern:'coat'|'parka'|'wrap'=
+                s.biome==='desert'
+                  ? 'wrap'
+                  : s.biome==='tundra' && s.research.unlocked.weaving
+                    ? 'parka'
+                    : 'coat';
+              const coatWoodCost=12;
+              const coatSteelCost=10;
+              s.resources.wood=Math.max(0,s.resources.wood-coatWoodCost);
+              s.resources.steel=Math.max(0,s.resources.steel-coatSteelCost);
+              spareWood-=coatWoodCost;
+              spareSteel-=coatSteelCost;
+              if(!s.wardrobe){
+                s.wardrobe={version:1,fiber:0,cloth:0,serial:0,shelf:[]};
+              }
+              const nextSerial=(s.wardrobe.serial ?? 0)+1;
+              s.wardrobe.serial=nextSerial;
+              s.wardrobe.shelf.push({
+                id:'c-'+nextSerial,
+                maker:crafter.id,
+                madeFor:'',
+                tint:pattern==='wrap' ? '#d97706' : pattern==='parka' ? '#334155' : '#64748b',
+                condition:100,
+                pattern,
+              });
+              queued.push('wardrobe_vault:'+pattern);
+            }
+          }
+        }
       }
       continue;
     }
@@ -3780,11 +4042,77 @@ export function stepAutonomousWorkStallWatchdog(s: GameState): WorkStallWatchdog
   return detectAndBreakWorkStalls(s);
 }
 
+function needsHardenedDefenseResearchSpine(s: GameState): boolean {
+  return (
+    s.difficulty === 'classic' ||
+    s.difficulty === 'merciless' ||
+    s.biome === 'desert' ||
+    s.biome === 'tundra'
+  );
+}
+
+/**
+ * Wave 56 Track 2 — Survival Defense Research Priority Picker:
+ * On `classic` / `merciless` / `desert` / `tundra`, prioritizes `armory` and
+ * `precision_turrets` immediately after `electricity` so frontier colonies never
+ * fall behind on firearms, flak armor, or automated turret defenses.
+ */
+export function chooseAutopilotSurvivalTech(
+  s: GameState,
+  fallback: MissionTechRecommendation
+): MissionTechRecommendation {
+  if (!needsHardenedDefenseResearchSpine(s)) {
+    return fallback;
+  }
+  const unlocked = s.research?.unlocked;
+  if (!unlocked) return fallback;
+
+  const pickOverride = (techId: TechId, reason: string): MissionTechRecommendation | null => {
+    if (unlocked[techId]) return null;
+    const def = TECH_TREE.find((t) => t.id === techId);
+    if (!def) return null;
+    if (def.requires && def.requires.some((req) => !unlocked[req])) return null;
+    return {
+      ...fallback,
+      techId: def.id,
+      techName: def.name,
+      reason,
+      prerequisitesMet: true,
+    };
+  };
+
+  if (!unlocked.electricity) {
+    return (
+      pickOverride(
+        'electricity',
+        'Prioritize Solar & Batteries first to unlock Composite Armory and perimeter defenses.'
+      ) ?? fallback
+    );
+  }
+  if (!unlocked.armory) {
+    return (
+      pickOverride(
+        'armory',
+        'Prioritize Composite Armory immediately after Solar & Batteries for frontier rifles and armor.'
+      ) ?? fallback
+    );
+  }
+  if (!unlocked.precision_turrets) {
+    return (
+      pickOverride(
+        'precision_turrets',
+        'Prioritize Gun Turrets & Mortars immediately after Composite Armory to secure the perimeter.'
+      ) ?? fallback
+    );
+  }
+  return fallback;
+}
+
 /**
  * Wave 46 Track 2 — Civilization Mission Tech Completion Strategist in autoIndustry.ts.
  * Strictly gated to Day 10+ (Day 1-9 untouched), safe camp, empty weaponQueue,
  * no active housing recovery, no winter parka swap needed, non-manual research desk,
- * and never overwrites an already-valid in-progress research selection.
+ * and never overwrites an already-valid player research selection.
  */
 export function stepAutonomousCivilizationMission(
   s: GameState
@@ -3839,7 +4167,7 @@ export function stepAutonomousCivilizationMission(
   }
 
   const mission = evaluateCivilizationMission(s);
-  const techRecommendation = chooseNextMissionTech(s);
+  const techRecommendation = chooseAutopilotSurvivalTech(s, chooseNextMissionTech(s));
 
   const activeId = s.research.activeTech;
   if (activeId && !s.research.unlocked[activeId]) {
@@ -3847,7 +4175,16 @@ export function stepAutonomousCivilizationMission(
     const activePrereqsMet =
       Boolean(activeDef) &&
       !(activeDef!.requires ?? []).some((req) => !s.research.unlocked[req]);
-    if (activePrereqsMet) {
+    const isFreshAiDiscretionaryStudy =
+      needsHardenedDefenseResearchSpine(s) &&
+      Boolean(s.research.unlocked.electricity) &&
+      s.research.study?.tech === activeId &&
+      activeId !== 'medicine_craft' &&
+      activeId !== 'armory' &&
+      activeId !== 'precision_turrets' &&
+      (s.research.progress[activeId] ?? 0) < 15 &&
+      (techRecommendation.techId === 'armory' || techRecommendation.techId === 'precision_turrets');
+    if (activePrereqsMet && !isFreshAiDiscretionaryStudy) {
       return {
         acted: false,
         reason: 'active_tech_in_progress',
@@ -3875,6 +4212,9 @@ export function stepAutonomousCivilizationMission(
     };
   }
 
+  if (s.research.study && s.research.study.tech !== techRecommendation.techId) {
+    delete s.research.study;
+  }
   s.research.activeTech = techRecommendation.techId;
   civMissionTechCooldown.set(s, s.gameTime + AUTO_CIV_MISSION_TECH_COOLDOWN_SEC);
   const note = `Stage ${mission.stage} (${mission.stageTitle}): queued ${techRecommendation.techName ?? techRecommendation.techId} at the research desk.`;
@@ -3885,6 +4225,68 @@ export function stepAutonomousCivilizationMission(
     techRecommendation,
     selectedTechId: techRecommendation.techId,
     note,
+  };
+}
+
+/**
+ * Early Day 3-9 Survival Defense Research nudge on `classic` / `merciless` / `desert` / `tundra`:
+ * Once `electricity` is unlocked, ensures an idle bench (or freshly auto-picked discretionary study)
+ * advances directly into `armory` -> `precision_turrets` without ever overriding player tech choices.
+ */
+function stepEarlySurvivalDefenseResearch(s: GameState): AutoCivilizationMissionResult {
+  if (
+    s.gameOver ||
+    s.victory ||
+    s.day < 3 ||
+    s.day >= AUTO_CIV_MISSION_MIN_DAY ||
+    !needsHardenedDefenseResearchSpine(s) ||
+    !permitted(s) ||
+    unsafeForBiomeResilience(s) ||
+    Boolean(s.care?.active) ||
+    weaponQueue(s).length > 0 ||
+    s.autonomy?.policy.overrides.desk === 'manual' ||
+    !s.research?.unlocked?.electricity
+  ) {
+    return { acted: false, reason: 'not_eligible' };
+  }
+  if ((getColonyIndex(s).structureCounts.research_bench ?? 0) === 0) {
+    return { acted: false, reason: 'no_research_bench' };
+  }
+  const targetTech: TechId | null = !s.research.unlocked.armory
+    ? 'armory'
+    : !s.research.unlocked.precision_turrets
+      ? 'precision_turrets'
+      : null;
+  if (!targetTech) {
+    return { acted: false, reason: 'defense_techs_unlocked' };
+  }
+  const activeId = s.research.activeTech;
+  if (activeId && !s.research.unlocked[activeId]) {
+    const canPivotAiStudy =
+      s.research.study?.tech === activeId &&
+      activeId !== 'medicine_craft' &&
+      activeId !== 'armory' &&
+      activeId !== 'precision_turrets' &&
+      (s.research.progress[activeId] ?? 0) < 15;
+    if (!canPivotAiStudy) {
+      return { acted: false, reason: 'active_tech_in_progress' };
+    }
+  }
+  if (s.gameTime < (civMissionTechCooldown.get(s) ?? -Infinity)) {
+    return { acted: false, reason: 'cooldown' };
+  }
+  const def = TECH_TREE.find((t) => t.id === targetTech);
+  if (!def) return { acted: false, reason: 'missing_def' };
+  if (s.research.study && s.research.study.tech !== targetTech) {
+    delete s.research.study;
+  }
+  s.research.activeTech = targetTech;
+  civMissionTechCooldown.set(s, s.gameTime + AUTO_CIV_MISSION_TECH_COOLDOWN_SEC);
+  return {
+    acted: true,
+    kind: 'select_mission_tech',
+    selectedTechId: targetTech,
+    note: `Queued ${def.name} immediately after Solar & Batteries for frontier defense.`,
   };
 }
 
@@ -5182,6 +5584,847 @@ export function stepAutopilotGeopoliticsAndFestivals(
   }
 }
 
+// ── WAVE 56 TRACK 2: AUTOPILOT COMPONENT SELF-SUFFICIENCY & ALIEN SALVAGE / XENO-DECODING ──
+
+export const AUTO_COMP_FAB_MIN_DAY = 8;
+export const AUTO_COMP_FAB_TARGET = 4;
+export const AUTO_COMP_FAB_ALIEN_TARGET = 10;
+export const AUTO_COMP_FAB_STEEL_COST = 18;
+export const AUTO_COMP_FAB_WOOD_COST = 4;
+export const AUTO_COMP_FAB_MIN_STEEL = 65;
+export const AUTO_COMP_FAB_MIN_WOOD = 45;
+export const AUTO_COMP_FAB_CRAFT_COOLDOWN_SEC = 120;
+
+export const AUTO_COMP_FAB_TRADE_MIN_DAY = 12;
+export const AUTO_COMP_FAB_TRADE_TARGET = 3;
+export const AUTO_COMP_FAB_TRADE_MIN_SILVER = 380;
+export const AUTO_COMP_FAB_TRADE_SILVER_COST = 45;
+export const AUTO_COMP_FAB_TRADE_COOLDOWN_SEC = 180;
+
+export interface AutoComponentFabricationResult {
+  acted: boolean;
+  kind?: 'craft_component' | 'buy_component';
+  station?: 'fabrication_bench' | 'machining_table' | 'forge' | 'comms_trade';
+  componentsGained: number;
+  steelSpent: number;
+  woodSpent: number;
+  silverSpent: number;
+  note?: string;
+  reason?: string;
+}
+
+export const AUTO_ALIEN_ASCENSION_MIN_DAY = 14;
+export const AUTO_ALIEN_RAID_MIN_COLONISTS = 5;
+export const AUTO_ALIEN_RAID_MIN_RANGED = 4;
+export const AUTO_ALIEN_RAID_MIN_ARMORED = 2;
+export const AUTO_ALIEN_RAID_MIN_MEAL = 22;
+export const AUTO_ALIEN_RAID_MIN_MEDICINE = 6;
+export const AUTO_ALIEN_RAID_MIN_SILVER = 180;
+export const AUTO_ALIEN_RAID_MAX_VAULT_SALVAGE = 4;
+export const AUTO_ALIEN_RAID_COOLDOWN_DAYS = 4;
+export const AUTO_ALIEN_RAID_COOLDOWN_SEC = AUTO_ALIEN_RAID_COOLDOWN_DAYS * SECONDS_PER_DAY;
+export const AUTO_ALIEN_RAID_SILVER_COST = 60;
+export const AUTO_ALIEN_RAID_MEAL_COST = 8;
+export const AUTO_ALIEN_RAID_MEDICINE_COST = 2;
+export const AUTO_ALIEN_RAID_REST_COST = 10;
+export const AUTO_ALIEN_DECODE_CRAFT_COOLDOWN_SEC = 60;
+export const AUTO_ALIEN_SAVE_MAX_BYTES = 960;
+
+export interface AutoAlienAscensionResult {
+  acted: boolean;
+  kind?: 'alien_vault_raid' | 'xeno_decoding_start' | 'craft_alien_equipment';
+  raidSucceeded?: boolean;
+  discovered?: boolean;
+  artifactsAwarded?: AlienSalvageId[];
+  sourceFaction?: string;
+  blueprintId?: AlienBlueprintId;
+  equipmentId?: AlienEquipmentId;
+  raiderIds?: string[];
+  silverSpent?: number;
+  steelSpent?: number;
+  componentSpent?: number;
+  mealSpent?: number;
+  medicineSpent?: number;
+  restCostPerRaider?: number;
+  note?: string;
+  reason?: string;
+}
+
+const AUTO_ALIEN_DECODE_ORDER: readonly AlienBlueprintId[] = [
+  'phase_lance_rifle',
+  'adaptive_phase_exo_armor',
+  'singularity_arc_cannon',
+  'plasma_edge_glaive',
+  'zero_point_generator',
+  'molecular_synth_kitchen',
+  'holographic_dream_dome',
+  'bio_alloy_wall',
+  'empathic_resonance_spire',
+  'zero_g_arena',
+  'anti_grav_skimmer',
+  'xeno_android_chassis',
+  'phase_gate_teleporter',
+  'xeno_drive_gravship',
+] as const;
+
+const AUTO_ALIEN_EQUIP_ORDER: readonly AlienEquipmentId[] = [
+  'phase_lance_rifle',
+  'adaptive_phase_exo_armor',
+  'singularity_arc_cannon',
+  'plasma_edge_glaive',
+] as const;
+
+const FALLBACK_RIVAL_VAULT_FACTIONS: readonly string[] = [
+  'Iron Crown Raiders',
+  'Bloodclaw Cartel',
+  'Ashfall Reavers',
+  'Archon Scavengers',
+] as const;
+
+function isOperationalAutoTile(t: Tile): boolean {
+  return Boolean(
+    t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct'
+  );
+}
+
+/** Pure read-only check for an operational Comms Console (in livingExpansion.commsOrbital or tile index). */
+function hasOperationalCommsConsole(s: GameState): boolean {
+  const idx = getColonyIndex(s);
+  const tileComms = (idx.structureTiles as Partial<Record<string, Tile[]>>).comms_console;
+  if (Array.isArray(tileComms) && tileComms.some(isOperationalAutoTile)) {
+    return true;
+  }
+  const aug = s as GameState & {
+    livingExpansion?: { commsOrbital?: unknown };
+    wave37CommsOrbital?: unknown;
+  };
+  const raw = aug.livingExpansion?.commsOrbital ?? aug.wave37CommsOrbital;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const obj = raw as Record<string, unknown>;
+  const target =
+    obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)
+      ? (obj.p as Record<string, unknown>)
+      : obj;
+  // Compact save format: s: Array<[uid, structIdx (0 = comms_console), x, y, hp, fuel, hasPod]>
+  if (Array.isArray(target.s)) {
+    for (const row of target.s) {
+      if (Array.isArray(row) && Number(row[1]) === 0 && Number(row[4] ?? 0) > 0) {
+        return true;
+      }
+    }
+  }
+  // Full CommsOrbitalPodsState format
+  if (Array.isArray(target.structures)) {
+    for (const st of target.structures) {
+      if (
+        st &&
+        typeof st === 'object' &&
+        (st as Record<string, unknown>).id === 'comms_console' &&
+        Number((st as Record<string, unknown>).hp ?? 0) > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Pure read-only decoder for persisted `livingExpansion.alienAscension` (zero state mutation). */
+function readAutoAlienAscensionState(s: GameState): {
+  state: AlienTechAscensionState;
+  persisted: boolean;
+  persistedDay?: number;
+} {
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  const seed = ((Math.floor(s.mapSeed ?? 5601) ^ 0x46b8d21f) >>> 0) || 4604;
+  const aug = s as GameState & {
+    livingExpansion?: { alienAscension?: unknown };
+    wave46AlienAscension?: unknown;
+  };
+  const raw = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    const decoded = deserializeAlienTechAscension(raw);
+    return { state: decoded, persisted: true, persistedDay: decoded.day };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const envDay =
+      typeof obj.d === 'number' && Number.isFinite(obj.d) ? Math.max(1, Math.floor(obj.d)) : undefined;
+    if ('p' in obj && obj.p !== undefined) {
+      const payloadStr = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      const decoded = deserializeAlienTechAscension(payloadStr);
+      return { state: decoded, persisted: true, persistedDay: envDay ?? decoded.day };
+    }
+    if (Array.isArray(obj.sv) && Array.isArray(obj.eq)) {
+      const decoded = deserializeAlienTechAscension(JSON.stringify(obj));
+      return { state: decoded, persisted: true, persistedDay: envDay ?? decoded.day };
+    }
+    if (obj.salvage && typeof obj.salvage === 'object' && Array.isArray(obj.unlockedTechs)) {
+      const decoded = deserializeAlienTechAscension(
+        serializeAlienTechAscension(obj as unknown as AlienTechAscensionState)
+      );
+      return { state: decoded, persisted: true, persistedDay: decoded.day };
+    }
+  }
+  return {
+    state: createAlienTechAscensionState(seed, dayInt),
+    persisted: false,
+  };
+}
+
+/** Persists compact `{ v: 1, d, p }` under `livingExpansion.alienAscension` (strictly < 960 B). */
+function persistAutoAlienAscensionState(
+  s: GameState,
+  nextSt: AlienTechAscensionState,
+  envelopeDay?: number
+): void {
+  const trimmed: AlienTechAscensionState = {
+    ...nextSt,
+    provenance: nextSt.provenance.slice(-2).map((p) => ({
+      ...p,
+      sourceFaction: sanitizeAutoPlainEnglish(p.sourceFaction, 20) || 'Rival Stronghold',
+      chronicleLine: sanitizeAutoPlainEnglish(p.chronicleLine, 72) || 'Recovered off-world salvage.',
+    })),
+    chronicle: nextSt.chronicle.slice(-2).map((c) => ({
+      ...c,
+      text: sanitizeAutoPlainEnglish(c.text, 72) || 'Xeno-Tech update.',
+    })),
+  };
+  const payloadObj = JSON.parse(serializeAlienTechAscension(trimmed)) as Record<string, unknown>;
+  const wrapped = {
+    v: ALIEN_ASCENSION_SAVE_VERSION,
+    d: Math.max(1, Math.floor(envelopeDay ?? nextSt.day)),
+    p: payloadObj,
+  };
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  while (bytes > AUTO_ALIEN_SAVE_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+  while (bytes > AUTO_ALIEN_SAVE_MAX_BYTES && Array.isArray(payloadObj.pr) && payloadObj.pr.length > 0) {
+    payloadObj.pr.shift();
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave46AlienAscension?: unknown;
+  };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.alienAscension = wrapped;
+  if (aug.wave46AlienAscension !== undefined) {
+    aug.wave46AlienAscension = wrapped;
+  }
+}
+
+function totalVaultSalvageCount(st: Readonly<AlienTechAscensionState>): number {
+  return ALIEN_SALVAGE_IDS.reduce((sum, id) => sum + Math.max(0, Math.floor(st.salvage[id] ?? 0)), 0);
+}
+
+/**
+ * Wave 56 Track 2 — Autopilot Component Self-Sufficiency:
+ * Strictly Day 1-7 untouched. On Day 8+, ensures colonies never stall at 0 Components
+ * when electric breakdowns, Hydroponics, or Alien facilities need Components:
+ * - Path 1: With operational `fabrication_bench`, `machining_table`, or (`forge` + `electricity`),
+ *   `component < 4` (or up to 10/15 on Day 14+ when active Alien Ascension needs components & surplus
+ *   is high), `weaponQueue === 0`, `steel >= 65`, `wood >= 45`: crafts `+1 component` for `-18 steel`
+ *   and `-4 wood` on a 120s cooldown (cleared in `releaseIndustry`).
+ * - Path 2 (Fallback trade purchase): With `silver >= 380`, `component < 3`, and operational
+ *   `comms_console` or `day >= 12`: buys `+1 component` for `-45 silver` on a 180s cooldown.
+ */
+export function stepAutopilotComponentFabrication(s: GameState): AutoComponentFabricationResult {
+  const noop = (reason: string): AutoComponentFabricationResult => ({
+    acted: false,
+    componentsGained: 0,
+    steelSpent: 0,
+    woodSpent: 0,
+    silverSpent: 0,
+    reason,
+  });
+
+  if (s.gameOver || s.victory) return noop('game_ended');
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_COMP_FAB_MIN_DAY) return noop('day_gate');
+  if (!permitted(s)) return noop('not_permitted');
+  if (s.care?.active) return noop('care_active');
+  if (unsafeForBiomeResilience(s)) return noop('unsafe');
+  if (weaponQueue(s).length > 0) return noop('weapon_queue_shield');
+
+  const hasCapableCrew = s.pawns.some(
+    (p) => local(p) && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  );
+  if (!hasCapableCrew) return noop('no_actor');
+
+  const curComp = Math.max(0, Math.floor(s.resources.component ?? 0));
+  const availSteel = Math.max(0, Math.floor(s.resources.steel ?? 0));
+  const availWood = Math.max(0, Math.floor(s.resources.wood ?? 0));
+  const availSilver = Math.max(0, Math.floor(s.resources.silver ?? 0));
+
+  // Base target is 4; expand up to 10 (or 15 for unlocked Exo-Armor) on Day 14+ when active Alien Ascension
+  // needs components and steel/wood surplus is high, keeping early/non-alien colonies strictly capped at 4.
+  let craftTarget = AUTO_COMP_FAB_TARGET;
+  if (dayInt >= AUTO_ALIEN_ASCENSION_MIN_DAY && availSteel >= 120 && availWood >= 80) {
+    const alienPeek = readAutoAlienAscensionState(s);
+    if (
+      alienPeek.persisted &&
+      (totalVaultSalvageCount(alienPeek.state) > 0 || alienPeek.state.unlockedTechs.length > 0)
+    ) {
+      craftTarget =
+        alienPeek.state.unlockedTechs.includes('adaptive_phase_exo_armor') && availSteel >= 200
+          ? 15
+          : AUTO_COMP_FAB_ALIEN_TARGET;
+    }
+  }
+
+  const idx = getColonyIndex(s);
+  const craftStation: 'fabrication_bench' | 'machining_table' | 'forge' | null =
+    (idx.structureTiles.fabrication_bench ?? []).some(isOperationalAutoTile)
+      ? 'fabrication_bench'
+      : (idx.structureTiles.machining_table ?? []).some(isOperationalAutoTile)
+        ? 'machining_table'
+        : Boolean(s.research?.unlocked?.electricity) &&
+            (idx.structureTiles.forge ?? []).some(isOperationalAutoTile)
+          ? 'forge'
+          : null;
+
+  let craftBlockedByCooldown = false;
+  if (
+    craftStation &&
+    curComp < craftTarget &&
+    availSteel >= AUTO_COMP_FAB_MIN_STEEL &&
+    availWood >= AUTO_COMP_FAB_MIN_WOOD
+  ) {
+    if (s.gameTime < (compFabCraftCooldown.get(s) ?? -Infinity)) {
+      craftBlockedByCooldown = true;
+    } else {
+      s.resources.steel = Math.max(0, Math.round((s.resources.steel - AUTO_COMP_FAB_STEEL_COST) * 100) / 100);
+      s.resources.wood = Math.max(0, Math.round((s.resources.wood - AUTO_COMP_FAB_WOOD_COST) * 100) / 100);
+      s.resources.component = (s.resources.component ?? 0) + 1;
+      compFabCraftCooldown.set(s, s.gameTime + AUTO_COMP_FAB_CRAFT_COOLDOWN_SEC);
+
+      const stationLabel =
+        craftStation === 'fabrication_bench'
+          ? 'Fabrication Bench'
+          : craftStation === 'machining_table'
+            ? 'Machining Table'
+            : 'Electrified Forge';
+      const note = `Fabricated +1 Component at the ${stationLabel} (-${AUTO_COMP_FAB_STEEL_COST} Steel, -${AUTO_COMP_FAB_WOOD_COST} Wood).`;
+      return {
+        acted: true,
+        kind: 'craft_component',
+        station: craftStation,
+        componentsGained: 1,
+        steelSpent: AUTO_COMP_FAB_STEEL_COST,
+        woodSpent: AUTO_COMP_FAB_WOOD_COST,
+        silverSpent: 0,
+        note,
+      };
+    }
+  }
+
+  // Fallback trade purchase: silver >= 380, component < 3, and operational comms_console or day >= 12
+  if (
+    curComp < AUTO_COMP_FAB_TRADE_TARGET &&
+    availSilver >= AUTO_COMP_FAB_TRADE_MIN_SILVER &&
+    (hasOperationalCommsConsole(s) || dayInt >= AUTO_COMP_FAB_TRADE_MIN_DAY)
+  ) {
+    if (s.gameTime < (compFabTradeCooldown.get(s) ?? -Infinity)) {
+      return noop('cooldown');
+    }
+    s.resources.silver = Math.max(
+      0,
+      Math.round((s.resources.silver - AUTO_COMP_FAB_TRADE_SILVER_COST) * 100) / 100
+    );
+    s.resources.component = (s.resources.component ?? 0) + 1;
+    compFabTradeCooldown.set(s, s.gameTime + AUTO_COMP_FAB_TRADE_COOLDOWN_SEC);
+
+    const note = `Purchased +1 Component from frontier supply traders (-${AUTO_COMP_FAB_TRADE_SILVER_COST} Silver).`;
+    return {
+      acted: true,
+      kind: 'buy_component',
+      station: 'comms_trade',
+      componentsGained: 1,
+      steelSpent: 0,
+      woodSpent: 0,
+      silverSpent: AUTO_COMP_FAB_TRADE_SILVER_COST,
+      note,
+    };
+  }
+
+  if (craftBlockedByCooldown) return noop('cooldown');
+  return noop(curComp >= craftTarget ? 'components_sufficient' : 'station_or_reserve_shortfall');
+}
+
+/**
+ * Wave 56 Track 2 — Proactive Day 14+ Autopilot Alien Salvage Acquisition, Xeno-Decoding & Gear Forging.
+ * Strictly Day 1-13 untouched, Autopilot-only, `!unsafe`, empty `weaponQueue`, and Suite 61/110/295/339/351 shielded.
+ * - Priority A: Starts multi-day Xeno-Decoding (`startXenoDecoding`) when vault holds salvage & colony has
+ *   operational `research_bench` or `xeno_lab` and no active decoding (real steel/silver/component/salvage debit).
+ * - Priority B: Forges unlocked Alien Weapons & Adaptive Phase Exo-Armor (`craftAlienEquipment`) when reserves
+ *   exceed safe post-cost floors (real steel/silver/component/salvage debit).
+ * - Priority C: Dispatches paid Rival Alien-Vault Raid (`-60 Silver, -8 Meals, -2 Medicine, -10 Rest` on 2 raiders,
+ *   4-game-day cooldown cleared in `releaseIndustry`) when living colonists >= 5 (>= 4 ranged, >= 2 armored),
+ *   `meal >= 22`, `medicine >= 6`, `silver >= 180`, and total vault salvage < 4, calling `rollRaidAlienSalvageDiscovery`
+ *   with deterministic seeded risk (zero freebies!) and persisting compact `{ v: 1, d, p }` under
+ *   `livingExpansion.alienAscension`.
+ */
+export function stepAutopilotAlienAscension(s: GameState): AutoAlienAscensionResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_ALIEN_ASCENSION_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (s.care?.active) {
+    return { acted: false, reason: 'care_active' };
+  }
+  if (unsafeForBiomeResilience(s)) {
+    return { acted: false, reason: 'unsafe' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  const localCrew = s.pawns.filter(local);
+  const capableCrew = localCrew.filter(
+    (p) => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  );
+  if (capableCrew.length === 0) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const readRes = readAutoAlienAscensionState(s);
+  const alien = readRes.state;
+  const vaultTotal = totalVaultSalvageCount(alien);
+
+  const steelBefore = Number(s.resources.steel ?? 0);
+  const silverBefore = Number(s.resources.silver ?? 0);
+  const compBefore = Number(s.resources.component ?? 0);
+  const mealBefore = Number(s.resources.meal ?? 0);
+  const medBefore = Number(s.resources.medicine ?? 0);
+
+  const availSteel = Math.max(0, Math.floor(steelBefore));
+  const availSilver = Math.max(0, Math.floor(silverBefore));
+  const availComp = Math.max(0, Math.floor(compBefore));
+  const availMeal = Math.max(0, Math.floor(mealBefore));
+  const availMed = Math.max(0, Math.floor(medBefore));
+
+  const idx = getColonyIndex(s);
+  const hasOperationalLab =
+    (idx.structureTiles.research_bench ?? []).some(isOperationalAutoTile) ||
+    (idx.structureTiles.xeno_lab ?? []).some(isOperationalAutoTile);
+
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave46AlienAscension?: unknown;
+  };
+  const prevLivingExisted = Boolean(aug.livingExpansion);
+  const prevAlienEntry = aug.livingExpansion?.alienAscension;
+  const prevWave46Entry = aug.wave46AlienAscension;
+
+  const restoreEnvelope = () => {
+    s.resources.steel = steelBefore;
+    s.resources.silver = silverBefore;
+    s.resources.component = compBefore;
+    s.resources.meal = mealBefore;
+    s.resources.medicine = medBefore;
+    if (prevLivingExisted && aug.livingExpansion) {
+      if (prevAlienEntry === undefined) {
+        delete aug.livingExpansion.alienAscension;
+      } else {
+        aug.livingExpansion.alienAscension = prevAlienEntry;
+      }
+    } else if (
+      !prevLivingExisted &&
+      aug.livingExpansion &&
+      Object.keys(aug.livingExpansion).length <= 1
+    ) {
+      delete aug.livingExpansion;
+    }
+    if (prevWave46Entry === undefined) {
+      delete aug.wave46AlienAscension;
+    } else {
+      aug.wave46AlienAscension = prevWave46Entry;
+    }
+  };
+
+  const baseSteelShield = Math.max(35, computeWeaponForgeSteelShield(s).baseReserve);
+  const decodeCraftReady = s.gameTime >= (alienDecodeCraftCooldown.get(s) ?? -Infinity);
+
+  const tryForgeUnlockedEquipment = (
+    firstCopyOnly: boolean
+  ): AutoAlienAscensionResult | null => {
+    if (alien.unlockedTechs.length === 0 || vaultTotal === 0 || !decodeCraftReady) {
+      return null;
+    }
+    const forgeCapPerItem = Math.min(4, Math.max(2, Math.ceil(localCrew.length / 2)));
+    const forgeSteelFloor = Math.max(45, baseSteelShield);
+    const builder = [...capableCrew].sort(
+      (a, b) => (b.skills.construction ?? 0) - (a.skills.construction ?? 0) || a.id.localeCompare(b.id)
+    )[0];
+    const builderName =
+      sanitizeAutoPlainEnglish(builder?.name ?? 'Master Armorer', 24) || 'Master Armorer';
+
+    for (const eqId of AUTO_ALIEN_EQUIP_ORDER) {
+      if (!alien.unlockedTechs.includes(eqId)) continue;
+      const craftedNow = alien.craftedEquipment[eqId] ?? 0;
+      if (firstCopyOnly ? craftedNow >= 1 : craftedNow >= forgeCapPerItem) continue;
+      const def = ALIEN_BLUEPRINT_CATALOG[eqId];
+      if (!def) continue;
+
+      const needSteel = Math.max(0, Math.floor(def.buildMaterials.steel ?? 0));
+      const needSilver = Math.max(0, Math.floor(def.buildMaterials.silver ?? 0));
+      const needComp = Math.max(0, Math.floor(def.buildMaterials.component ?? 0));
+
+      if (
+        availSteel - needSteel < forgeSteelFloor ||
+        availSilver - needSilver < 60 ||
+        availComp - needComp < 1
+      ) {
+        continue;
+      }
+
+      const hasAllSalvage = ALIEN_SALVAGE_IDS.every(
+        (sid) => Math.floor(alien.salvage[sid] ?? 0) >= Math.floor(def.buildSalvage[sid] ?? 0)
+      );
+      if (!hasAllSalvage) continue;
+
+      const pool: ColonyMaterialPool = {
+        steel: availSteel,
+        silver: availSilver,
+        component: availComp,
+      };
+      try {
+        const res = craftAlienEquipment(alien, eqId, {
+          day: dayInt,
+          materials: pool,
+          builderName,
+        });
+        if (!res.ok) continue;
+
+        const steelSpent = Math.max(0, availSteel - pool.steel);
+        const silverSpent = Math.max(0, availSilver - pool.silver);
+        const compSpent = Math.max(0, availComp - pool.component);
+
+        s.resources.steel = Math.max(0, Math.round((steelBefore - steelSpent) * 100) / 100);
+        s.resources.silver = Math.max(0, Math.round((silverBefore - silverSpent) * 100) / 100);
+        s.resources.component = Math.max(0, Math.floor(compBefore - compSpent));
+
+        // Preserve earlier persistedDay when activeDecoding is already running from a prior day so daily stepping never skips a day.
+        const envelopeDay =
+          alien.activeDecoding !== null &&
+          readRes.persistedDay !== undefined &&
+          readRes.persistedDay < dayInt
+            ? readRes.persistedDay
+            : dayInt;
+        persistAutoAlienAscensionState(s, alien, envelopeDay);
+        alienDecodeCraftCooldown.set(s, s.gameTime + AUTO_ALIEN_DECODE_CRAFT_COOLDOWN_SEC);
+
+        const note = `${builderName} forged ${def.name} (-${steelSpent} Steel, -${silverSpent} Silver, -${compSpent} Components).`;
+        if (builder && s.living) {
+          emitLiving(s, {
+            kind: 'effect',
+            actor: builder.id,
+            plan: `auto-alien-forge-${eqId.replace(/_/g, '-')}-d${dayInt}`,
+            action: 'alien_forge',
+            text: note,
+            x: Math.floor(builder.x),
+            y: Math.floor(builder.y),
+          });
+        }
+        return {
+          acted: true,
+          kind: 'craft_alien_equipment',
+          equipmentId: eqId,
+          steelSpent,
+          silverSpent,
+          componentSpent: compSpent,
+          note,
+        };
+      } catch {
+        restoreEnvelope();
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+    }
+    return null;
+  };
+
+  // ── Priority A1: Forge first copy of any newly unlocked Alien Weapon / Exo-Armor before spending salvage on secondary blueprints ──
+  const firstGearForge = tryForgeUnlockedEquipment(true);
+  if (firstGearForge) return firstGearForge;
+
+  // ── Priority A2: Autonomous Xeno-Decoding when vault has salvage & lab is ready ──
+  if (vaultTotal > 0 && alien.activeDecoding === null && hasOperationalLab && decodeCraftReady) {
+    const leadScientist = [...capableCrew].sort(
+      (a, b) => (b.skills.intellectual ?? 0) - (a.skills.intellectual ?? 0) || a.id.localeCompare(b.id)
+    )[0];
+    const scientistSkill = Math.max(0, Math.floor(leadScientist?.skills?.intellectual ?? 0));
+    const scientistName = sanitizeAutoPlainEnglish(leadScientist?.name ?? 'Lead Scientist', 24) || 'Lead Scientist';
+
+    for (const bpId of AUTO_ALIEN_DECODE_ORDER) {
+      if (alien.unlockedTechs.includes(bpId)) continue;
+      const def = ALIEN_BLUEPRINT_CATALOG[bpId];
+      if (!def || scientistSkill < def.requiredIntellectual) continue;
+
+      const needSteel = Math.max(0, Math.floor(def.decodeMaterials.steel ?? 0));
+      const needSilver = Math.max(0, Math.floor(def.decodeMaterials.silver ?? 0));
+      const needComp = Math.max(0, Math.floor(def.decodeMaterials.component ?? 0));
+
+      if (
+        availSteel - needSteel < baseSteelShield ||
+        availSilver - needSilver < 40 ||
+        availComp < needComp
+      ) {
+        continue;
+      }
+
+      const hasAllSalvage = ALIEN_SALVAGE_IDS.every(
+        (sid) => Math.floor(alien.salvage[sid] ?? 0) >= Math.floor(def.decodeSalvage[sid] ?? 0)
+      );
+      if (!hasAllSalvage) continue;
+
+      const pool: ColonyMaterialPool = {
+        steel: availSteel,
+        silver: availSilver,
+        component: availComp,
+      };
+      try {
+        const res = startXenoDecoding(alien, bpId, {
+          day: dayInt,
+          hasResearchLab: true,
+          scientistName,
+          scientistIntellectual: scientistSkill,
+          materials: pool,
+        });
+        if (!res.ok) continue;
+
+        const steelSpent = Math.max(0, availSteel - pool.steel);
+        const silverSpent = Math.max(0, availSilver - pool.silver);
+        const compSpent = Math.max(0, availComp - pool.component);
+
+        s.resources.steel = Math.max(0, Math.round((steelBefore - steelSpent) * 100) / 100);
+        s.resources.silver = Math.max(0, Math.round((silverBefore - silverSpent) * 100) / 100);
+        s.resources.component = Math.max(0, Math.floor(compBefore - compSpent));
+
+        persistAutoAlienAscensionState(s, alien, dayInt);
+        alienDecodeCraftCooldown.set(s, s.gameTime + AUTO_ALIEN_DECODE_CRAFT_COOLDOWN_SEC);
+
+        const note = `${scientistName} started Xeno-Decoding ${def.name} (-${steelSpent} Steel, -${silverSpent} Silver, -${compSpent} Components).`;
+        if (leadScientist && s.living) {
+          emitLiving(s, {
+            kind: 'effect',
+            actor: leadScientist.id,
+            plan: `auto-xeno-decode-${bpId.replace(/_/g, '-')}-d${dayInt}`,
+            action: 'xeno_decoding',
+            text: note,
+            x: Math.floor(leadScientist.x),
+            y: Math.floor(leadScientist.y),
+          });
+        }
+        return {
+          acted: true,
+          kind: 'xeno_decoding_start',
+          blueprintId: bpId,
+          steelSpent,
+          silverSpent,
+          componentSpent: compSpent,
+          note,
+        };
+      } catch {
+        restoreEnvelope();
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+    }
+  }
+
+  // ── Priority B: Forge additional copies of unlocked Alien Weapons & Adaptive Phase Exo-Armor ──
+  const extraGearForge = tryForgeUnlockedEquipment(false);
+  if (extraGearForge) return extraGearForge;
+
+  // ── Priority C: Paid Rival Alien-Vault Raid Dispatch (Day 14+, 4-game-day cooldown, zero freebies) ──
+  if (vaultTotal >= AUTO_ALIEN_RAID_MAX_VAULT_SALVAGE) {
+    return { acted: false, reason: 'vault_salvage_stocked' };
+  }
+  const raidCd = alienRaidCooldown.get(s);
+  if (raidCd && s.gameTime < raidCd.nextTime && dayInt < raidCd.nextDay) {
+    return { acted: false, reason: 'cooldown' };
+  }
+  if (localCrew.length < AUTO_ALIEN_RAID_MIN_COLONISTS) {
+    return { acted: false, reason: 'insufficient_colonists' };
+  }
+
+  const armoryLoadouts = getColonyPowerArmorState(s).colonistLoadouts;
+  const rangedCount = localCrew.filter((p) => isRangedWeaponType(p.weapon)).length;
+  const armoredCount = localCrew.filter(
+    (p) =>
+      Boolean(p.hasArmor) ||
+      p.workGear?.kind === 'vest' ||
+      (armoryLoadouts[p.id]?.armor?.length ?? 0) > 0
+  ).length;
+
+  if (rangedCount < AUTO_ALIEN_RAID_MIN_RANGED || armoredCount < AUTO_ALIEN_RAID_MIN_ARMORED) {
+    return { acted: false, reason: 'combat_readiness_shortfall' };
+  }
+  if (
+    availMeal < AUTO_ALIEN_RAID_MIN_MEAL ||
+    availMed < AUTO_ALIEN_RAID_MIN_MEDICINE ||
+    availSilver < AUTO_ALIEN_RAID_MIN_SILVER
+  ) {
+    return { acted: false, reason: 'raid_supply_shortfall' };
+  }
+
+  const eligibleRaiders = capableCrew
+    .filter(
+      (p) =>
+        !p.isYouth &&
+        (p.age ?? 18) >= 18 &&
+        (p.bleeding ?? 0) <= 0 &&
+        p.hp >= 65 &&
+        (p.rest ?? 0) >= 25 &&
+        isRangedWeaponType(p.weapon)
+    )
+    .sort((a, b) => {
+      const aScore = (a.skills.shooting ?? 0) + (a.hasArmor ? 6 : 0) + (WEAPONS[a.weapon]?.damage ?? 0) * 0.25;
+      const bScore = (b.skills.shooting ?? 0) + (b.hasArmor ? 6 : 0) + (WEAPONS[b.weapon]?.damage ?? 0) * 0.25;
+      return bScore - aScore || a.id.localeCompare(b.id);
+    });
+  if (eligibleRaiders.length < 2) {
+    return { acted: false, reason: 'raider_squad_shortfall' };
+  }
+
+  const raiders = eligibleRaiders.slice(0, 2);
+  const raiderSnapshots = raiders.map((p) => ({ pawn: p, rest: p.rest, hp: p.hp }));
+
+  const rollbackRaid = () => {
+    restoreEnvelope();
+    for (const snap of raiderSnapshots) {
+      snap.pawn.rest = snap.rest;
+      snap.pawn.hp = snap.hp;
+    }
+  };
+
+  try {
+    // Deduct real expedition supplies & raider exertion (zero freebies!)
+    s.resources.silver = Math.max(0, Math.round((silverBefore - AUTO_ALIEN_RAID_SILVER_COST) * 100) / 100);
+    s.resources.meal = Math.max(0, Math.round((mealBefore - AUTO_ALIEN_RAID_MEAL_COST) * 100) / 100);
+    s.resources.medicine = Math.max(0, Math.round((medBefore - AUTO_ALIEN_RAID_MEDICINE_COST) * 100) / 100);
+    for (const raider of raiders) {
+      raider.rest = Math.max(5, Math.round((raider.rest - AUTO_ALIEN_RAID_REST_COST) * 10) / 10);
+    }
+
+    const hostileFactions = (s.factions ?? [])
+      .filter((f) => f.kind === 'pirate' || f.kind === 'mech' || f.goodwill < 0)
+      .map((f) => sanitizeAutoPlainEnglish(f.name, 28))
+      .filter((name) => name.length > 0);
+    const factionPool = hostileFactions.length > 0 ? hostileFactions : [...FALLBACK_RIVAL_VAULT_FACTIONS];
+    const raidSeq = alien.totalRaidsDiscovered + alien.dryRaidStreak;
+    const factionIdx = Math.floor(
+      seededAlienRoll01(alien.seed, `auto_alien_faction:${dayInt}:${raidSeq}`) * factionPool.length
+    ) % factionPool.length;
+    const sourceFaction = factionPool[factionIdx] ?? 'Iron Crown Raiders';
+
+    const rivalTechTier: RivalVaultTier =
+      dayInt >= 36 ? 'ancient' : dayInt >= 22 ? 'spacer' : 'industrial';
+    const raidPowerScore = Math.round(
+      raiders.reduce(
+        (sum, p) =>
+          sum +
+          45 +
+          (p.skills.shooting ?? 0) * 4 +
+          (WEAPONS[p.weapon]?.damage ?? 15) +
+          (p.hasArmor ? 18 : 0),
+        0
+      ) +
+        armoredCount * 10
+    );
+    const successChance = Math.min(0.88, Math.max(0.64, 0.62 + (raidPowerScore - 110) * 0.0018));
+    const raidRoll = seededAlienRoll01(
+      alien.seed,
+      `auto_alien_raid:${dayInt}:${raidSeq}:${sourceFaction}`
+    );
+    const raidSucceeded = raidRoll < successChance;
+
+    const discovery = rollRaidAlienSalvageDiscovery(alien, {
+      raidDay: dayInt,
+      raidSucceeded,
+      sourceFactionName: sourceFaction,
+      rivalTechTier,
+      raidPowerScore,
+      raidIndex: raidSeq,
+    });
+
+    if (!raidSucceeded) {
+      // Deterministic skirmish risk on failed breach: minor non-lethal scrape + dry streak increment
+      raiders[0].hp = Math.max(25, Math.round(raiders[0].hp - 6));
+      alien.dryRaidStreak += 1;
+      alien.day = Math.max(alien.day, dayInt);
+    }
+
+    const envelopeDay =
+      alien.activeDecoding !== null &&
+      readRes.persistedDay !== undefined &&
+      readRes.persistedDay < dayInt
+        ? readRes.persistedDay
+        : dayInt;
+    persistAutoAlienAscensionState(s, alien, envelopeDay);
+    alienRaidCooldown.set(s, {
+      nextTime: s.gameTime + AUTO_ALIEN_RAID_COOLDOWN_SEC,
+      nextDay: dayInt + AUTO_ALIEN_RAID_COOLDOWN_DAYS,
+    });
+
+    const recoveredNames = discovery.artifactsAwarded
+      .map((id) => ALIEN_SALVAGE_CATALOG[id].name)
+      .join(' and ');
+    const note = discovery.discovered
+      ? `Raided ${sourceFaction} crash vault and recovered ${recoveredNames} (-${AUTO_ALIEN_RAID_SILVER_COST} Silver, -${AUTO_ALIEN_RAID_MEAL_COST} Meals, -${AUTO_ALIEN_RAID_MEDICINE_COST} Medicine).`
+      : raidSucceeded
+        ? `Breached ${sourceFaction} outpost on Day ${dayInt} but found no alien relics (-${AUTO_ALIEN_RAID_SILVER_COST} Silver, -${AUTO_ALIEN_RAID_MEAL_COST} Meals, -${AUTO_ALIEN_RAID_MEDICINE_COST} Medicine).`
+        : `Strike team withdrew from ${sourceFaction} vault under heavy fire (-${AUTO_ALIEN_RAID_SILVER_COST} Silver, -${AUTO_ALIEN_RAID_MEAL_COST} Meals, -${AUTO_ALIEN_RAID_MEDICINE_COST} Medicine).`;
+
+    if (s.living) {
+      emitLiving(s, {
+        kind: 'effect',
+        actor: raiders[0].id,
+        plan: `auto-alien-raid-d${dayInt}-${raidSeq}`,
+        action: 'alien_vault_raid',
+        text: note,
+        x: Math.floor(raiders[0].x),
+        y: Math.floor(raiders[0].y),
+      });
+    }
+
+    return {
+      acted: true,
+      kind: 'alien_vault_raid',
+      raidSucceeded,
+      discovered: discovery.discovered,
+      artifactsAwarded: discovery.artifactsAwarded,
+      sourceFaction,
+      raiderIds: raiders.map((r) => r.id),
+      silverSpent: AUTO_ALIEN_RAID_SILVER_COST,
+      mealSpent: AUTO_ALIEN_RAID_MEAL_COST,
+      medicineSpent: AUTO_ALIEN_RAID_MEDICINE_COST,
+      restCostPerRaider: AUTO_ALIEN_RAID_REST_COST,
+      note,
+    };
+  } catch {
+    rollbackRaid();
+    return { acted: false, reason: 'persist_failed_rollback' };
+  }
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -5238,6 +6481,25 @@ export function stepAutoIndustry(s:GameState) {
                   ? 'Smelted slag into Steel at the Electric Smelter.'
                   : 'Carved a Frontier Sculpture at the Art Bench.';
   }
+  const hasPoweredFabBench=
+    !isColonyLoadShedActive(s) &&
+    getColonyPower(s).powered &&
+    (index.structureTiles.fabrication_bench ?? []).some(isOperationalAutoTile);
+  const hasBrokenElectricMachine=Object.entries(index.structureTiles).some(
+    ([stType, tiles])=>
+      isElectricMachineStructure(stType as StructureType) &&
+      (tiles ?? []).some(t=>Boolean(t.structure?.brokenDown))
+  );
+  const deferCompFabToBench=
+    machineMaint.acted ||
+    (hasPoweredFabBench && (s.resources.component ?? 0) < AUTO_FABRICATE_COMPONENT_TARGET) ||
+    (!prev && hasBrokenElectricMachine && (s.resources.component ?? 0) === 0);
+  const compFab=deferCompFabToBench
+    ? { acted: false, componentsGained: 0, steelSpent: 0, woodSpent: 0, silverSpent: 0 }
+    : stepAutopilotComponentFabrication(s);
+  if(compFab.acted && compFab.note){
+    r.note=compFab.note;
+  }
   const synthKitchen=stepAutonomousSynthKitchen(s);
   if(synthKitchen.acted && synthKitchen.note){
     r.note=synthKitchen.note;
@@ -5285,22 +6547,40 @@ export function stepAutoIndustry(s:GameState) {
   if(geoFest.acted && geoFest.note){
     r.note=geoFest.note;
   }
+  const alienAsc=stepAutopilotAlienAscension(s);
+  if(alienAsc.acted && alienAsc.note){
+    r.note=alienAsc.note;
+  }
   const civMission=stepAutonomousCivilizationMission(s);
   if(civMission.acted && civMission.note){
     r.note=civMission.note;
-  } else if(stallWatch.stallsBroken>0){
-    r.note=`Cleared ${stallWatch.stallsBroken} stalled gathering shift${stallWatch.stallsBroken===1?'':'s'} to keep supplies moving.`;
+  } else {
+    const earlyDefResearch=stepEarlySurvivalDefenseResearch(s);
+    if(earlyDefResearch.acted && earlyDefResearch.note){
+      r.note=earlyDefResearch.note;
+    } else if(stallWatch.stallsBroken>0){
+      r.note=`Cleared ${stallWatch.stallsBroken} stalled gathering shift${stallWatch.stallsBroken===1?'':'s'} to keep supplies moving.`;
+    }
   }
   // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
-  // (or immediately if any quota was 1-tap `!` boosted, or weapons-only when an adult is still unarmed).
+  // (or immediately if any quota was 1-tap `!` boosted, or for urgent armory rifles/flak armor when forge & steel allow).
   const hasHearth=(index.structureCounts.campfire??0)>0 || (index.structureCounts.stove??0)>0;
   const anyBoosted=Object.values(s.autoIndustry?.quotas ?? {}).some(q=>Boolean(q?.boosted && !q?.paused));
-  const unarmedArmoryReady=hasHearth && countColonyWeaponCoverage(s).unarmedAdults>0 &&
+  const wCovStep=countColonyWeaponCoverage(s);
+  const hasForgeNow=hasWeaponCraftStation(s).hasForge;
+  const needsUrgentForgeArming=
+    hasForgeNow &&
+    s.resources.steel>=40 &&
+    (wCovStep.rangedNeeded>0 ||
+      (Boolean(s.research.unlocked.armory) &&
+        !s.autoIndustry?.quotas?.armor?.paused &&
+        s.pawns.some(p=>local(p) && (p.age??18)>=18 && !p.downed && !p.gearLocked && !p.hasArmor)));
+  const unarmedArmoryReady=hasHearth && (wCovStep.unarmedAdults>0 || needsUrgentForgeArming) &&
     hasBasicFoodAndShelter(s) && !s.autoIndustry?.quotas?.weapons?.paused;
   const autoRes=(hasHearth && index.blueprints.length===0) || anyBoosted
-    ? ensureAutoSupplyQuotas(s)
+    ? ensureAutoSupplyQuotas(s,{skipSpareVault:machineMaint.acted})
     : unarmedArmoryReady
-      ? ensureAutoSupplyQuotas(s,{weaponsOnly:true})
+      ? ensureAutoSupplyQuotas(s,{armoryPriority:true,skipSpareVault:machineMaint.acted})
       : {queued:[] as string[],skipped:[] as string[],manualsAuthored:0};
   const task=s.pawns.find(p=>p.job.type==='tailor');
   if(task){r.note=task.name+' · '+task.job.label;return;}

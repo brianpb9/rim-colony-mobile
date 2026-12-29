@@ -946,6 +946,8 @@ export interface LivingExpansionStorage {
   exoplanetRuntime?: CompactLiveExoplanetRuntimeSave;
   /** Compact carried Alien Tech lineage record written on New-World Exoplanet landing. */
   alienTech?: Record<string, unknown>;
+  /** Compact Exoplanet carryover manifest (decoded blueprints / heirlooms) from prior worlds. */
+  exoplanetCarryover?: Record<string, unknown>;
   /** Compact Live Living Town Festivals & Colonist Memoirs save (strictly Day 8+, < 1.4 KB normal / < 2.0 KB max). */
   townMemoirs?: CompactLiveTownMemoirsSave;
   /** Compact Live Rival Empire Geopolitics, Crusades & Peace Summits save (strictly Day 14+, < 1.4 KB normal / < 2.0 KB max). */
@@ -1354,6 +1356,9 @@ interface BridgeRuntimeClock {
   lastCouncilRaidSignal: boolean;
   lastRaidsDefeatedObserved: number;
   wasRaidActiveForCleaner: boolean;
+  lastMajorRaidSalvageRaidsObserved: number;
+  lastMajorRaidSalvageRaidersObserved: number;
+  lastMajorRaidSalvageWaveRaiderIds: Set<string>;
   lastStrategicSiegeBucket: number;
   lastCityQuartersBucket: number;
   lastDynastyInnovBucket: number;
@@ -1425,6 +1430,9 @@ function getOrCreateClock(s: GameState): BridgeRuntimeClock {
     lastCouncilRaidSignal: false,
     lastRaidsDefeatedObserved: Math.max(0, Math.floor(s.raidsDefeated ?? 0)),
     wasRaidActiveForCleaner: hasActiveColonyRaid(s),
+    lastMajorRaidSalvageRaidsObserved: Math.max(0, Math.floor(s.raidsDefeated ?? 0)),
+    lastMajorRaidSalvageRaidersObserved: Math.max(0, Math.floor(s.stats?.raidersDefeated ?? 0)),
+    lastMajorRaidSalvageWaveRaiderIds: new Set<string>(),
     lastStrategicSiegeBucket: -Infinity,
     lastCityQuartersBucket: -Infinity,
     lastDynastyInnovBucket: -Infinity,
@@ -3848,19 +3856,63 @@ function encodeCompactGrandWorldForSave(
   return compact;
 }
 
-function pruneDomesticEconomyInPlace(s: GameState, econ: DomesticEconomyState): void {
+function pruneDomesticEconomyInPlace(
+  s: GameState,
+  econ: DomesticEconomyState,
+  aggressivePrune = false
+): void {
   const livingIds = new Set<string>();
   for (const p of s.pawns ?? []) {
     if (p.faction === 'colony' && !p.dead) livingIds.add(p.id);
   }
+  const hasLivingColony = livingIds.size > 0;
   for (const [id, bal] of Object.entries(econ.wallets)) {
-    if (!livingIds.has(id) && (!Number.isFinite(bal) || bal <= 0)) {
+    if (!Number.isFinite(bal) || (bal <= 0 && !livingIds.has(id))) {
+      delete econ.wallets[id];
+      continue;
+    }
+    if (aggressivePrune) {
+      if (hasLivingColony && !livingIds.has(id)) {
+        delete econ.wallets[id];
+      } else {
+        econ.wallets[id] = Math.max(0, Math.round(bal));
+      }
+    }
+  }
+  if (aggressivePrune) {
+    econ.externalSpeculationPressure = Math.max(
+      0,
+      Math.min(100, Math.round(econ.externalSpeculationPressure ?? 0))
+    );
+    econ.treasurySilver = Math.max(0, Math.round(econ.treasurySilver ?? 0));
+    if (econ.marketCapSaturation && typeof econ.marketCapSaturation === 'object') {
+      for (const key of Object.keys(econ.marketCapSaturation) as Array<
+        keyof typeof econ.marketCapSaturation
+      >) {
+        const val = econ.marketCapSaturation[key];
+        econ.marketCapSaturation[key] = Number.isFinite(val)
+          ? Math.round(val * 100) / 100
+          : 0;
+      }
+    }
+  }
+}
+
+function trimDomesticEconomyStage2InPlace(s: GameState, econ: DomesticEconomyState): void {
+  pruneDomesticEconomyInPlace(s, econ, true);
+  // Zero-balance wallets default to 0 on read; omit empty wallets in Stage-2 tight budget
+  for (const [id, bal] of Object.entries(econ.wallets)) {
+    if (!Number.isFinite(bal) || bal <= 0) {
       delete econ.wallets[id];
     }
   }
 }
 
-function pruneIdeoligionInPlace(s: GameState, faith: IdeoligionFaithState): void {
+function pruneIdeoligionInPlace(
+  s: GameState,
+  faith: IdeoligionFaithState,
+  aggressivePrune = false
+): void {
   const currentDay = Math.max(1, Math.floor(s.day ?? 1));
   for (const [ritualId, untilDay] of Object.entries(faith.ritualCooldownUntilDay)) {
     if (typeof untilDay !== 'number' || !Number.isFinite(untilDay) || untilDay <= currentDay) {
@@ -3870,16 +3922,47 @@ function pruneIdeoligionInPlace(s: GameState, faith: IdeoligionFaithState): void
   if (faith.activeRitualBuff && currentDay > faith.activeRitualBuff.expiresDay) {
     faith.activeRitualBuff = null;
   }
+  if (faith.matriarch?.activeProphecy?.resolved) {
+    faith.matriarch.activeProphecy = null;
+  }
   const entries = Object.entries(faith.colonists);
-  if (entries.length > 14) {
-    const livingIds = new Set<string>();
-    for (const p of s.pawns ?? []) {
-      if (p.faction === 'colony' && !p.dead) livingIds.add(p.id);
+  const livingIds = new Set<string>();
+  for (const p of s.pawns ?? []) {
+    if (p.faction === 'colony' && !p.dead) livingIds.add(p.id);
+  }
+  const hasLivingColony = livingIds.size > 0;
+
+  if (aggressivePrune) {
+    for (const [id, cf] of entries) {
+      if (hasLivingColony && !livingIds.has(id)) {
+        delete faith.colonists[id];
+        continue;
+      }
+      cf.certainty = Math.max(0, Math.min(100, Math.round(cf.certainty)));
+      cf.worshipNeed = Math.max(0, Math.min(100, Math.round(cf.worshipNeed)));
+      cf.lastWorshipDay = Math.max(0, Math.floor(cf.lastWorshipDay));
     }
+  } else if (entries.length > 14 && hasLivingColony) {
     for (const [id, cf] of entries) {
       if (!livingIds.has(id) && !cf.role) {
         delete faith.colonists[id];
       }
+    }
+  }
+}
+
+function trimIdeoligionStage2InPlace(s: GameState, faith: IdeoligionFaithState): void {
+  pruneIdeoligionInPlace(s, faith, true);
+  // Preserve 100% of specialist roles, rival-creed colonists, and core creed/Matriarch state;
+  // cap redundant default-creed non-specialist entries to 4 (re-registered automatically on next day).
+  const entries = Object.entries(faith.colonists).sort((a, b) => a[0].localeCompare(b[0]));
+  let keptDefault = 0;
+  for (const [id, cf] of entries) {
+    const isSpecial = Boolean(cf.role) || cf.creedId !== faith.colonyCreed;
+    if (isSpecial) continue;
+    keptDefault += 1;
+    if (keptDefault > 4) {
+      delete faith.colonists[id];
     }
   }
 }
@@ -4222,6 +4305,648 @@ export function setLiveOffensiveAssault(
   return assault;
 }
 
+const LIVING_EXPANSION_STAGE1_THRESHOLD_BYTES = 7600;
+const LIVING_EXPANSION_STAGE2_THRESHOLD_BYTES = 9200;
+const LIVING_EXPANSION_HARD_TARGET_BYTES = 9500;
+const LIVING_EXPANSION_UTF8_ENCODER = new TextEncoder();
+
+function getLivingExpansionByteLength(obj: unknown): number {
+  return LIVING_EXPANSION_UTF8_ENCODER.encode(JSON.stringify(obj)).length;
+}
+
+function copyAlienAscensionMeta(
+  prev: CompactLiveAlienAscensionSave | undefined,
+  next: CompactLiveAlienAscensionSave
+): CompactLiveAlienAscensionSave {
+  if (!prev) return next;
+  const prevRec = prev as unknown as Record<string, unknown>;
+  const nextRec = next as unknown as Record<string, unknown>;
+  if (typeof prevRec.lr === 'number' && Number.isFinite(prevRec.lr)) {
+    nextRec.lr = Math.max(0, Math.floor(prevRec.lr));
+  }
+  if (typeof prevRec.lk === 'number' && Number.isFinite(prevRec.lk)) {
+    nextRec.lk = Math.max(0, Math.floor(prevRec.lk));
+  }
+  if (typeof prevRec.lc === 'number' && Number.isFinite(prevRec.lc) && prevRec.lc > 0) {
+    nextRec.lc = Math.max(1, Math.floor(prevRec.lc));
+  }
+  return next;
+}
+
+function cloneDomesticEconomy(econ: DomesticEconomyState): DomesticEconomyState {
+  return {
+    ...econ,
+    marketPrices: { ...econ.marketPrices },
+    wallets: { ...econ.wallets },
+    marketCapSaturation: { ...econ.marketCapSaturation },
+    dailyLedger: {
+      ...econ.dailyLedger,
+      goodsBoughtByType: { ...econ.dailyLedger.goodsBoughtByType },
+    },
+  };
+}
+
+function cloneIdeoligionFaith(faith: IdeoligionFaithState): IdeoligionFaithState {
+  const clonedColonists: IdeoligionFaithState['colonists'] = {};
+  for (const [id, cf] of Object.entries(faith.colonists)) {
+    clonedColonists[id] = { ...cf };
+  }
+  return {
+    ...faith,
+    colonists: clonedColonists,
+    ritualCooldownUntilDay: { ...faith.ritualCooldownUntilDay },
+    matriarch: {
+      ...faith.matriarch,
+      activeProphecy: faith.matriarch.activeProphecy
+        ? { ...faith.matriarch.activeProphecy }
+        : null,
+    },
+    activeRitualBuff: faith.activeRitualBuff ? { ...faith.activeRitualBuff } : null,
+  };
+}
+
+/**
+ * Shared 2-stage deterministic `< 10 KB` budget diet for `livingExpansion` when all 20+
+ * subsystems + Exoplanet coexist.
+ * - Stage 1 (> 7600 B): Aggressive compaction across ALL heavy subsystems (`grandWorld`,
+ *   `federation`, `norlandCourt`, `townMemoirs`, `rivalGeopolitics`, `ideoligion`,
+ *   `dynastyInnov`, `commsOrbital`, `domesticEconomy`, `maritimePolitics`, `storyteller`,
+ *   `anomalyOdyssey`, `structuresTemp`, `offworld`, `alienAscension`).
+ * - Stage 2 (> 9200 B): History-only trim (chronicle/recent arrays to last 1 entry while
+ *   keeping 100% of active entities, unlocked techs, empires, daughter colonies, rooms & stats).
+ * - CRITICAL: NEVER trims `target.aiMind` (Suite 238 asserts Steward AI Mind thoughts remain intact).
+ */
+function applyLivingExpansionBudgetDiet(
+  s: GameState,
+  target: LivingExpansionStorage,
+  opts: { forceStage1?: boolean; forceStage2?: boolean; maxBytes?: number } = {}
+): void {
+  const hardTarget = opts.maxBytes ?? LIVING_EXPANSION_HARD_TARGET_BYTES;
+  let bytes = getLivingExpansionByteLength(target);
+
+  // Stage 1 (> 7600 B): Standard aggressive compaction across ALL heavy subsystems (NEVER aiMind)
+  if (opts.forceStage1 || bytes > LIVING_EXPANSION_STAGE1_THRESHOLD_BYTES) {
+    if (target.grandWorld) {
+      target.grandWorld = encodeCompactGrandWorldForSave(getLiveGrandWorld(s), true);
+    }
+    if (target.federation) {
+      target.federation = encodeCompactFederationForSave(getLiveFederationState(s), true);
+    }
+    if (target.norlandCourt) {
+      target.norlandCourt = encodeCompactNorlandCourtForSave(getLiveNorlandCourtState(s), true);
+    }
+    if (target.townMemoirs) {
+      const decoded = decodeCompactTownMemoirsFromSave(target.townMemoirs);
+      if (decoded) {
+        target.townMemoirs = encodeCompactTownMemoirsForSave(
+          decoded,
+          getPersistedTownMemoirsDay(target.townMemoirs, decoded),
+          true
+        );
+      }
+    }
+    if (target.rivalGeopolitics) {
+      const decoded = decodeCompactRivalGeopoliticsFromSave(target.rivalGeopolitics);
+      if (decoded) {
+        target.rivalGeopolitics = encodeCompactRivalGeopoliticsForSave(
+          decoded,
+          getPersistedRivalGeopoliticsDay(target.rivalGeopolitics, decoded),
+          true
+        );
+      }
+    }
+    if (target.ideoligion) {
+      const faithCopy = cloneIdeoligionFaith(target.ideoligion);
+      pruneIdeoligionInPlace(s, faithCopy, true);
+      target.ideoligion = faithCopy;
+    }
+    if (target.dynastyInnov) {
+      target.dynastyInnov = encodeCompactDynastyInnovForSave(target.dynastyInnov, true, false);
+    }
+    if (target.commsOrbital) {
+      target.commsOrbital = encodeCompactCommsOrbitalForSave(getLiveCommsOrbitalState(s), true);
+    }
+    if (target.domesticEconomy) {
+      const econCopy = cloneDomesticEconomy(target.domesticEconomy);
+      pruneDomesticEconomyInPlace(s, econCopy, true);
+      target.domesticEconomy = econCopy;
+    }
+    if (target.maritimePolitics) {
+      const decoded = decodeCompactMaritimePoliticsFromSave(target.maritimePolitics);
+      if (decoded) {
+        target.maritimePolitics = encodeCompactMaritimePoliticsForSave(
+          decoded.state,
+          decoded.colonyBooks,
+          true
+        );
+      }
+    }
+    if (target.storyteller) {
+      const decoded = decodeCompactStorytellerFromSave(target.storyteller);
+      if (decoded) {
+        target.storyteller = encodeCompactStorytellerForSave(decoded, true);
+      }
+    }
+    if (target.anomalyOdyssey) {
+      target.anomalyOdyssey = encodeCompactAnomalyOdysseyForSave(
+        getLiveAnomalyOdysseyState(s),
+        true
+      );
+    }
+    if (target.structuresTemp) {
+      target.structuresTemp = encodeCompactStructuresTempForSave(
+        getLiveStructuresTempState(s),
+        true
+      );
+    }
+    if (target.offworld) {
+      const decoded = decodeCompactOffworldFromSave(target.offworld);
+      if (decoded) {
+        target.offworld = encodeCompactOffworldForSave(decoded, true);
+      }
+    }
+    if (target.alienAscension) {
+      const prevAa = target.alienAscension;
+      const decoded = decodeCompactAlienAscensionFromSave(prevAa);
+      if (decoded) {
+        target.alienAscension = copyAlienAscensionMeta(
+          prevAa,
+          encodeCompactAlienAscensionForSave(decoded, true)
+        );
+      }
+    }
+    bytes = getLivingExpansionByteLength(target);
+  }
+
+  // Stage 2 (> 9200 B): History-only trim across all heavy subsystems (NEVER aiMind, 100% active state intact)
+  if (opts.forceStage2 || bytes > LIVING_EXPANSION_STAGE2_THRESHOLD_BYTES) {
+    if (target.grandWorld && Array.isArray(target.grandWorld.ch)) {
+      target.grandWorld = {
+        ...target.grandWorld,
+        ch: target.grandWorld.ch.slice(-1).map((row) => [
+          row[0],
+          row[1],
+          row[2],
+          typeof row[3] === 'string' && row[3].length > 60 ? row[3].slice(0, 60).trim() : row[3],
+          row[4],
+          row[5],
+        ]),
+      };
+    }
+    if (target.federation) {
+      const fed = getLiveFederationState(s);
+      target.federation = serializeFederationState({
+        ...fed,
+        convoys: fed.convoys.filter((c) => c.status === 'in_transit'),
+        receipts: fed.receipts.slice(-1),
+        raids: [
+          ...fed.raids.filter((r) => r.status === 'marching'),
+          ...fed.raids.filter((r) => r.status !== 'marching').slice(-1),
+        ],
+        votes: fed.votes.slice(-1),
+        crises: fed.crises.filter((c) => c.status === 'active'),
+        chronicle: fed.chronicle.slice(-1),
+      });
+    }
+    if (target.norlandCourt) {
+      const nc = target.norlandCourt;
+      target.norlandCourt = {
+        ...nc,
+        b: Array.isArray(nc.b)
+          ? nc.b.slice(-4).map((bk) => ({
+              ...bk,
+              t: typeof bk.t === 'string' && bk.t.length > 24 ? bk.t.slice(0, 24).trim() : bk.t,
+            }))
+          : nc.b,
+        ...(Array.isArray(nc.dp) ? { dp: nc.dp.slice(-2) } : {}),
+        ...(Array.isArray(nc.ch)
+          ? { ch: nc.ch.slice(-1).map((line) => String(line).slice(0, 56).trim()) }
+          : {}),
+      };
+    }
+    if (target.townMemoirs) {
+      const tm = target.townMemoirs;
+      const p = tm.p && typeof tm.p === 'object' ? { ...tm.p } : undefined;
+      if (p) {
+        if (Array.isArray(p.ch)) {
+          p.ch = p.ch.slice(-1).map((row) =>
+            Array.isArray(row) && typeof row[2] === 'string' && row[2].length > 48
+              ? [row[0], row[1], row[2].slice(0, 48).trim()]
+              : row
+          );
+        }
+        if (Array.isArray(p.lm)) {
+          p.lm = p.lm.slice(0, 8).map((row) => {
+            if (!Array.isArray(row) || !Array.isArray(row[5])) return row;
+            const chList = (row[5] as unknown[]).slice(0, 2).map((ch) =>
+              Array.isArray(ch) && typeof ch[2] === 'string' && ch[2].length > 16
+                ? [ch[0], ch[1], ch[2].slice(0, 16).trim()]
+                : ch
+            );
+            const nextRow = [...row];
+            nextRow[5] = chList;
+            return nextRow;
+          });
+        }
+        if (Array.isArray(p.mh)) {
+          p.mh = p.mh.slice(0, 4).map((row) => {
+            if (!Array.isArray(row) || typeof row[6] !== 'string' || row[6].length <= 24) return row;
+            const nextRow = [...row];
+            nextRow[6] = row[6].slice(0, 24).trim();
+            return nextRow;
+          });
+        }
+        target.townMemoirs = { ...tm, p };
+      }
+    }
+    if (target.rivalGeopolitics) {
+      const rg = target.rivalGeopolitics;
+      const p = rg.p && typeof rg.p === 'object' ? { ...rg.p } : undefined;
+      if (p) {
+        if (Array.isArray(p.ch)) {
+          p.ch = p.ch.slice(-1).map((row) =>
+            Array.isArray(row) && typeof row[2] === 'string' && row[2].length > 48
+              ? [row[0], row[1], row[2].slice(0, 48).trim()]
+              : row
+          );
+        }
+        if (Array.isArray(p.am)) {
+          p.am = p.am.slice(-1).map((row) =>
+            Array.isArray(row) && typeof row[1] === 'string' && row[1].length > 42
+              ? [row[0], row[1].slice(0, 42).trim()]
+              : row
+          );
+        }
+        target.rivalGeopolitics = { ...rg, p };
+      }
+    }
+    if (target.ideoligion) {
+      const faithCopy = cloneIdeoligionFaith(target.ideoligion);
+      trimIdeoligionStage2InPlace(s, faithCopy);
+      target.ideoligion = faithCopy;
+    }
+    if (target.dynastyInnov) {
+      target.dynastyInnov = encodeCompactDynastyInnovForSave(target.dynastyInnov, true, true);
+    }
+    if (target.commsOrbital) {
+      const co = getLiveCommsOrbitalState(s);
+      target.commsOrbital = serializeCommsOrbitalPodsState({
+        ...co,
+        tradeReceipts: co.tradeReceipts.slice(-1),
+        factionCalls: co.factionCalls.slice(-1),
+        podMissions: co.podMissions.slice(-1),
+        chronicle: co.chronicle.slice(-1),
+      });
+    }
+    if (target.domesticEconomy) {
+      const econCopy = cloneDomesticEconomy(target.domesticEconomy);
+      trimDomesticEconomyStage2InPlace(s, econCopy);
+      target.domesticEconomy = econCopy;
+    }
+    if (target.maritimePolitics && target.maritimePolitics.p && typeof target.maritimePolitics.p === 'object') {
+      const mpP = { ...target.maritimePolitics.p };
+      if (Array.isArray(mpP.ch)) {
+        mpP.ch = mpP.ch.slice(-1).map((row) =>
+          Array.isArray(row) && typeof row[2] === 'string' && row[2].length > 48
+            ? [row[0], row[1], row[2].slice(0, 48).trim()]
+            : row
+        );
+      }
+      if (Array.isArray(mpP.al)) {
+        mpP.al = mpP.al.slice(-1);
+      }
+      target.maritimePolitics = { ...target.maritimePolitics, p: mpP };
+    }
+    if (target.storyteller && target.storyteller.p && typeof target.storyteller.p === 'object') {
+      const stP = { ...target.storyteller.p };
+      if (Array.isArray(stP.ch)) {
+        stP.ch = stP.ch.slice(-1).map((row) =>
+          Array.isArray(row)
+            ? [
+                row[0],
+                typeof row[1] === 'string' && row[1].length > 28 ? row[1].slice(0, 28).trim() : row[1],
+                typeof row[2] === 'string' && row[2].length > 48 ? row[2].slice(0, 48).trim() : row[2],
+              ]
+            : row
+        );
+      }
+      target.storyteller = { ...target.storyteller, p: stP };
+    }
+    if (target.anomalyOdyssey) {
+      const ao = getLiveAnomalyOdysseyState(s);
+      target.anomalyOdyssey = serializeAnomalyOdysseyState({
+        ...ao,
+        recentIncidents: ao.recentIncidents.slice(-1),
+        recentExpeditions: ao.recentExpeditions.slice(-1),
+        chronicle: ao.chronicle.slice(-1).map((entry) => ({
+          ...entry,
+          text: entry.text.length > 56 ? entry.text.slice(0, 56).trim() : entry.text,
+        })),
+      });
+    }
+    if (target.structuresTemp) {
+      const stTemp = getLiveStructuresTempState(s);
+      target.structuresTemp = serializeStructuresTempState({
+        ...stTemp,
+        chronicle: stTemp.chronicle.slice(-1).map((entry) => ({
+          ...entry,
+          text: entry.text.length > 56 ? entry.text.slice(0, 56).trim() : entry.text,
+        })),
+      });
+    }
+    if (target.offworld && target.offworld.p && typeof target.offworld.p === 'object') {
+      const owP = { ...target.offworld.p };
+      if (Array.isArray(owP.ch)) {
+        owP.ch = owP.ch.slice(-1).map((row) =>
+          Array.isArray(row) && typeof row[2] === 'string' && row[2].length > 48
+            ? [row[0], row[1], row[2].slice(0, 48).trim()]
+            : row
+        );
+      }
+      if (Array.isArray(owP.la) && owP.la.length > 2) {
+        owP.la = owP.la.slice(-2);
+      }
+      target.offworld = { ...target.offworld, p: owP };
+    }
+    if (target.alienAscension && target.alienAscension.p && typeof target.alienAscension.p === 'object') {
+      const aaP = { ...target.alienAscension.p };
+      if (Array.isArray(aaP.ch)) {
+        aaP.ch = aaP.ch.slice(-1);
+      }
+      if (Array.isArray(aaP.pr)) {
+        aaP.pr = aaP.pr.slice(-1);
+      }
+      target.alienAscension = { ...target.alienAscension, p: aaP };
+    }
+    bytes = getLivingExpansionByteLength(target);
+  }
+
+  // Stage 2B final history-only guard (only if still > 9500 B even after Stage 2):
+  // Trim optional pure-prose chronicle arrays in deterministic order until <= 9200 B;
+  // NEVER touches aiMind, active entities, unlocked techs, or core counters.
+  if (bytes > hardTarget) {
+    const clearSteps: Array<() => void> = [
+      () => {
+        if (target.structuresTemp && Array.isArray((target.structuresTemp as unknown as { c?: unknown[] }).c)) {
+          target.structuresTemp = {
+            ...(target.structuresTemp as unknown as Record<string, unknown>),
+            c: [],
+          } as unknown as CompactStructuresTempSave;
+        }
+      },
+      () => {
+        if (target.anomalyOdyssey && Array.isArray((target.anomalyOdyssey as unknown as { ch?: unknown[] }).ch)) {
+          target.anomalyOdyssey = {
+            ...(target.anomalyOdyssey as unknown as Record<string, unknown>),
+            ch: [],
+          } as unknown as SerializedAnomalyOdysseyStateV1;
+        }
+      },
+      () => {
+        if (target.storyteller?.p && Array.isArray(target.storyteller.p.ch) && target.storyteller.p.ch.length > 1) {
+          target.storyteller = {
+            ...target.storyteller,
+            p: { ...target.storyteller.p, ch: target.storyteller.p.ch.slice(-1) },
+          };
+        }
+      },
+      () => {
+        if (target.maritimePolitics?.p && Array.isArray(target.maritimePolitics.p.ch)) {
+          target.maritimePolitics = { ...target.maritimePolitics, p: { ...target.maritimePolitics.p, ch: [] } };
+        }
+      },
+      () => {
+        if (target.commsOrbital && Array.isArray((target.commsOrbital as unknown as { c?: unknown[] }).c)) {
+          target.commsOrbital = {
+            ...(target.commsOrbital as unknown as Record<string, unknown>),
+            c: [],
+          } as unknown as CompactCommsOrbitalPodsSave;
+        }
+      },
+      () => {
+        if (target.norlandCourt && Array.isArray(target.norlandCourt.ch)) {
+          const nextNc = { ...target.norlandCourt };
+          delete nextNc.ch;
+          target.norlandCourt = nextNc;
+        }
+      },
+      () => {
+        if (target.rivalGeopolitics?.p && Array.isArray(target.rivalGeopolitics.p.am)) {
+          target.rivalGeopolitics = { ...target.rivalGeopolitics, p: { ...target.rivalGeopolitics.p, am: [] } };
+        }
+      },
+      () => {
+        if (target.rivalGeopolitics?.p && Array.isArray(target.rivalGeopolitics.p.ch)) {
+          target.rivalGeopolitics = { ...target.rivalGeopolitics, p: { ...target.rivalGeopolitics.p, ch: [] } };
+        }
+      },
+      () => {
+        if (target.townMemoirs?.p && Array.isArray(target.townMemoirs.p.ch)) {
+          target.townMemoirs = { ...target.townMemoirs, p: { ...target.townMemoirs.p, ch: [] } };
+        }
+      },
+      () => {
+        if (target.offworld?.p && Array.isArray(target.offworld.p.ch)) {
+          target.offworld = { ...target.offworld, p: { ...target.offworld.p, ch: [] } };
+        }
+      },
+      () => {
+        if (target.federation && Array.isArray((target.federation as unknown as { cr?: unknown[] }).cr)) {
+          target.federation = {
+            ...(target.federation as unknown as Record<string, unknown>),
+            cr: [],
+          } as unknown as CompactFederationSave;
+        }
+      },
+      () => {
+        if (target.grandWorld && Array.isArray(target.grandWorld.ch)) {
+          target.grandWorld = { ...target.grandWorld, ch: [] };
+        }
+      },
+      () => {
+        if (target.townMemoirs?.p && Array.isArray(target.townMemoirs.p.lm)) {
+          const nextLm = (target.townMemoirs.p.lm as unknown[]).slice(0, 4).map((row) => {
+            if (!Array.isArray(row) || !Array.isArray(row[5])) return row;
+            const nextRow = [...row];
+            nextRow[5] = (row[5] as unknown[]).slice(0, 1).map((ch) =>
+              Array.isArray(ch) ? [ch[0], ch[1], ''] : ch
+            );
+            return nextRow;
+          });
+          target.townMemoirs = { ...target.townMemoirs, p: { ...target.townMemoirs.p, lm: nextLm } };
+        }
+      },
+      () => {
+        if (target.offworld?.p && Array.isArray(target.offworld.p.la) && target.offworld.p.la.length > 1) {
+          target.offworld = { ...target.offworld, p: { ...target.offworld.p, la: target.offworld.p.la.slice(-1) } };
+        }
+      },
+      () => {
+        if (target.commsOrbital) {
+          const co = target.commsOrbital as unknown as Record<string, unknown>;
+          target.commsOrbital = { ...co, tr: [], fc: [], pm: [] } as unknown as CompactCommsOrbitalPodsSave;
+        }
+      },
+      () => {
+        if (target.anomalyOdyssey) {
+          const ao = target.anomalyOdyssey as unknown as Record<string, unknown>;
+          target.anomalyOdyssey = { ...ao, inc: [], exp: [] } as unknown as SerializedAnomalyOdysseyStateV1;
+        }
+      },
+      () => {
+        if (target.maritimePolitics?.p && Array.isArray(target.maritimePolitics.p.al)) {
+          target.maritimePolitics = { ...target.maritimePolitics, p: { ...target.maritimePolitics.p, al: [] } };
+        }
+      },
+      () => {
+        if (target.federation) {
+          const f = target.federation as unknown as Record<string, unknown>;
+          target.federation = { ...f, rc: [], vt: [] } as unknown as CompactFederationSave;
+        }
+      },
+      () => {
+        if (target.norlandCourt) {
+          const nextNc = { ...target.norlandCourt };
+          delete nextNc.dp;
+          if (Array.isArray(nextNc.m)) {
+            nextNc.m = nextNc.m.filter((md) => md.e >= nextNc.d);
+          }
+          if (Array.isArray(nextNc.b)) {
+            nextNc.b = nextNc.b.map((bk) => ({
+              ...bk,
+              t: typeof bk.t === 'string' && bk.t.length > 16 ? bk.t.slice(0, 16).trim() : bk.t,
+              m: Array.isArray(bk.m) ? bk.m.slice(0, 2) : bk.m,
+            }));
+          }
+          target.norlandCourt = nextNc;
+        }
+      },
+      () => {
+        if (target.dynastyInnov) {
+          // Preserve 100% of children (`c`) and counters (`tw`/`tg`/`tb`), only trim marriage history log & old innovations
+          const activeOrLatestInnov = target.dynastyInnov.i.filter((inv) => inv.st === 1);
+          const keptInnovs =
+            activeOrLatestInnov.length > 0
+              ? activeOrLatestInnov.slice(-2)
+              : target.dynastyInnov.i.slice(-1);
+          target.dynastyInnov = {
+            ...target.dynastyInnov,
+            m: [],
+            i: keptInnovs,
+          };
+        }
+      },
+      () => {
+        if (target.ideoligion) {
+          const faithCopy = cloneIdeoligionFaith(target.ideoligion);
+          const entries = Object.entries(faithCopy.colonists).sort((a, b) => a[0].localeCompare(b[0]));
+          let keptDefault = 0;
+          for (const [id, cf] of entries) {
+            if (Boolean(cf.role) || cf.creedId !== faithCopy.colonyCreed) continue;
+            keptDefault += 1;
+            if (keptDefault > 2) {
+              delete faithCopy.colonists[id];
+            }
+          }
+          target.ideoligion = faithCopy;
+        }
+      },
+      () => {
+        if (target.storyteller?.p) {
+          const stP = { ...target.storyteller.p };
+          if (Array.isArray(stP.rh) && stP.rh.length > 1) stP.rh = stP.rh.slice(-1);
+          target.storyteller = { ...target.storyteller, p: stP };
+        }
+      },
+      () => {
+        if (target.townMemoirs?.p && Array.isArray(target.townMemoirs.p.mh) && target.townMemoirs.p.mh.length > 2) {
+          target.townMemoirs = {
+            ...target.townMemoirs,
+            p: { ...target.townMemoirs.p, mh: target.townMemoirs.p.mh.slice(-2) },
+          };
+        }
+      },
+      () => {
+        if (target.alienAscension?.p && Array.isArray(target.alienAscension.p.ch)) {
+          target.alienAscension = {
+            ...target.alienAscension,
+            p: { ...target.alienAscension.p, ch: [], pr: [] },
+          };
+        }
+      },
+      () => {
+        if (target.townMemoirs?.p && Array.isArray(target.townMemoirs.p.lm) && target.townMemoirs.p.lm.length > 2) {
+          target.townMemoirs = {
+            ...target.townMemoirs,
+            p: { ...target.townMemoirs.p, lm: target.townMemoirs.p.lm.slice(0, 2) },
+          };
+        }
+      },
+      () => {
+        if (target.domesticEconomy && typeof target.domesticEconomy === 'object') {
+          const econCopy = cloneDomesticEconomy(target.domesticEconomy);
+          const entries = Object.entries(econCopy.wallets).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+          if (entries.length > 4) {
+            const topWallets: Record<string, number> = {};
+            for (const [k, v] of entries.slice(0, 4)) topWallets[k] = v;
+            econCopy.wallets = topWallets;
+            target.domesticEconomy = econCopy;
+          }
+        }
+      },
+      () => {
+        if (target.dynastyInnov && target.dynastyInnov.i.length > 1) {
+          target.dynastyInnov = {
+            ...target.dynastyInnov,
+            i: target.dynastyInnov.i.slice(-1),
+          };
+        }
+      },
+      () => {
+        if (target.norlandCourt && Array.isArray(target.norlandCourt.b) && target.norlandCourt.b.length > 2) {
+          target.norlandCourt = {
+            ...target.norlandCourt,
+            b: target.norlandCourt.b.slice(-2),
+          };
+        }
+      },
+      () => {
+        if (target.townMemoirs?.p && Array.isArray(target.townMemoirs.p.lm) && target.townMemoirs.p.lm.length > 1) {
+          target.townMemoirs = {
+            ...target.townMemoirs,
+            p: { ...target.townMemoirs.p, lm: target.townMemoirs.p.lm.slice(0, 1) },
+          };
+        }
+      },
+      () => {
+        if (target.storyteller?.p && Array.isArray(target.storyteller.p.ch) && target.storyteller.p.ch.length > 0) {
+          target.storyteller = {
+            ...target.storyteller,
+            p: {
+              ...target.storyteller.p,
+              ch: target.storyteller.p.ch.slice(-1).map((row) =>
+                Array.isArray(row)
+                  ? [
+                      row[0],
+                      typeof row[1] === 'string' && row[1].length > 20 ? row[1].slice(0, 20).trim() : row[1],
+                      typeof row[2] === 'string' && row[2].length > 28 ? row[2].slice(0, 28).trim() : row[2],
+                    ]
+                  : row
+              ),
+            },
+          };
+        }
+      },
+    ];
+    const stopTarget = Math.min(LIVING_EXPANSION_STAGE2_THRESHOLD_BYTES, hardTarget);
+    for (const step of clearSteps) {
+      step();
+      bytes = getLivingExpansionByteLength(target);
+      if (bytes <= stopTarget) break;
+    }
+  }
+}
+
 /**
  * Produces a strictly size-bounded copy of `state.livingExpansion` for save-time compaction
  * (keeps full Autopilot saves strictly < 120 KB). Pure read-only with respect to `state`.
@@ -4251,35 +4976,13 @@ export function compactLivingExpansionMetadata(
     out.professionsByColonist = { ...exp.professionsByColonist };
   }
   if (exp.domesticEconomy) {
-    const econCopy: DomesticEconomyState = {
-      ...exp.domesticEconomy,
-      marketPrices: { ...exp.domesticEconomy.marketPrices },
-      wallets: { ...exp.domesticEconomy.wallets },
-      marketCapSaturation: { ...exp.domesticEconomy.marketCapSaturation },
-      dailyLedger: {
-        ...exp.domesticEconomy.dailyLedger,
-        goodsBoughtByType: { ...exp.domesticEconomy.dailyLedger.goodsBoughtByType },
-      },
-    };
-    pruneDomesticEconomyInPlace(s, econCopy);
+    const econCopy = cloneDomesticEconomy(exp.domesticEconomy);
+    pruneDomesticEconomyInPlace(s, econCopy, aggressivePrune);
     out.domesticEconomy = econCopy;
   }
   if (exp.ideoligion) {
-    const faithCopy: IdeoligionFaithState = {
-      ...exp.ideoligion,
-      colonists: { ...exp.ideoligion.colonists },
-      ritualCooldownUntilDay: { ...exp.ideoligion.ritualCooldownUntilDay },
-      matriarch: {
-        ...exp.ideoligion.matriarch,
-        activeProphecy: exp.ideoligion.matriarch.activeProphecy
-          ? { ...exp.ideoligion.matriarch.activeProphecy }
-          : null,
-      },
-      activeRitualBuff: exp.ideoligion.activeRitualBuff
-        ? { ...exp.ideoligion.activeRitualBuff }
-        : null,
-    };
-    pruneIdeoligionInPlace(s, faithCopy);
+    const faithCopy = cloneIdeoligionFaith(exp.ideoligion);
+    pruneIdeoligionInPlace(s, faithCopy, aggressivePrune);
     out.ideoligion = faithCopy;
   }
   if (exp.offensiveAssault) {
@@ -4323,7 +5026,7 @@ export function compactLivingExpansionMetadata(
     out.cityQuarters = encodeCompactCityQuartersForSave(exp.cityQuarters);
   }
   if (exp.dynastyInnov) {
-    out.dynastyInnov = encodeCompactDynastyInnovForSave(exp.dynastyInnov);
+    out.dynastyInnov = encodeCompactDynastyInnovForSave(exp.dynastyInnov, aggressivePrune, false);
   }
   if (exp.maritimePolitics) {
     const decoded = decodeCompactMaritimePoliticsFromSave(exp.maritimePolitics);
@@ -4338,7 +5041,10 @@ export function compactLivingExpansionMetadata(
   if (exp.alienAscension) {
     const decoded = decodeCompactAlienAscensionFromSave(exp.alienAscension);
     if (decoded) {
-      out.alienAscension = encodeCompactAlienAscensionForSave(decoded, aggressivePrune);
+      out.alienAscension = copyAlienAscensionMeta(
+        exp.alienAscension,
+        encodeCompactAlienAscensionForSave(decoded, aggressivePrune)
+      );
     }
   }
   if (exp.storyteller) {
@@ -4352,6 +5058,18 @@ export function compactLivingExpansionMetadata(
     if (decoded) {
       out.offworld = encodeCompactOffworldForSave(decoded, aggressivePrune);
     }
+  }
+  if (exp.activeExoplanet) {
+    out.activeExoplanet = { ...exp.activeExoplanet };
+  }
+  if (exp.exoplanetRuntime) {
+    out.exoplanetRuntime = { ...exp.exoplanetRuntime };
+  }
+  if (exp.alienTech) {
+    out.alienTech = { ...exp.alienTech };
+  }
+  if (exp.exoplanetCarryover) {
+    out.exoplanetCarryover = { ...exp.exoplanetCarryover };
   }
   if (exp.townMemoirs) {
     const decoded = decodeCompactTownMemoirsFromSave(exp.townMemoirs);
@@ -4374,39 +5092,16 @@ export function compactLivingExpansionMetadata(
     }
   }
 
-  // Keep combined livingExpansion metadata comfortably below the 10 KB budget
-  // when all 20+ late-game subsystems coexist on Day 61+ saves without dropping state.
-  if (!aggressivePrune && JSON.stringify(out).length > 8600) {
-    if (exp.grandWorld) {
-      out.grandWorld = encodeCompactGrandWorldForSave(getLiveGrandWorld(s), true);
-    }
-    if (exp.federation) {
-      out.federation = encodeCompactFederationForSave(getLiveFederationState(s), true);
-    }
-    if (exp.norlandCourt) {
-      out.norlandCourt = encodeCompactNorlandCourtForSave(getLiveNorlandCourtState(s), true);
-    }
-    if (exp.townMemoirs) {
-      const decoded = decodeCompactTownMemoirsFromSave(exp.townMemoirs);
-      if (decoded) {
-        out.townMemoirs = encodeCompactTownMemoirsForSave(
-          decoded,
-          getPersistedTownMemoirsDay(exp.townMemoirs, decoded),
-          true
-        );
-      }
-    }
-    if (exp.rivalGeopolitics) {
-      const decoded = decodeCompactRivalGeopoliticsFromSave(exp.rivalGeopolitics);
-      if (decoded) {
-        out.rivalGeopolitics = encodeCompactRivalGeopoliticsForSave(
-          decoded,
-          getPersistedRivalGeopoliticsDay(exp.rivalGeopolitics, decoded),
-          true
-        );
-      }
-    }
-  }
+  // Keep combined livingExpansion metadata strictly < 9.6 KB (< 10 KB) when all 20+
+  // late-game subsystems + Exoplanet coexist without touching live aiMind in automatic mode.
+  const expBytes = getLivingExpansionByteLength(exp);
+  applyLivingExpansionBudgetDiet(s, out, {
+    forceStage1: aggressivePrune,
+    forceStage2: aggressivePrune && getLivingExpansionByteLength(out) > expBytes,
+    maxBytes: aggressivePrune
+      ? Math.min(LIVING_EXPANSION_HARD_TARGET_BYTES, expBytes)
+      : LIVING_EXPANSION_HARD_TARGET_BYTES,
+  });
 
   return out;
 }
@@ -13700,8 +14395,29 @@ function spawnGraduatedDynastyAdultPawn(
 }
 
 function encodeCompactDynastyInnovForSave(
-  raw: CompactLiveDynastyInnovSave
+  raw: CompactLiveDynastyInnovSave,
+  aggressivePrune = false,
+  stage2 = false
 ): CompactLiveDynastyInnovSave {
+  const maxMarriages = stage2 ? 1 : aggressivePrune ? 2 : 3;
+  const maxInnovations = stage2 ? 2 : 3;
+  const byteBudget = stage2 ? 640 : aggressivePrune ? 820 : LIVE_DYNASTY_INNOV_MAX_BYTES;
+  const rawChildren = Array.isArray(raw.c) ? raw.c : [];
+  const selectedChildren = rawChildren.slice(-3);
+
+  const rawInnovs = Array.isArray(raw.i) ? raw.i : [];
+  let selectedInnovs = rawInnovs.slice(-maxInnovations);
+  if (aggressivePrune && rawInnovs.length > maxInnovations) {
+    const activeInnovs = rawInnovs.filter((e) => e.st === 1);
+    const unlockedInnovs = rawInnovs.filter((e) => e.st === 2);
+    const proposedInnovs = rawInnovs.filter((e) => e.st !== 1 && e.st !== 2);
+    selectedInnovs = [
+      ...activeInnovs,
+      ...unlockedInnovs.slice(-maxInnovations),
+      ...proposedInnovs.slice(-1),
+    ].slice(0, maxInnovations);
+  }
+
   const out: CompactLiveDynastyInnovSave = {
     v: LIVE_DYNASTY_INNOV_SAVE_VERSION,
     d: Math.max(1, Math.floor(raw.d || 1)),
@@ -13709,17 +14425,17 @@ function encodeCompactDynastyInnovForSave(
     tw: Math.max(0, Math.floor(raw.tw || 0)),
     tg: Math.max(0, Math.floor(raw.tg || 0)),
     tb: Math.max(0, Math.floor(raw.tb || 0)),
-    m: (Array.isArray(raw.m) ? raw.m.slice(-3) : []).map((entry) => ({
+    m: (Array.isArray(raw.m) ? raw.m.slice(-maxMarriages) : []).map((entry) => ({
       id: String(entry.id || 'w1').slice(0, 12),
       a: String(entry.a || '').slice(0, 24),
-      an: sanitizePlainLabel(String(entry.an || 'Colonist'), 18),
+      an: sanitizePlainLabel(String(entry.an || 'Colonist'), stage2 ? 14 : 18),
       b: String(entry.b || '').slice(0, 24),
-      bn: sanitizePlainLabel(String(entry.bn || 'Colonist'), 18),
+      bn: sanitizePlainLabel(String(entry.bn || 'Colonist'), stage2 ? 14 : 18),
       d: Math.max(1, Math.floor(entry.d || 1)),
-      h: sanitizePlainLabel(String(entry.h || 'Founders House'), 22),
-      v: sanitizePlainLabel(String(entry.v || 'Hearth Hall'), 18),
+      h: sanitizePlainLabel(String(entry.h || 'Founders House'), stage2 ? 14 : 22),
+      v: sanitizePlainLabel(String(entry.v || 'Hearth Hall'), stage2 ? 14 : 18),
     })),
-    c: (Array.isArray(raw.c) ? raw.c.slice(-3) : []).map((entry) => {
+    c: selectedChildren.map((entry) => {
       const sc = Math.max(0, Math.min(100, Math.round(entry.sc || 0)));
       const st = Math.max(0, Math.min(3, Math.floor(entry.st ?? computeChildStageRank(sc)))) as
         | 0
@@ -13729,12 +14445,12 @@ function encodeCompactDynastyInnovForSave(
       const item: CompactDynastyChildEntry = {
         id: String(entry.id || 'c1').slice(0, 12),
         n: sanitizePlainLabel(String(entry.n || 'Sora'), 16),
-        pa: sanitizePlainLabel(String(entry.pa || 'Parent'), 16),
-        pb: sanitizePlainLabel(String(entry.pb || 'Parent'), 16),
+        pa: sanitizePlainLabel(String(entry.pa || 'Parent'), stage2 ? 12 : 16),
+        pb: sanitizePlainLabel(String(entry.pb || 'Parent'), stage2 ? 12 : 16),
         bd: Math.max(1, Math.floor(entry.bd || 1)),
         st,
         sc,
-        tr: sanitizePlainLabel(String(entry.tr || 'Quick Learner'), 18),
+        tr: sanitizePlainLabel(String(entry.tr || 'Quick Learner'), stage2 ? 14 : 18),
       };
       if (typeof entry.m === 'string' && entry.m.length > 0) {
         item.m = entry.m.slice(0, 24);
@@ -13762,7 +14478,7 @@ function encodeCompactDynastyInnovForSave(
       }
       return item;
     }),
-    i: (Array.isArray(raw.i) ? raw.i.slice(-3) : []).map((entry) => {
+    i: selectedInnovs.map((entry) => {
       const pr = Math.max(0, Math.min(100, Math.round(entry.pr || 0)));
       const st = Math.max(0, Math.min(2, Math.floor(entry.st ?? (pr >= 100 ? 2 : 0)))) as
         | 0
@@ -13771,7 +14487,7 @@ function encodeCompactDynastyInnovForSave(
       const item: CompactColonyInnovationEntry = {
         id: String(entry.id || COLONY_INNOVATION_CATALOG[0].id).slice(0, 22),
         pid: String(entry.pid || '').slice(0, 24),
-        pn: sanitizePlainLabel(String(entry.pn || 'Colonist'), 18),
+        pn: sanitizePlainLabel(String(entry.pn || 'Colonist'), stage2 ? 14 : 18),
         d: Math.max(1, Math.floor(entry.d || 1)),
         st,
         pr,
@@ -13785,13 +14501,18 @@ function encodeCompactDynastyInnovForSave(
   };
 
   const encoder = new TextEncoder();
-  while (encoder.encode(JSON.stringify(out)).length >= LIVE_DYNASTY_INNOV_MAX_BYTES) {
-    if (out.i.length > 1) {
-      out.i.shift();
-    } else if (out.c.length > 1) {
-      out.c.shift();
-    } else if (out.m.length > 1) {
+  while (encoder.encode(JSON.stringify(out)).length >= byteBudget) {
+    if (out.m.length > (stage2 ? 0 : 1)) {
       out.m.shift();
+    } else if (out.i.length > 1) {
+      const dropInnovIdx = out.i.findIndex((inv) => inv.st !== 1);
+      if (dropInnovIdx >= 0) out.i.splice(dropInnovIdx, 1);
+      else out.i.shift();
+    } else if (
+      encoder.encode(JSON.stringify(out)).length >= LIVE_DYNASTY_INNOV_MAX_BYTES &&
+      out.c.length > 1
+    ) {
+      out.c.shift();
     } else {
       break;
     }
@@ -15397,6 +16118,9 @@ export function stepMaritimeTradePoliticsDaily(
 export const LIVE_ALIEN_ASCENSION_START_DAY = 10;
 export const LIVE_ALIEN_ASCENSION_SAVE_VERSION = 1;
 export const LIVE_ALIEN_ASCENSION_MAX_SAVE_BYTES = 1180;
+export const LIVE_MAJOR_RAID_SALVAGE_START_DAY = 14;
+export const LIVE_MAJOR_RAID_SALVAGE_MIN_DEFEATED_RAIDERS = 4;
+export const LIVE_MAJOR_RAID_SALVAGE_COOLDOWN_DAYS = 4;
 
 export interface CompactLiveAlienAscensionSave {
   v: 1;
@@ -15404,6 +16128,12 @@ export interface CompactLiveAlienAscensionSave {
   d: number;
   /** Compact serialized AlienTechAscensionState object (strictly < 1.2 KB). */
   p: Record<string, unknown>;
+  /** Last observed `state.raidsDefeated` cursor for Day 14+ major raid salvage tracking. */
+  lr?: number;
+  /** Last observed `state.stats.raidersDefeated` cursor for per-raid defeated raider count. */
+  lk?: number;
+  /** Last Day a Day 14+ major raid salvage artifact was recovered (4-day cooldown). */
+  lc?: number;
 }
 
 export interface LiveRaidAlienSalvageOptions {
@@ -15446,6 +16176,106 @@ export interface LiveAlienAscensionSnapshot {
   chronicleDigest: string;
   aiMindDigest: string;
   saveBytes: number;
+}
+
+const LIVE_ALIEN_BLUEPRINT_ALIASES: Readonly<Record<string, AlienBlueprintId>> = {
+  plasma_lance: 'phase_lance_rifle',
+  phase_lance: 'phase_lance_rifle',
+  plasma_lance_rifle: 'phase_lance_rifle',
+  xeno_forge: 'phase_lance_rifle',
+  xeno_forge_foundry: 'phase_lance_rifle',
+  singularity_cannon: 'singularity_arc_cannon',
+  arc_cannon: 'singularity_arc_cannon',
+  plasma_glaive: 'plasma_edge_glaive',
+  phase_glaive: 'plasma_edge_glaive',
+  edge_glaive: 'plasma_edge_glaive',
+  phase_exo_armor: 'adaptive_phase_exo_armor',
+  adaptive_exo_armor: 'adaptive_phase_exo_armor',
+  exo_armor: 'adaptive_phase_exo_armor',
+  phase_armor: 'adaptive_phase_exo_armor',
+  android_chassis: 'xeno_android_chassis',
+  android_cradle: 'xeno_android_chassis',
+  android_ascension_cradle: 'xeno_android_chassis',
+  xeno_android: 'xeno_android_chassis',
+  grav_pad: 'anti_grav_skimmer',
+  anti_grav_skimmer_pad: 'anti_grav_skimmer',
+  grav_skimmer: 'anti_grav_skimmer',
+  skimmer: 'anti_grav_skimmer',
+  phase_gate: 'phase_gate_teleporter',
+  teleporter: 'phase_gate_teleporter',
+  xeno_gravship: 'xeno_drive_gravship',
+  gravship: 'xeno_drive_gravship',
+  dream_dome: 'holographic_dream_dome',
+  holographic_dome: 'holographic_dream_dome',
+  zero_g: 'zero_g_arena',
+  zero_g_chamber: 'zero_g_arena',
+  empathic_spire: 'empathic_resonance_spire',
+  resonance_spire: 'empathic_resonance_spire',
+  xeno_lab: 'empathic_resonance_spire',
+  xeno_decoding_lab: 'empathic_resonance_spire',
+  zero_point_reactor: 'zero_point_generator',
+  zero_point_gen: 'zero_point_generator',
+  zero_point: 'zero_point_generator',
+  bio_wall: 'bio_alloy_wall',
+  bio_alloy: 'bio_alloy_wall',
+  bio_alloy_citadel_wall: 'bio_alloy_wall',
+  synth_kitchen: 'molecular_synth_kitchen',
+  molecular_kitchen: 'molecular_synth_kitchen',
+};
+
+function resolveCanonicalLiveAlienBlueprintId(raw: unknown): AlienBlueprintId | null {
+  if (typeof raw !== 'string') return null;
+  const key = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!key) return null;
+  if (Object.prototype.hasOwnProperty.call(ALIEN_BLUEPRINT_CATALOG, key)) {
+    return key as AlienBlueprintId;
+  }
+  if (Object.prototype.hasOwnProperty.call(LIVE_ALIEN_BLUEPRINT_ALIASES, key)) {
+    return LIVE_ALIEN_BLUEPRINT_ALIASES[key];
+  }
+  return null;
+}
+
+function extractWorld2CarriedAlienBlueprints(s: GameState): AlienBlueprintId[] {
+  const aug = s as BridgeAugmentedState;
+  const exp = aug.livingExpansion;
+  if (!exp || typeof exp !== 'object') return [];
+  const activeExo = exp.activeExoplanet;
+  const worldNumber =
+    activeExo && typeof activeExo.worldNumber === 'number' && Number.isFinite(activeExo.worldNumber)
+      ? Math.floor(activeExo.worldNumber)
+      : 0;
+  if (worldNumber < 2) return [];
+
+  const rawLists: unknown[] = [];
+  const carryover = exp.exoplanetCarryover;
+  if (carryover && typeof carryover === 'object' && !Array.isArray(carryover)) {
+    if (Array.isArray(carryover.decodedBlueprints)) rawLists.push(...carryover.decodedBlueprints);
+    if (Array.isArray(carryover.carriedAlienBlueprints)) {
+      rawLists.push(...carryover.carriedAlienBlueprints);
+    }
+  }
+  const alienTech = exp.alienTech;
+  if (alienTech && typeof alienTech === 'object' && !Array.isArray(alienTech)) {
+    if (Array.isArray(alienTech.decodedBlueprints)) rawLists.push(...alienTech.decodedBlueprints);
+    if (Array.isArray(alienTech.carriedAlienBlueprints)) {
+      rawLists.push(...alienTech.carriedAlienBlueprints);
+    }
+  }
+
+  const out: AlienBlueprintId[] = [];
+  const seen = new Set<AlienBlueprintId>();
+  for (const item of rawLists) {
+    const resolved = resolveCanonicalLiveAlienBlueprintId(item);
+    if (!resolved || seen.has(resolved)) continue;
+    seen.add(resolved);
+    out.push(resolved);
+  }
+  return out;
 }
 
 function toPlainAlienEnglish(text: string, maxLen = 180): string {
@@ -15526,12 +16356,26 @@ function decodeCompactAlienAscensionFromSave(
 
 function setLiveAlienAscensionState(
   s: GameState,
-  st: AlienTechAscensionState
+  st: AlienTechAscensionState,
+  meta?: { lr?: number; lk?: number; lc?: number }
 ): CompactLiveAlienAscensionSave {
-  const compact = encodeCompactAlienAscensionForSave(st, false);
+  const aug = s as BridgeAugmentedState;
+  const prev = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+  const compact = copyAlienAscensionMeta(prev, encodeCompactAlienAscensionForSave(st, false));
+  if (meta) {
+    if (typeof meta.lr === 'number' && Number.isFinite(meta.lr)) {
+      compact.lr = Math.max(0, Math.floor(meta.lr));
+    }
+    if (typeof meta.lk === 'number' && Number.isFinite(meta.lk)) {
+      compact.lk = Math.max(0, Math.floor(meta.lk));
+    }
+    if (typeof meta.lc === 'number' && Number.isFinite(meta.lc) && meta.lc > 0) {
+      compact.lc = Math.max(1, Math.floor(meta.lc));
+    }
+  }
   const exp = ensureLivingExpansionStorage(s);
   exp.alienAscension = compact;
-  (s as BridgeAugmentedState).wave46AlienAscension = compact;
+  aug.wave46AlienAscension = compact;
   return compact;
 }
 
@@ -16098,6 +16942,278 @@ export function buildLiveAlienStructure(
   return res;
 }
 
+export interface LiveMajorRaidAlienSalvageResult {
+  recovered: boolean;
+  salvageId: AlienSalvageId | null;
+  defeatedRaiders: number;
+  day: number;
+  reason: string;
+}
+
+/**
+ * Evaluates genuine Day 14+ defensive major raid victories (>= 4 defeated raiders,
+ * 4-day cooldown, real combat victory only, ZERO freebies) and deterministically
+ * recovers +1 Alien Salvage into `livingExpansion.alienAscension` with plain-English
+ * Chronicle + AI Mind entries. Strictly zero-op on Day 1-9.
+ */
+function evaluateLiveMajorRaidAlienSalvage(
+  s: GameState,
+  clock?: BridgeRuntimeClock
+): LiveMajorRaidAlienSalvageResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const raidsDefeatedNow = Math.max(0, Math.floor(s.raidsDefeated ?? 0));
+  const raidersDefeatedNow = Math.max(0, Math.floor(s.stats?.raidersDefeated ?? 0));
+
+  // Strict Day 1-9 isolation: never mutate GameState or livingExpansion before Day 10
+  if (day < LIVE_ALIEN_ASCENSION_START_DAY) {
+    if (clock) {
+      clock.lastMajorRaidSalvageRaidsObserved = raidsDefeatedNow;
+      clock.lastMajorRaidSalvageRaidersObserved = raidersDefeatedNow;
+      clock.lastMajorRaidSalvageWaveRaiderIds.clear();
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders: 0,
+      day,
+      reason: 'Day 1-9 strictly isolated.',
+    };
+  }
+
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  const campRaiders = (s.pawns ?? []).filter(
+    (p) => p.faction === 'raider' && isAtCamp(p) && p.job?.label !== 'Leaving with tribute'
+  );
+  const activeCampRaiders = campRaiders.filter((p) => !p.dead && !p.downed);
+
+  // Track active wave raider IDs while combat is ongoing (never award mid-combat)
+  if (activeCampRaiders.length > 0 || hasActiveColonyRaid(s)) {
+    if (clock) {
+      for (const r of campRaiders) {
+        clock.lastMajorRaidSalvageWaveRaiderIds.add(r.id);
+      }
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders: 0,
+      day,
+      reason: 'Raid combat still active.',
+    };
+  }
+
+  // Day 10-13: keep baseline cursors synced so pre-Day-14 raid kills never roll into Day 14+
+  if (day < LIVE_MAJOR_RAID_SALVAGE_START_DAY) {
+    if (clock) {
+      clock.lastMajorRaidSalvageRaidsObserved = raidsDefeatedNow;
+      clock.lastMajorRaidSalvageRaidersObserved = raidersDefeatedNow;
+      clock.lastMajorRaidSalvageWaveRaiderIds.clear();
+    }
+    if (persisted) {
+      persisted.lr = raidsDefeatedNow;
+      persisted.lk = raidersDefeatedNow;
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders: 0,
+      day,
+      reason: `Major raid salvage recovery unlocks on Day ${LIVE_MAJOR_RAID_SALVAGE_START_DAY}.`,
+    };
+  }
+
+  const hasPersistedCursor = Boolean(persisted && typeof persisted.lr === 'number');
+  if (!hasPersistedCursor && !clock) {
+    if (persisted) {
+      persisted.lr = raidsDefeatedNow;
+      persisted.lk = raidersDefeatedNow;
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders: 0,
+      day,
+      reason: 'Initialized Day 14+ raid victory cursor without fabricating historical salvage.',
+    };
+  }
+
+  const prevRaids = hasPersistedCursor
+    ? Math.max(0, Math.floor(persisted!.lr!))
+    : clock!.lastMajorRaidSalvageRaidsObserved;
+  const prevRaiders =
+    persisted && typeof persisted.lk === 'number'
+      ? Math.max(0, Math.floor(persisted.lk))
+      : clock
+        ? clock.lastMajorRaidSalvageRaidersObserved
+        : raidersDefeatedNow;
+
+  // No new genuine combat raid victory recorded
+  if (raidsDefeatedNow <= prevRaids) {
+    if (persisted && persisted.lr === undefined) {
+      persisted.lr = raidsDefeatedNow;
+      persisted.lk = raidersDefeatedNow;
+    }
+    if (clock) {
+      clock.lastMajorRaidSalvageRaidsObserved = raidsDefeatedNow;
+      if (clock.lastMajorRaidSalvageWaveRaiderIds.size > 0) {
+        clock.lastMajorRaidSalvageWaveRaiderIds.clear();
+      }
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders: 0,
+      day,
+      reason: 'No new combat raid victory observed.',
+    };
+  }
+
+  // Genuine combat raid victory observed (`s.raidsDefeated` increased after real defense)
+  const killDelta = Math.max(0, raidersDefeatedNow - prevRaiders);
+  const waveIds = clock?.lastMajorRaidSalvageWaveRaiderIds;
+  let downedInWave = 0;
+  for (const p of s.pawns ?? []) {
+    if (
+      p.faction === 'raider' &&
+      !p.dead &&
+      p.downed &&
+      p.job?.label !== 'Leaving with tribute' &&
+      (!waveIds || waveIds.size === 0 || waveIds.has(p.id))
+    ) {
+      downedInWave += 1;
+    }
+  }
+  let trackedWaveDefeated = 0;
+  if (waveIds && waveIds.size > 0) {
+    for (const id of waveIds) {
+      const p = (s.pawns ?? []).find((x) => x.id === id);
+      if (!p || p.dead || p.downed) {
+        trackedWaveDefeated += 1;
+      }
+    }
+  }
+  const defeatedRaiders = Math.max(killDelta + downedInWave, trackedWaveDefeated);
+
+  const lastCooldownDay =
+    persisted && typeof persisted.lc === 'number' && Number.isFinite(persisted.lc)
+      ? Math.max(0, Math.floor(persisted.lc))
+      : 0;
+  const cooldownReady =
+    lastCooldownDay === 0 || day - lastCooldownDay >= LIVE_MAJOR_RAID_SALVAGE_COOLDOWN_DAYS;
+  const hasLivingDefender = (s.pawns ?? []).some((p) => p.faction === 'colony' && !p.dead);
+
+  // Consume this raid victory cursor cleanly regardless of threshold/cooldown so kills never roll over
+  if (clock) {
+    clock.lastMajorRaidSalvageRaidsObserved = raidsDefeatedNow;
+    clock.lastMajorRaidSalvageRaidersObserved = raidersDefeatedNow;
+    clock.lastMajorRaidSalvageWaveRaiderIds.clear();
+  }
+
+  if (!hasLivingDefender) {
+    if (persisted) {
+      persisted.lr = raidsDefeatedNow;
+      persisted.lk = raidersDefeatedNow;
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders,
+      day,
+      reason: 'No living defenders remain to recover battlefield salvage.',
+    };
+  }
+
+  if (defeatedRaiders < LIVE_MAJOR_RAID_SALVAGE_MIN_DEFEATED_RAIDERS) {
+    if (persisted) {
+      persisted.lr = raidsDefeatedNow;
+      persisted.lk = raidersDefeatedNow;
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders,
+      day,
+      reason: `Skirmish had ${defeatedRaiders} defeated raiders (minimum ${LIVE_MAJOR_RAID_SALVAGE_MIN_DEFEATED_RAIDERS} required for Alien Salvage recovery).`,
+    };
+  }
+
+  if (!cooldownReady) {
+    if (persisted) {
+      persisted.lr = raidsDefeatedNow;
+      persisted.lk = raidersDefeatedNow;
+    }
+    return {
+      recovered: false,
+      salvageId: null,
+      defeatedRaiders,
+      day,
+      reason: `Major raid salvage recovery cooling down (${day - lastCooldownDay}/${LIVE_MAJOR_RAID_SALVAGE_COOLDOWN_DAYS} days elapsed).`,
+    };
+  }
+
+  // Deterministic +1 earned Alien Salvage recovery (zero non-seeded RNG, zero freebies)
+  const st =
+    decodeCompactAlienAscensionFromSave(persisted) ??
+    createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+  const hashVal = hashStringSeed(
+    `major_raid_salvage:${deriveAlienAscensionSeed(s)}:${day}:${raidsDefeatedNow}:${defeatedRaiders}:${st.totalRaidsDiscovered}`
+  );
+  const salvageId: AlienSalvageId = ALIEN_SALVAGE_IDS[hashVal % ALIEN_SALVAGE_IDS.length];
+  const salvageSpec = ALIEN_SALVAGE_CATALOG[salvageId];
+
+  st.day = Math.max(st.day, day);
+  st.salvage[salvageId] = Math.max(0, Math.floor(st.salvage[salvageId] ?? 0)) + 1;
+  st.totalRaidsDiscovered += 1;
+
+  const chronicleLine = `Day ${day}: Defenders defeated ${defeatedRaiders} raiders in a major assault and recovered 1 ${salvageSpec.name} from the wreckage.`;
+  st.provenance.push({
+    raidDay: day,
+    sourceFaction: 'Raider Warband',
+    artifacts: [salvageId],
+    chronicleLine,
+  });
+  if (st.provenance.length > 6) {
+    st.provenance.splice(0, st.provenance.length - 6);
+  }
+  st.chronicle.push({
+    day,
+    kind: 'discovery',
+    text: chronicleLine,
+  });
+  if (st.chronicle.length > 8) {
+    st.chronicle.splice(0, st.chronicle.length - 8);
+  }
+
+  setLiveAlienAscensionState(s, st, {
+    lr: raidsDefeatedNow,
+    lk: raidersDefeatedNow,
+    lc: day,
+  });
+
+  if (!s.care?.active) {
+    recordAlienAscensionThoughtAndChronicle(s, {
+      aiCategory: 'defense',
+      newsCategory: 'ring',
+      title: `Major Raid Salvage Recovered: ${salvageSpec.name}`,
+      headline: chronicleLine,
+      plan: `w56_major_raid_salvage_${day}_${raidsDefeatedNow}`,
+      situation: `Day ${day} perimeter defenders won a major combat raid with ${defeatedRaiders} defeated raiders.`,
+      decision: `Secure 1 recovered ${salvageSpec.name} from the raid wreckage for the Xeno-Decoding Lab`,
+      outcome: buildAlienAscensionAiMindDigest(st),
+    });
+  }
+
+  return {
+    recovered: true,
+    salvageId,
+    defeatedRaiders,
+    day,
+    reason: chronicleLine,
+  };
+}
+
 /**
  * Daily deterministic live stepper for Wave 46 Alien Salvage, Xeno-Decoding Lab
  * & Ascension modifiers. Strictly untouched on Day 1-9; idempotent per integer day
@@ -16112,14 +17228,39 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
     return null;
   }
 
+  const carriedExoBlueprints = extractWorld2CarriedAlienBlueprints(s);
+  const decodedExisting = decodeCompactAlienAscensionFromSave(persisted);
+  const missingCarriedBlueprints =
+    carriedExoBlueprints.length > 0
+      ? carriedExoBlueprints.filter((bp) => !decodedExisting?.unlockedTechs.includes(bp))
+      : [];
+
   const isFirstInit = !persisted;
   if (!isFirstInit && persisted && day <= persisted.d) {
+    if (missingCarriedBlueprints.length > 0 && decodedExisting) {
+      for (const bp of missingCarriedBlueprints) {
+        if (!decodedExisting.unlockedTechs.includes(bp)) {
+          decodedExisting.unlockedTechs.push(bp);
+        }
+      }
+      setLiveAlienAscensionState(s, decodedExisting);
+    }
+    evaluateLiveMajorRaidAlienSalvage(s, runtimeClocks.get(s));
     return null;
   }
 
   const st =
-    decodeCompactAlienAscensionFromSave(persisted) ??
+    decodedExisting ??
     createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
+
+  // World #2+ Exoplanet blueprint carryover hydration (idempotent, zero freebie salvage!)
+  if (missingCarriedBlueprints.length > 0) {
+    for (const bp of missingCarriedBlueprints) {
+      if (!st.unlockedTechs.includes(bp)) {
+        st.unlockedTechs.push(bp);
+      }
+    }
+  }
 
   let stepResult: StepXenoDecodingResult | null = null;
   const lab = resolveColonyResearchLabAndScientist(s);
@@ -16328,8 +17469,28 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
     }
   }
 
-  setLiveAlienAscensionState(s, st);
+  const activeClock = runtimeClocks.get(s);
+  const initCursorMeta =
+    persisted?.lr !== undefined
+      ? undefined
+      : {
+          lr: activeClock
+            ? activeClock.lastMajorRaidSalvageRaidsObserved
+            : Math.max(0, Math.floor(s.raidsDefeated ?? 0)),
+          lk: activeClock
+            ? activeClock.lastMajorRaidSalvageRaidersObserved
+            : Math.max(0, Math.floor(s.stats?.raidersDefeated ?? 0)),
+        };
+  setLiveAlienAscensionState(s, st, initCursorMeta);
+  evaluateLiveMajorRaidAlienSalvage(s, activeClock);
   return stepResult;
+}
+
+/**
+ * Alias for `stepLiveAlienTechDaily` for callers referencing `stepLiveAlienAscension`.
+ */
+export function stepLiveAlienAscension(s: GameState): StepXenoDecodingResult | null {
+  return stepLiveAlienTechDaily(s);
 }
 
 // ============================================================================
@@ -22379,8 +23540,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   //     Market Shocks Bridge (strictly untouched on Day 1-9)
   stepMaritimeTradePoliticsDaily(s);
 
-  // 5o. Wave 46 Track 4: Day-10+ Live Alien Salvage, Xeno-Decoding Lab & Ascension Bridge
+  // 5o. Wave 46 Track 4 + Wave 56 Track 3: Day-10+ Live Alien Salvage, Xeno-Decoding Lab
+  //     & Ascension Bridge + Day-14+ Major Raid Victory Earned Salvage Recovery
   //     (strictly untouched on Day 1-9; advances decoding & applies capped daily modifiers)
+  evaluateLiveMajorRaidAlienSalvage(s, clock);
   stepLiveAlienTechDaily(s);
 
   // 5p. Wave 47 Track 2: Day-4+ Live Dynamic Storyteller & Surprise Events Bridge
@@ -22412,39 +23575,12 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   trimLiveCampNews(s);
 
   if (dailyDue) {
-    // Keep live state.livingExpansion comfortably < 10 KB when all 20+ late-game subsystems
-    // coexist (runs once per day boundary -> zero per-tick overhead & exact 30Hz === 60Hz parity).
+    // Keep live state.livingExpansion strictly < 9.6 KB (< 10 KB) when all 20+ late-game
+    // subsystems + Exoplanet coexist (runs once per day boundary -> zero per-tick overhead,
+    // exact 30Hz === 60Hz parity, and NEVER trims live aiMind).
     const liveExp = (s as BridgeAugmentedState).livingExpansion;
-    if (liveExp && JSON.stringify(liveExp).length > 8600) {
-      if (liveExp.grandWorld) {
-        liveExp.grandWorld = encodeCompactGrandWorldForSave(getLiveGrandWorld(s), true);
-      }
-      if (liveExp.federation) {
-        liveExp.federation = encodeCompactFederationForSave(getLiveFederationState(s), true);
-      }
-      if (liveExp.norlandCourt) {
-        liveExp.norlandCourt = encodeCompactNorlandCourtForSave(getLiveNorlandCourtState(s), true);
-      }
-      if (liveExp.townMemoirs) {
-        const decoded = decodeCompactTownMemoirsFromSave(liveExp.townMemoirs);
-        if (decoded) {
-          liveExp.townMemoirs = encodeCompactTownMemoirsForSave(
-            decoded,
-            getPersistedTownMemoirsDay(liveExp.townMemoirs, decoded),
-            true
-          );
-        }
-      }
-      if (liveExp.rivalGeopolitics) {
-        const decoded = decodeCompactRivalGeopoliticsFromSave(liveExp.rivalGeopolitics);
-        if (decoded) {
-          liveExp.rivalGeopolitics = encodeCompactRivalGeopoliticsForSave(
-            decoded,
-            getPersistedRivalGeopoliticsDay(liveExp.rivalGeopolitics, decoded),
-            true
-          );
-        }
-      }
+    if (liveExp && getLivingExpansionByteLength(liveExp) > LIVING_EXPANSION_STAGE1_THRESHOLD_BYTES) {
+      applyLivingExpansionBudgetDiet(s, liveExp);
     }
     clock.lastDailyBoundaryDay = s.day;
   }

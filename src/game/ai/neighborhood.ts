@@ -1127,10 +1127,19 @@ function selectNextExpansionCandidate(s: GameState): {
   const hasCrowdedBarracks = rooms.some(
     (r) => r.dynamicFunction === 'barracks' && (r.crowding >= 0.4 || r.privacy <= 0.45)
   );
+  const deferExtraCabinsForTavern =
+    Boolean(s.autopilot?.enabled) &&
+    s.day >= 4 &&
+    s.day <= 7 &&
+    completedPrivate >= 1 &&
+    idx.productionStationCount >= 2 &&
+    !(idx.structureCounts.tavern_bar ?? 0) &&
+    s.resources.steel >= 18;
   if (
     residents.length >= 6 &&
     completedPrivate < maxPrivateWaves &&
     hasCrowdedBarracks &&
+    !deferExtraCabinsForTavern &&
     !ledger.vetoedKinds.has('private_quarter')
   ) {
     return {
@@ -1156,9 +1165,9 @@ function selectNextExpansionCandidate(s: GameState): {
   const privateRoomCount = rooms.filter((r) => r.dynamicFunction === 'private_bedroom').length;
   const yieldForDistrictVariety =
     s.day >= 4 &&
-    s.resources.wood >= 60 &&
     (completedPrivate >= 1 || privateRoomCount >= 1) &&
-    (!hasCoreProductionDistrict || !hasCoreSocialDistrict);
+    (!hasCoreProductionDistrict || !hasCoreSocialDistrict) &&
+    (s.resources.wood >= 60 || !(idx.structureCounts.tavern_bar ?? 0));
   // Day 12+ Architectural Evolution: yield tiny 4x4 repeating boxes once stone masonry
   // is unlocked and surplus stone exists so the Civilization Architect builds 7x7 Grand Estates.
   const yieldForGrandEstates =
@@ -1172,11 +1181,21 @@ function selectNextExpansionCandidate(s: GameState): {
       : s.day >= 14
         ? Math.min(4, Math.max(2, Math.floor(residents.length / 2)))
         : Math.min(2, Math.max(1, Math.floor(residents.length / 3)));
+  const survivalYieldForForgeOrTurrets =
+    Boolean(s.autopilot?.enabled) &&
+    (s.difficulty === 'classic' || s.biome === 'desert' || s.biome === 'tundra') &&
+    ((!(idx.structureCounts.forge ?? 0) &&
+      s.resources.steel >= 45 &&
+      (s.day >= 4 || Boolean(s.research.unlocked.armory))) ||
+      (Boolean(s.research.unlocked.precision_turrets) &&
+        hasSteadyElectricGrid(s) &&
+        (idx.structureCounts.turret ?? 0) < 2));
   if (
     !reactorPending &&
     !irrigatorPending &&
     !yieldForDistrictVariety &&
     !yieldForGrandEstates &&
+    !survivalYieldForForgeOrTurrets &&
     s.day >= 6 &&
     (idx.structureCounts.research_bench ?? 0) > 0 &&
     completedPrivate < targetTownPrivate &&
@@ -1589,6 +1608,7 @@ interface CivLedger {
   vetoedKeys: Set<string>;
   completedKeys: Set<string>;
   breachCooldownUntil: Map<string, number>;
+  shipCooldownUntil: Map<string, number>;
   acnState: ArchitectCleanerNightlifeState;
   archEvoState: ArchitecturalEvolutionState;
   steelReinforcedWalls: Set<string>;
@@ -1608,6 +1628,7 @@ function getCivLedger(s: GameState): CivLedger {
       vetoedKeys: new Set(),
       completedKeys: new Set(),
       breachCooldownUntil: new Map(),
+      shipCooldownUntil: new Map(),
       acnState: createArchitectCleanerNightlifeState(s.mapSeed ?? 4301),
       archEvoState: createInitialArchitecturalEvolutionState(),
       steelReinforcedWalls: new Set(),
@@ -2206,6 +2227,31 @@ function findIndoorDistrictSite(
       if (!room || room.tileCount < 6) continue;
       // Never cram production benches or tavern counters into bedrooms/prisons/hospitals.
       if (room.kind === 'bedroom' || room.kind === 'barracks' || room.kind === 'prison' || room.kind === 'hospital') {
+        continue;
+      }
+      // Enforce clean district zoning: social counters must never hijack a Production Hall workshop
+      // (which would reclassify the workshop into a tavern/entertainment hall!), and workshops must
+      // never clutter dedicated social venues or storage vaults.
+      const isSocialCounter =
+        structure === 'tavern_bar' || structure === 'hearth_cafe' || structure === 'game_hall';
+      const isWorkshopStation =
+        structure === 'forge' ||
+        structure === 'mill' ||
+        structure === 'loom' ||
+        structure === 'sewing_table' ||
+        structure === 'herb_bench' ||
+        structure === 'stonecutter' ||
+        structure === 'machining_table' ||
+        structure === 'fabrication_bench' ||
+        structure === 'electric_smelter' ||
+        structure === 'biofuel_refinery';
+      if (isSocialCounter && (room.kind === 'workshop' || room.kind === 'storage' || room.kind === 'kitchen')) {
+        continue;
+      }
+      if (
+        isWorkshopStation &&
+        (room.kind === 'tavern' || room.kind === 'cafe' || room.kind === 'entertainment' || room.kind === 'storage')
+      ) {
         continue;
       }
       const t = s.tiles[y][x];
@@ -3302,15 +3348,48 @@ export interface AlienAscensionReadinessSnapshot {
 
 /**
  * Pure read-only passive reader for Alien Salvage & decoded blueprints stored under
- * `state.livingExpansion?.alienAscension` (or `wave46AlienAscension` / `wave45AlienAscension`).
+ * `state.livingExpansion?.alienAscension` (or `wave46AlienAscension` / `wave45AlienAscension`)
+ * as well as World #2+ Exoplanet carried Alien Blueprints under
+ * `state.livingExpansion?.exoplanetCarryover?.decodedBlueprints` or `state.livingExpansion?.alienTech?.decodedBlueprints`.
  */
 export function hasAlienSalvageOrTechUnlocked(s: GameState): AlienAscensionReadinessSnapshot {
   const rec = s as unknown as {
-    livingExpansion?: { alienAscension?: unknown };
+    livingExpansion?: {
+      alienAscension?: unknown;
+      exoplanetCarryover?: {
+        decodedBlueprints?: unknown;
+        carriedAlienBlueprints?: unknown;
+        unlockedBlueprints?: unknown;
+      };
+      alienTech?: {
+        decodedBlueprints?: unknown;
+        carriedAlienBlueprints?: unknown;
+        unlockedBlueprints?: unknown;
+      };
+    };
     wave46AlienAscension?: unknown;
     wave45AlienAscension?: unknown;
     alienAscension?: unknown;
   };
+
+  const carriedSet = new Set<string>();
+  const collectCarried = (container: unknown): void => {
+    if (!container || typeof container !== 'object') return;
+    const obj = container as Record<string, unknown>;
+    for (const field of ['decodedBlueprints', 'carriedAlienBlueprints', 'unlockedBlueprints']) {
+      const arr = obj[field];
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          carriedSet.add(item.trim().toLowerCase());
+        }
+      }
+    }
+  };
+  collectCarried(rec.livingExpansion?.exoplanetCarryover);
+  collectCarried(rec.livingExpansion?.alienTech);
+  const carryoverUnlockedCount = carriedSet.size;
+
   let raw: unknown =
     rec.livingExpansion?.alienAscension ??
     rec.wave46AlienAscension ??
@@ -3325,12 +3404,22 @@ export function hasAlienSalvageOrTechUnlocked(s: GameState): AlienAscensionReadi
     }
   }
   if (!raw || typeof raw !== 'object') {
-    return { hasAccess: false, totalSalvage: 0, unlockedCount: 0, activeDecoding: false };
+    return {
+      hasAccess: carryoverUnlockedCount > 0,
+      totalSalvage: 0,
+      unlockedCount: carryoverUnlockedCount,
+      activeDecoding: false,
+    };
   }
 
   let obj = raw as Record<string, unknown>;
   if (obj.unlocked === false || obj.active === false) {
-    return { hasAccess: false, totalSalvage: 0, unlockedCount: 0, activeDecoding: false };
+    return {
+      hasAccess: carryoverUnlockedCount > 0,
+      totalSalvage: 0,
+      unlockedCount: carryoverUnlockedCount,
+      activeDecoding: false,
+    };
   }
   if (obj.p !== undefined && obj.p !== null) {
     let inner: unknown = obj.p;
@@ -3357,13 +3446,14 @@ export function hasAlienSalvageOrTechUnlocked(s: GameState): AlienAscensionReadi
     }
   }
 
-  let unlockedCount = 0;
-  if (Array.isArray(obj.unlockedTechs)) unlockedCount += obj.unlockedTechs.length;
-  else if (Array.isArray(obj.unlockedBlueprints)) unlockedCount += obj.unlockedBlueprints.length;
-  else if (Array.isArray(obj.decodedTechs)) unlockedCount += obj.decodedTechs.length;
-  else if (Array.isArray(obj.decodedBlueprints)) unlockedCount += obj.decodedBlueprints.length;
-  else if (Array.isArray(obj.u)) unlockedCount += obj.u.length;
+  let ascensionUnlockedCount = 0;
+  if (Array.isArray(obj.unlockedTechs)) ascensionUnlockedCount += obj.unlockedTechs.length;
+  else if (Array.isArray(obj.unlockedBlueprints)) ascensionUnlockedCount += obj.unlockedBlueprints.length;
+  else if (Array.isArray(obj.decodedTechs)) ascensionUnlockedCount += obj.decodedTechs.length;
+  else if (Array.isArray(obj.decodedBlueprints)) ascensionUnlockedCount += obj.decodedBlueprints.length;
+  else if (Array.isArray(obj.u)) ascensionUnlockedCount += obj.u.length;
 
+  const unlockedCount = Math.max(ascensionUnlockedCount, carryoverUnlockedCount);
   const activeDecoding = Boolean(obj.activeDecoding || obj.ad);
   const raidsDiscovered =
     typeof obj.totalRaidsDiscovered === 'number'
@@ -4307,9 +4397,13 @@ function isBuiltShipPartTile(t: Tile | undefined): t is Tile & { structure: { ty
 /** Pure read-only orthogonal BFS inspection of the connected Modular Starship hull anchored at built ship_reactor(s). */
 export function inspectAutopilotShipHull(s: GameState): AutopilotShipHullProgress {
   const idx = getColonyIndex(s);
-  const campColonists = s.pawns.filter((p) => p.faction === 'colony' && !p.dead && isAtCamp(p)).length;
-  const requiredCaskets = Math.max(1, Math.min(Math.max(1, campColonists), 6));
+  const checklist = getModularShipChecklist(s);
+  const requiredCaskets = checklist.requiredCaskets;
   const reactors = (idx.structureTiles.ship_reactor ?? []).filter((t) => isBuiltShipPartTile(t));
+  const bestReactors = checklist.reactorTile
+    ? reactors.filter((r) => r.x === checklist.reactorTile!.x && r.y === checklist.reactorTile!.y)
+    : reactors;
+  const seedReactors = bestReactors.length > 0 ? bestReactors : reactors;
   const connectedKeys = new Set<string>();
   const connectedTiles: Array<{ x: number; y: number; type: ModularShipPart }> = [];
 
@@ -4319,9 +4413,9 @@ export function inspectAutopilotShipHull(s: GameState): AutopilotShipHullProgres
   let aiCores = 0;
   let caskets = 0;
 
-  if (reactors.length > 0) {
+  if (seedReactors.length > 0) {
     const queue: Tile[] = [];
-    for (const r of reactors) {
+    for (const r of seedReactors) {
       const k = `${r.x},${r.y}`;
       if (!connectedKeys.has(k)) {
         connectedKeys.add(k);
@@ -4352,8 +4446,9 @@ export function inspectAutopilotShipHull(s: GameState): AutopilotShipHullProgres
     }
   }
 
+  const anchor = seedReactors[0] ? { x: seedReactors[0].x, y: seedReactors[0].y } : null;
   return {
-    anchor: reactors[0] ? { x: reactors[0].x, y: reactors[0].y } : null,
+    anchor,
     reactor,
     beams,
     engines,
@@ -4366,15 +4461,26 @@ export function inspectAutopilotShipHull(s: GameState): AutopilotShipHullProgres
   };
 }
 
-function isOpenFlatShipGround(s: GameState, x: number, y: number, radius: number): boolean {
+function isOpenFlatShipGround(
+  s: GameState,
+  x: number,
+  y: number,
+  radius: number,
+  options?: { allowRichSoil?: boolean; ignoreAvoided?: boolean }
+): boolean {
   if (x < 2 || y < 2 || x >= s.width - 2 || y >= s.height - 2) return false;
   const t = s.tiles[y]?.[x];
+  if (!t) return false;
+  // Explicitly allow flat outdoor ground AND paved walkways/courtyards (`wood_floor` / `stone_floor`).
+  const flatTerrainOk =
+    t.terrain === 'wood_floor' ||
+    t.terrain === 'stone_floor' ||
+    (t.terrain !== 'water' && (options?.allowRichSoil || t.terrain !== 'rich_soil'));
   if (
-    !t ||
+    !flatTerrainOk ||
     !free(t) ||
-    t.terrain === 'rich_soil' ||
     isTileEnclosed(s, x, y) ||
-    isBlueprintTileAvoided(s, x, y) ||
+    (!options?.ignoreAvoided && isBlueprintTileAvoided(s, x, y)) ||
     !withinArea(s, t, radius)
   ) {
     return false;
@@ -4449,8 +4555,8 @@ function findModularShipReactorSite(
         candidates.push({ x, y, score: Math.abs(dist - 8.5) + dist * 0.15 + avePenalty });
       }
     }
-    candidates.sort((a, b) => a.score - b.score);
-    for (const c of candidates.slice(0, 14)) {
+    candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (const c of candidates) {
       if (
         canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
         hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, { minOpen: 2, rejectSolidBlueprintNeighbors: true })
@@ -4471,12 +4577,16 @@ function findModularShipReactorSite(
 }
 
 const MODULAR_SHIP_PREFERRED_OFFSETS: Record<Exclude<ModularShipPart, 'ship_reactor'>, ReadonlyArray<readonly [number, number]>> = {
-  // Spine north & south of central reactor, keeping (-1,0) and (+1,0) open as walkable boarding hatches.
+  // Spine north & south of central reactor (up to 6 beams total), keeping (-1,0) and (+1,0) open as walkable boarding hatches.
   ship_beam: [
     [0, -1],
     [0, 1],
     [0, -2],
     [0, 2],
+    [0, -3],
+    [0, 3],
+    [0, -4],
+    [0, 4],
   ],
   // Twin thrusters flanking the aft spine beam.
   ship_engine: [
@@ -4502,6 +4612,10 @@ const MODULAR_SHIP_PREFERRED_OFFSETS: Record<Exclude<ModularShipPart, 'ship_reac
     [1, -3],
     [-2, -1],
     [2, -1],
+    [-2, -2],
+    [2, -2],
+    [-1, -4],
+    [1, -4],
   ],
 };
 
@@ -4510,7 +4624,8 @@ function findConnectedShipModuleSite(
   hull: AutopilotShipHullProgress,
   part: Exclude<ModularShipPart, 'ship_reactor'>,
   radius: number,
-  builder: { x: number; y: number }
+  builder: { x: number; y: number },
+  options?: { ignoreAvoided?: boolean }
 ): Point | null {
   if (!hull.anchor) return null;
   const idx = getColonyIndex(s);
@@ -4519,49 +4634,75 @@ function findConnectedShipModuleSite(
   const isAdjacentToHull = (x: number, y: number): boolean =>
     offsets.some(([dx, dy]) => hull.connectedKeys.has(`${x + dx},${y + dy}`));
 
-  const isEligible = (x: number, y: number): boolean =>
-    isOpenFlatShipGround(s, x, y, radius) &&
+  const isEligible = (
+    x: number,
+    y: number,
+    effRadius: number,
+    groundOpts?: { allowRichSoil?: boolean; ignoreAvoided?: boolean }
+  ): boolean =>
+    isOpenFlatShipGround(s, x, y, effRadius, groundOpts) &&
     isAdjacentToHull(x, y) &&
     !wouldSealReactorHatch(s, reactor, { x, y }) &&
     canColonyReach(s, builder.x, builder.y, x, y, true) &&
     hasReachableWalkableCardinalNeighbor(s, x, y, home, { rejectSolidBlueprintNeighbors: true });
 
-  // 1. Try symmetric RimWorld-style hull silhouette offsets first.
+  // 1. Try symmetric RimWorld-style hull silhouette offsets first (supports raw flat ground & paved floors).
   for (const [dx, dy] of MODULAR_SHIP_PREFERRED_OFFSETS[part]) {
     const x = reactor.x + dx;
     const y = reactor.y + dy;
-    if (isEligible(x, y)) return { x, y };
+    if (isEligible(x, y, radius, { ignoreAvoided: options?.ignoreAvoided })) return { x, y };
   }
 
-  // 2. Fallback: any valid flat outdoor tile orthogonally adjacent to the already-built connected hull.
-  const seen = new Set<string>();
-  const fallback: Array<{ x: number; y: number; score: number }> = [];
-  for (const tile of hull.connectedTiles) {
-    for (const [dx, dy] of offsets) {
-      const nx = tile.x + dx;
-      const ny = tile.y + dy;
-      const key = `${nx},${ny}`;
-      if (seen.has(key) || hull.connectedKeys.has(key)) continue;
-      seen.add(key);
-      if (!isOpenFlatShipGround(s, nx, ny, radius) || wouldSealReactorHatch(s, reactor, { x: nx, y: ny })) {
-        continue;
+  // 2. Full hull neighbor scan: inspect ALL candidate tiles around the connected hull (no .slice(0, 16) cap!).
+  const scanHullNeighbors = (
+    effRadius: number,
+    groundOpts?: { allowRichSoil?: boolean; ignoreAvoided?: boolean }
+  ): Point | null => {
+    const seen = new Set<string>();
+    const candidates: Array<{ x: number; y: number; score: number }> = [];
+    for (const tile of hull.connectedTiles) {
+      for (const [dx, dy] of offsets) {
+        const nx = tile.x + dx;
+        const ny = tile.y + dy;
+        const key = `${nx},${ny}`;
+        if (seen.has(key) || hull.connectedKeys.has(key)) continue;
+        seen.add(key);
+        if (
+          !isOpenFlatShipGround(s, nx, ny, effRadius, groundOpts) ||
+          wouldSealReactorHatch(s, reactor, { x: nx, y: ny })
+        ) {
+          continue;
+        }
+        const nt = s.tiles[ny]?.[nx];
+        const prefersBeam = part !== 'ship_beam' && tile.type === 'ship_beam' ? 0 : 1.5;
+        const prefersReactor = part === 'ship_beam' && tile.type === 'ship_reactor' ? 0 : 1.5;
+        const pavedTieBreak = nt && paved(nt) ? 0.35 : 0;
+        const dist = Math.hypot(nx - reactor.x, ny - reactor.y);
+        candidates.push({ x: nx, y: ny, score: prefersBeam + prefersReactor + pavedTieBreak + dist * 0.5 });
       }
-      const prefersBeam = part !== 'ship_beam' && tile.type === 'ship_beam' ? 0 : 1.5;
-      const prefersReactor = part === 'ship_beam' && tile.type === 'ship_reactor' ? 0 : 1.5;
-      const dist = Math.hypot(nx - reactor.x, ny - reactor.y);
-      fallback.push({ x: nx, y: ny, score: prefersBeam + prefersReactor + dist * 0.5 });
     }
-  }
-  fallback.sort((a, b) => a.score - b.score);
-  for (const c of fallback.slice(0, 16)) {
-    if (
-      canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
-      hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, { rejectSolidBlueprintNeighbors: true })
-    ) {
-      return { x: c.x, y: c.y };
+    candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (const c of candidates) {
+      if (
+        canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+        hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, { rejectSolidBlueprintNeighbors: true })
+      ) {
+        return { x: c.x, y: c.y };
+      }
     }
-  }
-  return null;
+    return null;
+  };
+
+  const standard = scanHullNeighbors(radius, { ignoreAvoided: options?.ignoreAvoided });
+  if (standard) return standard;
+
+  // 3. Crowded-perimeter fallback: allow extending connected modules up to 6 tiles beyond reactor distance
+  //    and onto unfarmed rich_soil (still strictly free(t) — never overwriting crops, zones, or structures).
+  const extendedRadius = Math.max(radius, Math.ceil(Math.hypot(reactor.x - home.x, reactor.y - home.y)) + 6);
+  return scanHullNeighbors(extendedRadius, {
+    allowRichSoil: true,
+    ignoreAvoided: options?.ignoreAvoided,
+  });
 }
 
 /**
@@ -5667,10 +5808,17 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
     if (done + pending < order.orders.length) {
       const isBreachRepair = order.key.startsWith('breach-');
+      const isShipStep = order.key.startsWith('ship_');
       if (!hostilesPresent && !idx.fireTiles.length) {
         if (isBreachRepair) {
           // Never permanently veto breach repairs; only pause briefly after calm player cancellation.
           ledger.breachCooldownUntil.set(order.key, s.gameTime + 60);
+        } else if (isShipStep) {
+          // Never permanently veto modular starship steps (`ship_reactor`, `ship_beam_*`, `ship_engine_*`,
+          // `ship_ai_core_*`, `ship_casket_*`): honor a brief calm cancellation pause, then allow retry!
+          if (s.gameTime - order.createdAt > 1.5) {
+            ledger.shipCooldownUntil.set(order.key, s.gameTime + 90);
+          }
         } else if (s.gameTime - order.createdAt > 1.5) {
           // Player cancelled or altered blueprint during calm conditions -> honor takeover and veto key!
           ledger.vetoedKeys.add(order.key);
@@ -6031,8 +6179,24 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       const initialReactorReservesMet =
         hull.reactor >= 1 ||
         (s.resources.steel >= 80 && s.resources.wood >= 60 && s.resources.stone >= 40);
+      const coreDistrictsMet =
+        hull.reactor >= 1 || (hasCoreProd && hasSocialVenue && hasIndoorSupplyDepot(s));
 
-      if (hasCoreProd && hasSocialVenue && hasIndoorSupplyDepot(s) && initialReactorReservesMet) {
+      if (coreDistrictsMet && initialReactorReservesMet) {
+        // Clear any stale `ship_*` vetoes so no modular starship part can stay permanently deadlocked!
+        for (const vk of Array.from(ledger.vetoedKeys)) {
+          if (vk.startsWith('ship_')) ledger.vetoedKeys.delete(vk);
+        }
+        const shipStepCoolingDown = (key: string): boolean => {
+          const until = ledger.shipCooldownUntil.get(key);
+          if (until === undefined) return false;
+          if (s.gameTime >= until) {
+            ledger.shipCooldownUntil.delete(key);
+            return false;
+          }
+          return true;
+        };
+
         if (!hull.ready) {
           let nextPart: ModularShipPart | null = null;
           let stepKey = '';
@@ -6065,7 +6229,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
             why = 'Endgame Modular Starship: connect a pressurized cryptosleep stasis pod to the hull.';
           }
 
-          if (nextPart && !ledger.vetoedKeys.has(stepKey)) {
+          if (nextPart && !shipStepCoolingDown(stepKey)) {
             let chosenPart: ModularShipPart = nextPart;
             let chosenKey = stepKey;
             let chosenLabel = label;
@@ -6075,11 +6239,13 @@ export function stepCivilizationArchitect(s: GameState): boolean {
                 ? findModularShipReactorSite(s, pol.radius, builder)
                 : findConnectedShipModuleSite(s, hull, chosenPart, pol.radius, builder);
 
-            // If crowded terrain blocks attachment of remaining caskets/engines/AI core, extend spine with an extra beam!
+            // If crowded terrain blocks attachment of remaining caskets/engines/AI core, extend spine up to 6 beams!
             if (!site && chosenPart !== 'ship_reactor' && chosenPart !== 'ship_beam' && hull.beams < 6) {
               const extKey = `ship_beam_ext_${hull.beams + 1}`;
-              if (!ledger.vetoedKeys.has(extKey)) {
-                const extSite = findConnectedShipModuleSite(s, hull, 'ship_beam', pol.radius, builder);
+              if (!shipStepCoolingDown(extKey)) {
+                const extSite =
+                  findConnectedShipModuleSite(s, hull, 'ship_beam', pol.radius, builder) ??
+                  findConnectedShipModuleSite(s, hull, 'ship_beam', pol.radius, builder, { ignoreAvoided: true });
                 if (extSite) {
                   chosenPart = 'ship_beam';
                   chosenKey = extKey;
@@ -6090,12 +6256,17 @@ export function stepCivilizationArchitect(s: GameState): boolean {
               }
             }
 
+            // Final anti-deadlock fallback: if a temporary tile-avoidance entry hid the only remaining slot, retry it.
+            if (!site && chosenPart !== 'ship_reactor') {
+              site = findConnectedShipModuleSite(s, hull, chosenPart, pol.radius, builder, { ignoreAvoided: true });
+            }
+
             const def = getModularShipDef(chosenPart);
             if (def && site) {
               const needWood =
                 hull.reactor < 1
                   ? Math.max(60, (def.cost.wood ?? 0) + pol.reserve)
-                  : Math.max(20, (def.cost.wood ?? 0) + pol.reserve);
+                  : Math.max(16, (def.cost.wood ?? 0) + Math.min(pol.reserve, 12));
               const needSteel =
                 hull.reactor < 1
                   ? Math.max(80, def.cost.steel ?? 0)
@@ -6327,7 +6498,45 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     (s.resources.wood >= 130 || s.resources.stone >= 95);
 
   const hadCombat = s.stats.raidersDefeated > 0 || !!s.living?.readiness?.report;
-  const defenseThreatened = s.day >= 3 && (hadCombat || s.difficulty !== 'chill');
+  const defenseThreatened =
+    s.day >= 3 && (hadCombat || s.difficulty !== 'chill' || s.biome === 'desert' || s.biome === 'tundra');
+  const survivalPriorityMode =
+    Boolean(s.autopilot?.enabled) &&
+    (s.difficulty === 'classic' || s.biome === 'desert' || s.biome === 'tundra');
+  const wqActiveOrders = (s.weaponOrders?.items?.length ?? 0) > 0;
+  const urgentForgeNeeded =
+    survivalPriorityMode &&
+    !(c.forge ?? 0) &&
+    s.resources.steel >= 45 &&
+    (s.day >= 4 || Boolean(s.research.unlocked.armory));
+  const hasCoreTurretLine = (c.turret ?? 0) >= 2;
+  const needsEarlySurvivalTurret =
+    survivalPriorityMode &&
+    s.day >= 4 &&
+    goalDelegated(s, 'sandbag') &&
+    !wqActiveOrders &&
+    Boolean(s.research.unlocked.precision_turrets) &&
+    hasSteadyElectricGrid(s) &&
+    !hasCoreTurretLine &&
+    power.demand + (STRUCTURES.turret.powerUse ?? 150) <= getEffectiveGridGenerationW(s);
+  const earlySurvivalWindow =
+    s.day <= 11 ||
+    s.biome === 'desert' ||
+    s.biome === 'tundra' ||
+    unarmed ||
+    unarmored ||
+    !hasCoreTurretLine;
+  const needsEarlySurvivalTraps =
+    survivalPriorityMode &&
+    s.day >= 5 &&
+    earlySurvivalWindow &&
+    goalDelegated(s, 'sandbag') &&
+    !wqActiveOrders &&
+    (c.spike_trap ?? 0) < 3 &&
+    s.resources.steel >= (STRUCTURES.spike_trap.cost.steel ?? 6) + 10 &&
+    s.resources.wood >= (STRUCTURES.spike_trap.cost.wood ?? 12) + woodReserve &&
+    (!(c.game_hall ?? 0) ||
+      (!hasCoreTurretLine && (unarmed || unarmored || s.biome === 'desert' || s.biome === 'tundra')));
   const districtSurplusReady =
     (s.day >= 4 || (s.day >= 3 && hasSpaciousProductionHall)) && s.resources.wood >= woodReserve + 28;
   const prodHallWoodNeed = expansionRoomCost('production_hall').wood + woodReserve;
@@ -6349,7 +6558,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     return Boolean(findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, roleForExpansionKind(kind)));
   };
 
-  const steelTight = s.resources.steel < 60 + coreReadinessSteelShield;
+  const steelTight = !urgentForgeNeeded && s.resources.steel < 60 + coreReadinessSteelShield;
   const workshopCatalog: Array<{
     tech: keyof GameState['research']['unlocked'];
     type: StructureType;
@@ -6376,7 +6585,9 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     s.season === 'autumn' ||
     s.season === 'winter' ||
     s.biome === 'tundra';
-  const wantsBasicForge = !steelTight && (unarmed || adults.some((p) => p.weapon === 'fists' || p.weapon === 'club' || p.weapon === 'knife'));
+  const wantsBasicForge =
+    urgentForgeNeeded ||
+    (!steelTight && (unarmed || adults.some((p) => p.weapon === 'fists' || p.weapon === 'club' || p.weapon === 'knife')));
   const workshopReadyEarly = (w: (typeof workshopCatalog)[number]): boolean => {
     if (s.research.unlocked[w.tech]) return true;
     if ((w.type === 'sewing_table' || w.type === 'loom') && hasFiberOrColdNeed) return true;
@@ -6387,8 +6598,12 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     ...workshopCatalog.filter(workshopReadyEarly),
     ...workshopCatalog.filter((w) => !workshopReadyEarly(w)),
   ];
-  const prioritizedWorkshops =
-    s.resources.raw_food >= 40 && !(c.mill ?? 0)
+  const prioritizedWorkshops = urgentForgeNeeded
+    ? [
+        ...basePrioritizedWorkshops.filter((w) => w.type === 'forge'),
+        ...basePrioritizedWorkshops.filter((w) => w.type !== 'forge'),
+      ]
+    : s.resources.raw_food >= 40 && !(c.mill ?? 0)
       ? [
           ...basePrioritizedWorkshops.filter((w) => w.type === 'mill'),
           ...basePrioritizedWorkshops.filter((w) => w.type !== 'mill'),
@@ -6396,13 +6611,21 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       : basePrioritizedWorkshops;
 
   const workshopSteelPolicy = (type: StructureType): { shield: number; reserve: number } => {
-    if (type === 'forge') return { shield: readinessSteelShield, reserve: steelReserve };
+    if (type === 'forge') {
+      if (urgentForgeNeeded) return { shield: 0, reserve: Math.min(steelReserve, 12) };
+      return { shield: readinessSteelShield, reserve: steelReserve };
+    }
     if (coreGridAndRiflesReady) return { shield: 0, reserve: 4 };
     return { shield: coreReadinessSteelShield, reserve: steelReserve };
   };
 
   const venueSteelPolicy = (): { shield: number; reserve: number } => {
-    if (coreGridAndRiflesReady) return { shield: 0, reserve: 10 };
+    if (
+      coreGridAndRiflesReady ||
+      (coreReadinessSteelShield === 0 && (c.solar_panel ?? 0) >= 1 && (c.battery ?? 0) >= 1)
+    ) {
+      return { shield: 0, reserve: 10 };
+    }
     return { shield: coreReadinessSteelShield, reserve: steelReserve };
   };
 
@@ -6485,12 +6708,36 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const tavernHallWoodNeed = expansionRoomCost('tavern_hall').wood + woodReserve;
     const stoneTavernReady = s.resources.stone >= 115 && s.resources.wood >= 60 + woodReserve;
     if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('tavern_hall')) {
+      if (hasSafeHallTimber && s.resources.wood < tavernHallWoodNeed && !stoneTavernReady) {
+        return false;
+      }
       const shape = EXPANSION_SHAPES.tavern_hall;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, 'civic_square');
-      if (plot) {
+      const plot6x5 = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 22, 'civic_square');
+      const plot5x5 = plot6x5 ? null : findSpaciousHallPlot(s, pol.radius, builder, 5, 5, 22, 'civic_square');
+      if (plot6x5 || plot5x5) {
         if (s.resources.wood >= tavernHallWoodNeed || stoneTavernReady) {
           const useStone = stoneTavernReady;
-          const cells = buildDistrictHallCells(plot, 'tavern_hall', useStone ? 'stone_wall' : 'wood_wall');
+          const wallType: 'wood_wall' | 'stone_wall' = useStone ? 'stone_wall' : 'wood_wall';
+          const floorType: StructureType = useStone ? 'stone_floor' : 'wood_floor';
+          let cells: Cell[];
+          if (plot6x5) {
+            cells = buildDistrictHallCells(plot6x5, 'tavern_hall', wallType);
+          } else {
+            const p5 = plot5x5!;
+            cells = [];
+            for (let dy = 0; dy < 5; dy++) {
+              for (let dx = 0; dx < 5; dx++) {
+                const edge = dx === 0 || dy === 0 || dx === 4 || dy === 4;
+                let st: StructureType = floorType;
+                if (dy === 4 && dx === 2) st = 'door';
+                else if (edge) st = wallType;
+                else if (dx === 1 && dy === 1) st = 'tavern_bar';
+                else if (dx === 3 && dy === 2) st = 'table';
+                else if (dx === 3 && dy === 1) st = 'torch';
+                cells.push({ x: p5.x + dx, y: p5.y + dy, structure: st });
+              }
+            }
+          }
           if (
             placeMulti(
               'tavern_hall',
@@ -6508,6 +6755,9 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         if (hasSafeHallTimber) {
           return false;
         }
+      } else if (hasSafeHallTimber && s.day <= 6) {
+        // Transient colonist walking over the civic_square plot should wait 1 check instead of dumping an outdoor bar!
+        return false;
       }
     }
     const barSite =
@@ -6570,6 +6820,14 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   const tryBuildGameHall = (focused = false): boolean => {
     const gameHallWoodNeed = expansionRoomCost('entertainment_hall').wood + woodReserve;
     if ((c.game_hall ?? 0) || (!focused && !(s.day >= 5 || s.resources.wood >= gameHallWoodNeed))) return false;
+    if (
+      !focused &&
+      survivalPriorityMode &&
+      s.day >= 5 &&
+      ((urgentForgeNeeded && !wqActiveOrders) || needsEarlySurvivalTurret || needsEarlySurvivalTraps)
+    ) {
+      return false;
+    }
     const vp = venueSteelPolicy();
     const stoneGameReady = s.resources.stone >= 115 && s.resources.wood >= 48 + woodReserve;
     if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('entertainment_hall')) {
@@ -6943,7 +7201,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       (c.battery ?? 0) < 2 &&
       (c.solar_panel ?? 0) >= 2 &&
       goalDelegated(s, 'battery') &&
-      s.day >= 8
+      (s.day >= 8 || (survivalPriorityMode && Boolean(s.research.unlocked.precision_turrets) && s.day >= 6))
     ) {
       const site = findCivicBuildSite(s, 'battery', pol.radius, builder);
       if (
@@ -6953,7 +7211,11 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           site,
           'Reserve Battery Bank',
           'Store surplus solar power for overnight turrets, heaters, and town lighting.',
-          readinessSteelShield
+          survivalPriorityMode && Boolean(s.research.unlocked.precision_turrets)
+            ? unarmed
+              ? 36
+              : 0
+            : readinessSteelShield
         )
       ) {
         return true;
@@ -6961,25 +7223,28 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
   }
 
-  // Priority D1: Core Perimeter Defense (1st Auto-Turret + up to 3 Sandbags when threatened).
+  // Priority D1: Core Perimeter Defense (up to 2 powered Auto-Turrets on classic/harsh biomes + up to 3 Sandbags).
   if (defenseThreatened && goalDelegated(s, 'sandbag')) {
+    const earlyTurretCap = survivalPriorityMode && s.day >= 4 ? 2 : 1;
+    const effectiveGridGenW = getEffectiveGridGenerationW(s);
     if (
       s.research.unlocked.precision_turrets &&
-      (c.solar_panel ?? 0) >= 1 &&
-      (c.battery ?? 0) >= 1 &&
-      (c.turret ?? 0) < 1 &&
-      power.demand + (STRUCTURES.turret.powerUse ?? 150) <= 420 * (c.solar_panel ?? 0)
+      hasSteadyElectricGrid(s) &&
+      !wqActiveOrders &&
+      (c.turret ?? 0) < earlyTurretCap &&
+      power.demand + (STRUCTURES.turret.powerUse ?? 150) <= effectiveGridGenW
     ) {
       const site = findPerimeterSite(s, 'turret', pol.radius, builder);
+      const turretNum = (c.turret ?? 0) + 1;
       if (
         placeSingle(
-          'turret_1',
+          `turret_${turretNum}`,
           'turret',
           site,
           'Auto-Turret',
           'Precision Turrets unlocked with grid headroom; reinforce the camp perimeter.',
           0,
-          hadCombat && !unarmed ? 5 : steelReserve
+          survivalPriorityMode && s.resources.steel >= 60 ? 12 : hadCombat && !unarmed ? 5 : steelReserve
         )
       ) {
         return true;
@@ -7022,6 +7287,33 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     return true;
   }
 
+  // Early Classic / Desert / Tundra Survival Forge Priority (when steel >= 45 & Day >= 4 or armory unlocked):
+  // Never let a colony sit at forge=0 with 175+ steel behind secondary luxury halls!
+  if (
+    urgentForgeNeeded &&
+    goalDelegated(s, 'table') &&
+    !wqActiveOrders &&
+    !(s.day < 7 && !hasSpaciousProductionHall && canHoldForEnclosedHall('production_hall', 'production_hall'))
+  ) {
+    const forgeSite =
+      findIndoorDistrictSite(s, 'forge', ['workshop'], pol.radius, builder) ??
+      findCivicBuildSite(s, 'forge', pol.radius, builder);
+    if (
+      placeSingle(
+        'forge',
+        'forge',
+        forgeSite,
+        'Charcoal Forge',
+        'Survival priority: construct a Charcoal Forge to smith rifles, armor, and metal fittings.',
+        0,
+        Math.min(steelReserve, 12),
+        false
+      )
+    ) {
+      return true;
+    }
+  }
+
   // =========================================================================
   // DISTRICT 2A — First Social Venue (Hearth Cafe or Frontier Tavern)
   // =========================================================================
@@ -7031,12 +7323,21 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     districtSurplusReady ||
     (s.day >= 4 && s.resources.wood >= woodReserve + 26);
   const venueBuilders =
-    s.resources.steel < 38 + coreReadinessSteelShield
+    s.resources.steel < 22 + coreReadinessSteelShield
       ? [tryBuildHearthCafe, tryBuildGameHall, tryBuildTavern]
       : [tryBuildTavern, tryBuildHearthCafe, tryBuildGameHall];
 
+  const holdCafeForTavernHall =
+    !hasFirstSocialVenue &&
+    hasSafeHallTimber &&
+    !(c.tavern_bar ?? 0) &&
+    !ledger.vetoedKeys.has('tavern_hall') &&
+    s.resources.steel >= 22 + coreReadinessSteelShield &&
+    s.resources.wood >= 145 &&
+    s.day <= 7;
   if (!hasFirstSocialVenue && socialDistrictActive && goalDelegated(s, 'table')) {
     for (const buildVenue of venueBuilders) {
+      if (holdCafeForTavernHall && buildVenue !== tryBuildTavern) continue;
       if (buildVenue()) return true;
     }
   }
@@ -7060,11 +7361,35 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
   }
 
+  // Priority D2 (Wave 56 Track 1): Early Classic & Harsh-Biome Perimeter Spike Traps (3+ traps)
+  // Arm outer approach lanes BEFORE secondary luxury halls (game_hall, art_bench, drug_lab)!
+  if (
+    needsEarlySurvivalTraps &&
+    !holdCafeForTavernHall &&
+    !(s.day < 7 && !hasSpaciousProductionHall && canHoldForEnclosedHall('production_hall', 'production_hall'))
+  ) {
+    const trapSite = findPerimeterSite(s, 'spike_trap', pol.radius, builder);
+    if (
+      placeSingle(
+        `early_survival_trap_${(c.spike_trap ?? 0) + 1}`,
+        'spike_trap',
+        trapSite,
+        'Perimeter Spike Trap',
+        'Early survival defense: arm perimeter approaches with spike traps ahead of luxury halls.',
+        0,
+        survivalPriorityMode && s.resources.steel >= 36 ? 10 : steelReserve
+      )
+    ) {
+      return true;
+    }
+  }
+
   // =========================================================================
   // DISTRICT 2C — Complete Remaining Social Venues (Tavern, Cafe & Game Hall)
   // =========================================================================
   if (socialDistrictActive && goalDelegated(s, 'table')) {
     for (const buildVenue of venueBuilders) {
+      if (holdCafeForTavernHall && buildVenue !== tryBuildTavern) continue;
       if (buildVenue()) return true;
     }
   }
@@ -7310,7 +7635,15 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     hasIndoorSupplyDepot(s)
   ) {
     // 1. Day 10+ Non-Electric Apothecary & Culture Benches (Drug Lab + Art Bench)
-    if (s.resources.wood >= 70 && s.resources.stone >= 45 && s.resources.steel >= 75) {
+    const deferLuxuryBenchesForSurvival =
+      survivalPriorityMode &&
+      ((urgentForgeNeeded && !wqActiveOrders) || needsEarlySurvivalTurret || needsEarlySurvivalTraps);
+    if (
+      !deferLuxuryBenchesForSurvival &&
+      s.resources.wood >= 70 &&
+      s.resources.stone >= 45 &&
+      s.resources.steel >= 75
+    ) {
       if (s.research.unlocked.medicine_craft && !(c.drug_lab ?? 0)) {
         const site =
           findIndoorDistrictSite(s, 'drug_lab', ['workshop'], pol.radius, builder) ??
@@ -7699,8 +8032,24 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         }
       }
 
-      // D2. Stone Walls -> Reinforced Steel Citadels (respecting weaponQueue & readiness steel shields)
+      // D2. Stone Walls -> Reinforced Steel Citadels (respecting weaponQueue, readiness steel,
+      //     and reserving Components for pending Cross-Biome Hydroponics & Physical Alien Facilities!)
+      const alienFacilityCompNeeded =
+        s.day >= ALIEN_FACILITY_AUTO_MIN_DAY &&
+        Boolean(s.autopilot?.enabled) &&
+        hasAlienSalvageOrTechUnlocked(s).hasAccess &&
+        ((c.xeno_lab ?? 0) === 0 || (c.zero_point_gen ?? 0) === 0 || (c.xeno_forge ?? 0) === 0);
+      const biomeHydroCompNeeded =
+        s.day >= CROSS_BIOME_THERMAL_MIN_DAY &&
+        Boolean(s.autopilot?.enabled) &&
+        (s.biome === 'tundra' || s.biome === 'desert') &&
+        (c.hydroponics_basin ?? 0) < 2;
+      const wallCompReserve = alienFacilityCompNeeded ? 16 : biomeHydroCompNeeded ? 6 : 2;
+      const deferWallSteelPlating =
+        (alienFacilityCompNeeded || biomeHydroCompNeeded) &&
+        ledger.archEvoState.totalWallsUpgradedToSteel >= 3;
       if (
+        !deferWallSteelPlating &&
         s.research.unlocked.metallurgy &&
         s.research.unlocked.electricity &&
         wallScan.stoneWalls.length > 0 &&
@@ -7710,7 +8059,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           0,
           Math.floor(s.resources.steel) - (steelReserve + totalSteelShield + 30)
         );
-        const compBudget = Math.max(0, Math.floor(s.resources.component ?? 0) - 2);
+        const compBudget = Math.max(0, Math.floor(s.resources.component ?? 0) - wallCompReserve);
         if (
           steelBudget >= UPGRADE_COSTS.wallToSteelCitadel.steel &&
           compBudget >= UPGRADE_COSTS.wallToSteelCitadel.component
@@ -7724,7 +8073,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
           if (
             steelBatch.upgrades.length > 0 &&
             s.resources.steel >= steelBatch.totalCost.steel + steelReserve + totalSteelShield + 30 &&
-            (s.resources.component ?? 0) >= steelBatch.totalCost.component + 2
+            (s.resources.component ?? 0) >= steelBatch.totalCost.component + wallCompReserve
           ) {
             s.resources.steel = Math.max(0, s.resources.steel - steelBatch.totalCost.steel);
             s.resources.component = Math.max(
@@ -7828,7 +8177,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         const t = s.tiles[rt.y]?.[rt.x];
         return Boolean(t && paved(t));
       }).length;
-      if (s.day < 12 || pavedRoadTiles < 5) {
+      if (pavedRoadTiles < 5) {
         const pendingRoadTiles = roadPlan.tiles
           .filter((rt) => {
             if (
@@ -7913,8 +8262,8 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     goalDelegated(s, 'dorm') &&
     goalDelegated(s, 'table') &&
     !hasChildrenSchoolhouse(s) &&
-    !ledger.vetoedKeys.has('children_schoolhouse') &&
-    !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+    !holdCafeForTavernHall &&
+    !ledger.vetoedKeys.has('children_schoolhouse')
   ) {
     const wqSchoolShield = (s.weaponOrders?.items ?? []).reduce(
       (sum, item) => sum + (WEAPONS[item.weapon]?.craftCost?.steel ?? 30),
@@ -7985,8 +8334,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       s.research.unlocked.electricity &&
       s.weather.type !== 'solar_flare' &&
       hasSteadyElectricGrid(s) &&
-      wqSteelShield === 0 &&
-      !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+      wqSteelShield === 0
     ) {
       const effectiveGenW = getEffectiveGridGenerationW(s);
       const pwrBio = getColonyPowerBreakdown(s);
@@ -8302,8 +8650,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       s.weather.type !== 'solar_flare' &&
       wqSteelShield === 0 &&
       !unarmed &&
-      !unarmored &&
-      !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+      !unarmored
     ) {
       const alienStatus = hasAlienSalvageOrTechUnlocked(s);
       if (alienStatus.hasAccess) {
@@ -8469,8 +8816,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       s.day >= MASTERPLAN_AVENUE_PAVING_MIN_DAY &&
       s.autopilot?.enabled === true &&
       s.resources.meal >= Math.max(8, residents.length * 3) &&
-      (s.difficulty === 'chill' || (c.sandbag ?? 0) >= 2) &&
-      !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+      (s.difficulty === 'chill' || (c.sandbag ?? 0) >= 2)
     ) {
       const masterplan = computeCityMasterplan(s);
       const plannedAvenueTiles = findMasterplanAvenuePavingTiles(s, masterplan, 12)
@@ -8522,8 +8868,8 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       }
     }
 
-    // Resume Master Architect Road Paving on Day 12+ once storage rooms, furniture & layered defenses are in place!
-    if (s.day >= 12) {
+    // Resume Master Architect Road Paving on Day 10+ once Schoolhouse, storage rooms, furniture & layered defenses are in place!
+    if (s.day >= 10) {
       const archAfter = assignMasterArchitect(s, ledger.acnState);
       if (archAfter.architectPawnId) {
         const preferStone = Boolean(s.research.unlocked.stonecutting) && s.resources.stone >= 45;

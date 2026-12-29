@@ -306,6 +306,10 @@ import { runWave54AiMindDramaUxPolishTests } from './wave54AiMindDramaUxPolish.t
 import { runWave54WatchResearchUxPolishTests } from './wave54WatchResearchUxPolish.test';
 import { runWave54SocietyTileUxPolishTests } from './wave54SocietyTileUxPolish.test';
 import { runWave55MultiBiomeStressBenchTests } from './wave55MultiBiomeStressBench.test';
+import { runWave56ShipSchoolDefenseFixTests } from './wave56ShipSchoolDefenseFix.test';
+import { runWave56AlienRaidSupplyFixTests } from './wave56AlienRaidSupplyFix.test';
+import { runWave56LiveAlienDietFixTests } from './wave56LiveAlienDietFix.test';
+import { runWave56ExoplanetBlueprintCarryFixTests } from './wave56ExoplanetBlueprintCarryFix.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6200,6 +6204,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 354 (Wave 54 Mobile WatchBar Zero-Overlap Audit & Civilization Tech-to-Alien Ascension Path Strip in ResearchTradeModal — SSR Verified, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave54WatchResearchUxPolishTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 355 (Wave 54 Mobile Tile Inspector 6-Tile Power Proximity & Output Clarity + Society Overview Banner in TileContextCard & SocietyModal — SSR Verified, >=44px)',fn:async()=>{const r=await runWave54SocietyTileUxPolishTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 356 (Wave 55 Multi-Biome & World #2 Exoplanet Autopilot Stress Benchmark across Temperate/Tundra/Desert + Gaia/Archon — 0 Flags, Smooth Kids & Lossless Save)',fn:async()=>{const r=await runWave55MultiBiomeStressBenchTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 357 (Wave 56 Starship 6/6 Completion Anti-Deadlock, Unblocked Schoolhouse/Alien Facilities & Early Classic/Desert Survival Build Order in neighborhood.ts)',fn:async()=>{const r=await runWave56ShipSchoolDefenseFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 358 (Wave 56 Proactive Paid Day 14+ Alien Salvage Raids, Xeno-Decoding, Component Fabrication & Classic/Desert Arming in autoIndustry.ts)',fn:async()=>{const r=await runWave56AlienRaidSupplyFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 359 (Wave 56 Hard <10KB 20-Subsystem livingExpansion Diet, Earned Major Raid Alien Salvage & Lean Non-Colony Pawn Saves in liveRuntimeBridge.ts & storage.ts)',fn:async()=>{const r=await runWave56LiveAlienDietFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 360 (Wave 56 World #2+ Exoplanet decodedAlienBlueprints / carriedAlienBlueprints Hydration into livingExpansion.alienAscension in mapGen.ts)',fn:async()=>{const r=await runWave56ExoplanetBlueprintCarryFixTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

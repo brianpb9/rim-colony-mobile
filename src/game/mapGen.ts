@@ -16,6 +16,13 @@ import {
   type OffworldMigrationState,
 } from './systems/offworldMigration';
 import {
+  ALIEN_BLUEPRINT_CATALOG,
+  createAlienTechAscensionState,
+  serializeAlienTechAscension,
+  type AlienBlueprintId,
+  type AlienTechAscensionState,
+} from './systems/alienTechAscension';
+import {
   COLONIST_BACKSTORIES,
   COLONIST_FIRST_NAMES,
   DEFAULT_TRADER_SILVER,
@@ -914,6 +921,7 @@ const NEW_WORLD_MAX_BOOKS = 8;
 const NEW_WORLD_MAX_BLUEPRINTS = 14;
 const NEW_WORLD_ACTIVE_PROFILE_MAX_BYTES = 450;
 const NEW_WORLD_OFFWORLD_MAX_BYTES = 1380;
+const NEW_WORLD_ALIEN_ASCENSION_MAX_BYTES = 490;
 const VERDANT_GAIA_RICH_SOIL_TARGET = 14;
 const CRYSTALLINE_FORGE_GEOTHERMAL_SPOTS = 2;
 const CRYSTALLINE_FORGE_ORE_TARGET = 10;
@@ -948,6 +956,21 @@ export interface CompactExoplanetOffworldEnvelope {
   p: Record<string, unknown>;
 }
 
+export interface CompactExoplanetAlienAscensionEnvelope {
+  v: 1;
+  d: number;
+  p: Record<string, unknown>;
+}
+
+export type ExoplanetNewWorldManifestInput = Omit<
+  NewWorldSeedManifest,
+  'decodedAlienBlueprints'
+> & {
+  decodedAlienBlueprints?: readonly string[];
+  /** Optional manifest alias for carried decoded alien blueprints. */
+  carriedAlienBlueprints?: readonly string[];
+};
+
 export interface CreateExoplanetNewWorldOptions {
   difficulty?: DifficultyType;
   colonyName?: string;
@@ -961,6 +984,7 @@ interface ExoplanetAugmentedGameState extends GameState {
     activeExoplanet?: ActiveExoplanetProfile;
     offworld?: CompactExoplanetOffworldEnvelope;
     alienTech?: CompactExoplanetAlienTechCarryover;
+    alienAscension?: CompactExoplanetAlienAscensionEnvelope;
     [key: string]: unknown;
   };
 }
@@ -975,6 +999,64 @@ const EXOPLANET_ID_ALIASES: Readonly<Record<string, ExoplanetId>> = {
   crimson_frontier: 'crimson_frontier',
 };
 
+const ALIEN_BLUEPRINT_ID_ALIASES: Readonly<Record<string, AlienBlueprintId>> = {
+  plasma_lance: 'phase_lance_rifle',
+  phase_lance: 'phase_lance_rifle',
+  plasma_lance_rifle: 'phase_lance_rifle',
+  xeno_forge: 'phase_lance_rifle',
+  xeno_forge_foundry: 'phase_lance_rifle',
+
+  singularity_cannon: 'singularity_arc_cannon',
+  arc_cannon: 'singularity_arc_cannon',
+
+  plasma_glaive: 'plasma_edge_glaive',
+  phase_glaive: 'plasma_edge_glaive',
+  edge_glaive: 'plasma_edge_glaive',
+
+  phase_exo_armor: 'adaptive_phase_exo_armor',
+  adaptive_exo_armor: 'adaptive_phase_exo_armor',
+  exo_armor: 'adaptive_phase_exo_armor',
+  phase_armor: 'adaptive_phase_exo_armor',
+
+  android_chassis: 'xeno_android_chassis',
+  android_cradle: 'xeno_android_chassis',
+  android_ascension_cradle: 'xeno_android_chassis',
+  xeno_android: 'xeno_android_chassis',
+
+  grav_pad: 'anti_grav_skimmer',
+  anti_grav_skimmer_pad: 'anti_grav_skimmer',
+  grav_skimmer: 'anti_grav_skimmer',
+  skimmer: 'anti_grav_skimmer',
+
+  phase_gate: 'phase_gate_teleporter',
+  teleporter: 'phase_gate_teleporter',
+
+  xeno_gravship: 'xeno_drive_gravship',
+  gravship: 'xeno_drive_gravship',
+
+  dream_dome: 'holographic_dream_dome',
+  holographic_dome: 'holographic_dream_dome',
+
+  zero_g: 'zero_g_arena',
+  zero_g_chamber: 'zero_g_arena',
+
+  empathic_spire: 'empathic_resonance_spire',
+  resonance_spire: 'empathic_resonance_spire',
+  xeno_lab: 'empathic_resonance_spire',
+  xeno_decoding_lab: 'empathic_resonance_spire',
+
+  zero_point_reactor: 'zero_point_generator',
+  zero_point_gen: 'zero_point_generator',
+  zero_point: 'zero_point_generator',
+
+  bio_wall: 'bio_alloy_wall',
+  bio_alloy: 'bio_alloy_wall',
+  bio_alloy_citadel_wall: 'bio_alloy_wall',
+
+  synth_kitchen: 'molecular_synth_kitchen',
+  molecular_kitchen: 'molecular_synth_kitchen',
+};
+
 const VALID_BIOMES: ReadonlySet<BiomeType> = new Set<BiomeType>(['temperate', 'desert', 'tundra']);
 
 const VESSEL_PLAIN_LABELS: Readonly<Record<Exclude<LaunchVesselMode, 'none'>, string>> = {
@@ -986,7 +1068,28 @@ const VESSEL_PLAIN_LABELS: Readonly<Record<Exclude<LaunchVesselMode, 'none'>, st
 function resolveCanonicalExoplanetId(rawId: unknown): ExoplanetId | null {
   if (typeof rawId !== 'string') return null;
   const key = rawId.trim().toLowerCase();
-  return EXOPLANET_ID_ALIASES[key] ?? null;
+  return Object.prototype.hasOwnProperty.call(EXOPLANET_ID_ALIASES, key)
+    ? EXOPLANET_ID_ALIASES[key]
+    : null;
+}
+
+export function resolveCanonicalAlienBlueprintId(rawId: unknown): AlienBlueprintId | null {
+  if (typeof rawId !== 'string') return null;
+  const key = rawId
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!key) return null;
+  if (Object.prototype.hasOwnProperty.call(ALIEN_BLUEPRINT_CATALOG, key)) {
+    return key as AlienBlueprintId;
+  }
+  if (Object.prototype.hasOwnProperty.call(ALIEN_BLUEPRINT_ID_ALIASES, key)) {
+    return ALIEN_BLUEPRINT_ID_ALIASES[key];
+  }
+  return null;
 }
 
 function resolveValidVesselMode(rawMode: unknown): Exclude<LaunchVesselMode, 'none'> {
@@ -1392,16 +1495,50 @@ function buildCompactOffworldEnvelopeForNewWorld(
   return envelope;
 }
 
+function buildCompactAlienAscensionEnvelopeForNewWorld(
+  seed: number,
+  worldNumber: number,
+  carriedBlueprints: readonly AlienBlueprintId[]
+): CompactExoplanetAlienAscensionEnvelope {
+  const alienState: AlienTechAscensionState = createAlienTechAscensionState(seed, 1);
+  alienState.unlockedTechs = [...carriedBlueprints];
+  alienState.chronicle.push({
+    day: 1,
+    kind: 'unlocked',
+    text: sanitizeExoPlainEnglish(
+      `World ${worldNumber} archive hydrated ${carriedBlueprints.length} decoded alien blueprint${carriedBlueprints.length === 1 ? '' : 's'}.`,
+      'World archive hydrated decoded alien blueprints.',
+      72
+    ),
+  });
+
+  const payloadObj = JSON.parse(serializeAlienTechAscension(alienState)) as Record<string, unknown>;
+  const envelope: CompactExoplanetAlienAscensionEnvelope = {
+    v: 1,
+    d: 1,
+    p: payloadObj,
+  };
+
+  if (
+    utf8Bytes(JSON.stringify(envelope)) >= NEW_WORLD_ALIEN_ASCENSION_MAX_BYTES &&
+    Array.isArray(payloadObj.ch)
+  ) {
+    payloadObj.ch = [];
+  }
+  return envelope;
+}
+
 /**
  * Generates a real playable Day-1 World #2+ Exoplanet colony from a
  * `NewWorldSeedManifest` produced by off-world planet migration.
  *
  * Purely deterministic from `manifest.seed` (zero unseeded RNG), zero freebies,
  * zero enemy nerfs, valid `types.ts` tiles/structures only, compact persistence
- * (`< 450 B` activeExoplanet, `< 1.4 KB` offworld), and plain-English Chronicle.
+ * (`< 450 B` activeExoplanet, `< 1.4 KB` offworld, `< 500 B` alienAscension),
+ * and plain-English Chronicle.
  */
 export function createExoplanetNewWorldState(
-  manifest: NewWorldSeedManifest,
+  manifest: ExoplanetNewWorldManifestInput,
   options?: CreateExoplanetNewWorldOptions
 ): GameState {
   const exoId: ExoplanetId = resolveCanonicalExoplanetId(manifest?.exoplanetId) ?? 'verdant_gaia';
@@ -1414,9 +1551,10 @@ export function createExoplanetNewWorldState(
     Math.max(1, worldNumber - 1),
     Math.max(1, worldNumber - 1)
   );
-  const biome: BiomeType = VALID_BIOMES.has(manifest?.recommendedBiome)
-    ? manifest.recommendedBiome
-    : exoSpec.recommendedBiome;
+  const biome: BiomeType =
+    manifest?.recommendedBiome && VALID_BIOMES.has(manifest.recommendedBiome)
+      ? manifest.recommendedBiome
+      : exoSpec.recommendedBiome;
   const difficulty: DifficultyType = options?.difficulty ?? 'classic';
   const vesselMode = resolveValidVesselMode(manifest?.vesselMode);
   const vesselLabel = VESSEL_PLAIN_LABELS[vesselMode];
@@ -1493,14 +1631,18 @@ export function createExoplanetNewWorldState(
     });
   }
 
-  const carriedBlueprints: string[] = [];
-  const seenBlueprintIds = new Set<string>();
-  for (const rawBp of manifest?.decodedAlienBlueprints ?? []) {
+  const carriedBlueprints: AlienBlueprintId[] = [];
+  const seenBlueprintIds = new Set<AlienBlueprintId>();
+  const rawBlueprintInputs: unknown[] = [
+    ...(Array.isArray(manifest?.decodedAlienBlueprints) ? manifest.decodedAlienBlueprints : []),
+    ...(Array.isArray(manifest?.carriedAlienBlueprints) ? manifest.carriedAlienBlueprints : []),
+  ];
+  for (const rawBp of rawBlueprintInputs) {
     if (carriedBlueprints.length >= NEW_WORLD_MAX_BLUEPRINTS) break;
-    const cleanBp = sanitizeExoIdentifier(rawBp, '', 28);
-    if (!cleanBp || seenBlueprintIds.has(cleanBp)) continue;
-    seenBlueprintIds.add(cleanBp);
-    carriedBlueprints.push(cleanBp);
+    const canonicalBp = resolveCanonicalAlienBlueprintId(rawBp);
+    if (!canonicalBp || seenBlueprintIds.has(canonicalBp)) continue;
+    seenBlueprintIds.add(canonicalBp);
+    carriedBlueprints.push(canonicalBp);
   }
 
   const resolvedModifiers: ExoplanetWorldModifiers = {
@@ -1915,6 +2057,16 @@ export function createExoplanetNewWorldState(
   const shouldAttachAlienTech =
     exoId === 'archon_relic_world' || carriedBlueprints.length > 0 || carriedAndroids.length > 0;
 
+  // Hydrate compact livingExpansion.alienAscension (< 500 B, zero freebie salvage) whenever valid carried blueprints exist
+  const compactAlienAscension =
+    carriedBlueprints.length > 0
+      ? buildCompactAlienAscensionEnvelopeForNewWorld(
+          exoHash32(normalizedSeed, 'alien_ascension', exoId, worldNumber) || 4501,
+          worldNumber,
+          carriedBlueprints
+        )
+      : undefined;
+
   const aug = state as ExoplanetAugmentedGameState;
   const existingExp =
     aug.livingExpansion && typeof aug.livingExpansion === 'object' ? aug.livingExpansion : undefined;
@@ -1937,6 +2089,7 @@ export function createExoplanetNewWorldState(
           },
         }
       : {}),
+    ...(compactAlienAscension ? { alienAscension: compactAlienAscension } : {}),
   };
 
   return state;
