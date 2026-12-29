@@ -9865,6 +9865,16 @@ export function renderGame(
     reducedMotion
   );
 
+  // Wave 53: Passive 2.5D Seasonal Grand Festival Parades, Floating Lanterns & Geopolitical Crusade Banners (0 draw calls on Day 1 / quiet days)
+  drawLiveFestivalAndGeoFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -40392,5 +40402,2312 @@ export function drawLiveExoplanetAtmosphereAndLandmarks(
   }
 }
 
+// ============================================================================
+// Wave 53 Track 3: 2.5D Seasonal Grand Festival Parades, Floating Lanterns,
+// Weather Spectacles & Geopolitical Crusade Banners
+// 100% deterministic, zero Suite 203 guarded hexes, 0 NaN, balanced
+// save/restore, camera-culled, lowPerf & reducedMotion aware.
+// ============================================================================
 
+export type Wave53FestivalId =
+  | 'spring_blossom_fair'
+  | 'midsummer_harvest_revel'
+  | 'autumn_lantern_parade'
+  | 'winter_hearth_solstice'
+  | 'grand_wedding_banquet'
+  | 'schoolhouse_graduation_feast'
+  | 'alien_tech_exhibition';
 
+export type Wave53FestivalVisualTheme =
+  | 'blossom_parade'
+  | 'harvest_bonfire'
+  | 'lantern_procession'
+  | 'solstice_hearth'
+  | 'wedding_banquet'
+  | 'graduation_feast'
+  | 'xeno_showcase';
+
+export const WAVE53_FESTIVAL_IDS: readonly Wave53FestivalId[] = [
+  'spring_blossom_fair',
+  'midsummer_harvest_revel',
+  'autumn_lantern_parade',
+  'winter_hearth_solstice',
+  'grand_wedding_banquet',
+  'schoolhouse_graduation_feast',
+  'alien_tech_exhibition',
+] as const;
+
+export const WAVE53_FESTIVAL_THEMES: readonly Wave53FestivalVisualTheme[] = [
+  'blossom_parade',
+  'harvest_bonfire',
+  'lantern_procession',
+  'solstice_hearth',
+  'wedding_banquet',
+  'graduation_feast',
+  'xeno_showcase',
+] as const;
+
+export const WAVE53_COALITION_BANNER_THRESHOLD = 60;
+export const WAVE53_FESTIVAL_BANNER_MIN_ZOOM = 0.65;
+export const WAVE53_FESTIVAL_BANNER_MAX_ZOOM = 1.9;
+
+interface Wave53FestivalMeta {
+  readonly id: Wave53FestivalId;
+  readonly visualTheme: Wave53FestivalVisualTheme;
+  readonly displayName: string;
+  readonly category: 'seasonal' | 'milestone';
+  readonly badgeBg: string;
+  readonly badgeBorder: string;
+  readonly badgeAccent: string;
+  readonly badgeText: string;
+}
+
+const WAVE53_FESTIVAL_CATALOG: Readonly<Record<Wave53FestivalId, Wave53FestivalMeta>> =
+  Object.freeze({
+    spring_blossom_fair: Object.freeze({
+      id: 'spring_blossom_fair',
+      visualTheme: 'blossom_parade',
+      displayName: 'Spring Blossom Fair',
+      category: 'seasonal',
+      badgeBg: 'rgba(34, 24, 30, 0.86)',
+      badgeBorder: '#f472b6',
+      badgeAccent: '#f9a8d4',
+      badgeText: '#fffbeb',
+    }),
+    midsummer_harvest_revel: Object.freeze({
+      id: 'midsummer_harvest_revel',
+      visualTheme: 'harvest_bonfire',
+      displayName: 'Mid-Summer Harvest Revel',
+      category: 'seasonal',
+      badgeBg: 'rgba(42, 24, 8, 0.86)',
+      badgeBorder: '#f59e0b',
+      badgeAccent: '#fde047',
+      badgeText: '#fef9c3',
+    }),
+    autumn_lantern_parade: Object.freeze({
+      id: 'autumn_lantern_parade',
+      visualTheme: 'lantern_procession',
+      displayName: 'Autumn Lantern Parade',
+      category: 'seasonal',
+      badgeBg: 'rgba(44, 20, 6, 0.86)',
+      badgeBorder: '#fbbf24',
+      badgeAccent: '#fde68a',
+      badgeText: '#fffbeb',
+    }),
+    winter_hearth_solstice: Object.freeze({
+      id: 'winter_hearth_solstice',
+      visualTheme: 'solstice_hearth',
+      displayName: 'Winter Hearth Solstice',
+      category: 'seasonal',
+      badgeBg: 'rgba(15, 29, 44, 0.86)',
+      badgeBorder: '#38bdf8',
+      badgeAccent: '#fde68a',
+      badgeText: '#e0f2fe',
+    }),
+    grand_wedding_banquet: Object.freeze({
+      id: 'grand_wedding_banquet',
+      visualTheme: 'wedding_banquet',
+      displayName: 'Grand Wedding Banquet',
+      category: 'milestone',
+      badgeBg: 'rgba(46, 22, 30, 0.86)',
+      badgeBorder: '#fb7185',
+      badgeAccent: '#fde68a',
+      badgeText: '#fffbeb',
+    }),
+    schoolhouse_graduation_feast: Object.freeze({
+      id: 'schoolhouse_graduation_feast',
+      visualTheme: 'graduation_feast',
+      displayName: 'Schoolhouse Graduation Feast',
+      category: 'milestone',
+      badgeBg: 'rgba(12, 32, 42, 0.86)',
+      badgeBorder: '#0284c7',
+      badgeAccent: '#fbbf24',
+      badgeText: '#f0f9ff',
+    }),
+    alien_tech_exhibition: Object.freeze({
+      id: 'alien_tech_exhibition',
+      visualTheme: 'xeno_showcase',
+      displayName: 'Alien Tech Exhibition',
+      category: 'milestone',
+      badgeBg: 'rgba(10, 24, 38, 0.86)',
+      badgeBorder: '#06b6d4',
+      badgeAccent: '#22d3ee',
+      badgeText: '#ecfeff',
+    }),
+  });
+
+const WAVE53_RIVAL_EMPIRE_ORDER: ReadonlyArray<{
+  readonly id: string;
+  readonly name: string;
+  readonly ethos: string;
+}> = Object.freeze([
+  Object.freeze({
+    id: 'iron_crown_dominion',
+    name: 'Iron Crown Dominion',
+    ethos: 'iron_martial',
+  }),
+  Object.freeze({
+    id: 'solstice_synod',
+    name: 'Solstice Synod',
+    ethos: 'solstice_orthodox',
+  }),
+  Object.freeze({
+    id: 'ashen_freehold',
+    name: 'Ashen Freehold',
+    ethos: 'free_mercantile',
+  }),
+  Object.freeze({
+    id: 'emerald_covenant',
+    name: 'Emerald Covenant',
+    ethos: 'verdant_harmony',
+  }),
+  Object.freeze({
+    id: 'cyber_archon_cult',
+    name: 'Cyber-Archon Cult',
+    ethos: 'cyber_singularity',
+  }),
+]);
+
+export interface Wave53FestivalVisual {
+  festivalId: Wave53FestivalId;
+  visualTheme: Wave53FestivalVisualTheme;
+  festivalName: string;
+  spectacleBanner: string;
+  category: 'seasonal' | 'milestone';
+  attendeeCount: number;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave53CrusadeBannerAnchor {
+  id: string;
+  empireId: string;
+  empireName: string;
+  severity: 'ultimatum' | 'raid' | 'coalition';
+  intensity: number;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave53MissionaryEnvoyAnchor {
+  id: string;
+  empireId: string;
+  empireName: string;
+  ethos: string;
+  intensity: number;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave53GeopoliticsVisual {
+  activeUltimatumCount: number;
+  activeCrusadeRaidCount: number;
+  activeMissionaryCount: number;
+  coalitionThreat: number;
+  crusadeBanners: Wave53CrusadeBannerAnchor[];
+  missionaryEnvoys: Wave53MissionaryEnvoyAnchor[];
+}
+
+export interface Wave53ResolvedFestivalAndGeoVisual {
+  day: number;
+  seedHash: number;
+  townSquareX: number;
+  townSquareY: number;
+  festival: Wave53FestivalVisual | null;
+  geopolitics: Wave53GeopoliticsVisual | null;
+}
+
+export interface Wave53FestivalSpectacleOptions {
+  festivalId?: Wave53FestivalId;
+  visualTheme?: Wave53FestivalVisualTheme;
+  festivalName?: string;
+  attendeeCount?: number;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave53CrusadeBannerOptions {
+  severity?: 'ultimatum' | 'raid' | 'coalition';
+  intensity?: number;
+  coalitionThreat?: number;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave53MissionaryStandardOptions {
+  ethos?: string;
+  intensity?: number;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+function hashFestivalUnitW53(a: number, b: number, c: number): number {
+  let h =
+    (Math.imul(a | 0, 374761393) +
+      Math.imul(b | 0, 668265263) +
+      Math.imul(c | 0, 2147483647)) |
+    0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  return h / 4294967296;
+}
+
+function sanitizeLabelW53(raw: unknown, fallback: string, maxLen = 36): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+function unwrapPayloadW53(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    if (
+      obj.snapshot !== undefined &&
+      (typeof obj.snapshot === 'object' || typeof obj.snapshot === 'string')
+    ) {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+function normalizeFestivalIdW53(
+  rawId?: unknown,
+  rawTheme?: unknown,
+  rawName?: unknown
+): Wave53FestivalId | null {
+  if (typeof rawId === 'number' && Number.isFinite(rawId)) {
+    const idx = Math.floor(rawId);
+    return WAVE53_FESTIVAL_IDS[idx] ?? null;
+  }
+  const candidates = [rawId, rawTheme, rawName];
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    if (typeof c !== 'string') continue;
+    const s = c
+      .trim()
+      .toLowerCase()
+      .replace(/[-\s]+/g, '_');
+    if (!s) continue;
+    if (
+      s === 'spring_blossom_fair' ||
+      s === 'blossom_parade' ||
+      s.includes('blossom')
+    ) {
+      return 'spring_blossom_fair';
+    }
+    if (
+      s === 'midsummer_harvest_revel' ||
+      s === 'mid_summer_harvest_revel' ||
+      s === 'harvest_bonfire' ||
+      s.includes('harvest') ||
+      s.includes('midsummer')
+    ) {
+      return 'midsummer_harvest_revel';
+    }
+    if (
+      s === 'autumn_lantern_parade' ||
+      s === 'lantern_procession' ||
+      s.includes('lantern')
+    ) {
+      return 'autumn_lantern_parade';
+    }
+    if (
+      s === 'winter_hearth_solstice' ||
+      s === 'solstice_hearth' ||
+      s.includes('solstice')
+    ) {
+      return 'winter_hearth_solstice';
+    }
+    if (
+      s === 'grand_wedding_banquet' ||
+      s === 'wedding_banquet' ||
+      s.includes('wedding')
+    ) {
+      return 'grand_wedding_banquet';
+    }
+    if (
+      s === 'schoolhouse_graduation_feast' ||
+      s === 'graduation_feast' ||
+      s.includes('graduation') ||
+      s.includes('schoolhouse')
+    ) {
+      return 'schoolhouse_graduation_feast';
+    }
+    if (
+      s === 'alien_tech_exhibition' ||
+      s === 'xeno_showcase' ||
+      s.includes('exhibition') ||
+      s.includes('xeno_showcase') ||
+      s.includes('alien_tech')
+    ) {
+      return 'alien_tech_exhibition';
+    }
+  }
+  return null;
+}
+
+function lookupEmpireInfoW53(
+  rawEmpireId: unknown,
+  rawEmpireName?: unknown,
+  rawEthos?: unknown
+): { id: string; name: string; ethos: string } {
+  if (typeof rawEmpireId === 'number' && Number.isFinite(rawEmpireId)) {
+    const idx = Math.floor(rawEmpireId);
+    const matched = WAVE53_RIVAL_EMPIRE_ORDER[idx] ?? WAVE53_RIVAL_EMPIRE_ORDER[0];
+    return {
+      id: matched.id,
+      name: sanitizeLabelW53(rawEmpireName, matched.name, 32),
+      ethos: typeof rawEthos === 'string' && rawEthos.trim() ? rawEthos.trim() : matched.ethos,
+    };
+  }
+  if (typeof rawEmpireId === 'string' && rawEmpireId.trim()) {
+    const key = rawEmpireId.trim().toLowerCase();
+    for (let i = 0; i < WAVE53_RIVAL_EMPIRE_ORDER.length; i++) {
+      const entry = WAVE53_RIVAL_EMPIRE_ORDER[i];
+      if (entry.id === key || entry.name.toLowerCase() === key) {
+        return {
+          id: entry.id,
+          name: sanitizeLabelW53(rawEmpireName, entry.name, 32),
+          ethos: typeof rawEthos === 'string' && rawEthos.trim() ? rawEthos.trim() : entry.ethos,
+        };
+      }
+    }
+    return {
+      id: key.slice(0, 28),
+      name: sanitizeLabelW53(rawEmpireName ?? rawEmpireId, 'Rival Empire', 32),
+      ethos: typeof rawEthos === 'string' && rawEthos.trim() ? rawEthos.trim() : 'iron_martial',
+    };
+  }
+  const fallback = WAVE53_RIVAL_EMPIRE_ORDER[0];
+  return {
+    id: fallback.id,
+    name: sanitizeLabelW53(rawEmpireName, fallback.name, 32),
+    ethos: typeof rawEthos === 'string' && rawEthos.trim() ? rawEthos.trim() : fallback.ethos,
+  };
+}
+
+interface Wave53ParsedGeoItem {
+  id: string;
+  empireId: string;
+  empireName: string;
+  ethos: string;
+  intensity: number;
+}
+
+function parseGeoEntryListW53(
+  rawList: unknown,
+  kind: 'ultimatum' | 'raid' | 'missionary',
+  maxItems = 2
+): Wave53ParsedGeoItem[] {
+  if (typeof rawList === 'number' && Number.isFinite(rawList) && rawList > 0) {
+    const count = Math.min(maxItems, Math.floor(rawList));
+    const out: Wave53ParsedGeoItem[] = [];
+    for (let i = 0; i < count; i++) {
+      const emp = WAVE53_RIVAL_EMPIRE_ORDER[i % WAVE53_RIVAL_EMPIRE_ORDER.length];
+      out.push({
+        id: `${kind}_${i + 1}`,
+        empireId: emp.id,
+        empireName: emp.name,
+        ethos: emp.ethos,
+        intensity: kind === 'raid' ? 3 : 2,
+      });
+    }
+    return out;
+  }
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+
+  const out: Wave53ParsedGeoItem[] = [];
+  for (let i = 0; i < rawList.length && out.length < maxItems; i++) {
+    const entry = rawList[i];
+    if (!entry) continue;
+    if (Array.isArray(entry)) {
+      // Compact tuples from rivalGeopolitics serialization:
+      // u: [id, empireIdx, issuedDay, deadlineDay, reasonIdx, ...]
+      // r: [id, empireIdx, triggeredDay, raidStrength, multX100, ...]
+      // m: [id, empireIdx, arrivedDay, expiresDay, intensity, themeIdx, ...]
+      const id = sanitizeLabelW53(entry[0], `${kind}_${i + 1}`, 18);
+      const emp = lookupEmpireInfoW53(entry[1]);
+      const rawInt =
+        kind === 'missionary'
+          ? finiteOr(Number(entry[4]), 2)
+          : kind === 'raid'
+            ? finiteOr(Number(entry[3]), 75) >= 80
+              ? 3
+              : 2
+            : 2;
+      out.push({
+        id,
+        empireId: emp.id,
+        empireName: emp.name,
+        ethos: emp.ethos,
+        intensity: Math.max(1, Math.min(3, Math.floor(rawInt))),
+      });
+    } else if (typeof entry === 'object') {
+      const obj = entry as Record<string, unknown>;
+      const emp = lookupEmpireInfoW53(
+        obj.empireId ?? obj.empire ?? obj.factionId,
+        obj.empireName ?? obj.name,
+        obj.ethos
+      );
+      const id = sanitizeLabelW53(obj.id, `${kind}_${i + 1}`, 18);
+      const rawInt =
+        obj.intensity !== undefined
+          ? finiteOr(Number(obj.intensity), 2)
+          : kind === 'raid'
+            ? finiteOr(Number(obj.raidStrength), 75) >= 80
+              ? 3
+              : 2
+            : 2;
+      out.push({
+        id,
+        empireId: emp.id,
+        empireName: emp.name,
+        ethos: emp.ethos,
+        intensity: Math.max(1, Math.min(3, Math.floor(rawInt))),
+      });
+    } else if (typeof entry === 'string' && entry.trim().length > 0) {
+      const emp = lookupEmpireInfoW53(entry);
+      out.push({
+        id: `${kind}_${i + 1}`,
+        empireId: emp.id,
+        empireName: emp.name,
+        ethos: emp.ethos,
+        intensity: kind === 'raid' ? 3 : 2,
+      });
+    }
+  }
+  return out;
+}
+
+interface Wave53TownAnchors {
+  townSquareX: number;
+  townSquareY: number;
+  schoolX: number | null;
+  schoolY: number | null;
+  xenoX: number | null;
+  xenoY: number | null;
+}
+
+function scanTownFestivalAnchorsReadOnlyW53(state: GameState): Wave53TownAnchors {
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const fallbackX = clampCoordW50(
+    finiteOr(Number(state.landing?.x), Math.floor(mapW * 0.5)),
+    2,
+    mapW - 3
+  );
+  const fallbackY = clampCoordW50(
+    finiteOr(Number(state.landing?.y), Math.floor(mapH * 0.5)),
+    2,
+    mapH - 3
+  );
+
+  let townX = fallbackX;
+  let townY = fallbackY;
+  let townPrio = 99;
+  let schoolX: number | null = null;
+  let schoolY: number | null = null;
+  let xenoX: number | null = null;
+  let xenoY: number | null = null;
+  let xenoPrio = 99;
+
+  const tiles = state.tiles;
+  if (Array.isArray(tiles)) {
+    for (let y = 0; y < tiles.length; y++) {
+      const row = tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x++) {
+        const tile = row[x];
+        const rawSt = tile?.structure;
+        if (!rawSt) continue;
+        const stType = typeof rawSt === 'string' ? rawSt : rawSt.type;
+        const intact = typeof rawSt === 'string' || (rawSt.hp ?? 1) > 0;
+        if (!intact) continue;
+
+        const p =
+          stType === 'hearth_cafe'
+            ? 0
+            : stType === 'campfire'
+              ? 1
+              : stType === 'table'
+                ? 2
+                : stType === 'dream_dome'
+                  ? 3
+                  : stType === 'art_bench'
+                    ? 4
+                    : stType === 'school_desk'
+                      ? 5
+                      : 99;
+        if (p < townPrio) {
+          townPrio = p;
+          townX = clampCoordW50(x, 2, mapW - 3);
+          townY = clampCoordW50(y, 2, mapH - 3);
+        }
+
+        if (stType === 'school_desk' && schoolX === null) {
+          schoolX = clampCoordW50(x, 2, mapW - 3);
+          schoolY = clampCoordW50(y, 2, mapH - 3);
+        }
+
+        const xp =
+          stType === 'xeno_lab'
+            ? 0
+            : stType === 'zero_point_gen'
+              ? 1
+              : stType === 'xeno_forge'
+                ? 2
+                : stType === 'dream_dome'
+                  ? 3
+                  : 99;
+        if (xp < xenoPrio) {
+          xenoPrio = xp;
+          xenoX = clampCoordW50(x, 2, mapW - 3);
+          xenoY = clampCoordW50(y, 2, mapH - 3);
+        }
+      }
+    }
+  }
+
+  return {
+    townSquareX: townX,
+    townSquareY: townY,
+    schoolX,
+    schoolY,
+    xenoX,
+    xenoY,
+  };
+}
+
+function findSafePerimeterTileW53(
+  state: GameState,
+  baseX: number,
+  baseY: number,
+  avoidList: ReadonlyArray<{ tileX: number; tileY: number }>
+): { tileX: number; tileY: number } {
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const spiral: ReadonlyArray<readonly [number, number]> = [
+    [0, 0],
+    [1, 0],
+    [0, 1],
+    [-1, 0],
+    [0, -1],
+    [1, 1],
+    [-1, 1],
+    [1, -1],
+    [-1, -1],
+  ];
+  const clampedX = Math.round(clampCoordW50(baseX, 2, mapW - 3));
+  const clampedY = Math.round(clampCoordW50(baseY, 2, mapH - 3));
+
+  for (let i = 0; i < spiral.length; i++) {
+    const cx = Math.round(clampCoordW50(clampedX + spiral[i][0], 2, mapW - 3));
+    const cy = Math.round(clampCoordW50(clampedY + spiral[i][1], 2, mapH - 3));
+    let overlaps = false;
+    for (let j = 0; j < avoidList.length; j++) {
+      if (Math.hypot(cx - avoidList[j].tileX, cy - avoidList[j].tileY) < 2.2) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (overlaps) continue;
+    const tile = state.tiles?.[cy]?.[cx];
+    if (!tile || (!tile.structure && !tile.blueprint && tile.terrain !== 'water')) {
+      return { tileX: cx, tileY: cy };
+    }
+  }
+  return { tileX: clampedX, tileY: clampedY };
+}
+
+/**
+ * Pure Read-Only Zero-Mutation Visual State Extractor for Wave 53 Seasonal
+ * Grand Festivals, Milestone Town Ceremonies & Rival Empire Geopolitical
+ * Crusade Banners / Missionary Envoy Standards.
+ *
+ * Reads `state.livingExpansion?.townMemoirs` (`activeFestival`, `visualTheme`,
+ * `festivalName`, `attendeeCount`) AND `state.livingExpansion?.rivalGeopolitics`
+ * (`activeUltimatums`, `activeCrusadeRaids`/`activeRaidAlerts`,
+ * `activeMissionaries`, `coalitionThreat`).
+ *
+ * Returns `null` immediately on Day 1 or whenever neither an active festival
+ * nor an active geopolitical envoy/crusade threat exists.
+ */
+export function resolveLiveFestivalAndGeoVisualState(
+  state: GameState
+): Wave53ResolvedFestivalAndGeoVisual | null {
+  if (!state) return null;
+  const currentDay = Math.floor(finiteOr(Number(state.day), 1));
+  if (currentDay <= 1) return null;
+
+  const rec = state as unknown as {
+    livingExpansion?: {
+      townMemoirs?: unknown;
+      rivalGeopolitics?: unknown;
+    };
+    wave53TownMemoirs?: unknown;
+    townMemoirs?: unknown;
+    wave53RivalGeopolitics?: unknown;
+    rivalGeopolitics?: unknown;
+  };
+
+  const rawTown =
+    rec.livingExpansion?.townMemoirs ?? rec.wave53TownMemoirs ?? rec.townMemoirs;
+  const rawGeo =
+    rec.livingExpansion?.rivalGeopolitics ??
+    rec.wave53RivalGeopolitics ??
+    rec.rivalGeopolitics;
+
+  // Immediate O(1) zero-cost exit on ordinary colonies with no Wave 53 payloads
+  if (!rawTown && !rawGeo) return null;
+
+  // 1. Parse active seasonal/milestone festival from townMemoirs
+  let parsedFestival: {
+    festivalId: Wave53FestivalId;
+    visualTheme: Wave53FestivalVisualTheme;
+    festivalName: string;
+    spectacleBanner: string;
+    category: 'seasonal' | 'milestone';
+    attendeeCount: number;
+  } | null = null;
+
+  if (rawTown) {
+    const townObj = unwrapPayloadW53(rawTown);
+    if (townObj) {
+      let festId: Wave53FestivalId | null = null;
+      let rawName: unknown;
+      let rawBanner: unknown;
+      let rawAttendees: unknown;
+
+      if (Array.isArray(townObj.af) && townObj.af.length >= 1) {
+        // Compact serialized active festival tuple:
+        // [festivalIdx, seasonIdx, startedDay, endsOnDay, attendeeCount, ...]
+        festId = normalizeFestivalIdW53(townObj.af[0]);
+        rawAttendees = townObj.af[4];
+      } else if (townObj.activeFestival && townObj.activeFestival !== true) {
+        if (typeof townObj.activeFestival === 'string' || typeof townObj.activeFestival === 'number') {
+          festId = normalizeFestivalIdW53(
+            townObj.activeFestival,
+            townObj.visualTheme,
+            townObj.festivalName ?? townObj.name
+          );
+          rawName = townObj.festivalName ?? townObj.name;
+          rawBanner = townObj.spectacleBanner;
+          rawAttendees = townObj.attendeeCount;
+        } else if (
+          typeof townObj.activeFestival === 'object' &&
+          !Array.isArray(townObj.activeFestival)
+        ) {
+          const afObj = townObj.activeFestival as Record<string, unknown>;
+          if (afObj.active !== false) {
+            festId = normalizeFestivalIdW53(
+              afObj.id ?? afObj.festivalId ?? townObj.festivalId,
+              afObj.visualTheme ?? afObj.theme ?? townObj.visualTheme,
+              afObj.festivalName ?? afObj.name ?? townObj.festivalName
+            );
+            rawName = afObj.festivalName ?? afObj.name ?? townObj.festivalName;
+            rawBanner = afObj.spectacleBanner ?? townObj.spectacleBanner;
+            rawAttendees = afObj.attendeeCount ?? townObj.attendeeCount;
+          }
+        }
+      } else if (
+        townObj.activeFestival !== null &&
+        townObj.activeFestival !== false &&
+        townObj.af !== 0 &&
+        townObj.active !== false &&
+        (townObj.visualTheme !== undefined || townObj.festivalId !== undefined)
+      ) {
+        festId = normalizeFestivalIdW53(
+          townObj.festivalId ?? townObj.id,
+          townObj.visualTheme,
+          townObj.festivalName ?? townObj.name
+        );
+        rawName = townObj.festivalName ?? townObj.name;
+        rawBanner = townObj.spectacleBanner;
+        rawAttendees = townObj.attendeeCount;
+      }
+
+      if (festId) {
+        const meta = WAVE53_FESTIVAL_CATALOG[festId];
+        const festivalName =
+          typeof rawName === 'string' && rawName.trim().length > 0 && !rawName.includes('_')
+            ? sanitizeLabelW53(rawName, meta.displayName, 36)
+            : meta.displayName;
+        const spectacleBanner =
+          typeof rawBanner === 'string' && rawBanner.trim().length > 0 && !rawBanner.includes('_')
+            ? sanitizeLabelW53(rawBanner, festivalName, 44)
+            : festivalName;
+        const attendeeCount = Math.max(
+          1,
+          Math.min(60, Math.floor(finiteOr(Number(rawAttendees ?? 6), 6)))
+        );
+        parsedFestival = {
+          festivalId: meta.id,
+          visualTheme: meta.visualTheme,
+          festivalName,
+          spectacleBanner,
+          category: meta.category,
+          attendeeCount,
+        };
+      }
+    }
+  }
+
+  // 2. Parse active Crusade Ultimatums, Crusade Raids, Missionaries & Coalition Threat
+  let ultimatums: Wave53ParsedGeoItem[] = [];
+  let crusadeRaids: Wave53ParsedGeoItem[] = [];
+  let missionaries: Wave53ParsedGeoItem[] = [];
+  let coalitionThreat = 0;
+
+  if (rawGeo) {
+    const geoObj = unwrapPayloadW53(rawGeo);
+    if (geoObj) {
+      ultimatums = parseGeoEntryListW53(geoObj.activeUltimatums ?? geoObj.u, 'ultimatum', 2);
+      crusadeRaids = parseGeoEntryListW53(
+        geoObj.activeCrusadeRaids ?? geoObj.activeRaidAlerts ?? geoObj.r,
+        'raid',
+        2
+      );
+      missionaries = parseGeoEntryListW53(geoObj.activeMissionaries ?? geoObj.m, 'missionary', 2);
+
+      const stArr = Array.isArray(geoObj.st) ? (geoObj.st as unknown[]) : null;
+      const rawThreat =
+        geoObj.coalitionThreat !== undefined
+          ? Number(geoObj.coalitionThreat)
+          : stArr && stArr.length >= 11
+            ? Number(stArr[10])
+            : 0;
+      coalitionThreat = Math.max(0, Math.min(100, Math.floor(finiteOr(rawThreat, 0))));
+    }
+  }
+
+  const hasCrusadeThreat =
+    ultimatums.length > 0 ||
+    crusadeRaids.length > 0 ||
+    coalitionThreat >= WAVE53_COALITION_BANNER_THRESHOLD;
+  const hasMissionaryEnvoy = missionaries.length > 0;
+
+  if (!parsedFestival && !hasCrusadeThreat && !hasMissionaryEnvoy) {
+    return null;
+  }
+
+  // 3. Read-only anchor resolution around Colony Town Square & Perimeter Approaches
+  const anchors = scanTownFestivalAnchorsReadOnlyW53(state);
+  const seedHash =
+    (currentDay * 73856093) ^
+    (Math.floor(finiteOr(Number(state.width), 32)) * 19349663) ^
+    ((parsedFestival ? WAVE53_FESTIVAL_IDS.indexOf(parsedFestival.festivalId) + 1 : 0) * 83492791) ^
+    (coalitionThreat * 2654435761);
+
+  let festival: Wave53FestivalVisual | null = null;
+  if (parsedFestival) {
+    let fx = anchors.townSquareX;
+    let fy = anchors.townSquareY;
+    if (
+      parsedFestival.festivalId === 'schoolhouse_graduation_feast' &&
+      anchors.schoolX !== null &&
+      anchors.schoolY !== null
+    ) {
+      fx = anchors.schoolX;
+      fy = anchors.schoolY;
+    } else if (
+      parsedFestival.festivalId === 'alien_tech_exhibition' &&
+      anchors.xenoX !== null &&
+      anchors.xenoY !== null
+    ) {
+      fx = anchors.xenoX;
+      fy = anchors.xenoY;
+    }
+    festival = {
+      ...parsedFestival,
+      anchorX: fx,
+      anchorY: fy,
+    };
+  }
+
+  let geopolitics: Wave53GeopoliticsVisual | null = null;
+  if (hasCrusadeThreat || hasMissionaryEnvoy) {
+    const placedAvoid: Array<{ tileX: number; tileY: number }> = [
+      { tileX: anchors.townSquareX, tileY: anchors.townSquareY },
+    ];
+    if (festival) {
+      placedAvoid.push({ tileX: festival.anchorX, tileY: festival.anchorY });
+    }
+
+    const crusadeBanners: Wave53CrusadeBannerAnchor[] = [];
+    const crusadeSlots: ReadonlyArray<readonly [number, number]> = [
+      [7.2, -3.6],
+      [-7.4, -3.4],
+    ];
+
+    // Prioritize active Crusade Raids first, then Crusade Ultimatums, then severe Coalition Threat
+    const combinedCrusades: Array<{ item: Wave53ParsedGeoItem; severity: 'ultimatum' | 'raid' | 'coalition' }> = [];
+    for (let i = 0; i < crusadeRaids.length && combinedCrusades.length < 2; i++) {
+      combinedCrusades.push({ item: crusadeRaids[i], severity: 'raid' });
+    }
+    for (let i = 0; i < ultimatums.length && combinedCrusades.length < 2; i++) {
+      combinedCrusades.push({ item: ultimatums[i], severity: 'ultimatum' });
+    }
+    if (combinedCrusades.length === 0 && coalitionThreat >= WAVE53_COALITION_BANNER_THRESHOLD) {
+      const emp = WAVE53_RIVAL_EMPIRE_ORDER[0];
+      combinedCrusades.push({
+        item: {
+          id: 'coalition_banner_1',
+          empireId: emp.id,
+          empireName: emp.name,
+          ethos: emp.ethos,
+          intensity: coalitionThreat >= 80 ? 3 : 2,
+        },
+        severity: 'coalition',
+      });
+    }
+
+    for (let i = 0; i < combinedCrusades.length; i++) {
+      const slot = crusadeSlots[i % crusadeSlots.length];
+      const jitterX = (hashFestivalUnitW53(seedHash, i + 17, 31) - 0.5) * 1.4;
+      const jitterY = (hashFestivalUnitW53(seedHash, i + 41, 59) - 0.5) * 1.2;
+      const pos = findSafePerimeterTileW53(
+        state,
+        anchors.townSquareX + slot[0] + jitterX,
+        anchors.townSquareY + slot[1] + jitterY,
+        placedAvoid
+      );
+      placedAvoid.push(pos);
+      crusadeBanners.push({
+        id: combinedCrusades[i].item.id,
+        empireId: combinedCrusades[i].item.empireId,
+        empireName: combinedCrusades[i].item.empireName,
+        severity: combinedCrusades[i].severity,
+        intensity: combinedCrusades[i].item.intensity,
+        tileX: pos.tileX,
+        tileY: pos.tileY,
+        phase: hashFestivalUnitW53(seedHash, i + 7, 83) * Math.PI * 2,
+      });
+    }
+
+    const missionaryEnvoys: Wave53MissionaryEnvoyAnchor[] = [];
+    const envoySlots: ReadonlyArray<readonly [number, number]> = [
+      [-5.6, 4.4],
+      [5.8, 4.2],
+    ];
+    for (let i = 0; i < missionaries.length && i < 2; i++) {
+      const slot = envoySlots[i % envoySlots.length];
+      const jitterX = (hashFestivalUnitW53(seedHash, i + 61, 13) - 0.5) * 1.2;
+      const jitterY = (hashFestivalUnitW53(seedHash, i + 73, 29) - 0.5) * 1.0;
+      const pos = findSafePerimeterTileW53(
+        state,
+        anchors.townSquareX + slot[0] + jitterX,
+        anchors.townSquareY + slot[1] + jitterY,
+        placedAvoid
+      );
+      placedAvoid.push(pos);
+      missionaryEnvoys.push({
+        id: missionaries[i].id,
+        empireId: missionaries[i].empireId,
+        empireName: missionaries[i].empireName,
+        ethos: missionaries[i].ethos,
+        intensity: missionaries[i].intensity,
+        tileX: pos.tileX,
+        tileY: pos.tileY,
+        phase: hashFestivalUnitW53(seedHash, i + 91, 47) * Math.PI * 2,
+      });
+    }
+
+    geopolitics = {
+      activeUltimatumCount: ultimatums.length,
+      activeCrusadeRaidCount: crusadeRaids.length,
+      activeMissionaryCount: missionaries.length,
+      coalitionThreat,
+      crusadeBanners,
+      missionaryEnvoys,
+    };
+  }
+
+  return {
+    day: currentDay,
+    seedHash,
+    townSquareX: anchors.townSquareX,
+    townSquareY: anchors.townSquareY,
+    festival,
+    geopolitics,
+  };
+}
+
+// ── 2.5D VOLUMETRIC FESTIVAL SPECTACLE RENDERERS (7 DISTINCT THEMES) ─────────
+
+function drawSpringBlossomArch25dW53(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const sway = reducedMotion ? 0 : Math.sin(t * 1.85 + phase) * 2.2;
+
+  // Grounded twin drop shadows
+  ctx.fillStyle = 'rgba(28, 18, 22, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(-20, 10, 9.5, 4.2, 0.06, 0, Math.PI * 2);
+  ctx.ellipse(22, 10, 9.5, 4.2, 0.06, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Warm sakura spring bloom aura (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const aura = ctx.createRadialGradient(0, -14, 3, 0, -10, 36);
+    aura.addColorStop(0, 'rgba(249, 168, 212, 0.30)');
+    aura.addColorStop(0.55, 'rgba(253, 230, 138, 0.14)');
+    aura.addColorStop(1, 'rgba(244, 114, 182, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -10, 36, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Twin beveled 2.5D cedar arch pillars
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(-24, -18, 6.2, 27);
+  ctx.fillRect(17.8, -18, 6.2, 27);
+  ctx.fillStyle = '#b45309';
+  ctx.fillRect(-24, -18, 2.4, 27);
+  ctx.fillRect(17.8, -18, 2.4, 27);
+
+  // Leafy garland arch vine curve
+  ctx.strokeStyle = '#16a34a';
+  ctx.lineWidth = 5.4;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-21, -17);
+  ctx.quadraticCurveTo(0, -40, 21, -17);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#4ade80';
+  ctx.lineWidth = 2.1;
+  ctx.beginPath();
+  ctx.moveTo(-19, -18.5);
+  ctx.quadraticCurveTo(0, -39, 19, -18.5);
+  ctx.stroke();
+
+  // Fluttering sakura & warm ivory ribbon streamers hanging from arch shoulders
+  ctx.strokeStyle = '#f472b6';
+  ctx.lineWidth = 1.9;
+  ctx.beginPath();
+  ctx.moveTo(-19, -16);
+  ctx.quadraticCurveTo(-22 + sway, -4, -17 + sway * 1.4, 5);
+  ctx.moveTo(19, -16);
+  ctx.quadraticCurveTo(22 + sway, -4, 17 + sway * 1.4, 5);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#fde68a';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.moveTo(-15, -20);
+  ctx.quadraticCurveTo(-16 + sway * 0.8, -9, -12 + sway * 1.1, 0);
+  ctx.moveTo(15, -20);
+  ctx.quadraticCurveTo(16 + sway * 0.8, -9, 12 + sway * 1.1, 0);
+  ctx.stroke();
+
+  // Sakura & ivory floral rosettes crowning the arch
+  const rosetteCoords: ReadonlyArray<readonly [number, number, string]> = [
+    [-19, -18, '#f472b6'],
+    [-10, -26, '#f9a8d4'],
+    [0, -29.5, '#fffbeb'],
+    [10, -26, '#f9a8d4'],
+    [19, -18, '#f472b6'],
+  ];
+  const rosetteLimit = lowPerf ? 3 : rosetteCoords.length;
+  for (let i = 0; i < rosetteLimit; i++) {
+    const [rx, ry, col] = rosetteCoords[i];
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(rx, ry, 4.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.arc(rx, ry, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawMidsummerHarvestRevel25dW53(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const flicker = reducedMotion ? 0.85 : 0.72 + 0.28 * Math.sin(t * 5.4 + phase);
+  const breeze = reducedMotion ? 0 : Math.sin(t * 2.1 + phase) * 1.6;
+
+  // Grounded drop shadows for twin posts and twin harvest fire-braziers
+  ctx.fillStyle = 'rgba(34, 18, 6, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(-22, 11, 10.5, 4.4, 0.08, 0, Math.PI * 2);
+  ctx.ellipse(24, 11, 10.5, 4.4, 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Warm harvest firelight halos beneath braziers (0 gradients in lowPerf)
+  if (!lowPerf) {
+    for (const bx of [-16, 16]) {
+      const fireGlow = ctx.createRadialGradient(bx, -2, 2, bx, 0, 24);
+      fireGlow.addColorStop(0, `rgba(253, 224, 71, ${(0.34 * flicker).toFixed(3)})`);
+      fireGlow.addColorStop(0.55, `rgba(245, 158, 11, ${(0.18 * flicker).toFixed(3)})`);
+      fireGlow.addColorStop(1, 'rgba(234, 88, 12, 0)');
+      ctx.fillStyle = fireGlow;
+      ctx.beginPath();
+      ctx.arc(bx, 0, 24, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Twin tall timber garland posts
+  ctx.fillStyle = '#713f12';
+  ctx.fillRect(-28, -26, 4.6, 35);
+  ctx.fillRect(23.4, -26, 4.6, 35);
+  ctx.fillStyle = '#a16207';
+  ctx.fillRect(-28, -26, 1.8, 35);
+  ctx.fillRect(23.4, -26, 1.8, 35);
+
+  // Sagging golden garland cord strung between posts
+  ctx.strokeStyle = '#d97706';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(-25.5, -23.5);
+  ctx.quadraticCurveTo(0, -13 + breeze * 0.4, 25.5, -23.5);
+  ctx.stroke();
+
+  // Alternating golden-wheat & marigold garland pennants along the catenary curve
+  const pennantColors = ['#f59e0b', '#fbbf24', '#ea580c', '#fef08a', '#f59e0b'] as const;
+  const pennantCount = lowPerf ? 3 : 5;
+  for (let i = 0; i < pennantCount; i++) {
+    const u = (i + 1) / (pennantCount + 1);
+    const inv = 1 - u;
+    const px = inv * inv * -25.5 + 2 * inv * u * 0 + u * u * 25.5;
+    const py = inv * inv * -23.5 + 2 * inv * u * (-13 + breeze * 0.4) + u * u * -23.5;
+    ctx.fillStyle = pennantColors[i % pennantColors.length];
+    ctx.beginPath();
+    ctx.moveTo(px - 3.6, py);
+    ctx.lineTo(px + 3.6, py);
+    ctx.lineTo(px + breeze * 0.45, py + 7.2);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Twin volumetric 2.5D hammered-iron harvest fire-braziers
+  const braziers = [-15.5, 15.5];
+  for (let b = 0; b < braziers.length; b++) {
+    const bx = braziers[b];
+    // Tripod legs
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(bx - 5.2, 9.5);
+    ctx.lineTo(bx - 2.6, 2.5);
+    ctx.moveTo(bx + 5.2, 9.5);
+    ctx.lineTo(bx + 2.6, 2.5);
+    ctx.moveTo(bx, 10.2);
+    ctx.lineTo(bx, 2.8);
+    ctx.stroke();
+
+    // Brazier iron bowl & bronze rim
+    ctx.fillStyle = '#57534e';
+    ctx.beginPath();
+    ctx.moveTo(bx - 7.4, -1.2);
+    ctx.quadraticCurveTo(bx, 6.4, bx + 7.4, -1.2);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#92400e';
+    ctx.beginPath();
+    ctx.ellipse(bx, -1.2, 7.4, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ember bed & animated layered harvest flames
+    ctx.fillStyle = '#c2410c';
+    ctx.beginPath();
+    ctx.ellipse(bx, -1.4, 5.4, 1.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const fH = 10.5 * flicker + (b === 1 ? 0.8 : 0);
+    const swayX = reducedMotion ? 0 : Math.sin(t * 6.2 + phase + b * 1.7) * 1.5;
+    ctx.fillStyle = '#f97316';
+    ctx.beginPath();
+    ctx.moveTo(bx - 4.8, -1.6);
+    ctx.quadraticCurveTo(bx - 5.4, -fH * 0.65, bx + swayX, -1.6 - fH);
+    ctx.quadraticCurveTo(bx + 5.4, -fH * 0.65, bx + 4.8, -1.6);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.moveTo(bx - 2.6, -1.8);
+    ctx.quadraticCurveTo(bx - 2.2, -fH * 0.5, bx + swayX * 0.6, -1.8 - fH * 0.72);
+    ctx.quadraticCurveTo(bx + 2.2, -fH * 0.5, bx + 2.6, -1.8);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#fef9c3';
+    ctx.beginPath();
+    ctx.arc(bx + swayX * 0.25, -3.6, 1.7, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawSkyLanternBody25dW53(
+  ctx: CanvasRenderingContext2D,
+  lx: number,
+  ly: number,
+  scale: number,
+  pulse: number,
+  lowPerf: boolean
+): void {
+  ctx.save();
+  ctx.translate(lx, ly);
+  ctx.scale(scale, scale);
+
+  // Soft warm amber sky-lantern halo (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const halo = ctx.createRadialGradient(0, 0, 1.5, 0, 0, 16);
+    halo.addColorStop(0, `rgba(254, 243, 199, ${(0.42 * pulse).toFixed(3)})`);
+    halo.addColorStop(0.5, `rgba(245, 158, 11, ${(0.22 * pulse).toFixed(3)})`);
+    halo.addColorStop(1, 'rgba(217, 119, 6, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(0, 0, 16, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Trailing silk tassel
+  ctx.strokeStyle = '#b45309';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(0, 6.2);
+  ctx.lineTo(0, 10.6);
+  ctx.stroke();
+
+  // Beveled volumetric paper sky-lantern shell
+  ctx.fillStyle = '#d97706';
+  ctx.beginPath();
+  ctx.moveTo(-5.8, -4.4);
+  ctx.quadraticCurveTo(-7.2, 0.8, -4.2, 5.8);
+  ctx.lineTo(4.2, 5.8);
+  ctx.quadraticCurveTo(7.2, 0.8, 5.8, -4.4);
+  ctx.quadraticCurveTo(0, -7.2, -5.8, -4.4);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.ellipse(0, 0.2, 4.4, 5.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Warm inner candle core
+  ctx.fillStyle = '#fffbeb';
+  ctx.beginPath();
+  ctx.ellipse(0, 1.2, 2.2, 2.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Top & bottom bronze lantern rims
+  ctx.fillStyle = '#92400e';
+  ctx.fillRect(-4.6, -5.6, 9.2, 1.6);
+  ctx.fillRect(-3.8, 5.2, 7.6, 1.5);
+
+  ctx.restore();
+}
+
+function drawAutumnLanternParade25dW53(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const pulse = reducedMotion ? 0.86 : 0.76 + 0.24 * Math.sin(t * 2.6 + phase);
+  const swing = reducedMotion ? 0 : Math.sin(t * 1.9 + phase) * 1.5;
+
+  // Grounded drop shadows under lacquered timber lantern gate
+  ctx.fillStyle = 'rgba(32, 14, 4, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(-20, 11, 9.2, 4.0, 0.08, 0, Math.PI * 2);
+  ctx.ellipse(22, 11, 9.2, 4.0, 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Dark lacquered timber gate pillars & curved top crossbeam
+  ctx.fillStyle = '#451a03';
+  ctx.fillRect(-23, -24, 5.2, 34);
+  ctx.fillRect(17.8, -24, 5.2, 34);
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(-28, -26.5, 56, 4.2);
+  ctx.fillStyle = '#b45309';
+  ctx.fillRect(-26, -26.5, 52, 1.5);
+
+  // Two hanging warm amber gate lanterns
+  for (const gx of [-12.5, 12.5]) {
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(gx, -22.2);
+    ctx.lineTo(gx + swing * 0.4, -15.5);
+    ctx.stroke();
+    drawSkyLanternBody25dW53(ctx, gx + swing * 0.5, -10.2, 0.82, pulse, lowPerf);
+  }
+
+  // Rising centerpiece sky-lantern lifting above the gate
+  const lift = reducedMotion ? 8 : ((t * 9.5 + phase * 6) % 24 + 24) % 24;
+  const driftX = reducedMotion ? 0 : Math.sin(t * 1.4 + phase) * 3.2;
+  drawSkyLanternBody25dW53(ctx, driftX, -20 - lift, 0.96, pulse, lowPerf);
+}
+
+function drawWinterHearthSolstice25dW53(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const glow = reducedMotion ? 0.86 : 0.72 + 0.28 * Math.sin(t * 2.8 + phase);
+
+  // Grounded winter solstice shadow beneath central hearth-lantern & pine boughs
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(2.5, 11.5, 22.5, 7.6, 0.06, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Cozy golden hearth glow pool on frosted ground (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const hearthHalo = ctx.createRadialGradient(0, -6, 3, 0, -4, 34);
+    hearthHalo.addColorStop(0, `rgba(253, 230, 138, ${(0.38 * glow).toFixed(3)})`);
+    hearthHalo.addColorStop(0.55, `rgba(245, 158, 11, ${(0.16 * glow).toFixed(3)})`);
+    hearthHalo.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = hearthHalo;
+    ctx.beginPath();
+    ctx.arc(0, -4, 34, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Twin frost-dusted evergreen solstice boughs flanking the hearth pedestal
+  for (const dir of [-1, 1]) {
+    ctx.fillStyle = '#0f766e';
+    ctx.beginPath();
+    ctx.moveTo(dir * 18, 7);
+    ctx.lineTo(dir * 10, -8);
+    ctx.lineTo(dir * 24, 3);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#e0f2fe';
+    ctx.beginPath();
+    ctx.moveTo(dir * 10, -8);
+    ctx.lineTo(dir * 14.5, -2.5);
+    ctx.lineTo(dir * 18.5, -1.8);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Stepped stone solstice lantern pedestal with snow cap
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.ellipse(0, 8.2, 13.5, 4.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(-7.5, -13, 15, 20.5);
+
+  // Glowing warm amber hearth glass panes inside the stone lantern house
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(-5.2, -10.5, 10.4, 11.2);
+  ctx.fillStyle = '#fde68a';
+  ctx.fillRect(-3.4, -8.8, 6.8, 7.6);
+  ctx.fillStyle = '#fef3c7';
+  ctx.beginPath();
+  ctx.arc(0, -5.0, 2.2 * glow, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Frosted stone pagoda cap & warm solstice gold star finial
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.moveTo(-12.5, -12.5);
+  ctx.lineTo(0, -23.5);
+  ctx.lineTo(12.5, -12.5);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.beginPath();
+  ctx.moveTo(-10.2, -14.2);
+  ctx.lineTo(0, -23.5);
+  ctx.lineTo(10.2, -14.2);
+  ctx.lineTo(0, -17.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Frost-gold solstice star atop lantern spire
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(-4.5, -26.5);
+  ctx.lineTo(4.5, -26.5);
+  ctx.moveTo(0, -31);
+  ctx.lineTo(0, -22);
+  ctx.stroke();
+}
+
+function drawGrandWeddingPavilion25dW53(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const pulse = reducedMotion ? 0.88 : 0.76 + 0.24 * Math.sin(t * 2.2 + phase);
+
+  // Grounded elliptical pavilion dais shadow
+  ctx.fillStyle = 'rgba(30, 20, 26, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(2.5, 11, 24.5, 8.2, 0.05, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Soft champagne-blossom bridal glow (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const aura = ctx.createRadialGradient(0, -12, 3, 0, -10, 35);
+    aura.addColorStop(0, `rgba(253, 230, 138, ${(0.30 * pulse).toFixed(3)})`);
+    aura.addColorStop(0.6, `rgba(253, 164, 175, ${(0.16 * pulse).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(251, 113, 133, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -10, 35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Carved ivory-stone wedding dais
+  ctx.fillStyle = '#cbd5e1';
+  ctx.beginPath();
+  ctx.ellipse(0, 8.2, 20.5, 6.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f8fafc';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.4, 17.5, 5.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Twin fluted marble columns
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillRect(-16.5, -18, 4.6, 24);
+  ctx.fillRect(11.9, -18, 4.6, 24);
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(-16.5, -18, 2.0, 24);
+  ctx.fillRect(11.9, -18, 2.0, 24);
+
+  // Scalloped champagne-ivory floral pavilion canopy
+  ctx.fillStyle = '#fffbeb';
+  ctx.beginPath();
+  ctx.moveTo(-22, -17);
+  ctx.quadraticCurveTo(0, -35, 22, -17);
+  ctx.quadraticCurveTo(11, -13.5, 0, -17);
+  ctx.quadraticCurveTo(-11, -13.5, -22, -17);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // Braided rose-peach floral trim & twin interlocking gold wedding rings crest
+  const blooms = [-15, -7.5, 0, 7.5, 15];
+  const bloomLimit = lowPerf ? 3 : blooms.length;
+  for (let i = 0; i < bloomLimit; i++) {
+    ctx.fillStyle = i % 2 === 0 ? '#fb7185' : '#fda4af';
+    ctx.beginPath();
+    ctx.arc(blooms[i], -17.5 - (i === 2 ? 2.0 : 0), 3.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Twin golden interlocking wedding rings crowning the canopy apex
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.85;
+  ctx.beginPath();
+  ctx.arc(-3.6, -29.5, 4.2, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = '#fde047';
+  ctx.beginPath();
+  ctx.arc(3.6, -29.5, 4.2, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function drawGraduationFeastPavilion25dW53(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const sway = reducedMotion ? 0 : Math.sin(t * 2.4 + phase) * 1.8;
+
+  // Grounded drop shadow under scholar banner stands & podium
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(2, 11, 24, 7.5, 0.05, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Warm academic sky-gold halo (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const aura = ctx.createRadialGradient(0, -10, 3, 0, -10, 34);
+    aura.addColorStop(0, 'rgba(56, 189, 248, 0.26)');
+    aura.addColorStop(0.55, 'rgba(251, 191, 36, 0.16)');
+    aura.addColorStop(1, 'rgba(2, 132, 199, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, -10, 34, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Twin flanking teal-sapphire scholar banners on walnut poles
+  for (const bx of [-18.5, 18.5]) {
+    ctx.fillStyle = '#78350f';
+    ctx.fillRect(bx - 1.5, -26, 3.0, 35);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(bx - 6.5, -24, 13, 2.2);
+
+    ctx.fillStyle = '#0284c7';
+    ctx.beginPath();
+    ctx.moveTo(bx - 5.2, -21.8);
+    ctx.lineTo(bx + 5.2, -21.8);
+    ctx.lineTo(bx + 5.2 + sway * 0.3, -4.5);
+    ctx.lineTo(bx + sway * 0.4, -8.5);
+    ctx.lineTo(bx - 5.2 + sway * 0.3, -4.5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+  }
+
+  // Central carved timber scholar podium & unrolled diploma scroll
+  ctx.fillStyle = '#92400e';
+  ctx.fillRect(-8.5, -5.5, 17, 14.5);
+  ctx.fillStyle = '#fef3c7';
+  ctx.fillRect(-6.2, -3.4, 12.4, 5.2);
+  ctx.strokeStyle = '#d97706';
+  ctx.lineWidth = 1.0;
+  ctx.strokeRect(-6.2, -3.4, 12.4, 5.2);
+
+  // Iconic 2.5D scholar mortarboard cap hovering above the podium with swinging gold tassel
+  const capY = -18 + (reducedMotion ? 0 : Math.sin(t * 1.7 + phase) * 1.2);
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.ellipse(0, capY + 3.2, 6.2, 2.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.moveTo(0, capY - 5.5);
+  ctx.lineTo(12.2, capY);
+  ctx.lineTo(0, capY + 5.2);
+  ctx.lineTo(-12.2, capY);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  // Swinging gold graduation tassel
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(0, capY);
+  ctx.lineTo(8.5, capY + 1.8);
+  ctx.quadraticCurveTo(9.8 + sway * 0.5, capY + 6.5, 9.2 + sway, capY + 10.5);
+  ctx.stroke();
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath();
+  ctx.arc(9.2 + sway, capY + 10.8, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawAlienTechExhibition25dW53(
+  ctx: CanvasRenderingContext2D,
+  t: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const pulse = reducedMotion ? 0.86 : 0.68 + 0.32 * Math.sin(t * 2.8 + phase);
+  const bob = reducedMotion ? 0 : Math.sin(t * 1.9 + phase) * 2.4;
+
+  // Grounded obsidian-plinth shadow
+  ctx.fillStyle = 'rgba(8, 16, 30, 0.42)';
+  ctx.beginPath();
+  ctx.ellipse(3, 10.5, 22, 7.6, 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Holographic cyan exhibition glow (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const holoGlow = ctx.createRadialGradient(0, -16 + bob, 2, 0, -14 + bob, 36);
+    holoGlow.addColorStop(0, `rgba(103, 232, 249, ${(0.38 * pulse).toFixed(3)})`);
+    holoGlow.addColorStop(0.55, `rgba(6, 182, 212, ${(0.18 * pulse).toFixed(3)})`);
+    holoGlow.addColorStop(1, 'rgba(192, 132, 252, 0)');
+    ctx.fillStyle = holoGlow;
+    ctx.beginPath();
+    ctx.arc(0, -14 + bob, 36, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Stepped titanium-obsidian exhibition plinth & glowing cyan emitter ring
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.ellipse(0, 7.5, 18.5, 6.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.ellipse(0, 4.8, 14.5, 4.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#0891b2';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.ellipse(0, 4.5, 11.2, 3.6, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Upward translucent cyan projection cone
+  ctx.fillStyle = 'rgba(34, 211, 238, 0.14)';
+  ctx.beginPath();
+  ctx.moveTo(-10.5, 4.2);
+  ctx.lineTo(-16.5, -24);
+  ctx.lineTo(16.5, -24);
+  ctx.lineTo(10.5, 4.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Back half of tilted holographic violet-cyan orbit ring
+  const prismY = -16 + bob;
+  ctx.strokeStyle = '#c084fc';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.ellipse(0, prismY, 17.5, 5.4, -0.24, Math.PI, Math.PI * 2);
+  ctx.stroke();
+
+  // Volumetric 2.5D faceted holographic cyan octahedron prism
+  ctx.fillStyle = '#06b6d4';
+  ctx.beginPath();
+  ctx.moveTo(0, prismY - 13.5);
+  ctx.lineTo(-10.2, prismY);
+  ctx.lineTo(0, prismY + 12.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#22d3ee';
+  ctx.beginPath();
+  ctx.moveTo(0, prismY - 13.5);
+  ctx.lineTo(10.2, prismY);
+  ctx.lineTo(0, prismY + 12.2);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#a5f3fc';
+  ctx.beginPath();
+  ctx.moveTo(0, prismY - 13.5);
+  ctx.lineTo(4.2, prismY - 1.5);
+  ctx.lineTo(-3.4, prismY - 0.8);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#ecfeff';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(0, prismY - 13.5);
+  ctx.lineTo(0, prismY + 12.2);
+  ctx.moveTo(-10.2, prismY);
+  ctx.lineTo(10.2, prismY);
+  ctx.stroke();
+
+  // Front half of tilted holographic orbit ring + orbiting telemetry nodes
+  ctx.strokeStyle = '#67e8f9';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.ellipse(0, prismY, 17.5, 5.4, -0.24, 0, Math.PI);
+  ctx.stroke();
+
+  const nodeCount = lowPerf ? 2 : 3;
+  const tilt = -0.24;
+  const cosT = Math.cos(tilt);
+  const sinT = Math.sin(tilt);
+  for (let i = 0; i < nodeCount; i++) {
+    const a = (reducedMotion ? 0.6 : t * 1.4) + phase + (i * Math.PI * 2) / nodeCount;
+    const lx = Math.cos(a) * 17.5;
+    const ly = Math.sin(a) * 5.4;
+    const nx = lx * cosT - ly * sinT;
+    const ny = prismY + lx * sinT + ly * cosT;
+    ctx.fillStyle = i % 2 === 0 ? '#ecfeff' : '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(nx, ny, 1.9, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+/**
+ * Draws a standalone 2.5D volumetric town-square centerpiece for any of the 7
+ * Wave 53 Seasonal & Milestone Festivals with grounded shadows, distinct
+ * geometry/palettes, 0 NaN, balanced save/restore, and full lowPerf /
+ * reducedMotion support.
+ */
+export function drawFestivalSpectacle25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave53FestivalSpectacleOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const festId = normalizeFestivalIdW53(opts?.festivalId, opts?.visualTheme, opts?.festivalName);
+  if (!festId) return;
+
+  const scale = Math.max(0.4, Math.min(2.2, finiteOr(Number(opts.scale ?? 1), 1)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  switch (festId) {
+    case 'spring_blossom_fair':
+      drawSpringBlossomArch25dW53(ctx, safeTime, phase, lowPerf, reducedMotion);
+      break;
+    case 'midsummer_harvest_revel':
+      drawMidsummerHarvestRevel25dW53(ctx, safeTime, phase, lowPerf, reducedMotion);
+      break;
+    case 'autumn_lantern_parade':
+      drawAutumnLanternParade25dW53(ctx, safeTime, phase, lowPerf, reducedMotion);
+      break;
+    case 'winter_hearth_solstice':
+      drawWinterHearthSolstice25dW53(ctx, safeTime, phase, lowPerf, reducedMotion);
+      break;
+    case 'grand_wedding_banquet':
+      drawGrandWeddingPavilion25dW53(ctx, safeTime, phase, lowPerf, reducedMotion);
+      break;
+    case 'schoolhouse_graduation_feast':
+      drawGraduationFeastPavilion25dW53(ctx, safeTime, phase, lowPerf, reducedMotion);
+      break;
+    case 'alien_tech_exhibition':
+      drawAlienTechExhibition25dW53(ctx, safeTime, phase, lowPerf, reducedMotion);
+      break;
+  }
+
+  ctx.restore();
+}
+
+function drawFestivalAmbientSpectacleW53(
+  ctx: CanvasRenderingContext2D,
+  festival: Wave53FestivalVisual,
+  seedHash: number,
+  view: Wave51ResolvedView,
+  safeTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const cx = (festival.anchorX + 0.5) * TILE_SIZE;
+  const cy = (festival.anchorY + 0.5) * TILE_SIZE;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+
+  const spanX = 6.2 * TILE_SIZE;
+  const spanY = 4.6 * TILE_SIZE;
+  const attendeeBonus = Math.min(4, Math.floor(Math.max(0, festival.attendeeCount - 4) / 3));
+  const isSkyLantern = festival.festivalId === 'autumn_lantern_parade';
+  const count = lowPerf
+    ? isSkyLantern
+      ? 3
+      : 4
+    : (isSkyLantern ? 6 : 11) + attendeeBonus;
+
+  const minPxX = (view.minX - 1.5) * TILE_SIZE;
+  const maxPxX = (view.maxX + 1.5) * TILE_SIZE;
+  const minPxY = (view.minY - 1.5) * TILE_SIZE;
+  const maxPxY = (view.maxY + 1.5) * TILE_SIZE;
+
+  const visibleItems: Array<{ px: number; py: number; sz: number; idx: number; phase: number }> = [];
+  for (let i = 0; i < count; i++) {
+    const u0 = hashFestivalUnitW53(seedHash, i + 1, 109);
+    const v0 = hashFestivalUnitW53(seedHash, i + 1, 223);
+    const spd = 0.65 + hashFestivalUnitW53(seedHash, i + 1, 331) * 0.75;
+    const sz = 1.9 + hashFestivalUnitW53(seedHash, i + 1, 419) * 1.6;
+    const phase = hashFestivalUnitW53(seedHash, i + 1, 521) * Math.PI * 2;
+
+    let rx = (u0 - 0.5) * 2 * spanX;
+    let ry = (v0 - 0.5) * 2 * spanY;
+
+    if (festival.festivalId === 'spring_blossom_fair') {
+      const driftX = (u0 * spanX * 2 + safeTime * 14 * spd + Math.sin(safeTime * 1.4 + phase) * 16) % (spanX * 2);
+      const driftY = (v0 * spanY * 2 + safeTime * 9 * spd) % (spanY * 2);
+      rx = ((driftX + spanX * 2) % (spanX * 2)) - spanX;
+      ry = ((driftY + spanY * 2) % (spanY * 2)) - spanY;
+    } else if (festival.festivalId === 'autumn_lantern_parade') {
+      const riseY = (v0 * spanY * 2 - safeTime * 15 * spd) % (spanY * 2);
+      rx = (u0 - 0.5) * 2 * spanX + Math.sin(safeTime * 0.9 * spd + phase) * 12;
+      ry = ((riseY + spanY * 2) % (spanY * 2)) - spanY;
+    } else if (festival.festivalId === 'winter_hearth_solstice') {
+      const fallY = (v0 * spanY * 2 + safeTime * 11 * spd) % (spanY * 2);
+      rx = (u0 - 0.5) * 2 * spanX + Math.sin(safeTime * 1.1 * spd + phase) * 14;
+      ry = ((fallY + spanY * 2) % (spanY * 2)) - spanY;
+    } else {
+      // Rising harvest embers / wedding confetti / scholar ribbons / starlight data motes
+      const riseY = (v0 * spanY * 2 - safeTime * 12 * spd) % (spanY * 2);
+      rx = (u0 - 0.5) * 2 * spanX + Math.cos(safeTime * 1.25 * spd + phase) * 13;
+      ry = ((riseY + spanY * 2) % (spanY * 2)) - spanY;
+    }
+
+    const px = cx + rx;
+    const py = cy + ry;
+    if (px < minPxX || px > maxPxX || py < minPxY || py > maxPxY) continue;
+    visibleItems.push({ px, py, sz, idx: i, phase });
+  }
+
+  if (visibleItems.length === 0) return;
+
+  ctx.save();
+  for (let k = 0; k < visibleItems.length; k++) {
+    const it = visibleItems[k];
+    const pulse = reducedMotion ? 0.85 : 0.68 + 0.32 * Math.sin(safeTime * 2.7 + it.phase);
+
+    if (festival.festivalId === 'spring_blossom_fair') {
+      const rot = (reducedMotion ? 0.45 : safeTime * 1.2) + it.phase;
+      ctx.fillStyle = it.idx % 3 === 0 ? '#fffbeb' : it.idx % 2 === 0 ? '#f9a8d4' : '#fbcfe8';
+      ctx.beginPath();
+      ctx.ellipse(it.px, it.py, it.sz * 1.35, it.sz * 0.72, rot, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (festival.festivalId === 'midsummer_harvest_revel') {
+      ctx.fillStyle = it.idx % 2 === 0 ? '#fde047' : '#f97316';
+      ctx.beginPath();
+      ctx.arc(it.px, it.py, it.sz * 0.82, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (festival.festivalId === 'autumn_lantern_parade') {
+      drawSkyLanternBody25dW53(ctx, it.px, it.py, 0.56 + (it.idx % 3) * 0.1, pulse, lowPerf);
+    } else if (festival.festivalId === 'winter_hearth_solstice') {
+      const isGold = it.idx % 3 === 0;
+      ctx.strokeStyle = isGold ? '#fde68a' : '#bae6fd';
+      ctx.lineWidth = 1.05;
+      const r = it.sz * (0.9 + pulse * 0.35);
+      ctx.beginPath();
+      ctx.moveTo(it.px - r, it.py);
+      ctx.lineTo(it.px + r, it.py);
+      ctx.moveTo(it.px, it.py - r);
+      ctx.lineTo(it.px, it.py + r);
+      ctx.stroke();
+      ctx.fillStyle = isGold ? '#fbbf24' : '#e0f2fe';
+      ctx.beginPath();
+      ctx.arc(it.px, it.py, it.sz * 0.42, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (festival.festivalId === 'grand_wedding_banquet') {
+      ctx.fillStyle = it.idx % 3 === 0 ? '#fde047' : it.idx % 2 === 0 ? '#fda4af' : '#fffbeb';
+      ctx.beginPath();
+      ctx.moveTo(it.px, it.py - it.sz);
+      ctx.lineTo(it.px + it.sz * 0.78, it.py);
+      ctx.lineTo(it.px, it.py + it.sz);
+      ctx.lineTo(it.px - it.sz * 0.78, it.py);
+      ctx.closePath();
+      ctx.fill();
+    } else if (festival.festivalId === 'schoolhouse_graduation_feast') {
+      ctx.fillStyle = it.idx % 2 === 0 ? '#fbbf24' : '#38bdf8';
+      ctx.fillRect(it.px - it.sz * 0.9, it.py - it.sz * 0.42, it.sz * 1.8, it.sz * 0.84);
+    } else {
+      // Alien Tech Exhibition starlight data motes
+      ctx.fillStyle = it.idx % 3 === 0 ? '#c084fc' : it.idx % 2 === 0 ? '#22d3ee' : '#a5f3fc';
+      ctx.beginPath();
+      ctx.arc(it.px, it.py, it.sz * 0.75, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawFestivalRibbonCrestW53(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  festival: Wave53FestivalVisual,
+  lowPerf: boolean
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const meta = WAVE53_FESTIVAL_CATALOG[festival.festivalId];
+  const label = festival.festivalName;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.font = 'bold 10px sans-serif';
+  const measured =
+    typeof ctx.measureText === 'function'
+      ? finiteOr(ctx.measureText(label).width, label.length * 5.8)
+      : label.length * 5.8;
+  const pillW = Math.max(96, Math.min(230, measured + 26));
+  const pillH = 20;
+  const left = -pillW * 0.5;
+  const top = -pillH * 0.5;
+
+  ctx.fillStyle = meta.badgeBg;
+  ctx.strokeStyle = meta.badgeBorder;
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(left, top, pillW, pillH, 10);
+  } else {
+    ctx.rect(left, top, pillW, pillH);
+  }
+  ctx.fill();
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.fillStyle = meta.badgeAccent;
+    ctx.beginPath();
+    ctx.arc(left + 10, 0, 2.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.fillStyle = meta.badgeText;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, lowPerf ? 0 : 4, 0.5);
+  ctx.restore();
+}
+
+// ── 2.5D GEOPOLITICAL HERALDRY RENDERERS (CRUSADE BANNERS & MISSIONARY ENVOYS) ──
+
+/**
+ * Draws a volumetric 2.5D hammered-bronze Geopolitical Crusade War-Standard
+ * Banner with fluttering terracotta pennant & warning glow (strictly safe
+ * bronze/terracotta/amber hexes, 0 Suite 203 hexes, 0 NaN, balanced
+ * save/restore).
+ */
+export function drawGeopoliticalCrusadeBanner25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave53CrusadeBannerOptions = {}
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const scale = Math.max(0.4, Math.min(2.2, finiteOr(Number(opts.scale ?? 1), 1)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const severity = opts.severity ?? 'ultimatum';
+  const isRaid = severity === 'raid';
+  const pulse = reducedMotion ? 0.85 : 0.65 + 0.35 * Math.sin(safeTime * (isRaid ? 4.2 : 2.6) + phase);
+  const flutter = reducedMotion ? 0 : Math.sin(safeTime * (isRaid ? 5.0 : 3.1) + phase) * 3.4;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Grounded elliptical banner drop shadow
+  ctx.fillStyle = 'rgba(42, 16, 6, 0.42)';
+  ctx.beginPath();
+  ctx.ellipse(4.5, 10.5, 15.5, 5.6, 0.1, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Pulsing warm amber/terracotta warning ground glow (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const warnGlow = ctx.createRadialGradient(0, 2, 2, 0, 2, isRaid ? 28 : 22);
+    warnGlow.addColorStop(0, `rgba(245, 158, 11, ${(0.34 * pulse).toFixed(3)})`);
+    warnGlow.addColorStop(0.55, `rgba(194, 65, 12, ${(0.20 * pulse).toFixed(3)})`);
+    warnGlow.addColorStop(1, 'rgba(124, 45, 18, 0)');
+    ctx.fillStyle = warnGlow;
+    ctx.beginPath();
+    ctx.arc(0, 2, isRaid ? 28 : 22, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Raid battle-warning perimeter ring
+  if (isRaid) {
+    ctx.strokeStyle = '#c2410c';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(0, 7.2, 14.5 + pulse * 2.2, 5.4 + pulse * 0.8, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Stepped iron-bronze war-standard plinth
+  ctx.fillStyle = '#292524';
+  ctx.beginPath();
+  ctx.ellipse(0, 8.2, 10.2, 3.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#78350f';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.4, 7.2, 2.7, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Hammered-bronze spear shaft & cross-bar
+  ctx.fillStyle = '#7c2d12';
+  ctx.fillRect(-1.8, -32, 3.6, 38.5);
+  ctx.fillStyle = '#b45309';
+  ctx.fillRect(-1.8, -32, 1.5, 38.5);
+  ctx.fillStyle = '#d97706';
+  ctx.fillRect(-9.5, -26.5, 19, 2.8);
+
+  // Hammered-bronze spearhead finial with specular gold glint
+  ctx.fillStyle = '#b45309';
+  ctx.beginPath();
+  ctx.moveTo(0, -39.5);
+  ctx.lineTo(3.8, -31.5);
+  ctx.lineTo(0, -29.5);
+  ctx.lineTo(-3.8, -31.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.moveTo(0, -39.5);
+  ctx.lineTo(-3.8, -31.5);
+  ctx.lineTo(0, -29.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Volumetric fluttering deep crimson-amber / terracotta war-standard pennant
+  ctx.fillStyle = '#9a3412';
+  ctx.beginPath();
+  ctx.moveTo(-7.8, -23.7);
+  ctx.lineTo(7.8, -23.7);
+  ctx.quadraticCurveTo(8.4 + flutter * 0.5, -12, 7.2 + flutter, -1.5);
+  ctx.lineTo(0 + flutter * 0.85, -6.4);
+  ctx.lineTo(-7.2 + flutter * 0.7, -1.5);
+  ctx.quadraticCurveTo(-8.2 + flutter * 0.35, -12, -7.8, -23.7);
+  ctx.closePath();
+  ctx.fill();
+
+  // Deep shadow fold on right flank of pennant
+  ctx.fillStyle = '#7c2d12';
+  ctx.beginPath();
+  ctx.moveTo(1.2, -23.7);
+  ctx.lineTo(7.8, -23.7);
+  ctx.quadraticCurveTo(8.4 + flutter * 0.5, -12, 7.2 + flutter, -1.5);
+  ctx.lineTo(0.8 + flutter * 0.8, -6.4);
+  ctx.closePath();
+  ctx.fill();
+
+  // Sunlit terracotta crest chevron & bronze trim border
+  ctx.fillStyle = '#c2410c';
+  ctx.beginPath();
+  ctx.moveTo(-5.8, -19.2);
+  ctx.lineTo(5.8 + flutter * 0.2, -19.2);
+  ctx.lineTo(0.2 + flutter * 0.45, -10.4);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(-7.4, -23.2);
+  ctx.lineTo(-7.0 + flutter * 0.65, -2.5);
+  ctx.moveTo(7.4, -23.2);
+  ctx.lineTo(6.9 + flutter * 0.95, -2.5);
+  ctx.stroke();
+
+  // Hammered-bronze sun-shield sigil at banner center
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.arc(flutter * 0.35, -15.5, 3.0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fde68a';
+  ctx.beginPath();
+  ctx.arc(-0.6 + flutter * 0.35, -16.1, 1.1, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Rising battle embers around Crusade Raid banners (culled in lowPerf)
+  if (!lowPerf && isRaid) {
+    for (let i = 0; i < 3; i++) {
+      const u = ((safeTime * 0.72 + phase * 0.3 + i * 0.33) % 1 + 1) % 1;
+      const ex = (i - 1) * 7.5 + Math.sin(safeTime * 2.5 + i * 2.1) * 2.5;
+      const ey = -4 - u * 28;
+      ctx.fillStyle = i % 2 === 0 ? '#f59e0b' : '#fb923c';
+      ctx.beginPath();
+      ctx.arc(ex, ey, 1.45 * (1 - u * 0.4), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Draws a glowing 2.5D Ideoligion Missionary Envoy Lantern Standard near the
+ * outer colony avenue (0 Suite 203 hexes, 0 NaN, balanced save/restore).
+ */
+export function drawGeopoliticalMissionaryStandard25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave53MissionaryStandardOptions = {}
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const scale = Math.max(0.4, Math.min(2.2, finiteOr(Number(opts.scale ?? 1), 1)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const pulse = reducedMotion ? 0.88 : 0.72 + 0.28 * Math.sin(safeTime * 2.4 + phase);
+  const sway = reducedMotion ? 0 : Math.sin(safeTime * 1.9 + phase) * 2.0;
+
+  const ethosKey = String(opts.ethos ?? 'solstice_orthodox').toLowerCase();
+  const ethosColor = ethosKey.includes('verdant')
+    ? '#34d399'
+    : ethosKey.includes('cyber')
+      ? '#38bdf8'
+      : ethosKey.includes('martial')
+        ? '#f59e0b'
+        : '#fbbf24';
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Grounded drop shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(3.5, 9.5, 13.5, 4.8, 0.08, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Radiant envoy lantern aura (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const lanternX = 9.5 + sway * 0.6;
+    const lanternY = -17.5;
+    const halo = ctx.createRadialGradient(lanternX, lanternY, 2, lanternX, lanternY, 24);
+    halo.addColorStop(0, `rgba(254, 243, 199, ${(0.42 * pulse).toFixed(3)})`);
+    halo.addColorStop(0.55, `rgba(251, 191, 36, ${(0.20 * pulse).toFixed(3)})`);
+    halo.addColorStop(1, 'rgba(20, 184, 166, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(lanternX, lanternY, 24, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Carved pedestal & curved walnut-brass shepherd's-crook envoy staff
+  ctx.fillStyle = '#451a03';
+  ctx.beginPath();
+  ctx.ellipse(0, 7.6, 8.2, 3.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(0, 7.2);
+  ctx.lineTo(0, -25);
+  ctx.quadraticCurveTo(0, -33, 9.5, -27.5);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#d97706';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(-0.7, 6.2);
+  ctx.lineTo(-0.7, -25);
+  ctx.quadraticCurveTo(-0.7, -31.8, 8.6, -27.2);
+  ctx.stroke();
+
+  // Draped vertical teal-ivory envoy ribbon hanging from the shaft
+  ctx.fillStyle = '#0d9488';
+  ctx.beginPath();
+  ctx.moveTo(-2.2, -21);
+  ctx.lineTo(-9.2, -21);
+  ctx.quadraticCurveTo(-10.2 + sway * 0.4, -10, -8.5 + sway * 0.7, -1.5);
+  ctx.lineTo(-5.5 + sway * 0.55, -5.2);
+  ctx.lineTo(-2.2 + sway * 0.4, -1.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 0.95;
+  ctx.stroke();
+
+  // Hanging faceted brass-and-glass envoy lantern
+  const lx = 9.5 + sway * 0.6;
+  const ly = -18.5;
+  ctx.strokeStyle = '#b45309';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(9.5, -27.5);
+  ctx.lineTo(lx, ly - 5.2);
+  ctx.stroke();
+
+  // Lantern brass cap & base
+  ctx.fillStyle = '#92400e';
+  ctx.beginPath();
+  ctx.moveTo(lx - 4.8, ly - 4.2);
+  ctx.lineTo(lx, ly - 7.4);
+  ctx.lineTo(lx + 4.8, ly - 4.2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillRect(lx - 3.8, ly + 4.2, 7.6, 1.8);
+
+  // Glowing glass pane & ethos flame core
+  ctx.fillStyle = ethosColor;
+  ctx.fillRect(lx - 3.8, ly - 4.2, 7.6, 8.4);
+  ctx.fillStyle = '#fffbeb';
+  ctx.beginPath();
+  ctx.ellipse(lx, ly, 2.0, 2.8 * pulse, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/**
+ * Passive Wave 53 2.5D Seasonal Grand Festival Parades, Floating Lanterns,
+ * Weather Spectacles & Geopolitical Crusade Banners renderer wired into
+ * `renderGame`.
+ *
+ * ZERO-COST NO-OP WHEN INACTIVE: when `resolveLiveFestivalAndGeoVisualState(state)`
+ * returns `null` (Day 1 or quiet days with no active festival & no geopolitical
+ * envoy/crusade threat), emits strictly 0 canvas operations and 0
+ * `save()`/`restore()` calls.
+ */
+export function drawLiveFestivalAndGeoFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveFestivalAndGeoVisualState(state);
+  if (!visual) return;
+
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+
+  // 1. 2.5D Seasonal & Milestone Festival Spectacle (Town Square / Hearth)
+  if (visual.festival) {
+    const fest = visual.festival;
+    const centerInView =
+      fest.anchorX >= view.minX - 4.5 &&
+      fest.anchorX <= view.maxX + 4.5 &&
+      fest.anchorY >= view.minY - 4.5 &&
+      fest.anchorY <= view.maxY + 4.5;
+
+    if (centerInView) {
+      const fx = (fest.anchorX + 0.5) * TILE_SIZE;
+      const fy = (fest.anchorY + 0.5) * TILE_SIZE;
+      drawFestivalSpectacle25d(ctx, fx, fy, {
+        festivalId: fest.festivalId,
+        visualTheme: fest.visualTheme,
+        festivalName: fest.festivalName,
+        attendeeCount: fest.attendeeCount,
+        timeSec: safeTime,
+        phaseOffset: (visual.seedHash & 255) * 0.025,
+        lowPerf,
+        reducedMotion,
+      });
+
+      if (
+        view.zoom >= WAVE53_FESTIVAL_BANNER_MIN_ZOOM &&
+        view.zoom <= WAVE53_FESTIVAL_BANNER_MAX_ZOOM
+      ) {
+        drawFestivalRibbonCrestW53(ctx, fx, fy - 42, fest, lowPerf);
+      }
+    }
+
+    // Camera-culled ambient petals, floating sky-lanterns, frost-gold snow motes & celebration sparks
+    drawFestivalAmbientSpectacleW53(
+      ctx,
+      fest,
+      visual.seedHash,
+      view,
+      safeTime,
+      lowPerf,
+      reducedMotion
+    );
+  }
+
+  // 2. 2.5D Geopolitical Heraldry Markers (Perimeter Crusade Banners & Missionary Envoy Standards)
+  if (visual.geopolitics) {
+    const margin = 2.5;
+    const banners = visual.geopolitics.crusadeBanners;
+    for (let i = 0; i < banners.length; i++) {
+      const b = banners[i];
+      if (
+        b.tileX < view.minX - margin ||
+        b.tileX > view.maxX + margin ||
+        b.tileY < view.minY - margin ||
+        b.tileY > view.maxY + margin
+      ) {
+        continue;
+      }
+      drawGeopoliticalCrusadeBanner25d(
+        ctx,
+        (b.tileX + 0.5) * TILE_SIZE,
+        (b.tileY + 0.5) * TILE_SIZE,
+        {
+          severity: b.severity,
+          intensity: b.intensity,
+          coalitionThreat: visual.geopolitics.coalitionThreat,
+          timeSec: safeTime,
+          phaseOffset: b.phase,
+          lowPerf,
+          reducedMotion,
+        }
+      );
+    }
+
+    const envoys = visual.geopolitics.missionaryEnvoys;
+    for (let i = 0; i < envoys.length; i++) {
+      const e = envoys[i];
+      if (
+        e.tileX < view.minX - margin ||
+        e.tileX > view.maxX + margin ||
+        e.tileY < view.minY - margin ||
+        e.tileY > view.maxY + margin
+      ) {
+        continue;
+      }
+      drawGeopoliticalMissionaryStandard25d(
+        ctx,
+        (e.tileX + 0.5) * TILE_SIZE,
+        (e.tileY + 0.5) * TILE_SIZE,
+        {
+          ethos: e.ethos,
+          intensity: e.intensity,
+          timeSec: safeTime,
+          phaseOffset: e.phase,
+          lowPerf,
+          reducedMotion,
+        }
+      );
+    }
+  }
+}

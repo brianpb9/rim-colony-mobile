@@ -725,6 +725,72 @@ import {
   type StrategicSiegeStepResult,
   type WallMaterialKind,
 } from './systems/strategicSiegeAi';
+import {
+  MEMOIR_KIND_LABELS,
+  TOWN_FESTIVAL_CATALOG,
+  TOWN_FESTIVAL_IDS,
+  TOWN_FESTIVAL_RESOURCE_LABELS,
+  TOWN_SEASON_LABELS,
+  buildLivingTownAiMindDigest,
+  canHostTownFestival,
+  createLivingTownMemoirsState,
+  createTownFestivalSupplyPool,
+  deserializeLivingTownMemoirs,
+  formatTownChronicleDigest,
+  getColonistBiography,
+  getLivingTownMemoirsSummary,
+  hostTownFestival,
+  listLivingMemoirs,
+  listMemorialHallEpitaphs,
+  recordColonistMemoirMilestone,
+  serializeLivingTownMemoirs,
+  stepTownFestivalsDaily,
+  type ActiveTownFestival,
+  type ColonistBiographyView,
+  type FestivalParticipantInput,
+  type FestivalPreflightCheck,
+  type HostTownFestivalResult,
+  type LivingTownMemoirsState,
+  type LivingTownMemoirsSummary,
+  type MemoirMilestoneKind,
+  type MemorialHallEpitaph,
+  type SeasonalFestivalId,
+  type TownFestivalId,
+  type TownFestivalSupplyPool,
+  type TownSeasonType,
+} from './systems/livingTownMemoirs';
+import {
+  DIPLOMATIC_STANCE_LABELS as RIVAL_DIPLOMATIC_STANCE_LABELS,
+  GEOPOLITICS_RESOURCE_LABELS,
+  RIVAL_EMPIRE_CATALOG,
+  buildRivalGeopoliticsAiMindDigest,
+  convenePeaceSummit,
+  createGeopoliticsSupplyPool,
+  createRivalGeopoliticsState,
+  deserializeRivalGeopolitics,
+  dispatchCounterMissionary,
+  forgeCounterCoalition,
+  formatRivalGeopoliticsChronicleDigest,
+  getRivalGeopoliticsSummary,
+  recordCrusadeRaidOutcome,
+  resolveCrusadeUltimatum,
+  serializeRivalGeopolitics,
+  stepRivalGeopoliticsDaily,
+  type ActiveCrusadeRaidAlert,
+  type CrusadeUltimatum,
+  type CrusadeUltimatumChoice,
+  type GeopoliticalBlocSummary,
+  type GeopoliticsActionResult,
+  type GeopoliticsDailyEvent,
+  type GeopoliticsSupplyPool,
+  type IdeoligionMissionaryWave,
+  type MissionaryResponseMode,
+  type RivalEmpireId,
+  type RivalEmpireSummaryCard,
+  type RivalGeopoliticsState,
+  type RivalGeopoliticsSummary,
+  type SupplyCostManifest as RivalSupplyCostManifest,
+} from './systems/rivalGeopolitics';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -880,6 +946,10 @@ export interface LivingExpansionStorage {
   exoplanetRuntime?: CompactLiveExoplanetRuntimeSave;
   /** Compact carried Alien Tech lineage record written on New-World Exoplanet landing. */
   alienTech?: Record<string, unknown>;
+  /** Compact Live Living Town Festivals & Colonist Memoirs save (strictly Day 8+, < 1.4 KB normal / < 2.0 KB max). */
+  townMemoirs?: CompactLiveTownMemoirsSave;
+  /** Compact Live Rival Empire Geopolitics, Crusades & Peace Summits save (strictly Day 14+, < 1.4 KB normal / < 2.0 KB max). */
+  rivalGeopolitics?: CompactLiveRivalGeopoliticsSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -4281,6 +4351,60 @@ export function compactLivingExpansionMetadata(
     const decoded = decodeCompactOffworldFromSave(exp.offworld);
     if (decoded) {
       out.offworld = encodeCompactOffworldForSave(decoded, aggressivePrune);
+    }
+  }
+  if (exp.townMemoirs) {
+    const decoded = decodeCompactTownMemoirsFromSave(exp.townMemoirs);
+    if (decoded) {
+      out.townMemoirs = encodeCompactTownMemoirsForSave(
+        decoded,
+        getPersistedTownMemoirsDay(exp.townMemoirs, decoded),
+        aggressivePrune
+      );
+    }
+  }
+  if (exp.rivalGeopolitics) {
+    const decoded = decodeCompactRivalGeopoliticsFromSave(exp.rivalGeopolitics);
+    if (decoded) {
+      out.rivalGeopolitics = encodeCompactRivalGeopoliticsForSave(
+        decoded,
+        getPersistedRivalGeopoliticsDay(exp.rivalGeopolitics, decoded),
+        aggressivePrune
+      );
+    }
+  }
+
+  // Keep combined livingExpansion metadata comfortably below the 10 KB budget
+  // when all 20+ late-game subsystems coexist on Day 61+ saves without dropping state.
+  if (!aggressivePrune && JSON.stringify(out).length > 8600) {
+    if (exp.grandWorld) {
+      out.grandWorld = encodeCompactGrandWorldForSave(getLiveGrandWorld(s), true);
+    }
+    if (exp.federation) {
+      out.federation = encodeCompactFederationForSave(getLiveFederationState(s), true);
+    }
+    if (exp.norlandCourt) {
+      out.norlandCourt = encodeCompactNorlandCourtForSave(getLiveNorlandCourtState(s), true);
+    }
+    if (exp.townMemoirs) {
+      const decoded = decodeCompactTownMemoirsFromSave(exp.townMemoirs);
+      if (decoded) {
+        out.townMemoirs = encodeCompactTownMemoirsForSave(
+          decoded,
+          getPersistedTownMemoirsDay(exp.townMemoirs, decoded),
+          true
+        );
+      }
+    }
+    if (exp.rivalGeopolitics) {
+      const decoded = decodeCompactRivalGeopoliticsFromSave(exp.rivalGeopolitics);
+      if (decoded) {
+        out.rivalGeopolitics = encodeCompactRivalGeopoliticsForSave(
+          decoded,
+          getPersistedRivalGeopoliticsDay(exp.rivalGeopolitics, decoded),
+          true
+        );
+      }
     }
   }
 
@@ -19538,6 +19662,2576 @@ export function stepLiveExoplanetWorldDaily(
 }
 
 // ============================================================================
+// Wave 53 Track 1 — Live Living Town Festivals / Colonist Memoirs & Rival
+// Empire Geopolitics Runtime Bridge
+//
+// Strictly untouched on Day 1-7 (townMemoirs unlocks Day 8+; rivalGeopolitics
+// unlocks Day 14+). Respects Suite 61 s.care.active silence, exact 30Hz === 60Hz
+// deterministic parity, zero non-seeded randomness, zero freebies, zero enemy
+// nerfs, 100% plain-English Chronicle/worldNews/AI Mind prose, and compact
+// { v: 1, d, p } save envelopes (< 1.4 KB normal / < 2.0 KB max).
+// CRITICAL ESM RULE: All top-level constants use literal numbers ONLY (never
+// imported constants) to guarantee zero Rollup circular TDZ issues.
+// ============================================================================
+
+export const LIVE_TOWN_MEMOIRS_START_DAY = 8;
+export const LIVE_TOWN_MEMOIRS_SAVE_VERSION = 1;
+export const LIVE_TOWN_MEMOIRS_MAX_SAVE_BYTES = 1380;
+export const LIVE_TOWN_MEMOIRS_HARD_MAX_BYTES = 2000;
+export const LIVE_TOWN_FESTIVAL_MOOD_CAP = 96;
+export const LIVE_TOWN_FESTIVAL_AURA_MAX_STEP = 6;
+
+export const LIVE_RIVAL_GEOPOLITICS_START_DAY = 14;
+export const LIVE_RIVAL_GEOPOLITICS_SAVE_VERSION = 1;
+export const LIVE_RIVAL_GEOPOLITICS_MAX_SAVE_BYTES = 1380;
+export const LIVE_RIVAL_GEOPOLITICS_HARD_MAX_BYTES = 2000;
+export const LIVE_CRUSADE_TENSION_CAP = 95;
+
+export interface CompactLiveTownMemoirsSave {
+  v: 1;
+  /** Last integer day evaluated by the live living-town festivals & memoirs bridge. */
+  d: number;
+  /** Compact serialized LivingTownMemoirsState payload object (strictly < 1.4 KB normal / < 2.0 KB max). */
+  p: Record<string, unknown>;
+}
+
+export interface CompactLiveRivalGeopoliticsSave {
+  v: 1;
+  /** Last integer day evaluated by the live rival empire geopolitics bridge. */
+  d: number;
+  /** Compact serialized RivalGeopoliticsState payload object (strictly < 1.4 KB normal / < 2.0 KB max). */
+  p: Record<string, unknown>;
+}
+
+export interface LiveHostTownFestivalOptions {
+  honorees?: readonly string[];
+  inviteNeighbors?: boolean;
+  invitedNeighborName?: string;
+}
+
+export interface LiveHostTownFestivalResult extends HostTownFestivalResult {
+  moraleUpliftedColonists: number;
+  saveBytes: number;
+}
+
+export interface LiveTownMemoirsStepResult {
+  day: number;
+  initializedNow: boolean;
+  season: TownSeasonType;
+  seasonLabel: string;
+  activeFestival: ActiveTownFestival | null;
+  concludedFestival: ActiveTownFestival | null;
+  activeMoraleCapBonus: number;
+  moraleUpliftedColonists: number;
+  newMemoirChaptersRecorded: number;
+  newMemorialsInscribed: number;
+  recordedKinds: MemoirMilestoneKind[];
+  livingMemoirCount: number;
+  memorialEpitaphCount: number;
+  saveBytes: number;
+}
+
+export interface LiveTownMemoirsSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  season: TownSeasonType;
+  seasonLabel: string;
+  year: number;
+  dayInSeason: number;
+  activeFestival: ActiveTownFestival | null;
+  seasonalFestivalReady: boolean;
+  recommendedSeasonalFestivalId: SeasonalFestivalId | null;
+  recommendedSeasonalFestivalName: string | null;
+  totalFestivalsHosted: number;
+  seasonalFestivalsHosted: number;
+  milestoneCeremoniesHosted: number;
+  averageAttendanceRate: number;
+  lastFestivalDay: number;
+  lastFestivalId: TownFestivalId | null;
+  lastFestivalName: string | null;
+  activeMoraleCapBonus: number;
+  livingMemoirs: ColonistBiographyView[];
+  memorialHall: MemorialHallEpitaph[];
+  livingMemoirCount: number;
+  memorialEpitaphCount: number;
+  totalLivingChapters: number;
+  festivalAvailability: Record<TownFestivalId, FestivalPreflightCheck>;
+  recentChronicle: string[];
+  chronicleDigest: string;
+  aiMindDigest: string;
+  summary: LivingTownMemoirsSummary;
+  saveBytes: number;
+}
+
+export interface LiveRivalGeopoliticsActionResult extends GeopoliticsActionResult {
+  saveBytes: number;
+  tensionAfter: number;
+}
+
+export interface LiveRivalGeopoliticsStepResult {
+  day: number;
+  initializedNow: boolean;
+  skipped: boolean;
+  colonyPowerScore: number;
+  coalitionThreat: number;
+  counterCoalitionDeterrence: number;
+  events: GeopoliticsDailyEvent[];
+  newMissionaries: IdeoligionMissionaryWave[];
+  newUltimatums: CrusadeUltimatum[];
+  triggeredRaids: ActiveCrusadeRaidAlert[];
+  worldNewsPublished: number;
+  tensionAfter: number;
+  saveBytes: number;
+}
+
+export interface LiveRivalGeopoliticsSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  empires: readonly RivalEmpireSummaryCard[];
+  blocs: readonly GeopoliticalBlocSummary[];
+  activeUltimatums: readonly (CrusadeUltimatum & { readonly daysRemaining: number })[];
+  activeMissionaries: readonly (IdeoligionMissionaryWave & { readonly daysRemaining: number })[];
+  activeRaidAlerts: readonly ActiveCrusadeRaidAlert[];
+  raidAlertActive: boolean;
+  debateActive: boolean;
+  coalitionThreat: number;
+  counterCoalitionDeterrence: number;
+  counterCoalitionCount: number;
+  antiColonyMemberCount: number;
+  hostileOrCrusadeCount: number;
+  totalValorPrestige: number;
+  totalSummitsConvened: number;
+  totalMissionariesResolved: number;
+  totalTributesPaid: number;
+  totalCrusadesDefied: number;
+  totalCrusadeRaidsRepelled: number;
+  availableBooks: number;
+  headline: string;
+  aiMindDigest: string;
+  chronicleDigest: string;
+  recentChronicle: readonly string[];
+  summary: RivalGeopoliticsSummary;
+  saveBytes: number;
+}
+
+function toPlainWave53English(text: string, maxLen = 180): string {
+  const deSnaked = String(text ?? '').replace(
+    /\b([a-z][a-z0-9]*)_([a-z0-9_]+)\b/g,
+    (_m, head: string, tail: string) => `${head} ${tail.replace(/_/g, ' ')}`
+  );
+  return sanitizePlainLabel(deSnaked.replace(/_/g, ' '), maxLen);
+}
+
+function getWave53Utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function deriveTownMemoirsSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x53a1c72b) >>> 0) || 5301;
+}
+
+function deriveRivalGeopoliticsSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x53b4e91f) >>> 0) || 5302;
+}
+
+function resolveLiveTownSeason(s: GameState): TownSeasonType {
+  if (
+    s.season === 'spring' ||
+    s.season === 'summer' ||
+    s.season === 'autumn' ||
+    s.season === 'winter'
+  ) {
+    return s.season;
+  }
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const idx = Math.floor((day - 1) / 3) % 4;
+  return (['spring', 'summer', 'autumn', 'winter'] as const)[idx];
+}
+
+function pushWave53WorldNews(s: GameState, rawLine: string): boolean {
+  const clean = toPlainWave53English(rawLine, 148);
+  if (!clean) return false;
+  if (!Array.isArray(s.worldNews)) {
+    s.worldNews = [];
+  }
+  if (s.worldNews[0] === clean || s.worldNews.includes(clean)) {
+    return false;
+  }
+  s.worldNews.unshift(clean);
+  if (s.worldNews.length > 8) {
+    s.worldNews.length = 8;
+  }
+  return true;
+}
+
+function applyBoundedAwakeColonyMoodDelta(
+  s: GameState,
+  delta: number,
+  cap = LIVE_TOWN_FESTIVAL_MOOD_CAP
+): number {
+  const cleanDelta = Math.trunc(delta);
+  if (cleanDelta === 0) return 0;
+  let affected = 0;
+  for (const p of s.pawns ?? []) {
+    if (p.faction !== 'colony' || p.dead || p.downed || p.job?.type === 'sleep') continue;
+    const current = Number.isFinite(p.mood) ? p.mood : 70;
+    if (cleanDelta > 0) {
+      if (current >= cap) continue;
+      const next = Math.min(cap, Math.round(current + cleanDelta));
+      if (next > current) {
+        p.mood = next;
+        affected += 1;
+      }
+    } else {
+      const next = Math.max(18, Math.round(current + cleanDelta));
+      if (next !== current) {
+        p.mood = next;
+        affected += 1;
+      }
+    }
+  }
+  return affected;
+}
+
+function applyBoundedColonyFaithDelta(s: GameState, faithDelta: number): void {
+  const delta = Math.trunc(faithDelta);
+  if (delta === 0) return;
+  const aug = s as BridgeAugmentedState;
+  const ideoligion = aug.livingExpansion?.ideoligion;
+  if (!ideoligion || typeof ideoligion !== 'object') return;
+  if (ideoligion.matriarch && typeof ideoligion.matriarch.standing === 'number') {
+    ideoligion.matriarch.standing = Math.max(
+      0,
+      Math.min(100, Math.round(ideoligion.matriarch.standing + delta))
+    );
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Part A — Living Town Festivals & Colonist Life-Story Memoirs (Day 8+ Lazy)
+// ----------------------------------------------------------------------------
+
+function encodeCompactTownMemoirsForSave(
+  core: LivingTownMemoirsState,
+  evalDay: number,
+  aggressivePrune = false
+): CompactLiveTownMemoirsSave {
+  const maxChronicle = aggressivePrune ? 1 : 2;
+  const maxLiving = aggressivePrune ? 10 : 14;
+  const maxMemorial = aggressivePrune ? 6 : 10;
+  const maxChapters = aggressivePrune ? 3 : 5;
+  const byteLimit = aggressivePrune ? 1180 : LIVE_TOWN_MEMOIRS_MAX_SAVE_BYTES;
+
+  const trimmed: LivingTownMemoirsState = {
+    ...core,
+    livingMemoirs: core.livingMemoirs.slice(0, maxLiving).map((m) => ({
+      ...m,
+      colonistName: toPlainWave53English(m.colonistName, 22),
+      chapters: m.chapters.slice(0, maxChapters).map((ch) => ({
+        ...ch,
+        detail: toPlainWave53English(ch.detail, aggressivePrune ? 32 : 48),
+      })),
+    })),
+    memorialHall: core.memorialHall.slice(0, maxMemorial).map((m) => ({
+      ...m,
+      colonistName: toPlainWave53English(m.colonistName, 22),
+      epitaph: toPlainWave53English(m.epitaph, aggressivePrune ? 40 : 56),
+    })),
+    chronicle: core.chronicle.slice(-maxChronicle).map((entry) => ({
+      day: entry.day,
+      kind: entry.kind,
+      text: toPlainWave53English(entry.text, aggressivePrune ? 60 : 78),
+    })),
+  };
+
+  const payloadObj = JSON.parse(serializeLivingTownMemoirs(trimmed)) as Record<string, unknown>;
+  const wrapped: CompactLiveTownMemoirsSave = {
+    v: LIVE_TOWN_MEMOIRS_SAVE_VERSION,
+    d: Math.max(1, Math.floor(evalDay)),
+    p: payloadObj,
+  };
+
+  let bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+  if (bytes >= byteLimit && Array.isArray(payloadObj.ch)) {
+    while (bytes >= byteLimit && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+    }
+  }
+  if (bytes >= byteLimit && Array.isArray(payloadObj.lm)) {
+    for (const maxLen of [24, 12, 0]) {
+      for (const row of payloadObj.lm) {
+        if (Array.isArray(row) && Array.isArray(row[5])) {
+          for (const ch of row[5]) {
+            if (Array.isArray(ch) && typeof ch[2] === 'string' && ch[2].length > maxLen) {
+              ch[2] = maxLen === 0 ? '' : ch[2].slice(0, maxLen).trim();
+            }
+          }
+        }
+      }
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+      if (bytes < byteLimit) break;
+    }
+  }
+  if (bytes >= byteLimit && Array.isArray(payloadObj.mh)) {
+    for (const maxLen of [36, 18, 0]) {
+      for (const row of payloadObj.mh) {
+        if (Array.isArray(row) && typeof row[6] === 'string' && row[6].length > maxLen) {
+          row[6] = maxLen === 0 ? '' : row[6].slice(0, maxLen).trim();
+        }
+      }
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+      if (bytes < byteLimit) break;
+    }
+  }
+  if (bytes >= byteLimit && Array.isArray(payloadObj.lm)) {
+    for (const cap of [3, 2, 1]) {
+      for (const row of payloadObj.lm) {
+        if (Array.isArray(row) && Array.isArray(row[5])) {
+          const chList = row[5] as unknown[];
+          while (chList.length > cap) {
+            const firstKind = Array.isArray(chList[0]) ? Number(chList[0][0]) : -1;
+            if (chList.length >= 2 && (firstKind === 0 || firstKind === 1)) {
+              chList.splice(1, 1);
+            } else {
+              chList.shift();
+            }
+          }
+        }
+      }
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+      if (bytes < byteLimit) break;
+    }
+  }
+  if (bytes >= byteLimit && Array.isArray(payloadObj.mh)) {
+    while (bytes >= byteLimit && payloadObj.mh.length > 0) {
+      payloadObj.mh.shift();
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+    }
+  }
+  if (bytes >= byteLimit && Array.isArray(payloadObj.lm)) {
+    while (bytes >= byteLimit && payloadObj.lm.length > 0) {
+      payloadObj.lm.shift();
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+    }
+  }
+
+  return wrapped;
+}
+
+function decodeCompactTownMemoirsFromSave(
+  saved: CompactLiveTownMemoirsSave | unknown | undefined
+): LivingTownMemoirsState | null {
+  if (!saved) return null;
+  try {
+    if (typeof saved === 'string') {
+      return saved.trim().startsWith('{') ? deserializeLivingTownMemoirs(saved) : null;
+    }
+    if (typeof saved !== 'object' || Array.isArray(saved)) return null;
+    const obj = saved as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const rawStr = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeLivingTownMemoirs(rawStr);
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.lm) || Array.isArray(obj.mh))) {
+      return deserializeLivingTownMemoirs(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.livingMemoirs) && Array.isArray(obj.memorialHall)) {
+      return deserializeLivingTownMemoirs(
+        serializeLivingTownMemoirs(obj as unknown as LivingTownMemoirsState)
+      );
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getPersistedTownMemoirsDay(
+  saved: CompactLiveTownMemoirsSave | unknown | undefined,
+  decoded: LivingTownMemoirsState | null
+): number {
+  if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+    const d = (saved as { d?: unknown }).d;
+    if (typeof d === 'number' && Number.isFinite(d) && d >= 1) {
+      return Math.floor(d);
+    }
+  }
+  return decoded ? decoded.day : 0;
+}
+
+function setLiveTownMemoirsState(
+  s: GameState,
+  core: LivingTownMemoirsState,
+  evalDay: number
+): CompactLiveTownMemoirsSave {
+  const compact = encodeCompactTownMemoirsForSave(core, evalDay, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.townMemoirs = compact;
+  return compact;
+}
+
+function readLiveTownFestivalSupplyPool(s: GameState): TownFestivalSupplyPool {
+  return createTownFestivalSupplyPool({
+    meal: s.resources?.meal ?? 0,
+    wood: s.resources?.wood ?? 0,
+    silver: s.resources?.silver ?? 0,
+  });
+}
+
+function applyLiveTownFestivalSupplyDeltaAtomic(
+  s: GameState,
+  before: TownFestivalSupplyPool,
+  after: TownFestivalSupplyPool
+): boolean {
+  const mealSpent = Math.max(0, Math.trunc(before.meal - after.meal));
+  const woodSpent = Math.max(0, Math.trunc(before.wood - after.wood));
+  const silverSpent = Math.max(0, Math.trunc(before.silver - after.silver));
+  const curMeal = Number.isFinite(s.resources?.meal) ? s.resources.meal : 0;
+  const curWood = Number.isFinite(s.resources?.wood) ? s.resources.wood : 0;
+  const curSilver = Number.isFinite(s.resources?.silver) ? s.resources.silver : 0;
+
+  if (curMeal < mealSpent || curWood < woodSpent || curSilver < silverSpent) {
+    return false;
+  }
+  s.resources.meal = Math.max(0, Math.floor(curMeal - mealSpent));
+  s.resources.wood = Math.max(0, Math.floor(curWood - woodSpent));
+  s.resources.silver = Math.max(0, Math.floor(curSilver - silverSpent));
+  return true;
+}
+
+function formatPlainTownFestivalCost(cost: Readonly<{ meal: number; wood: number; silver: number }>): string {
+  const parts: string[] = [];
+  if (cost.meal > 0) parts.push(`${cost.meal} ${TOWN_FESTIVAL_RESOURCE_LABELS.meal}`);
+  if (cost.wood > 0) parts.push(`${cost.wood} ${TOWN_FESTIVAL_RESOURCE_LABELS.wood}`);
+  if (cost.silver > 0) parts.push(`${cost.silver} ${TOWN_FESTIVAL_RESOURCE_LABELS.silver}`);
+  return parts.length > 0 ? parts.join(', ') : 'no supplies';
+}
+
+function recordTownMemoirsThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    day: number;
+    aiCategory: AiThoughtCategory;
+    emitChronicle: boolean;
+    newsCategory?: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(opts.day));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainWave53English(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainWave53English(opts.title, 96);
+  const cleanHeadline = toPlainWave53English(opts.headline, 188);
+  const cleanSituation = toPlainWave53English(opts.situation, 168);
+  const cleanDecision = toPlainWave53English(opts.decision, 128);
+  const cleanOutcome = toPlainWave53English(opts.outcome, 168);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'town-cultural-steward',
+    actorName: 'Town Cultural Steward AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 94, chosen: true },
+      {
+        label: 'Defer town celebrations and chronicle recording until reserves climb further',
+        score: 28,
+        rejectedReason: 'Preserving living memoirs and timely seasonal feasts strengthens frontier resilience',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'town-cultural-steward',
+    speakerName: 'Town Cultural Steward AI',
+    speakerRole: 'Town Chronicler AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+
+  if (opts.emitChronicle) {
+    announceWave32Chronicle(
+      s,
+      cleanTitle,
+      cleanHeadline,
+      opts.newsCategory ?? 'house',
+      opts.plan
+    );
+  }
+}
+
+function normalizeMemoirColonistId(rawId: string, fallbackName: string): string {
+  const cleaned = String(rawId ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, '')
+    .slice(0, 20);
+  if (cleaned) return cleaned;
+  const slug = String(fallbackName ?? 'settler')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 18);
+  return slug || 'settler';
+}
+
+function syncLiveColonistMemoirs(
+  s: GameState,
+  core: LivingTownMemoirsState,
+  day: number
+): {
+  chaptersRecorded: number;
+  memorialsInscribed: number;
+  recordedKinds: MemoirMilestoneKind[];
+  notableHighlights: Array<{ kind: MemoirMilestoneKind; colonistName: string; entry: string }>;
+} {
+  const aug = s as BridgeAugmentedState;
+  const colonyName = toPlainWave53English(s.colonyName || 'New Horizon', 24);
+  let chaptersRecorded = 0;
+  let memorialsInscribed = 0;
+  const recordedKinds: MemoirMilestoneKind[] = [];
+  const notableHighlights: Array<{
+    kind: MemoirMilestoneKind;
+    colonistName: string;
+    entry: string;
+  }> = [];
+
+  const isMemorialized = (id: string): boolean =>
+    core.memorialHall.some((m) => m.colonistId === id);
+  const findLiving = (id: string) =>
+    core.livingMemoirs.find((m) => m.colonistId === id);
+  const hasChapterKind = (
+    id: string,
+    kind: Exclude<MemoirMilestoneKind, 'memorial_epitaph'>
+  ): boolean => {
+    const rec = findLiving(id);
+    return Boolean(rec && rec.chapters.some((ch) => ch.kind === kind));
+  };
+
+  // 1. Fallen colonists -> Memorial Hall epitaphs from state.memorials (run FIRST so fallen never re-enter livingMemoirs)
+  for (const mem of s.memorials ?? []) {
+    if (!mem || !mem.name) continue;
+    const cleanId = normalizeMemoirColonistId(mem.id, mem.name);
+    if (isMemorialized(cleanId)) continue;
+    const cleanName = toPlainWave53English(mem.name, 24);
+    const causeClean = mem.causeOfDeath ? toPlainWave53English(mem.causeOfDeath, 48) : '';
+    const detailRaw =
+      mem.epitaph && mem.epitaph.trim().length > 0
+        ? toPlainWave53English(mem.epitaph, 64)
+        : causeClean
+          ? `Remembered with honor after falling to ${causeClean}.`
+          : `Remembered in the Memorial Hall for steadfast frontier service.`;
+    const honoredDay = Math.max(1, Math.floor(mem.diedDay || day));
+    const res = recordColonistMemoirMilestone(
+      core,
+      cleanId,
+      cleanName,
+      'memorial_epitaph',
+      detailRaw,
+      honoredDay
+    );
+    if (res.ok && !res.duplicate && res.recordedIn === 'memorial_hall') {
+      memorialsInscribed += 1;
+      recordedKinds.push('memorial_epitaph');
+      if (res.chronicleEntry) {
+        notableHighlights.push({
+          kind: 'memorial_epitaph',
+          colonistName: cleanName,
+          entry: res.chronicleEntry,
+        });
+      }
+    }
+  }
+
+  // Also memorialize any colonist already tracked in livingMemoirs who is now dead without a state.memorials record
+  for (const p of s.pawns ?? []) {
+    if (p.faction !== 'colony' || !p.dead) continue;
+    const cleanId = normalizeMemoirColonistId(p.id, p.name);
+    if (isMemorialized(cleanId) || !findLiving(cleanId)) continue;
+    const cleanName = toPlainWave53English(p.name, 24);
+    const res = recordColonistMemoirMilestone(
+      core,
+      cleanId,
+      cleanName,
+      'memorial_epitaph',
+      `Laid to rest with honor after faithful service to ${colonyName}.`,
+      day
+    );
+    if (res.ok && !res.duplicate && res.recordedIn === 'memorial_hall') {
+      memorialsInscribed += 1;
+      recordedKinds.push('memorial_epitaph');
+      if (res.chronicleEntry) {
+        notableHighlights.push({
+          kind: 'memorial_epitaph',
+          colonistName: cleanName,
+          entry: res.chronicleEntry,
+        });
+      }
+    }
+  }
+
+  const dynastyRaw = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+  const dynastyChildren = Array.isArray(dynastyRaw?.c) ? dynastyRaw.c : [];
+  const dynastyMarriages = Array.isArray(dynastyRaw?.m) ? dynastyRaw.m : [];
+  const childByPawnId = new Map<string, CompactDynastyChildEntry>();
+  for (const child of dynastyChildren) {
+    if (child?.id) childByPawnId.set(normalizeMemoirColonistId(child.id, child.n), child);
+    if (child?.ap) childByPawnId.set(normalizeMemoirColonistId(child.ap, child.n), child);
+  }
+
+  const livingPawns = (s.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const pawnById = new Map<string, Pawn>();
+  for (const p of livingPawns) {
+    pawnById.set(normalizeMemoirColonistId(p.id, p.name), p);
+  }
+
+  // 2. Arrival / Birth chapters for living colonists and un-graduated dynasty children
+  for (const p of livingPawns) {
+    const cleanId = normalizeMemoirColonistId(p.id, p.name);
+    if (isMemorialized(cleanId)) continue;
+    if (hasChapterKind(cleanId, 'arrival') || hasChapterKind(cleanId, 'birth')) continue;
+
+    const cleanName = toPlainWave53English(p.name, 24);
+    const matchedChild = childByPawnId.get(cleanId);
+    const backstoryLower = String(p.backstory ?? '').toLowerCase();
+    const isColonyBorn =
+      Boolean(matchedChild) ||
+      backstoryLower.includes('colony-born') ||
+      backstoryLower.includes('born in') ||
+      (Boolean(p.isYouth) && (p.lifeStats?.joinedDay ?? 1) > 1);
+
+    const originKind: 'arrival' | 'birth' = isColonyBorn ? 'birth' : 'arrival';
+    const originDay = Math.max(
+      1,
+      Math.floor(matchedChild?.bd ?? p.lifeStats?.joinedDay ?? 1)
+    );
+    const detail = matchedChild
+      ? `Born in ${colonyName} to ${toPlainWave53English(matchedChild.pa, 18)} and ${toPlainWave53English(matchedChild.pb, 18)}.`
+      : originKind === 'birth'
+        ? `Born under the roofs of ${colonyName} as a new frontier generation.`
+        : `Arrived to help build ${colonyName} on the frontier.`;
+
+    const res = recordColonistMemoirMilestone(core, cleanId, cleanName, originKind, detail, originDay);
+    if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+      chaptersRecorded += 1;
+      recordedKinds.push(originKind);
+    }
+  }
+
+  for (const child of dynastyChildren) {
+    if (!child || !child.id || !child.n || child.ap) continue;
+    const cleanId = normalizeMemoirColonistId(child.id, child.n);
+    if (isMemorialized(cleanId) || pawnById.has(cleanId)) continue;
+    if (hasChapterKind(cleanId, 'birth')) continue;
+    const cleanName = toPlainWave53English(child.n, 24);
+    const res = recordColonistMemoirMilestone(
+      core,
+      cleanId,
+      cleanName,
+      'birth',
+      `Born in ${colonyName} to ${toPlainWave53English(child.pa, 18)} and ${toPlainWave53English(child.pb, 18)}.`,
+      Math.max(1, Math.floor(child.bd || day))
+    );
+    if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+      chaptersRecorded += 1;
+      recordedKinds.push('birth');
+    }
+  }
+
+  // 3. Marriage chapters (from Wave 43 Dynasty marriages & live state.relationships spouse edges)
+  for (const m of dynastyMarriages) {
+    if (!m || !m.a || !m.b) continue;
+    const idA = normalizeMemoirColonistId(m.a, m.an);
+    const idB = normalizeMemoirColonistId(m.b, m.bn);
+    const nameA = toPlainWave53English(m.an || pawnById.get(idA)?.name || 'Settler', 24);
+    const nameB = toPlainWave53English(m.bn || pawnById.get(idB)?.name || 'Settler', 24);
+    const house = toPlainWave53English(m.h || colonyName, 24);
+    const wedDay = Math.max(1, Math.floor(m.d || day));
+
+    const pairs: Array<[string, string, string]> = [
+      [idA, nameA, nameB],
+      [idB, nameB, nameA],
+    ];
+    for (const [cid, cname, spouseName] of pairs) {
+      if (isMemorialized(cid) || hasChapterKind(cid, 'marriage')) continue;
+      const res = recordColonistMemoirMilestone(
+        core,
+        cid,
+        cname,
+        'marriage',
+        `Exchanged marriage vows with ${spouseName} (${house}).`,
+        wedDay
+      );
+      if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+        chaptersRecorded += 1;
+        recordedKinds.push('marriage');
+        if (res.chronicleEntry) {
+          notableHighlights.push({ kind: 'marriage', colonistName: cname, entry: res.chronicleEntry });
+        }
+      }
+    }
+  }
+
+  if (s.relationships && typeof s.relationships === 'object') {
+    for (const pA of livingPawns) {
+      const edges = s.relationships[pA.id];
+      if (!edges || typeof edges !== 'object') continue;
+      const idA = normalizeMemoirColonistId(pA.id, pA.name);
+      if (isMemorialized(idA) || hasChapterKind(idA, 'marriage')) continue;
+      for (const [otherRawId, edge] of Object.entries(edges)) {
+        if (!edge || edge.status !== 'spouse') continue;
+        const pB = livingPawns.find((cand) => cand.id === otherRawId);
+        if (!pB) continue;
+        const spouseName = toPlainWave53English(pB.name, 24);
+        const res = recordColonistMemoirMilestone(
+          core,
+          idA,
+          toPlainWave53English(pA.name, 24),
+          'marriage',
+          `Exchanged marriage vows with ${spouseName} in ${colonyName}.`,
+          day
+        );
+        if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+          chaptersRecorded += 1;
+          recordedKinds.push('marriage');
+          if (res.chronicleEntry) {
+            notableHighlights.push({
+              kind: 'marriage',
+              colonistName: toPlainWave53English(pA.name, 24),
+              entry: res.chronicleEntry,
+            });
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  // 4. Schoolhouse Graduation chapters (from Wave 43 Dynasty children & Civic Politics life-stage transitions)
+  for (const child of dynastyChildren) {
+    if (!child) continue;
+    const isGraduated = Boolean(child.ad || child.gd || child.st === 3);
+    if (!isGraduated) continue;
+    const targetRawId = child.ap || child.id;
+    const cleanId = normalizeMemoirColonistId(targetRawId, child.n);
+    if (isMemorialized(cleanId) || hasChapterKind(cleanId, 'graduation')) continue;
+    const cleanName = toPlainWave53English(pawnById.get(cleanId)?.name || child.n, 24);
+    const gradDay = Math.max(1, Math.floor(child.ad ?? child.gd ?? day));
+    const mentorNote = child.mn ? ` under mentor ${toPlainWave53English(child.mn, 20)}` : '';
+    const res = recordColonistMemoirMilestone(
+      core,
+      cleanId,
+      cleanName,
+      'graduation',
+      `Graduated from the colony schoolhouse${mentorNote}.`,
+      gradDay
+    );
+    if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+      chaptersRecorded += 1;
+      recordedKinds.push('graduation');
+      if (res.chronicleEntry) {
+        notableHighlights.push({
+          kind: 'graduation',
+          colonistName: cleanName,
+          entry: res.chronicleEntry,
+        });
+      }
+    }
+  }
+
+  const transitions = aug.civicPolitics16?.lifeStageTransitions ?? [];
+  for (const tr of transitions) {
+    if (!tr || tr.toStage !== 'adult' || !tr.pawnId) continue;
+    const cleanId = normalizeMemoirColonistId(tr.pawnId, tr.pawnName ?? 'Scholar');
+    if (isMemorialized(cleanId) || hasChapterKind(cleanId, 'graduation')) continue;
+    const cleanName = toPlainWave53English(
+      pawnById.get(cleanId)?.name || tr.pawnName || 'Colony Scholar',
+      24
+    );
+    const res = recordColonistMemoirMilestone(
+      core,
+      cleanId,
+      cleanName,
+      'graduation',
+      `Completed youth apprenticeship and stepped into full colony adulthood.`,
+      Math.max(1, Math.floor(tr.day || day))
+    );
+    if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+      chaptersRecorded += 1;
+      recordedKinds.push('graduation');
+      if (res.chronicleEntry) {
+        notableHighlights.push({
+          kind: 'graduation',
+          colonistName: cleanName,
+          entry: res.chronicleEntry,
+        });
+      }
+    }
+  }
+
+  // 5. Battlefield Valor on real raid victories (zero duplicates across repeated days)
+  const raidsDefeated = Math.max(0, Math.floor(s.raidsDefeated ?? 0));
+  if (raidsDefeated > 0 && livingPawns.length > 0) {
+    let recordedValorCount = 0;
+    let hasCurrentRaidNumber = false;
+    const raidTag = `raid victory #${raidsDefeated}`;
+    for (const m of core.livingMemoirs) {
+      for (const ch of m.chapters) {
+        if (ch.kind === 'battle_valor') {
+          recordedValorCount += 1;
+          if (ch.detail.toLowerCase().includes(raidTag)) {
+            hasCurrentRaidNumber = true;
+          }
+        }
+      }
+    }
+    for (const mh of core.memorialHall) {
+      if (mh.notableKinds.includes('battle_valor')) {
+        recordedValorCount += 1;
+      }
+    }
+
+    if (raidsDefeated > recordedValorCount && !hasCurrentRaidNumber) {
+      const hero = [...livingPawns].sort((a, b) => {
+        const aKills = a.lifeStats?.raidersDowned ?? 0;
+        const bKills = b.lifeStats?.raidersDowned ?? 0;
+        if (aKills !== bKills) return bKills - aKills;
+        const aCombat = (a.skills?.shooting ?? 0) + (a.skills?.melee ?? 0);
+        const bCombat = (b.skills?.shooting ?? 0) + (b.skills?.melee ?? 0);
+        if (aCombat !== bCombat) return bCombat - aCombat;
+        return a.id.localeCompare(b.id);
+      })[0];
+      const heroId = normalizeMemoirColonistId(hero.id, hero.name);
+      const heroName = toPlainWave53English(hero.name, 24);
+      if (!isMemorialized(heroId)) {
+        const res = recordColonistMemoirMilestone(
+          core,
+          heroId,
+          heroName,
+          'battle_valor',
+          `Held the colony perimeter to secure raid victory #${raidsDefeated}.`,
+          day
+        );
+        if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+          chaptersRecorded += 1;
+          recordedKinds.push('battle_valor');
+          if (res.chronicleEntry) {
+            notableHighlights.push({
+              kind: 'battle_valor',
+              colonistName: heroName,
+              entry: res.chronicleEntry,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  // 6. Alien Ascension chapters for Ascended Xeno-Androids
+  const alienSt = readLiveAlienStateReadOnly(s);
+  const androidRecords: Array<{ id: string; name: string; day: number }> = [];
+  for (const android of alienSt?.androids ?? []) {
+    if (!android?.colonistId) continue;
+    androidRecords.push({
+      id: android.colonistId,
+      name: android.colonistName || 'Xeno-Android',
+      day: Math.max(1, Math.floor(android.ascendedDay || day)),
+    });
+  }
+  const carriedAlien = aug.livingExpansion?.alienTech;
+  if (carriedAlien && typeof carriedAlien === 'object') {
+    const rawList = (carriedAlien.xenoAndroids ?? carriedAlien.androids) as unknown;
+    if (Array.isArray(rawList)) {
+      for (const entry of rawList) {
+        if (entry && typeof entry === 'object') {
+          const rec = entry as { id?: string; colonistId?: string; name?: string; colonistName?: string };
+          const cid = rec.colonistId ?? rec.id;
+          if (cid && !androidRecords.some((a) => a.id === cid)) {
+            androidRecords.push({
+              id: cid,
+              name: rec.colonistName ?? rec.name ?? 'Xeno-Android',
+              day,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  for (const android of androidRecords) {
+    const cleanId = normalizeMemoirColonistId(android.id, android.name);
+    if (isMemorialized(cleanId) || hasChapterKind(cleanId, 'alien_ascension')) continue;
+    const cleanName = toPlainWave53English(pawnById.get(cleanId)?.name || android.name, 24);
+    const res = recordColonistMemoirMilestone(
+      core,
+      cleanId,
+      cleanName,
+      'alien_ascension',
+      `Ascended into a Xeno-Android guardian of ${colonyName}.`,
+      android.day
+    );
+    if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+      chaptersRecorded += 1;
+      recordedKinds.push('alien_ascension');
+      if (res.chronicleEntry) {
+        notableHighlights.push({
+          kind: 'alien_ascension',
+          colonistName: cleanName,
+          entry: res.chronicleEntry,
+        });
+      }
+    }
+  }
+
+  // 7. Masterwork craft chapters from colony masterwork sculptures
+  for (const sc of s.sculptures ?? []) {
+    if (!sc || sc.quality !== 'masterwork' || !sc.artist) continue;
+    const artistLower = sc.artist.trim().toLowerCase();
+    const artistPawn = livingPawns.find((p) => p.name.trim().toLowerCase() === artistLower);
+    if (!artistPawn) continue;
+    const cleanId = normalizeMemoirColonistId(artistPawn.id, artistPawn.name);
+    if (isMemorialized(cleanId) || hasChapterKind(cleanId, 'masterwork_craft')) continue;
+    const cleanName = toPlainWave53English(artistPawn.name, 24);
+    const title = toPlainWave53English(sc.title || 'Frontier Sculpture', 36);
+    const res = recordColonistMemoirMilestone(
+      core,
+      cleanId,
+      cleanName,
+      'masterwork_craft',
+      `Carved the masterwork sculpture ${title}.`,
+      Math.max(1, Math.floor(sc.createdDay || day))
+    );
+    if (res.ok && !res.duplicate && res.recordedIn === 'living_memoir') {
+      chaptersRecorded += 1;
+      recordedKinds.push('masterwork_craft');
+    }
+  }
+
+  return {
+    chaptersRecorded,
+    memorialsInscribed,
+    recordedKinds,
+    notableHighlights,
+  };
+}
+
+/**
+ * Pure read-only snapshot of Wave 53 Living Town Festivals & Colonist Memoirs state.
+ * Guaranteed zero mutations to `s` on any day.
+ */
+export function getLiveTownMemoirsSnapshot(s: GameState): LiveTownMemoirsSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.townMemoirs;
+  const decoded = decodeCompactTownMemoirsFromSave(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const season = resolveLiveTownSeason(s);
+  const core = decoded ?? createLivingTownMemoirsState(deriveTownMemoirsSeed(s), day, season);
+  const summary = getLivingTownMemoirsSummary(core);
+  const pool = readLiveTownFestivalSupplyPool(s);
+  const livingPawns = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const participants: FestivalParticipantInput[] = livingPawns
+    .filter((p) => !p.downed)
+    .slice(0, 12)
+    .map((p) => ({ id: p.id, name: toPlainWave53English(p.name, 22) }));
+
+  const festivalAvailability = {} as Record<TownFestivalId, FestivalPreflightCheck>;
+  for (const festId of TOWN_FESTIVAL_IDS) {
+    if (day < LIVE_TOWN_MEMOIRS_START_DAY && !decoded) {
+      festivalAvailability[festId] = {
+        canHost: false,
+        cooldownRemaining: 0,
+        shortfalls: [],
+        reason: `Town Festivals unlock on Day ${LIVE_TOWN_MEMOIRS_START_DAY} (currently Day ${day}).`,
+      };
+    } else {
+      festivalAvailability[festId] = canHostTownFestival(core, festId, pool, {
+        day,
+        season,
+        participants,
+        colonyPopulation: livingPawns.length,
+      });
+    }
+  }
+
+  const saveBytes =
+    decoded && persisted
+      ? getWave53Utf8Bytes(
+          JSON.stringify(
+            encodeCompactTownMemoirsForSave(
+              decoded,
+              getPersistedTownMemoirsDay(persisted, decoded),
+              false
+            )
+          )
+        )
+      : 0;
+
+  return {
+    initialized: Boolean(decoded),
+    unlocked: Boolean(decoded) || day >= LIVE_TOWN_MEMOIRS_START_DAY,
+    unlockDay: LIVE_TOWN_MEMOIRS_START_DAY,
+    day,
+    lastEvaluatedDay: decoded ? getPersistedTownMemoirsDay(persisted, decoded) : 0,
+    season: decoded ? core.season : season,
+    seasonLabel: TOWN_SEASON_LABELS[decoded ? core.season : season],
+    year: summary.year,
+    dayInSeason: summary.dayInSeason,
+    activeFestival: summary.activeFestival,
+    seasonalFestivalReady: summary.seasonalFestivalReady,
+    recommendedSeasonalFestivalId: summary.recommendedSeasonalFestivalId,
+    recommendedSeasonalFestivalName: summary.recommendedSeasonalFestivalName,
+    totalFestivalsHosted: summary.totalFestivalsHosted,
+    seasonalFestivalsHosted: summary.seasonalFestivalsHosted,
+    milestoneCeremoniesHosted: summary.milestoneCeremoniesHosted,
+    averageAttendanceRate: summary.averageAttendanceRate,
+    lastFestivalDay: summary.lastFestivalDay,
+    lastFestivalId: summary.lastFestivalId,
+    lastFestivalName: summary.lastFestivalName,
+    activeMoraleCapBonus: summary.activeMoraleCapBonus,
+    livingMemoirs: listLivingMemoirs(core),
+    memorialHall: listMemorialHallEpitaphs(core),
+    livingMemoirCount: summary.livingMemoirCount,
+    memorialEpitaphCount: summary.memorialEpitaphCount,
+    totalLivingChapters: summary.totalLivingChapters,
+    festivalAvailability,
+    recentChronicle: summary.recentChronicle,
+    chronicleDigest: formatTownChronicleDigest(core, 5),
+    aiMindDigest: buildLivingTownAiMindDigest(core),
+    summary,
+    saveBytes,
+  };
+}
+
+/**
+ * Pure read-only biography lookup for a single living or memorialized colonist.
+ * Guaranteed zero mutations to `s`.
+ */
+export function getLiveColonistBiography(
+  s: GameState,
+  colonistId: string
+): ColonistBiographyView | null {
+  const aug = s as BridgeAugmentedState;
+  const decoded = decodeCompactTownMemoirsFromSave(aug.livingExpansion?.townMemoirs);
+  if (!decoded) return null;
+  return getColonistBiography(decoded, colonistId);
+}
+
+/**
+ * Live atomic paid action to host a Seasonal Grand Festival or Milestone Town Ceremony.
+ * Strictly untouched on Day 1-7; deducts real Meals, Wood & Silver atomically from
+ * `s.resources`, rejects shortfalls with 0 mutations, applies bounded morale aura onto
+ * awake colony pawns, and records plain-English Chronicle & AI Mind entries.
+ */
+export function executeLiveHostTownFestival(
+  s: GameState,
+  festivalId: TownFestivalId,
+  opts?: LiveHostTownFestivalOptions
+): LiveHostTownFestivalResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const season = resolveLiveTownSeason(s);
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.townMemoirs;
+
+  if (day < LIVE_TOWN_MEMOIRS_START_DAY && !persisted) {
+    const spec = TOWN_FESTIVAL_CATALOG[festivalId];
+    return {
+      ok: false,
+      festivalId,
+      festivalName: spec ? spec.name : 'Town Festival',
+      day,
+      season,
+      costPaid: { meal: 0, wood: 0, silver: 0 },
+      shortfalls: [],
+      moraleBoost: 0,
+      effectiveMoraleApplied: 0,
+      moraleCap: 12,
+      unityBoost: 0,
+      socialBondPairsBoosted: 0,
+      neighborGoodwillDelta: 0,
+      invitedNeighborName: null,
+      attendeeCount: 0,
+      attendanceRate: 0,
+      featuredColonists: [],
+      honorees: [],
+      activeFestival: null,
+      chronicleEntry: '',
+      aiMindEntry: '',
+      reason: `Town Festivals and Colonist Memoirs unlock on Day ${LIVE_TOWN_MEMOIRS_START_DAY} (currently Day ${day}).`,
+      moraleUpliftedColonists: 0,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactTownMemoirsFromSave(persisted);
+  const existingBytes =
+    decoded && persisted
+      ? getWave53Utf8Bytes(
+          JSON.stringify(
+            encodeCompactTownMemoirsForSave(
+              decoded,
+              getPersistedTownMemoirsDay(persisted, decoded),
+              false
+            )
+          )
+        )
+      : 0;
+  const core = decoded ?? createLivingTownMemoirsState(deriveTownMemoirsSeed(s), day, season);
+
+  const livingPawns = (s.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const awakePawns = livingPawns.filter((p) => !p.downed && p.job?.type !== 'sleep');
+  const attendingPawns = awakePawns.length > 0 ? awakePawns : livingPawns.filter((p) => !p.downed);
+  const participants: FestivalParticipantInput[] = attendingPawns.map((p) => ({
+    id: p.id,
+    name: toPlainWave53English(p.name, 22),
+    role: resolvePawnPrimarySpecialty(p),
+  }));
+
+  const friendlyFaction = (s.factions ?? [])
+    .filter((f) => f && f.goodwill >= -10 && Boolean(f.name))
+    .sort((a, b) => b.goodwill - a.goodwill || a.name.localeCompare(b.name))[0];
+  const invitedNeighborName =
+    opts?.invitedNeighborName ??
+    (friendlyFaction ? toPlainWave53English(friendlyFaction.name, 26) : undefined);
+
+  const poolBefore = readLiveTownFestivalSupplyPool(s);
+  const poolAfter: TownFestivalSupplyPool = { ...poolBefore };
+  const res = hostTownFestival(core, festivalId, poolAfter, {
+    day,
+    season,
+    participants,
+    honorees: opts?.honorees,
+    colonyPopulation: livingPawns.length,
+    inviteNeighbors: opts?.inviteNeighbors,
+    invitedNeighborName,
+    colonyName: toPlainWave53English(s.colonyName || 'New Horizon', 24),
+  });
+
+  if (!res.ok) {
+    return {
+      ...res,
+      moraleUpliftedColonists: 0,
+      saveBytes: existingBytes,
+    };
+  }
+
+  const debited = applyLiveTownFestivalSupplyDeltaAtomic(s, poolBefore, poolAfter);
+  if (!debited) {
+    return {
+      ...res,
+      ok: false,
+      errorCode: 'insufficient_supplies',
+      costPaid: { meal: 0, wood: 0, silver: 0 },
+      moraleBoost: 0,
+      effectiveMoraleApplied: 0,
+      unityBoost: 0,
+      socialBondPairsBoosted: 0,
+      neighborGoodwillDelta: 0,
+      activeFestival: decoded ? decoded.activeFestival : null,
+      reason: 'Colony reserves could not cover the festival hosting cost.',
+      moraleUpliftedColonists: 0,
+      saveBytes: existingBytes,
+    };
+  }
+
+  // Apply bounded morale aura onto awake colony pawns (strictly capped <= LIVE_TOWN_FESTIVAL_MOOD_CAP)
+  const moodBoostToApply = Math.min(
+    LIVE_TOWN_FESTIVAL_AURA_MAX_STEP,
+    Math.max(1, Math.round(res.effectiveMoraleApplied || res.moraleBoost))
+  );
+  const moraleUpliftedColonists = applyBoundedAwakeColonyMoodDelta(
+    s,
+    moodBoostToApply,
+    LIVE_TOWN_FESTIVAL_MOOD_CAP
+  );
+  for (const p of awakePawns) {
+    p.joy = Math.min(100, Math.round((p.joy ?? 75) + 4));
+    p.social = Math.min(100, Math.round((p.social ?? 75) + 4));
+  }
+
+  // Apply invited neighbor goodwill boost cleanly if a matching faction exists
+  if (res.neighborGoodwillDelta > 0 && friendlyFaction) {
+    friendlyFaction.goodwill = Math.min(
+      100,
+      Math.round(friendlyFaction.goodwill + res.neighborGoodwillDelta)
+    );
+  }
+
+  // Ensure living memoirs stay synced on freshly initialized hosting
+  if (!decoded) {
+    syncLiveColonistMemoirs(s, core, day);
+  }
+
+  const evalDay = Math.max(getPersistedTownMemoirsDay(persisted, decoded), day);
+  const saved = setLiveTownMemoirsState(s, core, evalDay);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+  const costText = formatPlainTownFestivalCost(res.costPaid);
+
+  recordTownMemoirsThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'faith',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Town Celebration: ${res.festivalName}`,
+    headline: res.chronicleEntry,
+    plan: `w53-town-fest-${festivalId.replace(/_/g, '-')}-d${day}`,
+    situation: `Day ${day} ${TOWN_SEASON_LABELS[season]} reserves (${costText}) supported hosting ${res.festivalName} for ${res.attendeeCount} townsfolk.`,
+    decision: `Host ${res.festivalName} (${costText}) to strengthen colony morale and civic unity`,
+    outcome: res.aiMindEntry || buildLivingTownAiMindDigest(core),
+  });
+
+  return {
+    ...res,
+    moraleUpliftedColonists,
+    saveBytes,
+  };
+}
+
+/**
+ * Daily deterministic live stepper for Wave 53 Living Town Festivals & Colonist Memoirs.
+ * - Strictly untouched on Day 1-7 (0 bytes written, 0 state mutations).
+ * - Respects Suite 61 `s.care.active` silence and O(1) per-day idempotency (30Hz === 60Hz).
+ * - Calls `stepTownFestivalsDaily`, syncs bounded morale aura onto awake colony pawns,
+ *   and automatically records real colonist memoir chapters & Memorial Hall epitaphs with 0 duplicates.
+ */
+export function stepLiveTownMemoirsDaily(s: GameState): LiveTownMemoirsStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.townMemoirs;
+
+  // Strictly untouched on Day 1-7
+  if (day < LIVE_TOWN_MEMOIRS_START_DAY && !persisted) {
+    return null;
+  }
+
+  // Suite 61 active care silence guard
+  if (s.care?.active) {
+    return null;
+  }
+
+  const decoded = decodeCompactTownMemoirsFromSave(persisted);
+  const lastEvalDay = getPersistedTownMemoirsDay(persisted, decoded);
+
+  // O(1) per-day idempotency guard for exact 30Hz === 60Hz parity
+  if (decoded && day <= lastEvalDay) {
+    return null;
+  }
+
+  const season = resolveLiveTownSeason(s);
+  const initializedNow = !decoded;
+  const core = decoded ?? createLivingTownMemoirsState(deriveTownMemoirsSeed(s), day, season);
+
+  const livingPawns = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const awakePawns = livingPawns.filter((p) => !p.downed && p.job?.type !== 'sleep');
+
+  const dailyStep = stepTownFestivalsDaily(core, {
+    day,
+    season,
+    colonyPopulation: livingPawns.length,
+    awakeColonistCount: awakePawns.length,
+  });
+
+  // Sync bounded morale aura onto awake colony pawns when festival spirit is active
+  let moraleUpliftedColonists = 0;
+  if (core.activeMoraleCapBonus > 0) {
+    const auraStep = Math.min(
+      LIVE_TOWN_FESTIVAL_AURA_MAX_STEP,
+      Math.max(1, Math.round(core.activeMoraleCapBonus / 3))
+    );
+    moraleUpliftedColonists = applyBoundedAwakeColonyMoodDelta(
+      s,
+      auraStep,
+      LIVE_TOWN_FESTIVAL_MOOD_CAP
+    );
+  }
+
+  // Auto-record real colonist memoir chapters & Memorial Hall epitaphs (0 duplicates)
+  const syncRes = syncLiveColonistMemoirs(s, core, day);
+
+  // Persist compact { v: 1, d, p } envelope (< 1.4 KB)
+  const saved = setLiveTownMemoirsState(s, core, day);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+
+  // Log concluded festival or major new memoir chapters into AI Mind / Chronicle (quiet on plain first init)
+  if (dailyStep.concludedFestival) {
+    recordTownMemoirsThoughtAndChronicle(s, {
+      day,
+      aiCategory: 'faith',
+      emitChronicle: false,
+      newsCategory: 'house',
+      title: `Festival Concluded: ${dailyStep.concludedFestival.name}`,
+      headline:
+        dailyStep.aiMindNote ??
+        `${dailyStep.concludedFestival.name} concluded after bringing the settlement together.`,
+      plan: `w53-town-conclude-d${day}`,
+      situation: `Day ${day} morning ledger closed ${dailyStep.concludedFestival.name} (${dailyStep.concludedFestival.attendeeCount} attendees).`,
+      decision: `Archive town celebration attendance and carry lingering +${core.activeMoraleCapBonus} mood aura`,
+      outcome: buildLivingTownAiMindDigest(core),
+    });
+  } else if (syncRes.notableHighlights.length > 0 && !initializedNow) {
+    const lead = syncRes.notableHighlights[0];
+    const kindLabel = MEMOIR_KIND_LABELS[lead.kind];
+    recordTownMemoirsThoughtAndChronicle(s, {
+      day,
+      aiCategory:
+        lead.kind === 'battle_valor'
+          ? 'defense'
+          : lead.kind === 'alien_ascension'
+            ? 'research'
+            : 'faith',
+      emitChronicle: lead.kind === 'memorial_epitaph' || lead.kind === 'alien_ascension',
+      newsCategory: 'house',
+      title:
+        lead.kind === 'memorial_epitaph'
+          ? `Memorial Hall: ${lead.colonistName}`
+          : `Colonist Memoir: ${lead.colonistName}`,
+      headline: lead.entry,
+      plan: `w53-memoir-${lead.kind.replace(/_/g, '-')}-d${day}`,
+      situation: `Day ${day} colony chronicle recorded a new ${kindLabel} chapter for ${lead.colonistName}.`,
+      decision: `Inscribe ${lead.colonistName}'s ${kindLabel} in the living town archive`,
+      outcome: buildLivingTownAiMindDigest(core),
+    });
+  }
+
+  return {
+    day,
+    initializedNow,
+    season: dailyStep.season,
+    seasonLabel: dailyStep.seasonLabel,
+    activeFestival: dailyStep.activeFestival,
+    concludedFestival: dailyStep.concludedFestival,
+    activeMoraleCapBonus: core.activeMoraleCapBonus,
+    moraleUpliftedColonists,
+    newMemoirChaptersRecorded: syncRes.chaptersRecorded,
+    newMemorialsInscribed: syncRes.memorialsInscribed,
+    recordedKinds: syncRes.recordedKinds,
+    livingMemoirCount: core.livingMemoirs.length,
+    memorialEpitaphCount: core.memorialHall.length,
+    saveBytes,
+  };
+}
+
+// ----------------------------------------------------------------------------
+// Part B — Rival Empire Geopolitics, Ideoligion Crusades & Peace Summits (Day 14+ Lazy)
+// ----------------------------------------------------------------------------
+
+function encodeCompactRivalGeopoliticsForSave(
+  core: RivalGeopoliticsState,
+  evalDay: number,
+  aggressivePrune = false
+): CompactLiveRivalGeopoliticsSave {
+  const maxChronicle = aggressivePrune ? 1 : 2;
+  const maxAiMind = aggressivePrune ? 1 : 2;
+  const byteLimit = aggressivePrune ? 1180 : LIVE_RIVAL_GEOPOLITICS_MAX_SAVE_BYTES;
+
+  const trimmed: RivalGeopoliticsState = {
+    ...core,
+    chronicle: core.chronicle.slice(-maxChronicle).map((entry) => ({
+      day: entry.day,
+      kind: entry.kind,
+      text: toPlainWave53English(entry.text, aggressivePrune ? 60 : 76),
+    })),
+    aiMindLog: core.aiMindLog.slice(-maxAiMind).map((entry) => ({
+      day: entry.day,
+      text: toPlainWave53English(entry.text, aggressivePrune ? 54 : 68),
+    })),
+  };
+
+  const payloadObj = JSON.parse(serializeRivalGeopolitics(trimmed)) as Record<string, unknown>;
+  const wrapped: CompactLiveRivalGeopoliticsSave = {
+    v: LIVE_RIVAL_GEOPOLITICS_SAVE_VERSION,
+    d: Math.max(1, Math.floor(evalDay)),
+    p: payloadObj,
+  };
+
+  let bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+  if (bytes >= byteLimit && Array.isArray(payloadObj.am)) {
+    while (bytes >= byteLimit && payloadObj.am.length > 0) {
+      payloadObj.am.shift();
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+    }
+  }
+  if (bytes >= byteLimit && Array.isArray(payloadObj.ch)) {
+    while (bytes >= byteLimit && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = getWave53Utf8Bytes(JSON.stringify(wrapped));
+    }
+  }
+  if (bytes >= byteLimit && Array.isArray(payloadObj.b)) {
+    for (const row of payloadObj.b) {
+      if (Array.isArray(row) && typeof row[6] === 'string' && row[6].length > 20) {
+        row[6] = row[6].slice(0, 20).trim();
+      }
+    }
+  }
+
+  return wrapped;
+}
+
+function decodeCompactRivalGeopoliticsFromSave(
+  saved: CompactLiveRivalGeopoliticsSave | unknown | undefined
+): RivalGeopoliticsState | null {
+  if (!saved) return null;
+  try {
+    if (typeof saved === 'string') {
+      return saved.trim().startsWith('{') ? deserializeRivalGeopolitics(saved) : null;
+    }
+    if (typeof saved !== 'object' || Array.isArray(saved)) return null;
+    const obj = saved as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const rawStr = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return deserializeRivalGeopolitics(rawStr);
+    }
+    if (Array.isArray(obj.e) && Array.isArray(obj.st)) {
+      return deserializeRivalGeopolitics(JSON.stringify(obj));
+    }
+    if (Array.isArray(obj.empires) && Array.isArray(obj.blocs)) {
+      return deserializeRivalGeopolitics(
+        serializeRivalGeopolitics(obj as unknown as RivalGeopoliticsState)
+      );
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getPersistedRivalGeopoliticsDay(
+  saved: CompactLiveRivalGeopoliticsSave | unknown | undefined,
+  decoded: RivalGeopoliticsState | null
+): number {
+  if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+    const d = (saved as { d?: unknown }).d;
+    if (typeof d === 'number' && Number.isFinite(d) && d >= 1) {
+      return Math.floor(d);
+    }
+  }
+  return decoded ? decoded.lastSimulatedDay || decoded.day : 0;
+}
+
+function setLiveRivalGeopoliticsState(
+  s: GameState,
+  core: RivalGeopoliticsState,
+  evalDay: number
+): CompactLiveRivalGeopoliticsSave {
+  const compact = encodeCompactRivalGeopoliticsForSave(core, evalDay, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.rivalGeopolitics = compact;
+  return compact;
+}
+
+function countLiveGeopoliticsBooksReadOnly(s: GameState): number {
+  const aug = s as BridgeAugmentedState;
+  let total = 0;
+
+  const resExtra = s.resources as unknown as Record<string, unknown>;
+  if (typeof resExtra?.books === 'number' && Number.isFinite(resExtra.books)) {
+    total += Math.max(0, Math.floor(resExtra.books));
+  }
+
+  const mp = aug.livingExpansion?.maritimePolitics ?? aug.wave45MaritimePolitics;
+  if (mp && typeof mp === 'object' && typeof mp.bk === 'number' && Number.isFinite(mp.bk)) {
+    total += Math.max(0, Math.floor(mp.bk));
+  }
+
+  const ncRaw = aug.livingExpansion?.norlandCourt ?? aug.wave39NorlandCourt;
+  if (ncRaw) {
+    try {
+      const nc = decodeCompactNorlandCourtSave(ncRaw);
+      for (const b of nc.books) {
+        if (b && typeof b.copies === 'number' && Number.isFinite(b.copies) && b.copies > 0) {
+          total += Math.floor(b.copies);
+        }
+      }
+    } catch {
+      // ignore malformed court archive during read-only scan
+    }
+  }
+
+  for (const m of s.wardrobe?.manuals ?? []) {
+    if (m && typeof m.usesLeft === 'number' && Number.isFinite(m.usesLeft) && m.usesLeft > 0) {
+      total += Math.floor(m.usesLeft);
+    }
+  }
+
+  return total;
+}
+
+function readLiveGeopoliticsSupplyPool(s: GameState): GeopoliticsSupplyPool {
+  return createGeopoliticsSupplyPool({
+    silver: s.resources?.silver ?? 0,
+    meal: s.resources?.meal ?? 0,
+    steel: s.resources?.steel ?? 0,
+    books: countLiveGeopoliticsBooksReadOnly(s),
+  });
+}
+
+function applyLiveGeopoliticsSupplyDeltaAtomic(
+  s: GameState,
+  before: GeopoliticsSupplyPool,
+  after: GeopoliticsSupplyPool
+): boolean {
+  const silverSpend = Math.max(0, Math.trunc(before.silver - after.silver));
+  const mealSpend = Math.max(0, Math.trunc(before.meal - after.meal));
+  const steelSpend = Math.max(0, Math.trunc(before.steel - after.steel));
+  const booksSpend = Math.max(0, Math.trunc(before.books - after.books));
+
+  const curSilver = Number.isFinite(s.resources?.silver) ? s.resources.silver : 0;
+  const curMeal = Number.isFinite(s.resources?.meal) ? s.resources.meal : 0;
+  const curSteel = Number.isFinite(s.resources?.steel) ? s.resources.steel : 0;
+  const curBooks = countLiveGeopoliticsBooksReadOnly(s);
+
+  if (
+    curSilver < silverSpend ||
+    curMeal < mealSpend ||
+    curSteel < steelSpend ||
+    curBooks < booksSpend
+  ) {
+    return false;
+  }
+
+  // Snapshot before any mutation so rollback is 100% atomic on unexpected invariants
+  const aug = s as BridgeAugmentedState;
+  const resExtra = s.resources as unknown as Record<string, number | undefined>;
+  const snapSilver = s.resources.silver;
+  const snapMeal = s.resources.meal;
+  const snapSteel = s.resources.steel;
+  const snapResBooks = resExtra.books;
+  const snapMpBk = aug.livingExpansion?.maritimePolitics?.bk;
+  const snapWave45Bk = aug.wave45MaritimePolitics?.bk;
+  const snapManualUses = (s.wardrobe?.manuals ?? []).map((m) => m.usesLeft);
+  const snapNorland = aug.livingExpansion?.norlandCourt
+    ? structuredClone(aug.livingExpansion.norlandCourt)
+    : undefined;
+  const snapWave39 = aug.wave39NorlandCourt ? structuredClone(aug.wave39NorlandCourt) : undefined;
+
+  try {
+    if (silverSpend > 0) s.resources.silver = Math.max(0, Math.floor(curSilver - silverSpend));
+    if (mealSpend > 0) s.resources.meal = Math.max(0, Math.floor(curMeal - mealSpend));
+    if (steelSpend > 0) s.resources.steel = Math.max(0, Math.floor(curSteel - steelSpend));
+
+    if (booksSpend > 0) {
+      let remaining = booksSpend;
+
+      // 1. Direct s.resources.books if present
+      if (
+        remaining > 0 &&
+        typeof resExtra.books === 'number' &&
+        Number.isFinite(resExtra.books) &&
+        resExtra.books > 0
+      ) {
+        const take = Math.min(Math.floor(resExtra.books), remaining);
+        resExtra.books = Math.max(0, Math.floor(resExtra.books) - take);
+        remaining -= take;
+      }
+
+      // 2. Wave 45 Maritime scholarly books stock
+      const mp = aug.livingExpansion?.maritimePolitics ?? aug.wave45MaritimePolitics;
+      if (remaining > 0 && mp && typeof mp.bk === 'number' && Number.isFinite(mp.bk) && mp.bk > 0) {
+        const take = Math.min(Math.floor(mp.bk), remaining);
+        const nextBk = Math.max(0, Math.floor(mp.bk) - take);
+        if (aug.livingExpansion?.maritimePolitics) aug.livingExpansion.maritimePolitics.bk = nextBk;
+        if (aug.wave45MaritimePolitics) aug.wave45MaritimePolitics.bk = nextBk;
+        remaining -= take;
+      }
+
+      // 3. Wave 39 Norland Court physical Knowledge Book copies (prefer duplicate copies first)
+      const ncRaw = aug.livingExpansion?.norlandCourt ?? aug.wave39NorlandCourt;
+      if (remaining > 0 && ncRaw) {
+        const nc = decodeCompactNorlandCourtSave(ncRaw);
+        let ncChanged = false;
+        for (const pass of [2, 1]) {
+          for (const b of nc.books) {
+            if (remaining <= 0) break;
+            const copies = Math.max(0, Math.floor(b.copies ?? 0));
+            const avail = pass === 2 ? Math.max(0, copies - 1) : copies;
+            if (avail <= 0) continue;
+            const take = Math.min(avail, remaining);
+            b.copies = Math.max(0, copies - take);
+            remaining -= take;
+            ncChanged = true;
+          }
+        }
+        if (ncChanged) {
+          setLiveNorlandCourtState(s, nc);
+        }
+      }
+
+      // 4. Colony wardrobe scholarly manuals
+      if (remaining > 0 && Array.isArray(s.wardrobe?.manuals)) {
+        for (const m of s.wardrobe.manuals) {
+          if (remaining <= 0) break;
+          const avail = Math.max(0, Math.floor(m.usesLeft ?? 0));
+          if (avail <= 0) continue;
+          const take = Math.min(avail, remaining);
+          m.usesLeft = Math.max(0, avail - take);
+          remaining -= take;
+        }
+      }
+
+      if (remaining > 0) {
+        throw new Error('Book deduction shortfall rollback');
+      }
+    }
+
+    return true;
+  } catch {
+    s.resources.silver = snapSilver;
+    s.resources.meal = snapMeal;
+    s.resources.steel = snapSteel;
+    if (snapResBooks !== undefined) resExtra.books = snapResBooks;
+    if (aug.livingExpansion?.maritimePolitics && snapMpBk !== undefined) {
+      aug.livingExpansion.maritimePolitics.bk = snapMpBk;
+    }
+    if (aug.wave45MaritimePolitics && snapWave45Bk !== undefined) {
+      aug.wave45MaritimePolitics.bk = snapWave45Bk;
+    }
+    if (Array.isArray(s.wardrobe?.manuals)) {
+      for (let i = 0; i < snapManualUses.length && i < s.wardrobe.manuals.length; i += 1) {
+        s.wardrobe.manuals[i].usesLeft = snapManualUses[i];
+      }
+    }
+    if (aug.livingExpansion && snapNorland !== undefined) {
+      aug.livingExpansion.norlandCourt = snapNorland;
+    }
+    if (snapWave39 !== undefined) {
+      aug.wave39NorlandCourt = snapWave39;
+    }
+    return false;
+  }
+}
+
+function formatPlainGeopoliticsCost(cost: Readonly<RivalSupplyCostManifest>): string {
+  const parts: string[] = [];
+  for (const key of ['silver', 'meal', 'steel', 'books'] as const) {
+    const qty = Math.max(0, Math.floor(cost[key] ?? 0));
+    if (qty > 0) {
+      parts.push(`${qty} ${GEOPOLITICS_RESOURCE_LABELS[key]}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(', ') : 'no supplies';
+}
+
+function computeLiveColonyGeopoliticsMetrics(
+  s: GameState,
+  day: number
+): {
+  day: number;
+  colonyPop: number;
+  colonyWealth: number;
+  colonyIdeoligion: string;
+  daughterColonies: number;
+  alienBlueprints: number;
+} {
+  const aug = s as BridgeAugmentedState;
+  const colonyPop = (s.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead).length;
+  const r = s.resources;
+  const colonyWealth = Math.max(
+    0,
+    Math.round(
+      (r?.silver ?? 0) +
+        (r?.wood ?? 0) * 1.5 +
+        (r?.steel ?? 0) * 3.5 +
+        (r?.stone ?? 0) * 1.5 +
+        (r?.meal ?? 0) * 4 +
+        (r?.medicine ?? 0) * 18 +
+        (r?.component ?? 0) * 30 +
+        (r?.chemfuel ?? 0) * 4 +
+        colonyPop * 150
+    )
+  );
+  const colonyIdeoligion = aug.livingExpansion?.ideoligion?.colonyCreed ?? 'church_of_dawn';
+  const offworldDecoded = decodeCompactOffworldFromSave(
+    aug.livingExpansion?.offworld ?? aug.wave50Offworld
+  );
+  const daughterColonies = offworldDecoded?.daughterColonies.length ?? 0;
+
+  const alienDecoded = readLiveAlienStateReadOnly(s);
+  const carriedBps = Array.isArray(aug.livingExpansion?.alienTech?.decodedBlueprints)
+    ? (aug.livingExpansion!.alienTech!.decodedBlueprints as unknown[]).length
+    : 0;
+  const alienBlueprints = Math.max(alienDecoded?.unlockedTechs.length ?? 0, carriedBps);
+
+  return {
+    day,
+    colonyPop,
+    colonyWealth,
+    colonyIdeoligion,
+    daughterColonies,
+    alienBlueprints,
+  };
+}
+
+function ensureColonyDirectorStateForGeopolitics(s: GameState): NonNullable<GameState['directorState']> {
+  if (!s.directorState) {
+    s.directorState = {
+      directorId: s.directorId ?? 'vera',
+      tension: 12,
+      lastThreatAt: 0,
+      lastGoodAt: 0,
+      raidMemory: { lastFailedAtTrap: false, lastFailedAtTurret: false, raidsCount: 0 },
+    };
+  }
+  return s.directorState;
+}
+
+function escalateLiveCrusadeRaidPressure(
+  s: GameState,
+  raidAlert: ActiveCrusadeRaidAlert,
+  day: number,
+  isNewAlert: boolean
+): number {
+  const ds = ensureColonyDirectorStateForGeopolitics(s);
+  const prevTension = Number.isFinite(ds.tension) ? ds.tension : 12;
+  const tensionStep = isNewAlert
+    ? Math.max(10, Math.round(raidAlert.raidStrength * 0.22))
+    : 3;
+  const nextTension = Math.min(
+    LIVE_CRUSADE_TENSION_CAP,
+    Math.max(Math.round(prevTension), Math.round(prevTension + tensionStep))
+  );
+  ds.tension = nextTension;
+
+  if (isNewAlert) {
+    const title = `Crusade Raid Alert: ${raidAlert.empireName}`;
+    const detail = `${raidAlert.empireName} crusaders are marching at full strength ${raidAlert.raidStrength} (force x${raidAlert.raiderForceMultiplier.toFixed(2)}, +${raidAlert.valorPrestigeReward} Valor Prestige on victory).`;
+    addAlert(s, title, toPlainWave53English(detail, 170), 'danger');
+    pushWave53WorldNews(s, `Day ${day}: ${detail}`);
+  }
+
+  return nextTension;
+}
+
+function recordGeopoliticsThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    day: number;
+    aiCategory: AiThoughtCategory;
+    emitChronicle: boolean;
+    emitWorldNews: boolean;
+    newsCategory?: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(opts.day));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainWave53English(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainWave53English(opts.title, 96);
+  const cleanHeadline = toPlainWave53English(opts.headline, 188);
+  const cleanSituation = toPlainWave53English(opts.situation, 168);
+  const cleanDecision = toPlainWave53English(opts.decision, 128);
+  const cleanOutcome = toPlainWave53English(opts.outcome, 168);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'geopolitics-council-ai',
+    actorName: 'Geopolitics Council AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 94, chosen: true },
+      {
+        label: 'Ignore foreign blocs and ideological ultimatums across the frontier',
+        score: 22,
+        rejectedReason: 'Unaddressed rival coalitions and crusade deadlines escalate into full-strength raids',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'geopolitics-council-ai',
+    speakerName: 'Geopolitics Council AI',
+    speakerRole: 'Foreign Envoy AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+
+  if (opts.emitWorldNews) {
+    pushWave53WorldNews(s, `Day ${day}: ${cleanHeadline}`);
+  }
+  if (opts.emitChronicle) {
+    announceWave32Chronicle(
+      s,
+      cleanTitle,
+      cleanHeadline,
+      opts.newsCategory ?? 'ring',
+      opts.plan
+    );
+  }
+}
+
+function buildEarlyLockedGeopoliticsActionResult(
+  s: GameState,
+  day: number,
+  empireId?: RivalEmpireId
+): LiveRivalGeopoliticsActionResult {
+  return {
+    ok: false,
+    code: 'empire_not_found',
+    reason: `Rival Empire Geopolitics unlocks on Day ${LIVE_RIVAL_GEOPOLITICS_START_DAY} (currently Day ${day}).`,
+    costPaid: {},
+    shortfalls: [],
+    ...(empireId ? { empireId } : {}),
+    moodDelta: 0,
+    faithDelta: 0,
+    valorPrestigeAwarded: 0,
+    coalitionThreatAfter: 0,
+    counterCoalitionDeterrenceAfter: 0,
+    raidTriggered: null,
+    chronicleEntry: null,
+    aiMindEntry: null,
+    saveBytes: 0,
+    tensionAfter: Math.round(s.directorState?.tension ?? 12),
+  };
+}
+
+/**
+ * Pure read-only snapshot of Wave 53 Live Rival Empire Geopolitics state.
+ * Guaranteed zero mutations to `s` on any day.
+ */
+export function getLiveRivalGeopoliticsSnapshot(s: GameState): LiveRivalGeopoliticsSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rivalGeopolitics;
+  const decoded = decodeCompactRivalGeopoliticsFromSave(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const core = decoded ?? createRivalGeopoliticsState(deriveRivalGeopoliticsSeed(s), day);
+  const summary = getRivalGeopoliticsSummary(core);
+
+  const saveBytes =
+    decoded && persisted
+      ? getWave53Utf8Bytes(
+          JSON.stringify(
+            encodeCompactRivalGeopoliticsForSave(
+              decoded,
+              getPersistedRivalGeopoliticsDay(persisted, decoded),
+              false
+            )
+          )
+        )
+      : 0;
+
+  return {
+    initialized: Boolean(decoded),
+    unlocked: Boolean(decoded) || day >= LIVE_RIVAL_GEOPOLITICS_START_DAY,
+    unlockDay: LIVE_RIVAL_GEOPOLITICS_START_DAY,
+    day,
+    lastEvaluatedDay: decoded ? getPersistedRivalGeopoliticsDay(persisted, decoded) : 0,
+    empires: summary.empires,
+    blocs: summary.blocs,
+    activeUltimatums: summary.activeUltimatums,
+    activeMissionaries: summary.activeMissionaries,
+    activeRaidAlerts: summary.activeRaidAlerts,
+    raidAlertActive: summary.raidAlertActive,
+    debateActive: summary.debateActive,
+    coalitionThreat: summary.coalitionThreat,
+    counterCoalitionDeterrence: summary.counterCoalitionDeterrence,
+    counterCoalitionCount: summary.counterCoalitionCount,
+    antiColonyMemberCount: summary.antiColonyMemberCount,
+    hostileOrCrusadeCount: summary.hostileOrCrusadeCount,
+    totalValorPrestige: summary.totalValorPrestige,
+    totalSummitsConvened: summary.totalSummitsConvened,
+    totalMissionariesResolved: summary.totalMissionariesResolved,
+    totalTributesPaid: summary.totalTributesPaid,
+    totalCrusadesDefied: summary.totalCrusadesDefied,
+    totalCrusadeRaidsRepelled: summary.totalCrusadeRaidsRepelled,
+    availableBooks: countLiveGeopoliticsBooksReadOnly(s),
+    headline: summary.headline,
+    aiMindDigest: buildRivalGeopoliticsAiMindDigest(core),
+    chronicleDigest: formatRivalGeopoliticsChronicleDigest(core),
+    recentChronicle: summary.recentChronicle,
+    summary,
+    saveBytes,
+  };
+}
+
+/**
+ * Live atomic paid action: Convene a Peace Summit with a Rival Empire (Silver + Meals).
+ * Strictly untouched on Day 1-13; rejects shortfalls/cooldowns/active marches with 0 mutation.
+ */
+export function executeLivePeaceSummit(
+  s: GameState,
+  empireId: RivalEmpireId
+): LiveRivalGeopoliticsActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rivalGeopolitics;
+
+  if (day < LIVE_RIVAL_GEOPOLITICS_START_DAY && !persisted) {
+    return buildEarlyLockedGeopoliticsActionResult(s, day, empireId);
+  }
+
+  const decoded = decodeCompactRivalGeopoliticsFromSave(persisted);
+  const existingBytes =
+    decoded && persisted
+      ? getWave53Utf8Bytes(
+          JSON.stringify(
+            encodeCompactRivalGeopoliticsForSave(
+              decoded,
+              getPersistedRivalGeopoliticsDay(persisted, decoded),
+              false
+            )
+          )
+        )
+      : 0;
+  const core = decoded ?? createRivalGeopoliticsState(deriveRivalGeopoliticsSeed(s), day);
+
+  const poolBefore = readLiveGeopoliticsSupplyPool(s);
+  const poolAfter: GeopoliticsSupplyPool = { ...poolBefore };
+  const res = convenePeaceSummit(core, empireId, poolAfter, day);
+
+  if (!res.ok) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  const debited = applyLiveGeopoliticsSupplyDeltaAtomic(s, poolBefore, poolAfter);
+  if (!debited) {
+    return {
+      ...res,
+      ok: false,
+      code: 'insufficient_supplies',
+      costPaid: {},
+      reason: 'Colony reserves could not satisfy the Peace Summit hosting cost.',
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  applyBoundedAwakeColonyMoodDelta(s, res.moodDelta, LIVE_TOWN_FESTIVAL_MOOD_CAP);
+  applyBoundedColonyFaithDelta(s, res.faithDelta);
+
+  const evalDay = Math.max(getPersistedRivalGeopoliticsDay(persisted, decoded), day);
+  const saved = setLiveRivalGeopoliticsState(s, core, evalDay);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+  const empName = RIVAL_EMPIRE_CATALOG[empireId]?.name ?? 'Rival Empire';
+  const stanceLabel = res.newStance ? RIVAL_DIPLOMATIC_STANCE_LABELS[res.newStance] : 'Neutral';
+  const costText = formatPlainGeopoliticsCost(res.costPaid);
+
+  recordGeopoliticsThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    emitWorldNews: true,
+    newsCategory: 'ring',
+    title: `Peace Summit: ${empName}`,
+    headline:
+      res.chronicleEntry ??
+      `Peace Summit with ${empName} (${costText}) restored ${stanceLabel} diplomatic ties.`,
+    plan: `w53-geo-summit-${empireId.replace(/_/g, '-')}-d${day}`,
+    situation: `Day ${day} frontier envoy reserves (${costText}) enabled formal Peace Summit talks with ${empName}.`,
+    decision: `Convene Peace Summit with ${empName} (${costText}) to secure a truce and ease coalition pressure`,
+    outcome: res.aiMindEntry ?? buildRivalGeopoliticsAiMindDigest(core),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+    tensionAfter: Math.round(s.directorState?.tension ?? 12),
+  };
+}
+
+/**
+ * Live atomic paid action: Resolve an active Rival Ideoligion Missionary wave
+ * (Counter-Debate or Open Dialogue, paid in Silver + Knowledge Books).
+ * Strictly untouched on Day 1-13; rejects shortfalls or missing waves with 0 mutation.
+ */
+export function executeLiveCounterMissionary(
+  s: GameState,
+  empireId: RivalEmpireId,
+  approach: MissionaryResponseMode = 'counter_debate'
+): LiveRivalGeopoliticsActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rivalGeopolitics;
+
+  if (day < LIVE_RIVAL_GEOPOLITICS_START_DAY && !persisted) {
+    return buildEarlyLockedGeopoliticsActionResult(s, day, empireId);
+  }
+
+  const decoded = decodeCompactRivalGeopoliticsFromSave(persisted);
+  const existingBytes =
+    decoded && persisted
+      ? getWave53Utf8Bytes(
+          JSON.stringify(
+            encodeCompactRivalGeopoliticsForSave(
+              decoded,
+              getPersistedRivalGeopoliticsDay(persisted, decoded),
+              false
+            )
+          )
+        )
+      : 0;
+  const core = decoded ?? createRivalGeopoliticsState(deriveRivalGeopoliticsSeed(s), day);
+
+  const poolBefore = readLiveGeopoliticsSupplyPool(s);
+  const poolAfter: GeopoliticsSupplyPool = { ...poolBefore };
+  const res = dispatchCounterMissionary(core, empireId, poolAfter, day, approach);
+
+  if (!res.ok) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  const debited = applyLiveGeopoliticsSupplyDeltaAtomic(s, poolBefore, poolAfter);
+  if (!debited) {
+    return {
+      ...res,
+      ok: false,
+      code: 'insufficient_supplies',
+      costPaid: {},
+      reason: 'Colony reserves could not satisfy the counter-missionary Silver and Knowledge Book cost.',
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  applyBoundedAwakeColonyMoodDelta(s, res.moodDelta, LIVE_TOWN_FESTIVAL_MOOD_CAP);
+  applyBoundedColonyFaithDelta(s, res.faithDelta);
+
+  const evalDay = Math.max(getPersistedRivalGeopoliticsDay(persisted, decoded), day);
+  const saved = setLiveRivalGeopoliticsState(s, core, evalDay);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+  const empName = RIVAL_EMPIRE_CATALOG[empireId]?.name ?? 'Rival Empire';
+  const costText = formatPlainGeopoliticsCost(res.costPaid);
+  const approachLabel =
+    approach === 'tolerate_integrate' ? 'Open Dialogue' : 'Scholarly Counter-Debate';
+
+  recordGeopoliticsThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    emitWorldNews: true,
+    newsCategory: 'belief',
+    title: `Missionary Response: ${empName}`,
+    headline:
+      res.chronicleEntry ??
+      `Colony answered ${empName} missionaries via ${approachLabel} (${costText}).`,
+    plan: `w53-geo-missionary-${empireId.replace(/_/g, '-')}-d${day}`,
+    situation: `Day ${day} foreign preachers from ${empName} challenged colony doctrine across the town square.`,
+    decision: `Resolve ${empName} missionary wave through ${approachLabel} (${costText})`,
+    outcome: res.aiMindEntry ?? buildRivalGeopoliticsAiMindDigest(core),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+    tensionAfter: Math.round(s.directorState?.tension ?? 12),
+  };
+}
+
+/**
+ * Live atomic paid action: Forge or expand the Frontier Counter-Coalition Pact
+ * with a friendly Rival Empire (relation >= +20, paid in Silver + Steel).
+ * Strictly untouched on Day 1-13; rejects shortfalls or low relations with 0 mutation.
+ */
+export function executeLiveForgeCounterCoalition(
+  s: GameState,
+  empireId: RivalEmpireId
+): LiveRivalGeopoliticsActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rivalGeopolitics;
+
+  if (day < LIVE_RIVAL_GEOPOLITICS_START_DAY && !persisted) {
+    return buildEarlyLockedGeopoliticsActionResult(s, day, empireId);
+  }
+
+  const decoded = decodeCompactRivalGeopoliticsFromSave(persisted);
+  const existingBytes =
+    decoded && persisted
+      ? getWave53Utf8Bytes(
+          JSON.stringify(
+            encodeCompactRivalGeopoliticsForSave(
+              decoded,
+              getPersistedRivalGeopoliticsDay(persisted, decoded),
+              false
+            )
+          )
+        )
+      : 0;
+  const core = decoded ?? createRivalGeopoliticsState(deriveRivalGeopoliticsSeed(s), day);
+
+  const poolBefore = readLiveGeopoliticsSupplyPool(s);
+  const poolAfter: GeopoliticsSupplyPool = { ...poolBefore };
+  const res = forgeCounterCoalition(core, empireId, poolAfter, day);
+
+  if (!res.ok) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  const debited = applyLiveGeopoliticsSupplyDeltaAtomic(s, poolBefore, poolAfter);
+  if (!debited) {
+    return {
+      ...res,
+      ok: false,
+      code: 'insufficient_supplies',
+      costPaid: {},
+      reason: 'Colony reserves could not satisfy the Counter-Coalition Pact Silver and Steel cost.',
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  applyBoundedAwakeColonyMoodDelta(s, res.moodDelta, LIVE_TOWN_FESTIVAL_MOOD_CAP);
+  applyBoundedColonyFaithDelta(s, res.faithDelta);
+
+  const evalDay = Math.max(getPersistedRivalGeopoliticsDay(persisted, decoded), day);
+  const saved = setLiveRivalGeopoliticsState(s, core, evalDay);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+  const empName = RIVAL_EMPIRE_CATALOG[empireId]?.name ?? 'Rival Empire';
+  const costText = formatPlainGeopoliticsCost(res.costPaid);
+
+  recordGeopoliticsThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    emitWorldNews: true,
+    newsCategory: 'ring',
+    title: `Counter-Coalition Pact: ${empName}`,
+    headline:
+      res.chronicleEntry ??
+      `${empName} joined the Frontier Counter-Coalition Pact (${costText}), raising deterrence to ${res.counterCoalitionDeterrenceAfter}%.`,
+    plan: `w53-geo-pact-${empireId.replace(/_/g, '-')}-d${day}`,
+    situation: `Day ${day} diplomatic alignment with ${empName} unlocked a mutual deterrence alliance.`,
+    decision: `Sign Counter-Coalition Pact with ${empName} (${costText}) to deter hostile Crusades`,
+    outcome: res.aiMindEntry ?? buildRivalGeopoliticsAiMindDigest(core),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+    tensionAfter: Math.round(s.directorState?.tension ?? 12),
+  };
+}
+
+/**
+ * Live atomic action: Answer an active Crusade Ultimatum via Pay Tribute,
+ * Summit Parley, or Defy Crusade (which triggers an un-nerfed full-strength
+ * Crusade Raid alert and escalates authentic raid pressure).
+ * Strictly untouched on Day 1-13; rejects shortfalls with 0 mutation.
+ */
+export function executeLiveResolveCrusadeUltimatum(
+  s: GameState,
+  ultimatumId: string,
+  choice: CrusadeUltimatumChoice
+): LiveRivalGeopoliticsActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rivalGeopolitics;
+
+  if (day < LIVE_RIVAL_GEOPOLITICS_START_DAY && !persisted) {
+    return buildEarlyLockedGeopoliticsActionResult(s, day);
+  }
+
+  const decoded = decodeCompactRivalGeopoliticsFromSave(persisted);
+  if (!decoded) {
+    return {
+      ok: false,
+      code: 'ultimatum_not_found',
+      reason: 'No active Rival Empire Crusade Ultimatum exists to answer.',
+      costPaid: {},
+      shortfalls: [],
+      moodDelta: 0,
+      faithDelta: 0,
+      valorPrestigeAwarded: 0,
+      coalitionThreatAfter: 0,
+      counterCoalitionDeterrenceAfter: 0,
+      raidTriggered: null,
+      chronicleEntry: null,
+      aiMindEntry: null,
+      saveBytes: 0,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  const existingBytes = getWave53Utf8Bytes(
+    JSON.stringify(
+      encodeCompactRivalGeopoliticsForSave(
+        decoded,
+        getPersistedRivalGeopoliticsDay(persisted, decoded),
+        false
+      )
+    )
+  );
+  const poolBefore = readLiveGeopoliticsSupplyPool(s);
+  const poolAfter: GeopoliticsSupplyPool = { ...poolBefore };
+  const res = resolveCrusadeUltimatum(decoded, ultimatumId, choice, poolAfter, day);
+
+  if (!res.ok) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  const debited = applyLiveGeopoliticsSupplyDeltaAtomic(s, poolBefore, poolAfter);
+  if (!debited) {
+    return {
+      ...res,
+      ok: false,
+      code: 'insufficient_supplies',
+      costPaid: {},
+      reason: 'Colony reserves could not satisfy the Crusade Ultimatum response cost.',
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  applyBoundedAwakeColonyMoodDelta(s, res.moodDelta, LIVE_TOWN_FESTIVAL_MOOD_CAP);
+  applyBoundedColonyFaithDelta(s, res.faithDelta);
+
+  let tensionAfter = Math.round(s.directorState?.tension ?? 12);
+  if (res.raidTriggered) {
+    tensionAfter = escalateLiveCrusadeRaidPressure(s, res.raidTriggered, day, true);
+  }
+
+  const evalDay = Math.max(getPersistedRivalGeopoliticsDay(persisted, decoded), day);
+  const saved = setLiveRivalGeopoliticsState(s, decoded, evalDay);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+  const empName = res.empireId
+    ? (RIVAL_EMPIRE_CATALOG[res.empireId]?.name ?? 'Rival Empire')
+    : 'Rival Empire';
+  const costText = formatPlainGeopoliticsCost(res.costPaid);
+  const choiceLabel =
+    choice === 'pay_tribute'
+      ? `Pay Tribute (${costText})`
+      : choice === 'summit_parley'
+        ? `Convene Emergency Peace Summit (${costText})`
+        : 'Defy Crusade Ultimatum';
+
+  recordGeopoliticsThoughtAndChronicle(s, {
+    day,
+    aiCategory: choice === 'defy_crusade' ? 'defense' : 'diplomacy',
+    emitChronicle: true,
+    emitWorldNews: true,
+    newsCategory: 'ring',
+    title:
+      choice === 'defy_crusade'
+        ? `Crusade Defied: ${empName}`
+        : choice === 'pay_tribute'
+          ? `Tribute Delivered: ${empName}`
+          : `Crusade Averted: ${empName}`,
+    headline:
+      res.chronicleEntry ?? `${choiceLabel} answered the Crusade Ultimatum from ${empName}.`,
+    plan: `w53-geo-ult-${ultimatumId}-${choice.replace(/_/g, '-')}-d${day}`,
+    situation: `Day ${day} colony council weighed ${empName}'s Crusade Ultimatum before the 3-day deadline.`,
+    decision: `${choiceLabel} against ${empName}`,
+    outcome: res.aiMindEntry ?? buildRivalGeopoliticsAiMindDigest(decoded),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+    tensionAfter,
+  };
+}
+
+/**
+ * Live action to settle an active Crusade Raid alert after real combat concludes,
+ * awarding authentic Valor Prestige on survival (and syncing into Interstellar Legacy
+ * prestige if offworld migration state is initialized).
+ */
+export function recordLiveCrusadeRaidOutcome(
+  s: GameState,
+  raidAlertId: string,
+  survived: boolean
+): LiveRivalGeopoliticsActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rivalGeopolitics;
+  const decoded = decodeCompactRivalGeopoliticsFromSave(persisted);
+
+  if (!decoded) {
+    return {
+      ok: false,
+      code: 'raid_not_found',
+      reason: 'No active Crusade Raid alert exists to settle.',
+      costPaid: {},
+      shortfalls: [],
+      moodDelta: 0,
+      faithDelta: 0,
+      valorPrestigeAwarded: 0,
+      coalitionThreatAfter: 0,
+      counterCoalitionDeterrenceAfter: 0,
+      raidTriggered: null,
+      chronicleEntry: null,
+      aiMindEntry: null,
+      saveBytes: 0,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  const existingBytes = getWave53Utf8Bytes(
+    JSON.stringify(
+      encodeCompactRivalGeopoliticsForSave(
+        decoded,
+        getPersistedRivalGeopoliticsDay(persisted, decoded),
+        false
+      )
+    )
+  );
+  const res = recordCrusadeRaidOutcome(decoded, raidAlertId, survived, day);
+  if (!res.ok) {
+    return {
+      ...res,
+      saveBytes: existingBytes,
+      tensionAfter: Math.round(s.directorState?.tension ?? 12),
+    };
+  }
+
+  applyBoundedAwakeColonyMoodDelta(s, res.moodDelta, LIVE_TOWN_FESTIVAL_MOOD_CAP);
+  applyBoundedColonyFaithDelta(s, res.faithDelta);
+
+  if (survived && res.valorPrestigeAwarded > 0) {
+    const offworldDecoded = decodeCompactOffworldFromSave(
+      aug.livingExpansion?.offworld ?? aug.wave50Offworld
+    );
+    if (offworldDecoded) {
+      offworldDecoded.totalLegacyPrestige =
+        Math.max(0, Math.floor(offworldDecoded.totalLegacyPrestige)) + res.valorPrestigeAwarded;
+      setLiveOffworldMigrationState(s, offworldDecoded);
+    }
+  }
+
+  const evalDay = Math.max(getPersistedRivalGeopoliticsDay(persisted, decoded), day);
+  const saved = setLiveRivalGeopoliticsState(s, decoded, evalDay);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+  const empName = res.empireId
+    ? (RIVAL_EMPIRE_CATALOG[res.empireId]?.name ?? 'Rival Empire')
+    : 'Rival Empire';
+
+  recordGeopoliticsThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'defense',
+    emitChronicle: true,
+    emitWorldNews: true,
+    newsCategory: 'ring',
+    title: survived
+      ? `Crusade Repelled: ${empName}`
+      : `Crusade Breach: ${empName}`,
+    headline:
+      res.chronicleEntry ??
+      (survived
+        ? `Colony defenders repelled ${empName}'s Crusade Raid.`
+        : `${empName}'s Crusade Raid breached outer defenses.`),
+    plan: `w53-geo-raid-outcome-${raidAlertId}-d${day}`,
+    situation: `Day ${day} perimeter battle against ${empName} crusaders concluded.`,
+    decision: survived
+      ? `Archive +${res.valorPrestigeAwarded} Valor Prestige from defeating ${empName}'s full-strength Crusade`
+      : `Assess perimeter losses and reinforce defenses against ${empName}`,
+    outcome: res.aiMindEntry ?? buildRivalGeopoliticsAiMindDigest(decoded),
+  });
+
+  return {
+    ...res,
+    saveBytes,
+    tensionAfter: Math.round(s.directorState?.tension ?? 12),
+  };
+}
+
+/**
+ * Daily deterministic live stepper for Wave 53 Rival Empire Geopolitics.
+ * - Strictly untouched on Day 1-13 (0 bytes written, 0 state mutations).
+ * - Respects Suite 61 `s.care.active` silence and O(1) per-day idempotency (30Hz === 60Hz).
+ * - Steps `stepRivalGeopoliticsDaily` using live colony metrics (pop, wealth, ideoligion,
+ *   daughter colonies, alien blueprints), logs major headlines into `state.worldNews` /
+ *   AI Mind, and escalates unaddressed/defied Crusade Raid alerts into authentic raid
+ *   pressure with ZERO enemy nerfs.
+ */
+export function stepLiveRivalGeopoliticsDaily(
+  s: GameState
+): LiveRivalGeopoliticsStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rivalGeopolitics;
+
+  // Strictly untouched on Day 1-13
+  if (day < LIVE_RIVAL_GEOPOLITICS_START_DAY && !persisted) {
+    return null;
+  }
+
+  // Suite 61 active care silence guard
+  if (s.care?.active) {
+    return null;
+  }
+
+  const decoded = decodeCompactRivalGeopoliticsFromSave(persisted);
+  const lastEvalDay = getPersistedRivalGeopoliticsDay(persisted, decoded);
+
+  // O(1) per-day idempotency guard for exact 30Hz === 60Hz parity
+  if (decoded && day <= lastEvalDay) {
+    return null;
+  }
+
+  const initializedNow = !decoded;
+  const core = decoded ?? createRivalGeopoliticsState(deriveRivalGeopoliticsSeed(s), day);
+  const metrics = computeLiveColonyGeopoliticsMetrics(s, day);
+  const dailyRes = stepRivalGeopoliticsDaily(core, metrics);
+
+  applyBoundedAwakeColonyMoodDelta(s, dailyRes.moodDelta, LIVE_TOWN_FESTIVAL_MOOD_CAP);
+  applyBoundedColonyFaithDelta(s, dailyRes.faithDelta);
+
+  let worldNewsPublished = 0;
+  let tensionAfter = Math.round(s.directorState?.tension ?? 12);
+
+  // Escalate newly triggered expired-ultimatum Crusade Raids into authentic raid pressure (ZERO enemy nerfs!)
+  for (const raidAlert of dailyRes.triggeredRaids) {
+    tensionAfter = escalateLiveCrusadeRaidPressure(s, raidAlert, day, true);
+    worldNewsPublished += 1;
+  }
+
+  // Maintain steady authentic pressure while any unaddressed/defied Crusade Raid alert remains active
+  if (dailyRes.triggeredRaids.length === 0 && core.activeRaidAlerts.length > 0) {
+    tensionAfter = escalateLiveCrusadeRaidPressure(s, core.activeRaidAlerts[0], day, false);
+  }
+
+  // Publish major geopolitical headlines (Coalition formed, Missionary wave, Crusade Ultimatum, Crusade Raid)
+  let primaryHeadlineEvent: GeopoliticsDailyEvent | null = null;
+  for (const ev of dailyRes.events) {
+    if (
+      ev.kind === 'bloc_formed' ||
+      ev.kind === 'missionary' ||
+      ev.kind === 'ultimatum' ||
+      ev.kind === 'crusade_raid'
+    ) {
+      if (ev.kind !== 'crusade_raid') {
+        if (pushWave53WorldNews(s, `Day ${day}: ${ev.summary}`)) {
+          worldNewsPublished += 1;
+        }
+      }
+      if (ev.kind === 'ultimatum') {
+        const ult = dailyRes.newUltimatums.find((u) => u.empireId === ev.empireId);
+        addAlert(
+          s,
+          `Crusade Ultimatum: ${ult?.empireName ?? 'Rival Empire'}`,
+          toPlainWave53English(ev.summary, 160),
+          'warn'
+        );
+      }
+      if (
+        !primaryHeadlineEvent ||
+        ev.kind === 'crusade_raid' ||
+        (ev.kind === 'ultimatum' && primaryHeadlineEvent.kind !== 'crusade_raid') ||
+        (ev.kind === 'bloc_formed' && primaryHeadlineEvent.kind === 'missionary')
+      ) {
+        primaryHeadlineEvent = ev;
+      }
+    }
+  }
+
+  if (primaryHeadlineEvent) {
+    const titleByKind: Record<string, string> = {
+      crusade_raid: 'Crusade Raid Inbound',
+      ultimatum: 'Rival Crusade Ultimatum',
+      bloc_formed: 'Frontier Coalition Formed',
+      missionary: 'Ideoligion Missionaries Arrived',
+    };
+    recordGeopoliticsThoughtAndChronicle(s, {
+      day,
+      aiCategory:
+        primaryHeadlineEvent.kind === 'crusade_raid' || primaryHeadlineEvent.kind === 'ultimatum'
+          ? 'defense'
+          : 'diplomacy',
+      emitChronicle:
+        primaryHeadlineEvent.kind === 'crusade_raid' ||
+        primaryHeadlineEvent.kind === 'ultimatum' ||
+        primaryHeadlineEvent.kind === 'bloc_formed',
+      emitWorldNews: false, // already pushed above to prevent duplicate worldNews entries
+      newsCategory: primaryHeadlineEvent.kind === 'missionary' ? 'belief' : 'ring',
+      title: titleByKind[primaryHeadlineEvent.kind] ?? 'Frontier Geopolitics Dispatch',
+      headline: primaryHeadlineEvent.summary,
+      plan: `w53-geo-${primaryHeadlineEvent.kind.replace(/_/g, '-')}-d${day}`,
+      situation: `Day ${day} frontier intelligence tracked 5 rival powers (colony power ${dailyRes.colonyPowerScore}, coalition threat ${dailyRes.coalitionThreat}%).`,
+      decision:
+        primaryHeadlineEvent.kind === 'crusade_raid'
+          ? 'Sound perimeter battle stations for full-strength Crusade defense'
+          : primaryHeadlineEvent.kind === 'ultimatum'
+            ? 'Evaluate Peace Summit, Tribute, or Defiance before the 3-day ultimatum deadline'
+            : primaryHeadlineEvent.kind === 'missionary'
+              ? 'Prepare Silver and Knowledge Books for scholarly debate or open dialogue'
+              : 'Monitor shifting rival blocs and consider a Counter-Coalition Pact',
+      outcome: buildRivalGeopoliticsAiMindDigest(core),
+    });
+  }
+
+  const saved = setLiveRivalGeopoliticsState(s, core, day);
+  const saveBytes = getWave53Utf8Bytes(JSON.stringify(saved));
+
+  return {
+    day,
+    initializedNow,
+    skipped: dailyRes.skipped,
+    colonyPowerScore: dailyRes.colonyPowerScore,
+    coalitionThreat: dailyRes.coalitionThreat,
+    counterCoalitionDeterrence: dailyRes.counterCoalitionDeterrence,
+    events: dailyRes.events,
+    newMissionaries: dailyRes.newMissionaries,
+    newUltimatums: dailyRes.newUltimatums,
+    triggeredRaids: dailyRes.triggeredRaids,
+    worldNewsPublished,
+    tensionAfter,
+    saveBytes,
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -19701,6 +22395,14 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   //     (strictly 0-work / 0-mutation no-op on World #1 ordinary homeworlds; idempotent once per day on World #2+)
   stepLiveExoplanetWorldDaily(s);
 
+  // 5s. Wave 53 Track 1A: Day-8+ Live Living Town Festivals & Colonist Life-Story Memoirs Bridge
+  //     (strictly untouched on Day 1-7; respects Suite 61 s.care.active silence; exact 30Hz === 60Hz)
+  stepLiveTownMemoirsDaily(s);
+
+  // 5t. Wave 53 Track 1B: Day-14+ Live Rival Empire Geopolitics, Crusades & Peace Summits Bridge
+  //     (strictly untouched on Day 1-13; respects Suite 61 s.care.active silence; exact 30Hz === 60Hz)
+  stepLiveRivalGeopoliticsDaily(s);
+
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
   stepStoryletDirector18(s);
@@ -19710,6 +22412,40 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   trimLiveCampNews(s);
 
   if (dailyDue) {
+    // Keep live state.livingExpansion comfortably < 10 KB when all 20+ late-game subsystems
+    // coexist (runs once per day boundary -> zero per-tick overhead & exact 30Hz === 60Hz parity).
+    const liveExp = (s as BridgeAugmentedState).livingExpansion;
+    if (liveExp && JSON.stringify(liveExp).length > 8600) {
+      if (liveExp.grandWorld) {
+        liveExp.grandWorld = encodeCompactGrandWorldForSave(getLiveGrandWorld(s), true);
+      }
+      if (liveExp.federation) {
+        liveExp.federation = encodeCompactFederationForSave(getLiveFederationState(s), true);
+      }
+      if (liveExp.norlandCourt) {
+        liveExp.norlandCourt = encodeCompactNorlandCourtForSave(getLiveNorlandCourtState(s), true);
+      }
+      if (liveExp.townMemoirs) {
+        const decoded = decodeCompactTownMemoirsFromSave(liveExp.townMemoirs);
+        if (decoded) {
+          liveExp.townMemoirs = encodeCompactTownMemoirsForSave(
+            decoded,
+            getPersistedTownMemoirsDay(liveExp.townMemoirs, decoded),
+            true
+          );
+        }
+      }
+      if (liveExp.rivalGeopolitics) {
+        const decoded = decodeCompactRivalGeopoliticsFromSave(liveExp.rivalGeopolitics);
+        if (decoded) {
+          liveExp.rivalGeopolitics = encodeCompactRivalGeopoliticsForSave(
+            decoded,
+            getPersistedRivalGeopoliticsDay(liveExp.rivalGeopolitics, decoded),
+            true
+          );
+        }
+      }
+    }
     clock.lastDailyBoundaryDay = s.day;
   }
 }

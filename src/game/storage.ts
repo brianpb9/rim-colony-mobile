@@ -589,6 +589,246 @@ function compactActiveExoplanetForSave(raw: unknown): Record<string, unknown> | 
   return out;
 }
 
+const WAVE53_NORMAL_MAX_BYTES = 1380;
+const WAVE53_PRUNE_MAX_BYTES = 1180;
+
+function trimTownMemoirsPayloadObject(
+  srcPayload: Record<string, unknown>,
+  aggressivePrune: boolean,
+  envelopeDay: number | null
+): Record<string, unknown> {
+  const limit = aggressivePrune ? WAVE53_PRUNE_MAX_BYTES : WAVE53_NORMAL_MAX_BYTES;
+  const p: Record<string, unknown> = { ...srcPayload };
+  if (Array.isArray(srcPayload.ch)) {
+    p.ch = aggressivePrune
+      ? (tailCap(srcPayload.ch, 1) as unknown[]).map((row) => (Array.isArray(row) ? [...row] : row))
+      : srcPayload.ch.slice(-2).map((row) => (Array.isArray(row) ? [...row] : row));
+  }
+  if (Array.isArray(srcPayload.lm)) {
+    p.lm = srcPayload.lm.slice(0, aggressivePrune ? 10 : 16).map((row) => {
+      if (!Array.isArray(row)) return row;
+      const copy = [...row];
+      if (Array.isArray(row[5])) {
+        copy[5] = row[5].map((ch) => (Array.isArray(ch) ? [...ch] : ch));
+      }
+      return copy;
+    });
+  }
+  if (Array.isArray(srcPayload.mh)) {
+    p.mh = srcPayload.mh.slice(0, aggressivePrune ? 8 : 12).map((row) =>
+      Array.isArray(row) ? [...row] : row
+    );
+  }
+
+  const measure = (): number =>
+    getByteLength(
+      JSON.stringify(envelopeDay !== null ? { v: 1, d: envelopeDay, p } : p)
+    );
+
+  let bytes = measure();
+  if (bytes >= limit && Array.isArray(p.ch)) {
+    while (bytes >= limit && p.ch.length > 0) {
+      p.ch.shift();
+      bytes = measure();
+    }
+  }
+  if (bytes >= limit && Array.isArray(p.lm)) {
+    for (const maxLen of [24, 12, 0]) {
+      for (const row of p.lm) {
+        if (Array.isArray(row) && Array.isArray(row[5])) {
+          for (const ch of row[5]) {
+            if (Array.isArray(ch) && typeof ch[2] === 'string' && ch[2].length > maxLen) {
+              ch[2] = maxLen === 0 ? '' : ch[2].slice(0, maxLen).trim();
+            }
+          }
+        }
+      }
+      bytes = measure();
+      if (bytes < limit) break;
+    }
+  }
+  if (bytes >= limit && Array.isArray(p.mh)) {
+    for (const maxLen of [36, 18, 0]) {
+      for (const row of p.mh) {
+        if (Array.isArray(row) && typeof row[6] === 'string' && row[6].length > maxLen) {
+          row[6] = maxLen === 0 ? '' : row[6].slice(0, maxLen).trim();
+        }
+      }
+      bytes = measure();
+      if (bytes < limit) break;
+    }
+  }
+  if (bytes >= limit && Array.isArray(p.lm)) {
+    for (const cap of [3, 2, 1]) {
+      for (const row of p.lm) {
+        if (Array.isArray(row) && Array.isArray(row[5])) {
+          const chList = row[5] as unknown[];
+          while (chList.length > cap) {
+            const firstKind = Array.isArray(chList[0]) ? Number(chList[0][0]) : -1;
+            if (chList.length >= 2 && (firstKind === 0 || firstKind === 1)) {
+              chList.splice(1, 1);
+            } else {
+              chList.shift();
+            }
+          }
+        }
+      }
+      bytes = measure();
+      if (bytes < limit) break;
+    }
+  }
+  if (bytes >= limit && Array.isArray(p.mh)) {
+    while (bytes >= limit && p.mh.length > 0) {
+      p.mh.shift();
+      bytes = measure();
+    }
+  }
+  if (bytes >= limit && Array.isArray(p.lm)) {
+    while (bytes >= limit && p.lm.length > 0) {
+      p.lm.shift();
+      bytes = measure();
+    }
+  }
+  return p;
+}
+
+function compactTownMemoirsForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  const limit = aggressivePrune ? WAVE53_PRUNE_MAX_BYTES : WAVE53_NORMAL_MAX_BYTES;
+
+  if (typeof raw === 'string') {
+    if (getByteLength(raw) < limit) return raw;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return JSON.stringify(trimTownMemoirsPayloadObject(parsed, aggressivePrune, null));
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+
+  if ('p' in obj && obj.p !== undefined) {
+    const d =
+      typeof obj.d === 'number' && Number.isFinite(obj.d) ? Math.max(1, Math.floor(obj.d)) : 1;
+    let payloadObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsed = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payloadObj = parsed;
+        }
+      } catch {
+        payloadObj = null;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      payloadObj = obj.p as Record<string, unknown>;
+    }
+    if (!payloadObj) return undefined;
+    const trimmed = trimTownMemoirsPayloadObject(payloadObj, aggressivePrune, d);
+    return { v: 1, d, p: trimmed };
+  }
+
+  return trimTownMemoirsPayloadObject(obj, aggressivePrune, null);
+}
+
+function trimRivalGeopoliticsPayloadObject(
+  srcPayload: Record<string, unknown>,
+  aggressivePrune: boolean,
+  envelopeDay: number | null
+): Record<string, unknown> {
+  const limit = aggressivePrune ? WAVE53_PRUNE_MAX_BYTES : WAVE53_NORMAL_MAX_BYTES;
+  const p: Record<string, unknown> = { ...srcPayload };
+  if (Array.isArray(srcPayload.am)) {
+    p.am = aggressivePrune
+      ? (tailCap(srcPayload.am, 1) as unknown[]).map((row) => (Array.isArray(row) ? [...row] : row))
+      : srcPayload.am.slice(-2).map((row) => (Array.isArray(row) ? [...row] : row));
+  }
+  if (Array.isArray(srcPayload.ch)) {
+    p.ch = aggressivePrune
+      ? (tailCap(srcPayload.ch, 1) as unknown[]).map((row) => (Array.isArray(row) ? [...row] : row))
+      : srcPayload.ch.slice(-2).map((row) => (Array.isArray(row) ? [...row] : row));
+  }
+  if (Array.isArray(srcPayload.b)) {
+    p.b = srcPayload.b.slice(0, 3).map((row) => (Array.isArray(row) ? [...row] : row));
+  }
+
+  const measure = (): number =>
+    getByteLength(
+      JSON.stringify(envelopeDay !== null ? { v: 1, d: envelopeDay, p } : p)
+    );
+
+  let bytes = measure();
+  if (bytes >= limit && Array.isArray(p.am)) {
+    while (bytes >= limit && p.am.length > 0) {
+      p.am.shift();
+      bytes = measure();
+    }
+  }
+  if (bytes >= limit && Array.isArray(p.ch)) {
+    while (bytes >= limit && p.ch.length > 0) {
+      p.ch.shift();
+      bytes = measure();
+    }
+  }
+  if (bytes >= limit && Array.isArray(p.b)) {
+    for (const row of p.b) {
+      if (Array.isArray(row) && typeof row[6] === 'string' && row[6].length > 20) {
+        row[6] = row[6].slice(0, 20).trim();
+      }
+    }
+  }
+  return p;
+}
+
+function compactRivalGeopoliticsForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  const limit = aggressivePrune ? WAVE53_PRUNE_MAX_BYTES : WAVE53_NORMAL_MAX_BYTES;
+
+  if (typeof raw === 'string') {
+    if (getByteLength(raw) < limit) return raw;
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return JSON.stringify(trimRivalGeopoliticsPayloadObject(parsed, aggressivePrune, null));
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
+  if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+
+  if ('p' in obj && obj.p !== undefined) {
+    const d =
+      typeof obj.d === 'number' && Number.isFinite(obj.d) ? Math.max(1, Math.floor(obj.d)) : 1;
+    let payloadObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsed = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payloadObj = parsed;
+        }
+      } catch {
+        payloadObj = null;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      payloadObj = obj.p as Record<string, unknown>;
+    }
+    if (!payloadObj) return undefined;
+    const trimmed = trimRivalGeopoliticsPayloadObject(payloadObj, aggressivePrune, d);
+    return { v: 1, d, p: trimmed };
+  }
+
+  return trimRivalGeopoliticsPayloadObject(obj, aggressivePrune, null);
+}
+
 function compactRuntimeBridgeMetadata(
   state: GameState,
   aggressivePrune: boolean
@@ -1041,6 +1281,18 @@ function compactRuntimeBridgeMetadata(
       };
       if (getByteLength(JSON.stringify(compactAt)) <= 1200) {
         compactedLe.alienTech = compactAt;
+      }
+    }
+    if (le.townMemoirs !== undefined) {
+      const compactTm = compactTownMemoirsForSave(le.townMemoirs, aggressivePrune);
+      if (compactTm !== undefined) {
+        compactedLe.townMemoirs = compactTm;
+      }
+    }
+    if (le.rivalGeopolitics !== undefined) {
+      const compactRg = compactRivalGeopoliticsForSave(le.rivalGeopolitics, aggressivePrune);
+      if (compactRg !== undefined) {
+        compactedLe.rivalGeopolitics = compactRg;
       }
     }
     out.livingExpansion = compactedLe;

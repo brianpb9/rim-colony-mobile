@@ -402,6 +402,41 @@ import {
   type AlienBlueprintId,
   type AlienTechAscensionState,
 } from '../game/systems/alienTechAscension';
+import {
+  BLOC_KIND_LABELS,
+  computeCounterCoalitionCost,
+  computeCounterMissionaryCost,
+  computePeaceSummitCost,
+  convenePeaceSummit,
+  COUNTER_COALITION_MIN_RELATION,
+  createGeopoliticsSupplyPool,
+  createRivalGeopoliticsState,
+  deserializeRivalGeopolitics,
+  DIPLOMATIC_STANCE_LABELS as RIVAL_DIPLOMATIC_STANCE_LABELS,
+  dispatchCounterMissionary,
+  forgeCounterCoalition,
+  GEOPOLITICS_RESOURCE_KEYS,
+  GEOPOLITICS_RESOURCE_LABELS,
+  getRivalGeopoliticsSummary,
+  PEACE_SUMMIT_COOLDOWN_DAYS,
+  resolveCrusadeUltimatum,
+  RIVAL_EMPIRE_CATALOG,
+  RIVAL_GEOPOLITICS_MAX_SAVE_BYTES,
+  RIVAL_GEOPOLITICS_SAVE_VERSION,
+  serializeRivalGeopolitics,
+  type ActiveCrusadeRaidAlert,
+  type CrusadeUltimatumChoice,
+  type DiplomaticStance as RivalDiplomaticStance,
+  type GeopoliticalBlocKind,
+  type GeopoliticsActionCode,
+  type GeopoliticsResourceKey,
+  type GeopoliticsSupplyPool,
+  type MissionaryResponseMode,
+  type RivalEmpireId,
+  type RivalGeopoliticsState,
+  type SupplyCostManifest as GeopoliticsSupplyCostManifest,
+  type SupplyShortfall as GeopoliticsSupplyShortfall,
+} from '../game/systems/rivalGeopolitics';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -10278,6 +10313,965 @@ export function deriveWave52PendingLaunchManifest(
   };
 }
 
+// ============================================================================
+// Wave 53 Track 2: Mobile Rival Empire Geopolitics Council UI
+// Pure zero-mutation view-model + atomic paid zero-freebie UI action helpers
+// with compact ({ v: 1, d, p }) persistence into livingExpansion.rivalGeopolitics.
+// ============================================================================
+
+export const WAVE53_GEOPOLITICS_UNLOCK_DAY = 14;
+const WAVE53_GEOPOLITICS_MAX_WRAPPER_BYTES = RIVAL_GEOPOLITICS_MAX_SAVE_BYTES;
+
+interface CompactWave53RivalGeopoliticsWrapper {
+  v: number;
+  d: number;
+  p: Record<string, unknown>;
+}
+
+type StateWithLivingRivalGeopolitics = GameState & {
+  livingExpansion?: {
+    rivalGeopolitics?: unknown;
+    norlandCourt?: unknown;
+    maritimePolitics?: unknown;
+    [key: string]: unknown;
+  };
+  wave39NorlandCourt?: unknown;
+};
+
+export interface Wave53GeopoliticsCostItemVm {
+  key: GeopoliticsResourceKey;
+  label: string;
+  required: number;
+  available: number;
+  shortfall: number;
+}
+
+export interface Wave53CrusadeUltimatumVm {
+  id: string;
+  empireId: RivalEmpireId;
+  empireName: string;
+  ethosLabel: string;
+  issuedDay: number;
+  deadlineDay: number;
+  daysRemaining: number;
+  reason: string;
+  projectedRaidStrength: number;
+  projectedRaiderMultiplier: number;
+  valorPrestigeOnSurvival: number;
+  tributeCost: Wave53GeopoliticsCostItemVm[];
+  tributeCostLabel: string;
+  canPayTribute: boolean;
+  payTributeDisabledReason: string | null;
+  summitCost: Wave53GeopoliticsCostItemVm[];
+  summitCostLabel: string;
+  canSummitParley: boolean;
+  summitParleyDisabledReason: string | null;
+  canDefyCrusade: boolean;
+  defyDisabledReason: string | null;
+}
+
+export interface Wave53MissionaryWaveVm {
+  id: string;
+  empireId: RivalEmpireId;
+  empireName: string;
+  ethosLabel: string;
+  doctrineTheme: string;
+  arrivedDay: number;
+  expiresDay: number;
+  daysRemaining: number;
+  intensity: number;
+  counterCost: Wave53GeopoliticsCostItemVm[];
+  counterCostLabel: string;
+  canCounterDebate: boolean;
+  canTolerateIntegrate: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave53ActiveRaidAlertVm {
+  id: string;
+  empireId: RivalEmpireId;
+  empireName: string;
+  triggeredDay: number;
+  raidStrength: number;
+  raiderForceMultiplier: number;
+  valorPrestigeReward: number;
+  defied: boolean;
+  reason: string;
+}
+
+export interface Wave53GeopoliticalBlocVm {
+  id: string;
+  name: string;
+  kind: GeopoliticalBlocKind;
+  kindLabel: string;
+  leaderId: RivalEmpireId;
+  leaderName: string;
+  memberNames: string[];
+  formedDay: number;
+  threatLevel: number;
+}
+
+export interface Wave53RivalEmpireRowVm {
+  id: RivalEmpireId;
+  name: string;
+  ethosLabel: string;
+  capitalName: string;
+  leaderTitle: string;
+  territoryCount: number;
+  militaryStrength: number;
+  relation: number;
+  relationLabel: string;
+  stance: RivalDiplomaticStance;
+  stanceLabel: string;
+  coalitionName: string | null;
+  coalitionKindLabel: string | null;
+  inCounterCoalition: boolean;
+  hasActiveUltimatum: boolean;
+  hasActiveMissionary: boolean;
+  hasActiveRaidAlert: boolean;
+  truceDaysRemaining: number;
+  peaceSummit: {
+    costItems: Wave53GeopoliticsCostItemVm[];
+    costLabel: string;
+    canConvene: boolean;
+    cooldownRemaining: number;
+    disabledReason: string | null;
+  };
+  counterCoalition: {
+    costItems: Wave53GeopoliticsCostItemVm[];
+    costLabel: string;
+    canForge: boolean;
+    alreadyMember: boolean;
+    disabledReason: string | null;
+  };
+}
+
+export interface Wave53RivalGeopoliticsViewModel {
+  isLiveState: boolean;
+  day: number;
+  minUnlockDay: number;
+  unlocked: boolean;
+  daysUntilUnlock: number;
+  lockedNotice: string | null;
+  headline: string;
+  aiMindDigest: string;
+  coalitionThreat: number;
+  counterCoalitionDeterrence: number;
+  counterCoalitionCount: number;
+  antiColonyMemberCount: number;
+  hostileOrCrusadeCount: number;
+  totalValorPrestige: number;
+  totalSummitsConvened: number;
+  totalMissionariesResolved: number;
+  totalTributesPaid: number;
+  totalCrusadesDefied: number;
+  supplies: {
+    silver: number;
+    meal: number;
+    steel: number;
+    books: number;
+  };
+  empires: Wave53RivalEmpireRowVm[];
+  blocs: Wave53GeopoliticalBlocVm[];
+  activeMissionaries: Wave53MissionaryWaveVm[];
+  activeUltimatums: Wave53CrusadeUltimatumVm[];
+  activeRaidAlerts: Wave53ActiveRaidAlertVm[];
+  recentChronicle: string[];
+}
+
+export interface Wave53GeopoliticsUiActionResult {
+  ok: boolean;
+  code: GeopoliticsActionCode | 'locked_day';
+  empireId?: RivalEmpireId;
+  ultimatumId?: string;
+  choice?: CrusadeUltimatumChoice;
+  approach?: MissionaryResponseMode;
+  newStance?: RivalDiplomaticStance;
+  newRelation?: number;
+  costPaid: Readonly<GeopoliticsSupplyCostManifest>;
+  shortfalls: readonly GeopoliticsSupplyShortfall[];
+  moodDelta: number;
+  faithDelta: number;
+  coalitionThreatAfter: number;
+  counterCoalitionDeterrenceAfter: number;
+  raidTriggered: ActiveCrusadeRaidAlert | null;
+  persistedBytes: number;
+  summary: string;
+  reason?: string;
+}
+
+function wave53GeoSanitizePlainEnglish(input: string, fallback = ''): string {
+  const cleaned = String(input ?? '')
+    .replace(/\b([a-z][a-z0-9]*)_([a-z0-9_]+)\b/g, (_m, head: string, tail: string) =>
+      `${head} ${tail.replace(/_/g, ' ')}`
+        .split(' ')
+        .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ''))
+        .join(' ')
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+function readExistingWave53RivalGeopoliticsState(
+  state: GameState
+): RivalGeopoliticsState | null {
+  const host = state as StateWithLivingRivalGeopolitics;
+  const candidate: unknown = host.livingExpansion?.rivalGeopolitics;
+  if (!candidate) return null;
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeRivalGeopolitics(trimmed);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      try {
+        if (typeof obj.p === 'string') {
+          return deserializeRivalGeopolitics(obj.p);
+        }
+        if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+          const inner = obj.p as Record<string, unknown>;
+          if (Array.isArray(inner.empires) && Array.isArray(inner.blocs)) {
+            return deserializeRivalGeopolitics(
+              serializeRivalGeopolitics(inner as unknown as RivalGeopoliticsState)
+            );
+          }
+          return deserializeRivalGeopolitics(JSON.stringify(inner));
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.e) && Array.isArray(obj.st)) {
+      try {
+        return deserializeRivalGeopolitics(JSON.stringify(obj));
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.empires) && Array.isArray(obj.blocs)) {
+      try {
+        return deserializeRivalGeopolitics(
+          serializeRivalGeopolitics(obj as unknown as RivalGeopoliticsState)
+        );
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
+function buildWave53FallbackRivalGeopoliticsState(state: GameState): RivalGeopoliticsState {
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, 1)));
+  return createRivalGeopoliticsState(wave50DeriveSeed(state), day);
+}
+
+function readWave53GeoBookCounts(state: GameState): {
+  resourceBooks: number;
+  norlandCopies: number;
+  maritimeBooks: number;
+  totalBooks: number;
+} {
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  const host = state as StateWithLivingRivalGeopolitics;
+  const resourceBooks = Math.max(0, Math.floor(wave50SafeNum(res.books, 0)));
+
+  let norlandCopies = 0;
+  const courtRaw = host.livingExpansion?.norlandCourt ?? host.wave39NorlandCourt;
+  if (courtRaw && typeof courtRaw === 'object' && !Array.isArray(courtRaw)) {
+    const obj = courtRaw as Record<string, unknown>;
+    const rawBooks = Array.isArray(obj.books)
+      ? obj.books
+      : Array.isArray(obj.b)
+        ? obj.b
+        : [];
+    for (const item of rawBooks) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const copies = Math.max(0, Math.floor(wave50SafeNum(rec.copies ?? rec.c, 0)));
+      norlandCopies += copies;
+    }
+  }
+
+  let maritimeBooks = 0;
+  if (resourceBooks === 0 && norlandCopies === 0) {
+    const maritime = host.livingExpansion?.maritimePolitics;
+    if (maritime && typeof maritime === 'object' && !Array.isArray(maritime)) {
+      maritimeBooks = Math.max(
+        0,
+        Math.floor(wave50SafeNum((maritime as Record<string, unknown>).bk, 0))
+      );
+    }
+  }
+
+  return {
+    resourceBooks,
+    norlandCopies,
+    maritimeBooks,
+    totalBooks: resourceBooks + norlandCopies + maritimeBooks,
+  };
+}
+
+function readWave53GeoSupplyPool(
+  state: GameState
+): Required<Pick<GeopoliticsSupplyPool, GeopoliticsResourceKey>> & GeopoliticsSupplyPool {
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  const books = readWave53GeoBookCounts(state);
+  return createGeopoliticsSupplyPool({
+    silver: wave50SafeNum(res.silver, 0),
+    meal: wave50SafeNum(res.meal, 0),
+    steel: wave50SafeNum(res.steel, 0),
+    books: books.totalBooks,
+  });
+}
+
+function writeWave53GeoSupplyDeductions(
+  state: GameState,
+  pool: Readonly<Pick<GeopoliticsSupplyPool, GeopoliticsResourceKey>>,
+  paid: Readonly<GeopoliticsSupplyCostManifest>
+): void {
+  const res = state.resources as unknown as Record<string, number>;
+  if ((paid.silver ?? 0) > 0) {
+    res.silver = Math.max(0, Math.floor(pool.silver));
+  }
+  if ((paid.meal ?? 0) > 0) {
+    res.meal = Math.max(0, Math.floor(pool.meal));
+  }
+  if ((paid.steel ?? 0) > 0) {
+    res.steel = Math.max(0, Math.floor(pool.steel));
+  }
+
+  let remainingBooksToDeduct = Math.max(0, Math.floor(paid.books ?? 0));
+  if (remainingBooksToDeduct > 0) {
+    const currentResourceBooks = Math.max(0, Math.floor(wave50SafeNum(res.books, 0)));
+    if (currentResourceBooks > 0) {
+      const take = Math.min(currentResourceBooks, remainingBooksToDeduct);
+      res.books = currentResourceBooks - take;
+      remainingBooksToDeduct -= take;
+    }
+
+    const host = state as StateWithLivingRivalGeopolitics;
+    if (remainingBooksToDeduct > 0) {
+      const courtRaw = host.livingExpansion?.norlandCourt ?? host.wave39NorlandCourt;
+      if (courtRaw && typeof courtRaw === 'object' && !Array.isArray(courtRaw)) {
+        const obj = courtRaw as Record<string, unknown>;
+        const rawBooks = Array.isArray(obj.books)
+          ? obj.books
+          : Array.isArray(obj.b)
+            ? obj.b
+            : [];
+        for (const item of rawBooks) {
+          if (remainingBooksToDeduct <= 0) break;
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const key = 'copies' in rec ? 'copies' : 'c' in rec ? 'c' : null;
+          if (!key) continue;
+          const copies = Math.max(0, Math.floor(wave50SafeNum(rec[key], 0)));
+          if (copies <= 0) continue;
+          const take = Math.min(copies, remainingBooksToDeduct);
+          rec[key] = copies - take;
+          remainingBooksToDeduct -= take;
+        }
+      }
+    }
+
+    if (remainingBooksToDeduct > 0) {
+      const maritime = host.livingExpansion?.maritimePolitics;
+      if (maritime && typeof maritime === 'object' && !Array.isArray(maritime)) {
+        const rec = maritime as Record<string, unknown>;
+        const bk = Math.max(0, Math.floor(wave50SafeNum(rec.bk, 0)));
+        if (bk > 0) {
+          rec.bk = Math.max(0, bk - remainingBooksToDeduct);
+        }
+      }
+    }
+  }
+}
+
+function persistWave53RivalGeopoliticsCompact(
+  state: GameState,
+  next: RivalGeopoliticsState
+): number {
+  const payloadObj = JSON.parse(serializeRivalGeopolitics(next)) as Record<string, unknown>;
+  const wrapped: CompactWave53RivalGeopoliticsWrapper = {
+    v: RIVAL_GEOPOLITICS_SAVE_VERSION,
+    d: Math.max(1, Math.floor(next.day)),
+    p: payloadObj,
+  };
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+
+  while (
+    bytes >= WAVE53_GEOPOLITICS_MAX_WRAPPER_BYTES &&
+    Array.isArray(payloadObj.am) &&
+    payloadObj.am.length > 0
+  ) {
+    payloadObj.am.shift();
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+
+  while (
+    bytes >= WAVE53_GEOPOLITICS_MAX_WRAPPER_BYTES &&
+    Array.isArray(payloadObj.ch) &&
+    payloadObj.ch.length > 0
+  ) {
+    payloadObj.ch.shift();
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+
+  const host = state as StateWithLivingRivalGeopolitics;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.rivalGeopolitics = wrapped;
+  return bytes;
+}
+
+function buildWave53GeoCostBreakdown(
+  cost: Readonly<GeopoliticsSupplyCostManifest>,
+  supplies: Readonly<Pick<GeopoliticsSupplyPool, GeopoliticsResourceKey>>
+): {
+  items: Wave53GeopoliticsCostItemVm[];
+  costLabel: string;
+  missingLabel: string | null;
+} {
+  const items: Wave53GeopoliticsCostItemVm[] = [];
+  const costParts: string[] = [];
+  const missingParts: string[] = [];
+
+  for (const key of GEOPOLITICS_RESOURCE_KEYS) {
+    const req = Math.max(0, Math.floor(cost[key] ?? 0));
+    if (req <= 0) continue;
+    const avail = Math.max(0, Math.floor(supplies[key] ?? 0));
+    const shortfall = Math.max(0, req - avail);
+    const label = GEOPOLITICS_RESOURCE_LABELS[key];
+    items.push({ key, label, required: req, available: avail, shortfall });
+    costParts.push(`${req} ${label}`);
+    if (shortfall > 0) {
+      missingParts.push(`${shortfall} ${label}`);
+    }
+  }
+
+  return {
+    items,
+    costLabel: costParts.length > 0 ? costParts.join(', ') : 'No supplies required',
+    missingLabel: missingParts.length > 0 ? `Need ${missingParts.join(', ')}` : null,
+  };
+}
+
+export function buildWave53RivalGeopoliticsViewModel(
+  state: GameState
+): Wave53RivalGeopoliticsViewModel {
+  const existing = readExistingWave53RivalGeopoliticsState(state);
+  const isLiveState = existing !== null;
+  const geo = existing ?? buildWave53FallbackRivalGeopoliticsState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, geo.day)));
+  const unlocked = day >= WAVE53_GEOPOLITICS_UNLOCK_DAY;
+  const daysUntilUnlock = unlocked ? 0 : Math.max(1, WAVE53_GEOPOLITICS_UNLOCK_DAY - day);
+  const lockedNotice = unlocked
+    ? null
+    : `Rival Empire Geopolitics Council unlocks on Day ${WAVE53_GEOPOLITICS_UNLOCK_DAY} (${daysUntilUnlock} day${daysUntilUnlock === 1 ? '' : 's'} remaining). Build stockpiles of Silver, Meals, Steel, and Knowledge Books before distant empires send envoys, missionaries, or Crusade ultimatums.`;
+
+  const supplies = readWave53GeoSupplyPool(state);
+  const summary = getRivalGeopoliticsSummary(geo);
+  const lockReason = unlocked
+    ? null
+    : `Unlocks Day ${WAVE53_GEOPOLITICS_UNLOCK_DAY} (${daysUntilUnlock}d left)`;
+
+  const activeRaidEmpires = new Set(geo.activeRaidAlerts.map((r) => r.empireId));
+
+  const activeUltimatums: Wave53CrusadeUltimatumVm[] = summary.activeUltimatums.map((ult) => {
+    const tributeBreakdown = buildWave53GeoCostBreakdown(ult.tributeCost, supplies);
+    const summitBreakdown = buildWave53GeoCostBreakdown(ult.summitCost, supplies);
+    const raidMarching = activeRaidEmpires.has(ult.empireId);
+
+    const payTributeDisabledReason = lockReason ?? tributeBreakdown.missingLabel;
+    const summitParleyDisabledReason =
+      lockReason ?? (raidMarching ? 'Crusade raid marching' : summitBreakdown.missingLabel);
+    const defyDisabledReason = lockReason;
+
+    return {
+      id: ult.id,
+      empireId: ult.empireId,
+      empireName: wave53GeoSanitizePlainEnglish(ult.empireName, RIVAL_EMPIRE_CATALOG[ult.empireId].name),
+      ethosLabel: wave53GeoSanitizePlainEnglish(ult.ethosLabel),
+      issuedDay: ult.issuedDay,
+      deadlineDay: ult.deadlineDay,
+      daysRemaining: Math.max(0, ult.deadlineDay - day),
+      reason: wave53GeoSanitizePlainEnglish(ult.reason),
+      projectedRaidStrength: ult.projectedRaidStrength,
+      projectedRaiderMultiplier: ult.projectedRaiderMultiplier,
+      valorPrestigeOnSurvival: ult.valorPrestigeOnSurvival,
+      tributeCost: tributeBreakdown.items,
+      tributeCostLabel: tributeBreakdown.costLabel,
+      canPayTribute: payTributeDisabledReason === null,
+      payTributeDisabledReason,
+      summitCost: summitBreakdown.items,
+      summitCostLabel: summitBreakdown.costLabel,
+      canSummitParley: summitParleyDisabledReason === null,
+      summitParleyDisabledReason,
+      canDefyCrusade: defyDisabledReason === null,
+      defyDisabledReason,
+    };
+  });
+
+  const activeMissionaries: Wave53MissionaryWaveVm[] = summary.activeMissionaries.map((wave) => {
+    const counterCostManifest = computeCounterMissionaryCost(geo, wave.empireId);
+    const counterBreakdown = buildWave53GeoCostBreakdown(counterCostManifest, supplies);
+    const disabledReason = lockReason ?? counterBreakdown.missingLabel;
+
+    return {
+      id: wave.id,
+      empireId: wave.empireId,
+      empireName: wave53GeoSanitizePlainEnglish(wave.empireName, RIVAL_EMPIRE_CATALOG[wave.empireId].name),
+      ethosLabel: wave53GeoSanitizePlainEnglish(wave.ethosLabel),
+      doctrineTheme: wave53GeoSanitizePlainEnglish(wave.doctrineTheme),
+      arrivedDay: wave.arrivedDay,
+      expiresDay: wave.expiresDay,
+      daysRemaining: Math.max(0, wave.expiresDay - day),
+      intensity: wave.intensity,
+      counterCost: counterBreakdown.items,
+      counterCostLabel: counterBreakdown.costLabel,
+      canCounterDebate: disabledReason === null,
+      canTolerateIntegrate: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  const activeRaidAlerts: Wave53ActiveRaidAlertVm[] = summary.activeRaidAlerts.map((raid) => ({
+    id: raid.id,
+    empireId: raid.empireId,
+    empireName: wave53GeoSanitizePlainEnglish(raid.empireName, RIVAL_EMPIRE_CATALOG[raid.empireId].name),
+    triggeredDay: raid.triggeredDay,
+    raidStrength: raid.raidStrength,
+    raiderForceMultiplier: raid.raiderForceMultiplier,
+    valorPrestigeReward: raid.valorPrestigeReward,
+    defied: raid.defied,
+    reason: wave53GeoSanitizePlainEnglish(raid.reason),
+  }));
+
+  const blocs: Wave53GeopoliticalBlocVm[] = summary.blocs.map((bloc) => ({
+    id: bloc.id,
+    name: wave53GeoSanitizePlainEnglish(bloc.name, BLOC_KIND_LABELS[bloc.kind]),
+    kind: bloc.kind,
+    kindLabel: BLOC_KIND_LABELS[bloc.kind],
+    leaderId: bloc.leaderId,
+    leaderName: wave53GeoSanitizePlainEnglish(bloc.leaderName),
+    memberNames: bloc.memberNames.map((n) => wave53GeoSanitizePlainEnglish(n)),
+    formedDay: bloc.formedDay,
+    threatLevel: bloc.threatLevel,
+  }));
+
+  const empires: Wave53RivalEmpireRowVm[] = summary.empires.map((card) => {
+    const rawEmpire = geo.empires.find((e) => e.id === card.id);
+    const hasActiveRaidAlert = activeRaidEmpires.has(card.id);
+    const summitManifest = computePeaceSummitCost(geo, card.id);
+    const summitBreakdown = buildWave53GeoCostBreakdown(summitManifest, supplies);
+
+    const lastSummitDay = rawEmpire?.lastSummitDay ?? 0;
+    const cooldownRemaining =
+      !card.hasActiveUltimatum &&
+      lastSummitDay > 0 &&
+      day - lastSummitDay < PEACE_SUMMIT_COOLDOWN_DAYS
+        ? PEACE_SUMMIT_COOLDOWN_DAYS - (day - lastSummitDay)
+        : 0;
+
+    let summitDisabledReason: string | null = lockReason;
+    if (!summitDisabledReason) {
+      if (hasActiveRaidAlert) {
+        summitDisabledReason = 'Crusade raid marching';
+      } else if (cooldownRemaining > 0) {
+        summitDisabledReason = `Summit cooldown (${cooldownRemaining}d left)`;
+      } else if (summitBreakdown.missingLabel) {
+        summitDisabledReason = summitBreakdown.missingLabel;
+      }
+    }
+
+    const coalitionManifest = computeCounterCoalitionCost({
+      territoryCount: card.territoryCount,
+      militaryStrength: card.militaryStrength,
+    });
+    const coalitionBreakdown = buildWave53GeoCostBreakdown(coalitionManifest, supplies);
+
+    let coalitionDisabledReason: string | null = lockReason;
+    if (!coalitionDisabledReason) {
+      if (card.inCounterCoalition) {
+        coalitionDisabledReason = 'Already in Counter-Coalition Pact';
+      } else if (card.stance === 'crusade' || card.hasActiveUltimatum) {
+        coalitionDisabledReason = 'Resolve active Crusade first';
+      } else if (card.relation < COUNTER_COALITION_MIN_RELATION) {
+        coalitionDisabledReason = `Requires +${COUNTER_COALITION_MIN_RELATION} relation`;
+      } else if (coalitionBreakdown.missingLabel) {
+        coalitionDisabledReason = coalitionBreakdown.missingLabel;
+      }
+    }
+
+    const truceDaysRemaining = Math.max(0, (rawEmpire?.truceUntilDay ?? 0) - day);
+
+    return {
+      id: card.id,
+      name: wave53GeoSanitizePlainEnglish(card.name, RIVAL_EMPIRE_CATALOG[card.id].name),
+      ethosLabel: wave53GeoSanitizePlainEnglish(card.ethosLabel),
+      capitalName: wave53GeoSanitizePlainEnglish(card.capitalName),
+      leaderTitle: wave53GeoSanitizePlainEnglish(card.leaderTitle),
+      territoryCount: card.territoryCount,
+      militaryStrength: card.militaryStrength,
+      relation: card.relation,
+      relationLabel: card.relation >= 0 ? `+${card.relation}` : `${card.relation}`,
+      stance: card.stance,
+      stanceLabel: RIVAL_DIPLOMATIC_STANCE_LABELS[card.stance],
+      coalitionName: card.coalitionName ? wave53GeoSanitizePlainEnglish(card.coalitionName) : null,
+      coalitionKindLabel: card.coalitionKindLabel
+        ? wave53GeoSanitizePlainEnglish(card.coalitionKindLabel)
+        : null,
+      inCounterCoalition: card.inCounterCoalition,
+      hasActiveUltimatum: card.hasActiveUltimatum,
+      hasActiveMissionary: card.hasActiveMissionary,
+      hasActiveRaidAlert,
+      truceDaysRemaining,
+      peaceSummit: {
+        costItems: summitBreakdown.items,
+        costLabel: summitBreakdown.costLabel,
+        canConvene: summitDisabledReason === null,
+        cooldownRemaining,
+        disabledReason: summitDisabledReason,
+      },
+      counterCoalition: {
+        costItems: coalitionBreakdown.items,
+        costLabel: coalitionBreakdown.costLabel,
+        canForge: coalitionDisabledReason === null,
+        alreadyMember: card.inCounterCoalition,
+        disabledReason: coalitionDisabledReason,
+      },
+    };
+  });
+
+  return {
+    isLiveState,
+    day,
+    minUnlockDay: WAVE53_GEOPOLITICS_UNLOCK_DAY,
+    unlocked,
+    daysUntilUnlock,
+    lockedNotice,
+    headline: unlocked
+      ? wave53GeoSanitizePlainEnglish(summary.headline)
+      : `Council Unlocks Day ${WAVE53_GEOPOLITICS_UNLOCK_DAY} (${daysUntilUnlock}d left)`,
+    aiMindDigest: wave53GeoSanitizePlainEnglish(summary.aiMindDigest),
+    coalitionThreat: summary.coalitionThreat,
+    counterCoalitionDeterrence: summary.counterCoalitionDeterrence,
+    counterCoalitionCount: summary.counterCoalitionCount,
+    antiColonyMemberCount: summary.antiColonyMemberCount,
+    hostileOrCrusadeCount: summary.hostileOrCrusadeCount,
+    totalValorPrestige: summary.totalValorPrestige,
+    totalSummitsConvened: summary.totalSummitsConvened,
+    totalMissionariesResolved: summary.totalMissionariesResolved,
+    totalTributesPaid: summary.totalTributesPaid,
+    totalCrusadesDefied: summary.totalCrusadesDefied,
+    supplies: {
+      silver: supplies.silver,
+      meal: supplies.meal,
+      steel: supplies.steel,
+      books: supplies.books,
+    },
+    empires,
+    blocs,
+    activeMissionaries,
+    activeUltimatums,
+    activeRaidAlerts,
+    recentChronicle: summary.recentChronicle
+      .slice(-3)
+      .reverse()
+      .map((line) => wave53GeoSanitizePlainEnglish(line)),
+  };
+}
+
+function buildLockedDayGeopoliticsResult(
+  day: number,
+  geo: Readonly<RivalGeopoliticsState>,
+  extras: Partial<Wave53GeopoliticsUiActionResult> = {}
+): Wave53GeopoliticsUiActionResult {
+  const daysLeft = Math.max(1, WAVE53_GEOPOLITICS_UNLOCK_DAY - day);
+  const msg = `Rival Empire Geopolitics Council unlocks on Day ${WAVE53_GEOPOLITICS_UNLOCK_DAY} (${daysLeft} day${daysLeft === 1 ? '' : 's'} remaining).`;
+  return {
+    ok: false,
+    code: 'locked_day',
+    costPaid: {},
+    shortfalls: [],
+    moodDelta: 0,
+    faithDelta: 0,
+    coalitionThreatAfter: geo.coalitionThreat,
+    counterCoalitionDeterrenceAfter: geo.counterCoalitionDeterrence,
+    raidTriggered: null,
+    persistedBytes: 0,
+    summary: msg,
+    reason: msg,
+    ...extras,
+  };
+}
+
+export function executeWave53PeaceSummit(
+  state: GameState,
+  empireId: RivalEmpireId
+): Wave53GeopoliticsUiActionResult {
+  const existing = readExistingWave53RivalGeopoliticsState(state);
+  const working = existing ?? buildWave53FallbackRivalGeopoliticsState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  if (day < WAVE53_GEOPOLITICS_UNLOCK_DAY) {
+    return buildLockedDayGeopoliticsResult(day, working, { empireId });
+  }
+
+  const supplies = readWave53GeoSupplyPool(state);
+  const res = convenePeaceSummit(working, empireId, supplies, day);
+  const cleanSummary = wave53GeoSanitizePlainEnglish(res.reason, 'Peace Summit completed.');
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      code: res.code,
+      empireId: res.empireId ?? empireId,
+      newStance: res.newStance,
+      newRelation: res.newRelation,
+      costPaid: {},
+      shortfalls: res.shortfalls,
+      moodDelta: 0,
+      faithDelta: 0,
+      coalitionThreatAfter: res.coalitionThreatAfter,
+      counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+      raidTriggered: null,
+      persistedBytes: 0,
+      summary: cleanSummary,
+      reason: cleanSummary,
+    };
+  }
+
+  writeWave53GeoSupplyDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave53RivalGeopoliticsCompact(state, working);
+  recordGrandAtlasChronicle(state, null, 'Peace Summit Convened', cleanSummary, 'good');
+
+  return {
+    ok: true,
+    code: 'ok',
+    empireId: res.empireId ?? empireId,
+    newStance: res.newStance,
+    newRelation: res.newRelation,
+    costPaid: res.costPaid,
+    shortfalls: [],
+    moodDelta: res.moodDelta,
+    faithDelta: res.faithDelta,
+    coalitionThreatAfter: res.coalitionThreatAfter,
+    counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+    raidTriggered: null,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
+export function executeWave53CounterMissionary(
+  state: GameState,
+  empireId: RivalEmpireId,
+  approach: MissionaryResponseMode = 'counter_debate'
+): Wave53GeopoliticsUiActionResult {
+  const existing = readExistingWave53RivalGeopoliticsState(state);
+  const working = existing ?? buildWave53FallbackRivalGeopoliticsState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  if (day < WAVE53_GEOPOLITICS_UNLOCK_DAY) {
+    return buildLockedDayGeopoliticsResult(day, working, { empireId, approach });
+  }
+
+  const supplies = readWave53GeoSupplyPool(state);
+  const res = dispatchCounterMissionary(working, empireId, supplies, day, approach);
+  const cleanSummary = wave53GeoSanitizePlainEnglish(res.reason, 'Missionary envoy addressed.');
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      code: res.code,
+      empireId: res.empireId ?? empireId,
+      approach,
+      newStance: res.newStance,
+      newRelation: res.newRelation,
+      costPaid: {},
+      shortfalls: res.shortfalls,
+      moodDelta: 0,
+      faithDelta: 0,
+      coalitionThreatAfter: res.coalitionThreatAfter,
+      counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+      raidTriggered: null,
+      persistedBytes: 0,
+      summary: cleanSummary,
+      reason: cleanSummary,
+    };
+  }
+
+  writeWave53GeoSupplyDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave53RivalGeopoliticsCompact(state, working);
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    approach === 'tolerate_integrate' ? 'Creed Dialogue Hosted' : 'Missionary Debate Resolved',
+    cleanSummary,
+    'good'
+  );
+
+  return {
+    ok: true,
+    code: 'ok',
+    empireId: res.empireId ?? empireId,
+    approach,
+    newStance: res.newStance,
+    newRelation: res.newRelation,
+    costPaid: res.costPaid,
+    shortfalls: [],
+    moodDelta: res.moodDelta,
+    faithDelta: res.faithDelta,
+    coalitionThreatAfter: res.coalitionThreatAfter,
+    counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+    raidTriggered: null,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
+export function executeWave53ForgeCounterCoalition(
+  state: GameState,
+  empireId: RivalEmpireId
+): Wave53GeopoliticsUiActionResult {
+  const existing = readExistingWave53RivalGeopoliticsState(state);
+  const working = existing ?? buildWave53FallbackRivalGeopoliticsState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  if (day < WAVE53_GEOPOLITICS_UNLOCK_DAY) {
+    return buildLockedDayGeopoliticsResult(day, working, { empireId });
+  }
+
+  const supplies = readWave53GeoSupplyPool(state);
+  const res = forgeCounterCoalition(working, empireId, supplies, day);
+  const cleanSummary = wave53GeoSanitizePlainEnglish(res.reason, 'Counter-Coalition Pact forged.');
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      code: res.code,
+      empireId: res.empireId ?? empireId,
+      newStance: res.newStance,
+      newRelation: res.newRelation,
+      costPaid: {},
+      shortfalls: res.shortfalls,
+      moodDelta: 0,
+      faithDelta: 0,
+      coalitionThreatAfter: res.coalitionThreatAfter,
+      counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+      raidTriggered: null,
+      persistedBytes: 0,
+      summary: cleanSummary,
+      reason: cleanSummary,
+    };
+  }
+
+  writeWave53GeoSupplyDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave53RivalGeopoliticsCompact(state, working);
+  recordGrandAtlasChronicle(state, null, 'Counter-Coalition Pact Signed', cleanSummary, 'good');
+
+  return {
+    ok: true,
+    code: 'ok',
+    empireId: res.empireId ?? empireId,
+    newStance: res.newStance,
+    newRelation: res.newRelation,
+    costPaid: res.costPaid,
+    shortfalls: [],
+    moodDelta: res.moodDelta,
+    faithDelta: res.faithDelta,
+    coalitionThreatAfter: res.coalitionThreatAfter,
+    counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+    raidTriggered: null,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
+export function executeWave53ResolveUltimatum(
+  state: GameState,
+  ultimatumId: string,
+  choice: CrusadeUltimatumChoice
+): Wave53GeopoliticsUiActionResult {
+  const existing = readExistingWave53RivalGeopoliticsState(state);
+  const working = existing ?? buildWave53FallbackRivalGeopoliticsState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, working.day)));
+  if (day < WAVE53_GEOPOLITICS_UNLOCK_DAY) {
+    return buildLockedDayGeopoliticsResult(day, working, { ultimatumId, choice });
+  }
+
+  const supplies = readWave53GeoSupplyPool(state);
+  const res = resolveCrusadeUltimatum(working, ultimatumId, choice, supplies, day);
+  const cleanSummary = wave53GeoSanitizePlainEnglish(res.reason, 'Crusade Ultimatum resolved.');
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      code: res.code,
+      ultimatumId,
+      choice,
+      empireId: res.empireId,
+      newStance: res.newStance,
+      newRelation: res.newRelation,
+      costPaid: {},
+      shortfalls: res.shortfalls,
+      moodDelta: 0,
+      faithDelta: 0,
+      coalitionThreatAfter: res.coalitionThreatAfter,
+      counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+      raidTriggered: null,
+      persistedBytes: 0,
+      summary: cleanSummary,
+      reason: cleanSummary,
+    };
+  }
+
+  writeWave53GeoSupplyDeductions(state, supplies, res.costPaid);
+  const persistedBytes = persistWave53RivalGeopoliticsCompact(state, working);
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    choice === 'pay_tribute'
+      ? 'Crusade Tribute Paid'
+      : choice === 'summit_parley'
+        ? 'Crusade Averted at Peace Summit'
+        : 'Crusade Ultimatum Defied',
+    cleanSummary,
+    choice === 'defy_crusade' ? 'danger' : choice === 'pay_tribute' ? 'info' : 'good'
+  );
+
+  return {
+    ok: true,
+    code: 'ok',
+    ultimatumId,
+    choice,
+    empireId: res.empireId,
+    newStance: res.newStance,
+    newRelation: res.newRelation,
+    costPaid: res.costPaid,
+    shortfalls: [],
+    moodDelta: res.moodDelta,
+    faithDelta: res.faithDelta,
+    coalitionThreatAfter: res.coalitionThreatAfter,
+    counterCoalitionDeterrenceAfter: res.counterCoalitionDeterrenceAfter,
+    raidTriggered: res.raidTriggered,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -11178,6 +12172,72 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     }
   };
 
+  const [rivalGeoFeedback, setRivalGeoFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const rivalGeoVm = useMemo(
+    () => buildWave53RivalGeopoliticsViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleWave53PeaceSummit = (empireId: RivalEmpireId) => {
+    const res = executeWave53PeaceSummit(state, empireId);
+    setRivalGeoFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave53CounterMissionary = (
+    empireId: RivalEmpireId,
+    approach: MissionaryResponseMode
+  ) => {
+    const res = executeWave53CounterMissionary(state, empireId, approach);
+    setRivalGeoFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave53ForgeCounterCoalition = (empireId: RivalEmpireId) => {
+    const res = executeWave53ForgeCounterCoalition(state, empireId);
+    setRivalGeoFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave53ResolveUltimatum = (
+    ultimatumId: string,
+    choice: CrusadeUltimatumChoice
+  ) => {
+    const res = executeWave53ResolveUltimatum(state, ultimatumId, choice);
+    setRivalGeoFeedback({
+      tone: !res.ok
+        ? 'warn'
+        : choice === 'summit_parley'
+          ? 'good'
+          : choice === 'pay_tribute'
+            ? 'info'
+            : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
   const project = focusProject(state);
   const hasPoliticsAlert =
     state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
@@ -11188,7 +12248,12 @@ export const WorldModal: React.FC<WorldModalProps> = ({
       id: 'atlas',
       label: 'Grand Atlas & Raids',
       icon: Swords,
-      badge: grandAtlasVm.activeAssault ? true : undefined,
+      badge:
+        grandAtlasVm.activeAssault ||
+        rivalGeoVm.activeUltimatums.length > 0 ||
+        rivalGeoVm.activeRaidAlerts.length > 0
+          ? true
+          : undefined,
     },
     { id: 'map', label: 'Sector Map', icon: Compass, badge: dilemmaExpeditions.length > 0 ? dilemmaExpeditions.length : undefined },
     { id: 'factions', label: 'Factions & Market', icon: Globe2 },
@@ -14188,6 +15253,522 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                               </div>
                             ))}
                           </div>
+                        </div>
+                      )}
+                    </div>
+                  </section>
+
+                  {/* ============================================================== */}
+                  {/* WAVE 53 TRACK 2: RIVAL EMPIRE GEOPOLITICS COUNCIL              */}
+                  {/* ============================================================== */}
+                  <section
+                    data-testid="wave53-rival-geopolitics-panel"
+                    className="rounded-2xl bg-[#101824] border border-amber-400/45 p-3.5 space-y-3 min-w-0"
+                  >
+                    {/* Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-amber-300">
+                          <Crown className="w-3.5 h-3.5 shrink-0" />
+                          <span>Rival Empire Geopolitics Council</span>
+                        </div>
+                        <h3 className="rim-display text-base sm:text-lg font-bold text-[#F1EDE2] break-words">
+                          Five Rival Empires, Blocs &amp; Crusade Parley
+                        </h3>
+                        <p className="text-xs text-[#9FB4C2] break-words mt-0.5">
+                          {rivalGeoVm.headline}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          data-testid="wave53-coalition-threat-badge"
+                          className={`px-2.5 py-1 rounded-full text-xs font-extrabold border ${
+                            rivalGeoVm.coalitionThreat >= 50
+                              ? 'bg-rose-950/85 text-rose-200 border-rose-400/60'
+                              : rivalGeoVm.coalitionThreat >= 20
+                                ? 'bg-amber-950/80 text-amber-200 border-amber-400/55'
+                                : 'bg-slate-800/80 text-slate-200 border-slate-600/60'
+                          }`}
+                        >
+                          Coalition Threat {rivalGeoVm.coalitionThreat}%
+                        </span>
+                        <span
+                          data-testid="wave53-deterrence-badge"
+                          className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-950/80 text-emerald-200 border border-emerald-400/55"
+                        >
+                          Deterrence {rivalGeoVm.counterCoalitionDeterrence}%
+                        </span>
+                        {(rivalGeoVm.activeUltimatums.length > 0 ||
+                          rivalGeoVm.activeRaidAlerts.length > 0) && (
+                          <span
+                            data-testid="wave53-crusade-alert-badge"
+                            role="alert"
+                            className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-gradient-to-r from-rose-900/90 to-amber-900/90 text-amber-100 border border-amber-400/65"
+                          >
+                            {rivalGeoVm.activeRaidAlerts.length > 0
+                              ? `${rivalGeoVm.activeRaidAlerts.length} Crusade Raid${rivalGeoVm.activeRaidAlerts.length === 1 ? '' : 's'}`
+                              : `${rivalGeoVm.activeUltimatums.length} Crusade Ultimatum${rivalGeoVm.activeUltimatums.length === 1 ? '' : 's'}`}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Diplomatic Reserves Strip */}
+                    <div
+                      data-testid="wave53-geo-reserves-strip"
+                      className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold min-w-0"
+                    >
+                      <span className="px-2.5 py-1 rounded-full bg-slate-900/85 text-amber-200 border border-amber-400/40">
+                        Silver: {rivalGeoVm.supplies.silver}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-900/85 text-emerald-200 border border-emerald-400/40">
+                        Meals: {rivalGeoVm.supplies.meal}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-900/85 text-sky-200 border border-sky-400/40">
+                        Steel: {rivalGeoVm.supplies.steel}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full bg-slate-900/85 text-indigo-200 border border-indigo-400/40">
+                        Knowledge Books: {rivalGeoVm.supplies.books}
+                      </span>
+                      {rivalGeoVm.totalValorPrestige > 0 && (
+                        <span className="px-2.5 py-1 rounded-full bg-amber-950/80 text-amber-200 border border-amber-400/50">
+                          Valor Prestige: {rivalGeoVm.totalValorPrestige}
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Action Feedback Banner */}
+                    {rivalGeoFeedback && (
+                      <div
+                        data-testid="wave53-geo-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+                          rivalGeoFeedback.tone === 'good'
+                            ? 'bg-emerald-950/75 border-emerald-500/55 text-emerald-100'
+                            : rivalGeoFeedback.tone === 'info'
+                              ? 'bg-sky-950/75 border-sky-500/55 text-sky-100'
+                              : 'bg-amber-950/75 border-amber-500/55 text-amber-100'
+                        }`}
+                      >
+                        {rivalGeoFeedback.text}
+                      </div>
+                    )}
+
+                    {/* Day 1-13 Locked Notice */}
+                    {!rivalGeoVm.unlocked && rivalGeoVm.lockedNotice && (
+                      <div
+                        data-testid="wave53-geo-locked-notice"
+                        className="rounded-xl bg-slate-900/85 border border-amber-500/40 px-3 py-2.5 flex items-start gap-2 min-w-0"
+                      >
+                        <Lock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                        <p className="text-xs text-amber-100/95 break-words">
+                          {rivalGeoVm.lockedNotice}
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Active Crusade Raid Alerts */}
+                    {rivalGeoVm.activeRaidAlerts.length > 0 && (
+                      <div
+                        data-testid="wave53-crusade-raids-section"
+                        role="alert"
+                        className="rounded-xl bg-rose-950/55 border border-rose-400/65 p-3 space-y-2 min-w-0"
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-rose-200">
+                          <ShieldAlert className="w-4 h-4 text-amber-300 shrink-0" />
+                          <span>Inbound Crusade Raid Alerts</span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2 min-w-0">
+                          {rivalGeoVm.activeRaidAlerts.map((raid) => (
+                            <div
+                              key={raid.id}
+                              data-testid={`wave53-crusade-raid-card-${raid.id}`}
+                              className="rounded-lg bg-[#191119] border border-rose-400/50 px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0"
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-extrabold text-amber-100 break-words">
+                                  {raid.empireName} Crusade Force · Strength {raid.raidStrength} (Force{' '}
+                                  {raid.raiderForceMultiplier.toFixed(2)}x)
+                                </div>
+                                <p className="text-[11px] text-rose-100/90 break-words">
+                                  {raid.reason}
+                                </p>
+                              </div>
+                              <span className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-amber-950/90 text-amber-200 border border-amber-400/55 self-start sm:self-center shrink-0">
+                                +{raid.valorPrestigeReward} Valor on Survival
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Urgent Crusade Ultimatum Parley Cards */}
+                    {rivalGeoVm.activeUltimatums.length > 0 && (
+                      <div
+                        data-testid="wave53-crusade-ultimatums-section"
+                        className="rounded-xl bg-rose-950/40 border border-amber-400/60 p-3 space-y-2.5 min-w-0"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                            <span>Urgent Crusade Ultimatums</span>
+                          </div>
+                          <span className="text-[11px] font-bold text-rose-200 shrink-0">
+                            Answer before deadline or face full Crusade strength
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2.5 min-w-0">
+                          {rivalGeoVm.activeUltimatums.map((ult) => (
+                            <div
+                              key={ult.id}
+                              data-testid={`wave53-ultimatum-card-${ult.id}`}
+                              className="rounded-xl bg-[#191522] border border-amber-400/55 p-3 space-y-2.5 min-w-0"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                                      {ult.empireName}
+                                    </span>
+                                    <span className="text-[11px] font-semibold text-amber-200 break-words">
+                                      • {ult.ethosLabel}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-rose-100/95 break-words mt-0.5">
+                                    {ult.reason}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                  <span className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-900/90 text-rose-100 border border-rose-400/60">
+                                    Deadline Day {ult.deadlineDay} ({ult.daysRemaining}d left)
+                                  </span>
+                                  <span className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-amber-950/90 text-amber-200 border border-amber-400/50">
+                                    Raid Strength {ult.projectedRaidStrength}
+                                  </span>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+                                <button
+                                  type="button"
+                                  data-testid={`wave53-ultimatum-tribute-${ult.id}`}
+                                  disabled={!ult.canPayTribute}
+                                  title={
+                                    ult.payTributeDisabledReason ??
+                                    `Pay Tribute to ${ult.empireName} (${ult.tributeCostLabel})`
+                                  }
+                                  onClick={() => handleWave53ResolveUltimatum(ult.id, 'pay_tribute')}
+                                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/60 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>Pay Tribute</span>
+                                  <span className="text-[10px] font-semibold break-words">
+                                    {ult.payTributeDisabledReason ?? ult.tributeCostLabel}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`wave53-ultimatum-summit-${ult.id}`}
+                                  disabled={!ult.canSummitParley}
+                                  title={
+                                    ult.summitParleyDisabledReason ??
+                                    `Summit Parley with ${ult.empireName} (${ult.summitCostLabel})`
+                                  }
+                                  onClick={() =>
+                                    handleWave53ResolveUltimatum(ult.id, 'summit_parley')
+                                  }
+                                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-emerald-900/85 hover:bg-emerald-800/90 border border-emerald-400/60 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>Summit Parley</span>
+                                  <span className="text-[10px] font-semibold break-words">
+                                    {ult.summitParleyDisabledReason ?? ult.summitCostLabel}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`wave53-ultimatum-defy-${ult.id}`}
+                                  disabled={!ult.canDefyCrusade}
+                                  title={
+                                    ult.defyDisabledReason ??
+                                    `Defy ${ult.empireName} Crusade for +${ult.valorPrestigeOnSurvival} Valor Prestige on survival`
+                                  }
+                                  onClick={() => handleWave53ResolveUltimatum(ult.id, 'defy_crusade')}
+                                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-rose-900/85 hover:bg-rose-800/90 border border-rose-400/65 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>Defy Crusade</span>
+                                  <span className="text-[10px] font-semibold break-words">
+                                    {ult.defyDisabledReason ??
+                                      `Full Raid · +${ult.valorPrestigeOnSurvival} Valor`}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Active Ideoligion Missionary Waves */}
+                    {rivalGeoVm.activeMissionaries.length > 0 && (
+                      <div
+                        data-testid="wave53-missionary-waves-section"
+                        className="rounded-xl bg-[#0F1724] border border-indigo-400/45 p-3 space-y-2.5 min-w-0"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-indigo-200">
+                            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                            <span>Active Ideoligion Missionary Waves</span>
+                          </div>
+                          <span className="text-[11px] font-bold text-slate-300 shrink-0">
+                            {rivalGeoVm.activeMissionaries.length} envoy delegation
+                            {rivalGeoVm.activeMissionaries.length === 1 ? '' : 's'} at camp
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 min-w-0">
+                          {rivalGeoVm.activeMissionaries.map((wave) => (
+                            <div
+                              key={wave.id}
+                              data-testid={`wave53-missionary-card-${wave.id}`}
+                              className="rounded-xl bg-[#141F2E] border border-indigo-400/35 p-3 space-y-2 min-w-0"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                                <div className="min-w-0">
+                                  <div className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                    {wave.empireName} Missionaries · {wave.ethosLabel}
+                                  </div>
+                                  <p className="text-[11px] text-indigo-100/90 break-words">
+                                    Doctrine Debate: {wave.doctrineTheme} (Intensity {wave.intensity}
+                                    /3)
+                                  </p>
+                                </div>
+                                <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-indigo-950/85 text-indigo-200 border border-indigo-400/50 self-start sm:self-center shrink-0">
+                                  {wave.daysRemaining}d remaining
+                                </span>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                                <button
+                                  type="button"
+                                  data-testid={`wave53-missionary-debate-${wave.empireId}`}
+                                  disabled={!wave.canCounterDebate}
+                                  title={
+                                    wave.disabledReason ??
+                                    `Dispatch Counter-Debate Scholars against ${wave.empireName} (${wave.counterCostLabel})`
+                                  }
+                                  onClick={() =>
+                                    handleWave53CounterMissionary(wave.empireId, 'counter_debate')
+                                  }
+                                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-indigo-900/85 hover:bg-indigo-800/90 border border-indigo-400/60 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>Counter-Debate Scholars</span>
+                                  <span className="text-[10px] font-semibold break-words">
+                                    {wave.disabledReason ?? wave.counterCostLabel}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  data-testid={`wave53-missionary-dialogue-${wave.empireId}`}
+                                  disabled={!wave.canTolerateIntegrate}
+                                  title={
+                                    wave.disabledReason ??
+                                    `Host Open Creed Dialogue with ${wave.empireName} (${wave.counterCostLabel})`
+                                  }
+                                  onClick={() =>
+                                    handleWave53CounterMissionary(
+                                      wave.empireId,
+                                      'tolerate_integrate'
+                                    )
+                                  }
+                                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-sky-900/80 hover:bg-sky-800/90 border border-sky-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>Open Creed Dialogue</span>
+                                  <span className="text-[10px] font-semibold break-words">
+                                    {wave.disabledReason ?? `${wave.counterCostLabel} · Warm Ties`}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Active Blocs & Coalitions */}
+                    {rivalGeoVm.blocs.length > 0 && (
+                      <div
+                        data-testid="wave53-blocs-section"
+                        className="rounded-xl bg-[#0F1724] border border-slate-700/75 p-3 space-y-2 min-w-0"
+                      >
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-sky-200">
+                          <HeartHandshake className="w-3.5 h-3.5 shrink-0" />
+                          <span>Regional Blocs &amp; Coalitions</span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                          {rivalGeoVm.blocs.map((bloc) => (
+                            <div
+                              key={bloc.id}
+                              data-testid={`wave53-bloc-card-${bloc.id}`}
+                              className={`rounded-lg border px-3 py-2 space-y-1 min-w-0 ${
+                                bloc.kind === 'anti_colony_coalition'
+                                  ? 'bg-rose-950/35 border-rose-400/50'
+                                  : bloc.kind === 'counter_coalition'
+                                    ? 'bg-emerald-950/35 border-emerald-400/50'
+                                    : 'bg-[#141F2E] border-slate-700/70'
+                              }`}
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                                <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                  {bloc.name}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-slate-900/85 text-slate-200 border border-slate-600/60 self-start sm:self-center shrink-0">
+                                  {bloc.kindLabel}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-[#B3C4D0] break-words">
+                                Members: {bloc.memberNames.join(', ')} · Formed Day {bloc.formedDay}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Five Living Rival Empires Roster */}
+                    <div
+                      data-testid="wave53-rival-empires-roster"
+                      className="rounded-xl bg-[#0F1724] border border-slate-700/75 p-3 space-y-2.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                            <Globe2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>Five Rival Empires</span>
+                          </div>
+                          <p className="text-[11px] text-[#A9BAC7] break-words mt-0.5">
+                            Convene paid Peace Summits to ease tensions or sign Counter-Coalition
+                            Pacts with friendly empires (+{COUNTER_COALITION_MIN_RELATION} relation).
+                          </p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-slate-900/85 text-slate-200 border border-slate-600/60 self-start sm:self-center shrink-0">
+                          {rivalGeoVm.counterCoalitionCount} Counter-Coalition ·{' '}
+                          {rivalGeoVm.hostileOrCrusadeCount} Hostile
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 min-w-0">
+                        {rivalGeoVm.empires.map((emp) => (
+                          <div
+                            key={emp.id}
+                            data-testid={`wave53-empire-row-${emp.id}`}
+                            className={`rounded-xl border p-3 space-y-2.5 min-w-0 ${
+                              emp.stance === 'crusade' || emp.hasActiveUltimatum
+                                ? 'bg-rose-950/35 border-rose-400/55'
+                                : emp.inCounterCoalition
+                                  ? 'bg-emerald-950/30 border-emerald-400/50'
+                                  : 'bg-[#141F2E] border-slate-700/75'
+                            }`}
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                                    {emp.name}
+                                  </span>
+                                  <span className="text-[11px] font-semibold text-amber-200 break-words">
+                                    • {emp.ethosLabel}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-[#9EB2C0] break-words">
+                                  Capital: {emp.capitalName} · {emp.territoryCount} Territories ·
+                                  Military {emp.militaryStrength}
+                                  {emp.coalitionName ? ` · Bloc: ${emp.coalitionName}` : ''}
+                                  {emp.truceDaysRemaining > 0
+                                    ? ` · Truce ${emp.truceDaysRemaining}d`
+                                    : ''}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-slate-900/85 text-slate-100 border border-slate-600/60">
+                                  Relation {emp.relationLabel}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[11px] font-extrabold border ${
+                                    emp.stance === 'crusade' || emp.stance === 'hostile'
+                                      ? 'bg-rose-950/85 text-rose-200 border-rose-400/60'
+                                      : emp.stance === 'allied' || emp.stance === 'trade_pact'
+                                        ? 'bg-emerald-950/80 text-emerald-200 border-emerald-400/55'
+                                        : 'bg-amber-950/75 text-amber-200 border-amber-400/50'
+                                  }`}
+                                >
+                                  {emp.stanceLabel}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                              <button
+                                type="button"
+                                data-testid={`wave53-peace-summit-${emp.id}`}
+                                disabled={!emp.peaceSummit.canConvene}
+                                title={
+                                  emp.peaceSummit.disabledReason ??
+                                  `Convene Peace Summit with ${emp.name} (${emp.peaceSummit.costLabel})`
+                                }
+                                onClick={() => handleWave53PeaceSummit(emp.id)}
+                                className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                              >
+                                <span>Peace Summit</span>
+                                <span className="text-[10px] font-semibold break-words">
+                                  {emp.peaceSummit.disabledReason ?? emp.peaceSummit.costLabel}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                data-testid={`wave53-counter-coalition-${emp.id}`}
+                                disabled={!emp.counterCoalition.canForge}
+                                title={
+                                  emp.counterCoalition.disabledReason ??
+                                  `Forge Counter-Coalition Pact with ${emp.name} (${emp.counterCoalition.costLabel})`
+                                }
+                                onClick={() => handleWave53ForgeCounterCoalition(emp.id)}
+                                className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-emerald-900/80 hover:bg-emerald-800/90 border border-emerald-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                              >
+                                <span>
+                                  {emp.counterCoalition.alreadyMember
+                                    ? 'Counter-Coalition Partner'
+                                    : 'Counter-Coalition'}
+                                </span>
+                                <span className="text-[10px] font-semibold break-words">
+                                  {emp.counterCoalition.disabledReason ??
+                                    emp.counterCoalition.costLabel}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {rivalGeoVm.recentChronicle.length > 0 && (
+                        <div
+                          data-testid="wave53-geo-chronicle"
+                          className="rounded-xl bg-[#141F2E] border border-slate-700/75 p-2.5 space-y-1 min-w-0"
+                        >
+                          <div className="text-xs font-extrabold text-amber-200">
+                            Geopolitical Dispatches
+                          </div>
+                          {rivalGeoVm.recentChronicle.map((line, idx) => (
+                            <p
+                              key={`geo-ch-${idx}`}
+                              className="text-[11px] text-[#CBD8D9] break-words border-t border-slate-700/50 pt-1 first:border-t-0 first:pt-0"
+                            >
+                              {line}
+                            </p>
+                          ))}
                         </div>
                       )}
                     </div>

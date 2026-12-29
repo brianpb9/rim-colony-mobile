@@ -150,6 +150,39 @@ import {
   type RimQualityTier,
   type TrackedItemCategory,
 } from '../game/production/itemLineage';
+import {
+  canHostTownFestival,
+  createLivingTownMemoirsState,
+  createTownFestivalSupplyPool,
+  deserializeLivingTownMemoirs,
+  getColonistBiography,
+  getFestivalCooldownRemaining,
+  getLivingTownMemoirsSummary,
+  getSeasonalFestivalForSeason,
+  hostTownFestival,
+  listMemorialHallEpitaphs,
+  LIVING_TOWN_MEMOIRS_MAX_SAVE_BYTES,
+  LIVING_TOWN_MEMOIRS_SAVE_VERSION,
+  MAX_LIVING_MEMOIRS,
+  MAX_MEMORIAL_EPITAPHS,
+  MEMOIR_KIND_LABELS,
+  MILESTONE_CEREMONY_IDS,
+  resolveTownSeason,
+  serializeLivingTownMemoirs,
+  TOWN_FESTIVAL_CATALOG,
+  TOWN_FESTIVAL_RESOURCE_KEYS,
+  TOWN_FESTIVAL_RESOURCE_LABELS,
+  TOWN_SEASON_LABELS,
+  type ActiveTownFestival,
+  type ColonistBiographyChapterView,
+  type FestivalSupplyShortfall,
+  type HostTownFestivalErrorCode,
+  type LivingTownMemoirsState,
+  type TownFestivalCost,
+  type TownFestivalId,
+  type TownFestivalResourceKey,
+  type TownSeasonType,
+} from '../game/systems/livingTownMemoirs';
 import type {
   BodyPartSlot,
   ColonyMemorial,
@@ -2036,6 +2069,722 @@ export function buildGearMaintenanceUiViewModel(
   };
 }
 
+// ============================================================================
+// Wave 53 Track 2: Colonist Life-Story Memoirs, Memorial Hall & Town Festivals
+// Pure zero-mutation view-model + atomic paid zero-freebie festival hosting
+// with compact ({ v: 1, d, p }) persistence into livingExpansion.townMemoirs.
+// ============================================================================
+
+export const WAVE53_TOWN_MEMOIRS_UNLOCK_DAY = 8;
+const WAVE53_TOWN_MEMOIRS_MAX_WRAPPER_BYTES = LIVING_TOWN_MEMOIRS_MAX_SAVE_BYTES;
+
+interface CompactWave53TownMemoirsWrapper {
+  v: number;
+  d: number;
+  p: Record<string, unknown>;
+}
+
+type StateWithLivingTownMemoirs = GameState & {
+  livingExpansion?: {
+    townMemoirs?: unknown;
+    [key: string]: unknown;
+  };
+};
+
+export interface Wave53FestivalCostItemVm {
+  key: TownFestivalResourceKey;
+  label: string;
+  required: number;
+  available: number;
+  shortfall: number;
+}
+
+export interface Wave53TownFestivalCardVm {
+  id: TownFestivalId;
+  name: string;
+  shortLabel: string;
+  category: 'seasonal' | 'milestone';
+  categoryLabel: string;
+  season: TownSeasonType | null;
+  seasonLabel: string | null;
+  description: string;
+  cost: TownFestivalCost;
+  costItems: Wave53FestivalCostItemVm[];
+  costLabel: string;
+  moraleBoostLabel: string;
+  unityBoostLabel: string;
+  neighborGoodwillLabel: string;
+  cooldownRemaining: number;
+  alreadyHostedThisYear: boolean;
+  canHost: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave53ActiveTownFestivalVm {
+  id: TownFestivalId;
+  name: string;
+  categoryLabel: string;
+  seasonLabel: string;
+  spectacleBanner: string;
+  startedDay: number;
+  endsOnDay: number;
+  attendeeCount: number;
+  attendanceRate: number;
+  moraleBoost: number;
+  unityBoost: number;
+  neighborGoodwillDelta: number;
+  invitedNeighborName: string | null;
+  featuredColonistNames: string[];
+  honoreeNames: string[];
+}
+
+export interface Wave53SelectedMemoirVm {
+  hasMemoir: boolean;
+  colonistId: string;
+  colonistName: string;
+  status: 'living' | 'memorialized';
+  legacyTitle: string;
+  joinedDay: number;
+  lastUpdatedDay: number;
+  honoredDay: number | null;
+  honorsCount: number;
+  chapters: ColonistBiographyChapterView[];
+  notableHonorLabels: string[];
+  epitaph: string | null;
+  narrative: string;
+  emptyNotice: string | null;
+}
+
+export interface Wave53MemorialEpitaphVm {
+  colonistId: string;
+  colonistName: string;
+  legacyTitle: string;
+  joinedDay: number;
+  honoredDay: number;
+  honorsCount: number;
+  notableHonorLabels: string[];
+  epitaph: string;
+}
+
+export interface Wave53TownMemoirsViewModel {
+  isLiveState: boolean;
+  day: number;
+  minUnlockDay: number;
+  unlocked: boolean;
+  daysUntilUnlock: number;
+  lockedNotice: string | null;
+  season: TownSeasonType;
+  seasonLabel: string;
+  year: number;
+  dayInSeason: number;
+  supplies: {
+    meal: number;
+    wood: number;
+    silver: number;
+  };
+  participantCount: number;
+  activeFestival: Wave53ActiveTownFestivalVm | null;
+  currentSeasonFestival: Wave53TownFestivalCardVm;
+  milestoneCeremonies: Wave53TownFestivalCardVm[];
+  totalFestivalsHosted: number;
+  seasonalFestivalsHosted: number;
+  milestoneCeremoniesHosted: number;
+  activeMoraleCapBonus: number;
+  livingMemoirCount: number;
+  maxLivingMemoirs: number;
+  memorialEpitaphCount: number;
+  maxMemorialEpitaphs: number;
+  selectedMemoir: Wave53SelectedMemoirVm;
+  memorialEpitaphs: Wave53MemorialEpitaphVm[];
+  recentChronicle: string[];
+  aiMindDigest: string;
+}
+
+export interface Wave53HostTownFestivalUiActionResult {
+  ok: boolean;
+  errorCode?: HostTownFestivalErrorCode | 'locked_day';
+  festivalId: TownFestivalId;
+  festivalName: string;
+  day: number;
+  season: TownSeasonType;
+  costPaid: TownFestivalCost;
+  shortfalls: readonly FestivalSupplyShortfall[];
+  moraleBoost: number;
+  effectiveMoraleApplied: number;
+  unityBoost: number;
+  neighborGoodwillDelta: number;
+  invitedNeighborName: string | null;
+  attendeeCount: number;
+  attendanceRate: number;
+  activeFestival: ActiveTownFestival | null;
+  persistedBytes: number;
+  summary: string;
+  reason?: string;
+}
+
+function wave53TownSafeNum(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function wave53TownSanitizePlainEnglish(input: string, fallback = ''): string {
+  const cleaned = String(input ?? '')
+    .replace(/\b([a-z][a-z0-9]*)_([a-z0-9_]+)\b/g, (_m, head: string, tail: string) =>
+      `${head} ${tail.replace(/_/g, ' ')}`
+        .split(' ')
+        .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ''))
+        .join(' ')
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+function wave53TownIsSeason(value: unknown): value is TownSeasonType {
+  return value === 'spring' || value === 'summer' || value === 'autumn' || value === 'winter';
+}
+
+function wave53TownDeriveSeed(state: GameState): number {
+  const base = `${state?.colonyName ?? 'Frontier'}|${state?.biome ?? 'temperate'}|${state?.pawns?.length ?? 0}`;
+  return (hashSeed(base) || 5202) >>> 0;
+}
+
+function readExistingWave53TownMemoirsState(
+  state: GameState
+): LivingTownMemoirsState | null {
+  const host = state as StateWithLivingTownMemoirs;
+  const candidate: unknown = host.livingExpansion?.townMemoirs;
+  if (!candidate) return null;
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeLivingTownMemoirs(trimmed);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      try {
+        if (typeof obj.p === 'string') {
+          return deserializeLivingTownMemoirs(obj.p);
+        }
+        if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+          const inner = obj.p as Record<string, unknown>;
+          if (Array.isArray(inner.livingMemoirs) && Array.isArray(inner.memorialHall)) {
+            return deserializeLivingTownMemoirs(
+              serializeLivingTownMemoirs(inner as unknown as LivingTownMemoirsState)
+            );
+          }
+          return deserializeLivingTownMemoirs(JSON.stringify(inner));
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.lm) && Array.isArray(obj.st)) {
+      try {
+        return deserializeLivingTownMemoirs(JSON.stringify(obj));
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.livingMemoirs) && Array.isArray(obj.memorialHall)) {
+      try {
+        return deserializeLivingTownMemoirs(
+          serializeLivingTownMemoirs(obj as unknown as LivingTownMemoirsState)
+        );
+      } catch {
+        return null;
+      }
+    }
+  }
+
+  return null;
+}
+
+function resolveWave53TownEffectiveSeason(
+  state: GameState,
+  existing: LivingTownMemoirsState | null,
+  day: number
+): TownSeasonType {
+  if (existing && existing.day >= day && wave53TownIsSeason(existing.season)) {
+    return existing.season;
+  }
+  if (wave53TownIsSeason(state?.season)) {
+    return state.season;
+  }
+  return resolveTownSeason(day).season;
+}
+
+function buildWave53FallbackTownMemoirsState(
+  state: GameState,
+  day: number,
+  season: TownSeasonType
+): LivingTownMemoirsState {
+  return createLivingTownMemoirsState(wave53TownDeriveSeed(state), day, season);
+}
+
+function readWave53TownFestivalSupplyPool(state: GameState) {
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  return createTownFestivalSupplyPool({
+    meal: wave53TownSafeNum(res.meal, 0),
+    wood: wave53TownSafeNum(res.wood, 0),
+    silver: wave53TownSafeNum(res.silver, 0),
+  });
+}
+
+function readWave53LivingParticipants(
+  state: GameState
+): Array<{ id: string; name: string }> {
+  return (state?.pawns ?? [])
+    .filter((p) => Boolean(p && p.faction === 'colony' && !p.dead))
+    .slice()
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((p) => ({
+      id: p.id,
+      name: wave53TownSanitizePlainEnglish(p.name || 'Frontier Settler', 'Frontier Settler'),
+    }));
+}
+
+function persistWave53TownMemoirsCompact(
+  state: GameState,
+  next: LivingTownMemoirsState
+): number {
+  const payloadObj = JSON.parse(serializeLivingTownMemoirs(next)) as Record<string, unknown>;
+  const wrapped: CompactWave53TownMemoirsWrapper = {
+    v: LIVING_TOWN_MEMOIRS_SAVE_VERSION,
+    d: Math.max(1, Math.floor(next.day)),
+    p: payloadObj,
+  };
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+
+  while (
+    bytes >= WAVE53_TOWN_MEMOIRS_MAX_WRAPPER_BYTES &&
+    Array.isArray(payloadObj.ch) &&
+    payloadObj.ch.length > 0
+  ) {
+    payloadObj.ch.shift();
+    bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  }
+
+  const host = state as StateWithLivingTownMemoirs;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.townMemoirs = wrapped;
+  return bytes;
+}
+
+function recordWave53TownChronicle(
+  state: GameState,
+  title: string,
+  detail: string
+): void {
+  const day = Math.max(1, Math.floor(wave53TownSafeNum(state?.day, 1)));
+  const hour =
+    typeof state?.hour === 'number' && Number.isFinite(state.hour) ? state.hour : 12;
+  const hh = String(Math.floor(hour) % 24).padStart(2, '0');
+  const mm = String(Math.floor((hour % 1) * 60)).padStart(2, '0');
+
+  if (!Array.isArray(state.eventHistory)) state.eventHistory = [];
+  const entryId = `town-${day}-${hashSeed(`${title}:${detail}:${state.eventHistory.length}`) % 99991}`;
+  state.eventHistory.unshift({
+    id: entryId,
+    day,
+    hour,
+    severity: 'good',
+    title,
+    detail,
+  });
+  if (state.eventHistory.length > 60) state.eventHistory.length = 60;
+
+  if (!Array.isArray(state.eventLog)) state.eventLog = [];
+  state.eventLog.unshift(`D${day} ${hh}:${mm} — ${title}: ${detail}`);
+  if (state.eventLog.length > 24) state.eventLog.length = 24;
+
+  if (!Array.isArray(state.worldNews)) state.worldNews = [];
+  const newsLine = `Day ${day}: ${title} — ${detail}`;
+  if (state.worldNews[0] !== newsLine) {
+    state.worldNews.unshift(newsLine);
+    if (state.worldNews.length > 8) state.worldNews.length = 8;
+  }
+}
+
+function buildWave53FestivalCardVm(
+  town: Readonly<LivingTownMemoirsState>,
+  festivalId: TownFestivalId,
+  supplies: Readonly<TownFestivalCost>,
+  participants: ReadonlyArray<{ id: string; name: string }>,
+  day: number,
+  season: TownSeasonType,
+  unlocked: boolean,
+  daysUntilUnlock: number
+): Wave53TownFestivalCardVm {
+  const spec = TOWN_FESTIVAL_CATALOG[festivalId];
+  const costItems: Wave53FestivalCostItemVm[] = TOWN_FESTIVAL_RESOURCE_KEYS.map((key) => {
+    const required = Math.max(0, Math.floor(spec.cost[key]));
+    const available = Math.max(0, Math.floor(supplies[key]));
+    return {
+      key,
+      label: TOWN_FESTIVAL_RESOURCE_LABELS[key],
+      required,
+      available,
+      shortfall: Math.max(0, required - available),
+    };
+  });
+  const costLabel = costItems.map((c) => `${c.required} ${c.label}`).join(', ');
+  const cooldownRemaining = getFestivalCooldownRemaining(town, festivalId, day);
+  const alreadyHostedThisYear =
+    spec.category === 'seasonal' &&
+    town.seasonFestivalsHostedThisYear.includes(spec.id as typeof town.seasonFestivalsHostedThisYear[number]);
+
+  let canHost = false;
+  let disabledReason: string | null = null;
+
+  if (!unlocked) {
+    disabledReason = `Unlocks Day ${WAVE53_TOWN_MEMOIRS_UNLOCK_DAY} (${daysUntilUnlock}d left)`;
+  } else {
+    const preflight = canHostTownFestival(town, festivalId, supplies, {
+      day,
+      season,
+      participants,
+      colonyPopulation: participants.length,
+    });
+    canHost = preflight.canHost;
+    if (!preflight.canHost) {
+      if (preflight.errorCode === 'insufficient_supplies' && preflight.shortfalls.length > 0) {
+        disabledReason = `Need ${preflight.shortfalls.map((s) => `${s.missing} ${s.label}`).join(', ')}`;
+      } else if (preflight.errorCode === 'on_cooldown') {
+        disabledReason = `Cooldown (${preflight.cooldownRemaining}d left)`;
+      } else if (preflight.errorCode === 'festival_already_active') {
+        disabledReason = 'Festival underway today';
+      } else if (preflight.errorCode === 'no_participants') {
+        disabledReason = 'Need at least 1 living colonist';
+      } else {
+        disabledReason = wave53TownSanitizePlainEnglish(preflight.reason, 'Unavailable right now');
+      }
+    }
+  }
+
+  return {
+    id: spec.id,
+    name: spec.name,
+    shortLabel: spec.shortLabel,
+    category: spec.category,
+    categoryLabel: spec.category === 'seasonal' ? 'Seasonal Grand Festival' : 'Milestone Ceremony',
+    season: spec.season,
+    seasonLabel: spec.season ? TOWN_SEASON_LABELS[spec.season] : null,
+    description: wave53TownSanitizePlainEnglish(spec.description),
+    cost: {
+      meal: spec.cost.meal,
+      wood: spec.cost.wood,
+      silver: spec.cost.silver,
+    },
+    costItems,
+    costLabel,
+    moraleBoostLabel: `+${spec.baseMoraleBoost} Mood`,
+    unityBoostLabel: `+${spec.baseUnityBoost} Unity`,
+    neighborGoodwillLabel: `+${spec.neighborGoodwillBoost} Neighbor Goodwill`,
+    cooldownRemaining,
+    alreadyHostedThisYear,
+    canHost,
+    disabledReason,
+  };
+}
+
+export function buildWave53TownMemoirsViewModel(
+  state: GameState,
+  colonistId: string
+): Wave53TownMemoirsViewModel {
+  const existing = readExistingWave53TownMemoirsState(state);
+  const isLiveState = existing !== null;
+  const day = Math.max(1, Math.floor(wave53TownSafeNum(state?.day, existing?.day ?? 1)));
+  const effectiveSeason = resolveWave53TownEffectiveSeason(state, existing, day);
+  const cal = resolveTownSeason(day, effectiveSeason);
+  const town = existing ?? buildWave53FallbackTownMemoirsState(state, day, cal.season);
+
+  const unlocked = day >= WAVE53_TOWN_MEMOIRS_UNLOCK_DAY;
+  const daysUntilUnlock = unlocked ? 0 : Math.max(1, WAVE53_TOWN_MEMOIRS_UNLOCK_DAY - day);
+  const lockedNotice = unlocked
+    ? null
+    : `Town Life Memoirs & Seasonal Grand Festivals unlock on Day ${WAVE53_TOWN_MEMOIRS_UNLOCK_DAY} (${daysUntilUnlock} day${daysUntilUnlock === 1 ? '' : 's'} remaining). Gather Meals, Wood, and Silver as your colonists begin recording frontier chapters.`;
+
+  const supplies = readWave53TownFestivalSupplyPool(state);
+  const participants = readWave53LivingParticipants(state);
+  const summary = getLivingTownMemoirsSummary(town);
+
+  const bio = getColonistBiography(town, colonistId);
+  const fallbackPawn = (state?.pawns ?? []).find((p) => p && p.id === colonistId);
+  const fallbackMemorial = (state?.memorials ?? []).find((m) => m && m.id === colonistId);
+  const fallbackName = wave53TownSanitizePlainEnglish(
+    fallbackPawn?.name ?? fallbackMemorial?.name ?? 'Frontier Settler',
+    'Frontier Settler'
+  );
+
+  const selectedMemoir: Wave53SelectedMemoirVm = bio
+    ? {
+        hasMemoir: true,
+        colonistId: bio.colonistId,
+        colonistName: wave53TownSanitizePlainEnglish(bio.colonistName, fallbackName),
+        status: bio.status,
+        legacyTitle: wave53TownSanitizePlainEnglish(bio.legacyTitle, 'Frontier Settler'),
+        joinedDay: bio.joinedDay,
+        lastUpdatedDay: bio.lastUpdatedDay,
+        honoredDay: bio.honoredDay,
+        honorsCount: bio.honorsCount,
+        chapters: bio.chapters.map((ch) => ({
+          kind: ch.kind,
+          label: wave53TownSanitizePlainEnglish(ch.label, MEMOIR_KIND_LABELS[ch.kind]),
+          day: ch.day,
+          detail: wave53TownSanitizePlainEnglish(ch.detail),
+        })),
+        notableHonorLabels: bio.notableHonorLabels.map((lbl) =>
+          wave53TownSanitizePlainEnglish(lbl)
+        ),
+        epitaph: bio.epitaph ? wave53TownSanitizePlainEnglish(bio.epitaph) : null,
+        narrative: wave53TownSanitizePlainEnglish(bio.narrative),
+        emptyNotice: null,
+      }
+    : {
+        hasMemoir: false,
+        colonistId,
+        colonistName: fallbackName,
+        status: fallbackPawn?.dead || fallbackMemorial ? 'memorialized' : 'living',
+        legacyTitle: 'Frontier Settler',
+        joinedDay: Math.max(1, Math.floor(wave53TownSafeNum(fallbackPawn?.lifeStats?.joinedDay, 1))),
+        lastUpdatedDay: day,
+        honoredDay: null,
+        honorsCount: 0,
+        chapters: [],
+        notableHonorLabels: [],
+        epitaph: null,
+        narrative: '',
+        emptyNotice: !unlocked
+          ? `Life-story memoir chapters begin recording on Day ${WAVE53_TOWN_MEMOIRS_UNLOCK_DAY} as ${fallbackName} earns frontier milestones.`
+          : `No memoir chapters inscribed yet for ${fallbackName}. Future arrivals, graduations, weddings, masterworks, and battle honors will be chronicled here.`,
+      };
+
+  const memorialEpitaphs: Wave53MemorialEpitaphVm[] = listMemorialHallEpitaphs(town).map((ep) => ({
+    colonistId: ep.colonistId,
+    colonistName: wave53TownSanitizePlainEnglish(ep.colonistName, 'Fallen Settler'),
+    legacyTitle: wave53TownSanitizePlainEnglish(ep.legacyTitle, 'Honored Settler'),
+    joinedDay: ep.joinedDay,
+    honoredDay: ep.honoredDay,
+    honorsCount: ep.honorsCount,
+    notableHonorLabels: ep.notableKinds.map((k) => MEMOIR_KIND_LABELS[k]),
+    epitaph: wave53TownSanitizePlainEnglish(ep.epitaph),
+  }));
+
+  const rawActive =
+    town.activeFestival && town.activeFestival.endsOnDay >= day ? town.activeFestival : null;
+  const activeFestival: Wave53ActiveTownFestivalVm | null = rawActive
+    ? {
+        id: rawActive.id,
+        name: wave53TownSanitizePlainEnglish(rawActive.name),
+        categoryLabel:
+          rawActive.category === 'seasonal' ? 'Seasonal Grand Festival' : 'Milestone Ceremony',
+        seasonLabel: TOWN_SEASON_LABELS[rawActive.season],
+        spectacleBanner: wave53TownSanitizePlainEnglish(rawActive.spectacleBanner),
+        startedDay: rawActive.startedDay,
+        endsOnDay: rawActive.endsOnDay,
+        attendeeCount: rawActive.attendeeCount,
+        attendanceRate: rawActive.attendanceRate,
+        moraleBoost: rawActive.moraleBoost,
+        unityBoost: rawActive.unityBoost,
+        neighborGoodwillDelta: rawActive.neighborGoodwillDelta,
+        invitedNeighborName: rawActive.invitedNeighborName
+          ? wave53TownSanitizePlainEnglish(rawActive.invitedNeighborName)
+          : null,
+        featuredColonistNames: rawActive.featuredColonistNames.map((n) =>
+          wave53TownSanitizePlainEnglish(n)
+        ),
+        honoreeNames: rawActive.honoreeNames.map((n) => wave53TownSanitizePlainEnglish(n)),
+      }
+    : null;
+
+  const currentSeasonalId = getSeasonalFestivalForSeason(cal.season);
+  const currentSeasonFestival = buildWave53FestivalCardVm(
+    town,
+    currentSeasonalId,
+    supplies,
+    participants,
+    day,
+    cal.season,
+    unlocked,
+    daysUntilUnlock
+  );
+
+  const milestoneCeremonies = MILESTONE_CEREMONY_IDS.map((ceremonyId) =>
+    buildWave53FestivalCardVm(
+      town,
+      ceremonyId,
+      supplies,
+      participants,
+      day,
+      cal.season,
+      unlocked,
+      daysUntilUnlock
+    )
+  );
+
+  return {
+    isLiveState,
+    day,
+    minUnlockDay: WAVE53_TOWN_MEMOIRS_UNLOCK_DAY,
+    unlocked,
+    daysUntilUnlock,
+    lockedNotice,
+    season: cal.season,
+    seasonLabel: cal.seasonLabel,
+    year: cal.year,
+    dayInSeason: cal.dayInSeason,
+    supplies: {
+      meal: supplies.meal,
+      wood: supplies.wood,
+      silver: supplies.silver,
+    },
+    participantCount: participants.length,
+    activeFestival,
+    currentSeasonFestival,
+    milestoneCeremonies,
+    totalFestivalsHosted: summary.totalFestivalsHosted,
+    seasonalFestivalsHosted: summary.seasonalFestivalsHosted,
+    milestoneCeremoniesHosted: summary.milestoneCeremoniesHosted,
+    activeMoraleCapBonus: summary.activeMoraleCapBonus,
+    livingMemoirCount: summary.livingMemoirCount,
+    maxLivingMemoirs: MAX_LIVING_MEMOIRS,
+    memorialEpitaphCount: summary.memorialEpitaphCount,
+    maxMemorialEpitaphs: MAX_MEMORIAL_EPITAPHS,
+    selectedMemoir,
+    memorialEpitaphs,
+    recentChronicle: summary.recentChronicle
+      .slice(-3)
+      .reverse()
+      .map((line) => wave53TownSanitizePlainEnglish(line)),
+    aiMindDigest: wave53TownSanitizePlainEnglish(summary.aiMindDigest),
+  };
+}
+
+export function executeWave53HostTownFestival(
+  state: GameState,
+  festivalId: TownFestivalId,
+  opts: { honoreeName?: string; inviteNeighbors?: boolean } = {}
+): Wave53HostTownFestivalUiActionResult {
+  const existing = readExistingWave53TownMemoirsState(state);
+  const day = Math.max(1, Math.floor(wave53TownSafeNum(state?.day, existing?.day ?? 1)));
+  const effectiveSeason = resolveWave53TownEffectiveSeason(state, existing, day);
+  const cal = resolveTownSeason(day, effectiveSeason);
+  const spec = TOWN_FESTIVAL_CATALOG[festivalId];
+  const festivalName = spec ? spec.name : 'Unknown Festival';
+
+  if (day < WAVE53_TOWN_MEMOIRS_UNLOCK_DAY) {
+    const daysLeft = Math.max(1, WAVE53_TOWN_MEMOIRS_UNLOCK_DAY - day);
+    const reason = `Town Festivals unlock on Day ${WAVE53_TOWN_MEMOIRS_UNLOCK_DAY} (${daysLeft} day${daysLeft === 1 ? '' : 's'} remaining).`;
+    return {
+      ok: false,
+      errorCode: 'locked_day',
+      festivalId,
+      festivalName,
+      day,
+      season: cal.season,
+      costPaid: { meal: 0, wood: 0, silver: 0 },
+      shortfalls: [],
+      moraleBoost: 0,
+      effectiveMoraleApplied: 0,
+      unityBoost: 0,
+      neighborGoodwillDelta: 0,
+      invitedNeighborName: null,
+      attendeeCount: 0,
+      attendanceRate: 0,
+      activeFestival: null,
+      persistedBytes: 0,
+      summary: reason,
+      reason,
+    };
+  }
+
+  const working = existing ?? buildWave53FallbackTownMemoirsState(state, day, cal.season);
+  const supplies = readWave53TownFestivalSupplyPool(state);
+  const participants = readWave53LivingParticipants(state);
+  const honorees = opts.honoreeName
+    ? [wave53TownSanitizePlainEnglish(opts.honoreeName)]
+    : undefined;
+
+  const res = hostTownFestival(working, festivalId, supplies, {
+    day,
+    season: cal.season,
+    participants,
+    honorees,
+    colonyPopulation: participants.length,
+    inviteNeighbors: opts.inviteNeighbors !== false,
+    colonyName: wave53TownSanitizePlainEnglish(state?.colonyName || 'Frontier Camp'),
+  });
+
+  const cleanSummary = wave53TownSanitizePlainEnglish(
+    res.chronicleEntry || res.reason,
+    `${festivalName} update.`
+  );
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      errorCode: res.errorCode,
+      festivalId,
+      festivalName: res.festivalName,
+      day,
+      season: res.season,
+      costPaid: { meal: 0, wood: 0, silver: 0 },
+      shortfalls: res.shortfalls,
+      moraleBoost: 0,
+      effectiveMoraleApplied: 0,
+      unityBoost: 0,
+      neighborGoodwillDelta: 0,
+      invitedNeighborName: null,
+      attendeeCount: 0,
+      attendanceRate: 0,
+      activeFestival: res.activeFestival,
+      persistedBytes: 0,
+      summary: cleanSummary,
+      reason: cleanSummary,
+    };
+  }
+
+  // Commit exact atomic supply deductions to state.resources
+  state.resources.meal = Math.max(0, Math.floor(supplies.meal));
+  state.resources.wood = Math.max(0, Math.floor(supplies.wood));
+  state.resources.silver = Math.max(0, Math.floor(supplies.silver));
+
+  const persistedBytes = persistWave53TownMemoirsCompact(state, working);
+  recordWave53TownChronicle(state, `${res.festivalName} Hosted`, cleanSummary);
+
+  return {
+    ok: true,
+    festivalId,
+    festivalName: res.festivalName,
+    day: res.day,
+    season: res.season,
+    costPaid: res.costPaid,
+    shortfalls: [],
+    moraleBoost: res.moraleBoost,
+    effectiveMoraleApplied: res.effectiveMoraleApplied,
+    unityBoost: res.unityBoost,
+    neighborGoodwillDelta: res.neighborGoodwillDelta,
+    invitedNeighborName: res.invitedNeighborName,
+    attendeeCount: res.attendeeCount,
+    attendanceRate: res.attendanceRate,
+    activeFestival: res.activeFestival,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
 export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   state,
   pawnId,
@@ -2055,6 +2804,11 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   const [socialView, setSocialView] = useState<'list' | 'graph'>('list');
   const [showScoreBreakdown, setShowScoreBreakdown] = useState(false);
   const [helmetFeedback, setHelmetFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [townFestivalFeedback, setTownFestivalFeedback] = useState<{
+    tone: 'good' | 'warn';
+    text: string;
+  } | null>(null);
+  const [townMemoirTick, setTownMemoirTick] = useState(0);
 
   useEffect(() => {
     setActiveTab(initialTab ?? 'overview');
@@ -2073,6 +2827,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
       setSelectedPart(getDefaultSelectedLimb(pawn));
     }
     setHelmetFeedback(null);
+    setTownFestivalFeedback(null);
   }, [pawn?.id]);
 
   // Keyboard shortcuts: Escape to close, Left/Right to cycle living colonists
@@ -2156,6 +2911,25 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   const familyLineage = buildPawnFamilyLineageViewModel(state, pawn);
   const armorVm = buildColonistArmorUiViewModel(state, pawn);
   const gearMaintVm = buildGearMaintenanceUiViewModel(state, pawn);
+  const townMemoirsVm = useMemo(
+    () => buildWave53TownMemoirsViewModel(state, pawn.id),
+    [state, pawn.id, townMemoirTick]
+  );
+  const handleHostTownFestival = (festivalId: TownFestivalId) => {
+    const isMilestone = MILESTONE_CEREMONY_IDS.includes(
+      festivalId as (typeof MILESTONE_CEREMONY_IDS)[number]
+    );
+    const res = executeWave53HostTownFestival(state, festivalId, {
+      honoreeName: isMilestone ? pawn.name : undefined,
+      inviteNeighbors: true,
+    });
+    setTownFestivalFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setTownMemoirTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
   const hasMindAlert =
     isAliveColony &&
     (pawn.mood < 35 || pawn.mentalBreakUntil > state.gameTime || soulModel.mind.stress >= 100);
@@ -2618,7 +3392,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 </section>
               )}
               {capacityFirst && <PersonalGoal state={state} pawn={pawn}/>}
-              {import.meta.env.DEV && DevAIInspector && (
+              {import.meta.env?.DEV && DevAIInspector && (
                 <React.Suspense fallback={null}>
                   <DevAIInspector state={state} pawn={pawn} />
                 </React.Suspense>
@@ -3001,6 +3775,33 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     </div>
                   ))}
                 </div>
+              </div>
+
+              {/* Wave 53 Quick Jump: Life-Story Memoirs & Town Festivals */}
+              <div
+                data-testid="wave53-overview-memoir-jump"
+                className="rounded-2xl bg-[#1C282D] border border-[#E8AD55]/35 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 min-w-0"
+              >
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#E8AD55]">
+                    <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                    <span>Colonist Memoirs &amp; Town Festivals</span>
+                  </div>
+                  <p className="text-xs text-[#CBD8D9] break-words mt-0.5">
+                    {townMemoirsVm.activeFestival
+                      ? `${townMemoirsVm.activeFestival.spectacleBanner} underway today (+${townMemoirsVm.activeFestival.moraleBoost} Mood)`
+                      : `${townMemoirsVm.selectedMemoir.legacyTitle} · ${townMemoirsVm.selectedMemoir.honorsCount} Lifetime Honor${townMemoirsVm.selectedMemoir.honorsCount === 1 ? '' : 's'} · ${townMemoirsVm.seasonLabel} Year ${townMemoirsVm.year}`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid="wave53-open-memoirs-tab-btn"
+                  onClick={() => setActiveTab('story')}
+                  className="min-h-[44px] w-full sm:w-auto shrink-0 px-3.5 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>Open Memoirs &amp; Festivals</span>
+                </button>
               </div>
             </>
           )}
@@ -6148,6 +6949,384 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* ============================================================== */}
+              {/* WAVE 53 TRACK 2: COLONIST MEMOIRS, MEMORIAL HALL & FESTIVALS   */}
+              {/* ============================================================== */}
+              <section
+                data-testid="wave53-town-memoirs-panel"
+                className="rounded-2xl bg-[#101824] border border-amber-400/45 p-3.5 space-y-3 min-w-0"
+              >
+                {/* Header */}
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-amber-300">
+                      <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                      <span>Colonist Life-Story Memoirs &amp; Town Festivals</span>
+                    </div>
+                    <h3 className="rim-display text-base sm:text-lg font-bold text-[#F1EDE2] break-words">
+                      {townMemoirsVm.selectedMemoir.colonistName} ·{' '}
+                      {townMemoirsVm.selectedMemoir.legacyTitle}
+                    </h3>
+                    <p className="text-xs text-[#9FB4C2] break-words mt-0.5">
+                      {townMemoirsVm.seasonLabel} Year {townMemoirsVm.year} · Day{' '}
+                      {townMemoirsVm.day} · {townMemoirsVm.livingMemoirCount}/
+                      {townMemoirsVm.maxLivingMemoirs} Living Memoirs
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <span
+                      data-testid="wave53-memoir-honors-badge"
+                      className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-amber-950/85 text-amber-200 border border-amber-400/55"
+                    >
+                      {townMemoirsVm.selectedMemoir.honorsCount} Lifetime Honor
+                      {townMemoirsVm.selectedMemoir.honorsCount === 1 ? '' : 's'}
+                    </span>
+                    <span
+                      data-testid="wave53-season-badge"
+                      className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-indigo-950/80 text-indigo-200 border border-indigo-400/55"
+                    >
+                      {townMemoirsVm.seasonLabel} · Year {townMemoirsVm.year}
+                    </span>
+                    {townMemoirsVm.activeMoraleCapBonus > 0 && (
+                      <span
+                        data-testid="wave53-town-spirit-badge"
+                        className="px-2.5 py-1 rounded-full text-xs font-extrabold bg-emerald-950/80 text-emerald-200 border border-emerald-400/55"
+                      >
+                        Town Spirit +{townMemoirsVm.activeMoraleCapBonus} Mood
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Feedback Banner */}
+                {townFestivalFeedback && (
+                  <div
+                    data-testid="wave53-town-festival-feedback"
+                    className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+                      townFestivalFeedback.tone === 'good'
+                        ? 'bg-emerald-950/75 border-emerald-500/55 text-emerald-100'
+                        : 'bg-amber-950/75 border-amber-500/55 text-amber-100'
+                    }`}
+                  >
+                    {townFestivalFeedback.text}
+                  </div>
+                )}
+
+                {/* Day 1-7 Locked Notice */}
+                {!townMemoirsVm.unlocked && townMemoirsVm.lockedNotice && (
+                  <div
+                    data-testid="wave53-town-locked-notice"
+                    className="rounded-xl bg-slate-900/85 border border-amber-500/40 px-3 py-2.5 flex items-start gap-2 min-w-0"
+                  >
+                    <Lock className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                    <p className="text-xs text-amber-100/95 break-words">
+                      {townMemoirsVm.lockedNotice}
+                    </p>
+                  </div>
+                )}
+
+                {/* PART A: SELECTED COLONIST LIFE-STORY MEMOIR */}
+                <div
+                  data-testid="wave53-colonist-memoir-section"
+                  className="rounded-xl bg-[#0F1724] border border-slate-700/75 p-3 space-y-2.5 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                      <Award className="w-3.5 h-3.5 shrink-0" />
+                      <span>Life-Story Memoir Chapters</span>
+                    </div>
+                    <span className="text-[11px] font-bold text-slate-300 shrink-0">
+                      Joined Day {townMemoirsVm.selectedMemoir.joinedDay} ·{' '}
+                      {townMemoirsVm.selectedMemoir.chapters.length} Recorded Chapter
+                      {townMemoirsVm.selectedMemoir.chapters.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+
+                  {townMemoirsVm.selectedMemoir.hasMemoir ? (
+                    <div className="space-y-2 min-w-0">
+                      {townMemoirsVm.selectedMemoir.narrative && (
+                        <p className="text-xs text-[#CBD8D9] break-words leading-relaxed">
+                          {townMemoirsVm.selectedMemoir.narrative}
+                        </p>
+                      )}
+
+                      {townMemoirsVm.selectedMemoir.notableHonorLabels.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 min-w-0">
+                          {townMemoirsVm.selectedMemoir.notableHonorLabels.map((lbl) => (
+                            <span
+                              key={lbl}
+                              className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-950/80 text-amber-200 border border-amber-400/45"
+                            >
+                              {lbl}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {townMemoirsVm.selectedMemoir.epitaph && (
+                        <div className="rounded-lg bg-[#141F2E] border border-amber-400/40 px-3 py-2 text-xs italic text-amber-100 break-words">
+                          &ldquo;{townMemoirsVm.selectedMemoir.epitaph}&rdquo;
+                        </div>
+                      )}
+
+                      {townMemoirsVm.selectedMemoir.chapters.length > 0 && (
+                        <div
+                          data-testid="wave53-memoir-chapters-list"
+                          className="grid grid-cols-1 gap-2 min-w-0"
+                        >
+                          {townMemoirsVm.selectedMemoir.chapters.map((ch, idx) => (
+                            <div
+                              key={`${ch.kind}-${ch.day}-${idx}`}
+                              className="rounded-lg bg-[#141F2E] border border-slate-700/70 px-3 py-2 space-y-1 min-w-0"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                                <span className="text-xs font-extrabold text-amber-200 break-words">
+                                  {ch.label}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-slate-900/85 text-slate-200 border border-slate-600/60 self-start sm:self-center shrink-0">
+                                  Day {ch.day}
+                                </span>
+                              </div>
+                              <p className="text-xs text-[#F1EDE2] break-words">{ch.detail}</p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="wave53-memoir-empty-state"
+                      className="rounded-lg bg-[#141F2E] border border-slate-700/70 px-3 py-2.5 text-xs text-[#B3C4D0] break-words"
+                    >
+                      {townMemoirsVm.selectedMemoir.emptyNotice}
+                    </div>
+                  )}
+                </div>
+
+                {/* PART B: MEMORIAL HALL EPITAPHS ARCHIVE */}
+                <div
+                  data-testid="wave53-memorial-hall-section"
+                  className="rounded-xl bg-[#0F1724] border border-slate-700/75 p-3 space-y-2.5 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                      <Crown className="w-3.5 h-3.5 shrink-0" />
+                      <span>Memorial Hall Epitaphs</span>
+                    </div>
+                    <span className="text-[11px] font-bold text-slate-300 shrink-0">
+                      {townMemoirsVm.memorialEpitaphCount}/{townMemoirsVm.maxMemorialEpitaphs}{' '}
+                      Inscribed
+                    </span>
+                  </div>
+
+                  {townMemoirsVm.memorialEpitaphs.length > 0 ? (
+                    <div className="grid grid-cols-1 gap-2 min-w-0">
+                      {townMemoirsVm.memorialEpitaphs.map((ep) => (
+                        <div
+                          key={ep.colonistId}
+                          data-testid={`wave53-memorial-epitaph-${ep.colonistId}`}
+                          className="rounded-xl bg-[#141F2E] border border-amber-400/35 p-3 space-y-1.5 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                            <div className="min-w-0">
+                              <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                {ep.colonistName}
+                              </span>
+                              <span className="text-[11px] font-semibold text-amber-200 break-words">
+                                {' '}
+                                · {ep.legacyTitle}
+                              </span>
+                            </div>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-slate-900/85 text-amber-200 border border-amber-400/40 self-start sm:self-center shrink-0">
+                              Day {ep.joinedDay} – Day {ep.honoredDay} · {ep.honorsCount} Honor
+                              {ep.honorsCount === 1 ? '' : 's'}
+                            </span>
+                          </div>
+                          <p className="text-xs italic text-[#F1EDE2]/95 break-words">
+                            &ldquo;{ep.epitaph}&rdquo;
+                          </p>
+                          {ep.notableHonorLabels.length > 0 && (
+                            <div className="flex flex-wrap gap-1 min-w-0">
+                              {ep.notableHonorLabels.map((hl) => (
+                                <span
+                                  key={`${ep.colonistId}-${hl}`}
+                                  className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-900/80 text-slate-200 border border-slate-700/70"
+                                >
+                                  {hl}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="wave53-memorial-hall-empty"
+                      className="rounded-lg bg-[#141F2E] border border-slate-700/70 px-3 py-2.5 text-xs text-[#B3C4D0] break-words"
+                    >
+                      No fallen frontier heroes inscribed in the Memorial Hall yet.
+                    </div>
+                  )}
+                </div>
+
+                {/* PART C: SEASONAL GRAND FESTIVALS & MILESTONE CEREMONIES */}
+                <div
+                  data-testid="wave53-town-festivals-section"
+                  className="rounded-xl bg-[#0F1724] border border-emerald-500/35 p-3 space-y-3 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-emerald-200">
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                        <span>Seasonal Grand Festival &amp; Milestone Ceremonies</span>
+                      </div>
+                      <p className="text-[11px] text-[#A9BAC7] break-words mt-0.5">
+                        Host authentic town celebrations using Meals, Wood, and Silver to raise
+                        colony morale, unity, and neighbor goodwill.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold shrink-0">
+                      <span className="px-2 py-0.5 rounded-full bg-slate-900/85 text-emerald-200 border border-emerald-400/40">
+                        Meals: {townMemoirsVm.supplies.meal}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-slate-900/85 text-amber-200 border border-amber-400/40">
+                        Wood: {townMemoirsVm.supplies.wood}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-slate-900/85 text-sky-200 border border-sky-400/40">
+                        Silver: {townMemoirsVm.supplies.silver}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Active Festival Spectacle Banner */}
+                  {townMemoirsVm.activeFestival && (
+                    <div
+                      data-testid="wave53-active-festival-banner"
+                      className="rounded-xl bg-gradient-to-r from-amber-950/90 via-emerald-950/85 to-indigo-950/85 border border-amber-400/65 p-3 space-y-1.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+                          <Flame className="w-4 h-4 text-amber-300 shrink-0" />
+                          <span>Festival Underway Today</span>
+                        </div>
+                        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-emerald-900/85 text-emerald-100 border border-emerald-400/60 self-start sm:self-center shrink-0">
+                          +{townMemoirsVm.activeFestival.moraleBoost} Mood · +
+                          {townMemoirsVm.activeFestival.unityBoost} Unity
+                        </span>
+                      </div>
+                      <div className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                        {townMemoirsVm.activeFestival.spectacleBanner}
+                      </div>
+                      <p className="text-[11px] text-amber-100/95 break-words">
+                        {townMemoirsVm.activeFestival.attendeeCount} Attendees (
+                        {townMemoirsVm.activeFestival.attendanceRate}% turnout)
+                        {townMemoirsVm.activeFestival.featuredColonistNames.length > 0
+                          ? ` · Led by ${townMemoirsVm.activeFestival.featuredColonistNames.join(', ')}`
+                          : ''}
+                        {townMemoirsVm.activeFestival.invitedNeighborName
+                          ? ` · Guests: ${townMemoirsVm.activeFestival.invitedNeighborName} (+${townMemoirsVm.activeFestival.neighborGoodwillDelta} Goodwill)`
+                          : ''}
+                      </p>
+                    </div>
+                  )}
+
+                  {/* Current Season Grand Festival Card */}
+                  <div
+                    data-testid={`wave53-festival-card-${townMemoirsVm.currentSeasonFestival.id}`}
+                    className="rounded-xl bg-[#141F2E] border border-amber-400/45 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 min-w-0"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                          {townMemoirsVm.currentSeasonFestival.name}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-950/85 text-amber-200 border border-amber-400/50">
+                          {townMemoirsVm.seasonLabel} Grand Festival
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#B3C4D0] break-words">
+                        {townMemoirsVm.currentSeasonFestival.description}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                        <span className="text-amber-200">
+                          Cost: {townMemoirsVm.currentSeasonFestival.costLabel}
+                        </span>
+                        <span className="text-emerald-200">
+                          {townMemoirsVm.currentSeasonFestival.moraleBoostLabel} ·{' '}
+                          {townMemoirsVm.currentSeasonFestival.unityBoostLabel}
+                        </span>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      data-testid={`wave53-host-festival-${townMemoirsVm.currentSeasonFestival.id}`}
+                      disabled={!townMemoirsVm.currentSeasonFestival.canHost}
+                      title={
+                        townMemoirsVm.currentSeasonFestival.disabledReason ??
+                        `Host ${townMemoirsVm.currentSeasonFestival.name} (${townMemoirsVm.currentSeasonFestival.costLabel})`
+                      }
+                      onClick={() =>
+                        handleHostTownFestival(townMemoirsVm.currentSeasonFestival.id)
+                      }
+                      className="min-h-[44px] w-full sm:w-auto sm:min-w-[180px] shrink-0 px-3.5 py-2 rounded-xl bg-emerald-900/85 hover:bg-emerald-800/90 border border-emerald-400/60 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                    >
+                      <span>Host {townMemoirsVm.currentSeasonFestival.shortLabel}</span>
+                      <span className="text-[10px] font-semibold break-words">
+                        {townMemoirsVm.currentSeasonFestival.disabledReason ??
+                          townMemoirsVm.currentSeasonFestival.costLabel}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* 3 Milestone Ceremonies Grid */}
+                  <div
+                    data-testid="wave53-milestone-ceremonies-grid"
+                    className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0"
+                  >
+                    {townMemoirsVm.milestoneCeremonies.map((cer) => (
+                      <div
+                        key={cer.id}
+                        data-testid={`wave53-festival-card-${cer.id}`}
+                        className="rounded-xl bg-[#141F2E] border border-slate-700/75 p-2.5 flex flex-col justify-between gap-2 min-w-0"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                            <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                              {cer.name}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-950/85 text-indigo-200 border border-indigo-400/45 self-start sm:self-center shrink-0">
+                              {cer.moraleBoostLabel}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#9FB4C2] break-words">
+                            {cer.description}
+                          </p>
+                          <div className="text-[11px] text-amber-200 font-semibold break-words">
+                            Cost: {cer.costLabel}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          data-testid={`wave53-host-festival-${cer.id}`}
+                          disabled={!cer.canHost}
+                          title={cer.disabledReason ?? `Host ${cer.name} (${cer.costLabel})`}
+                          onClick={() => handleHostTownFestival(cer.id)}
+                          className="min-h-[44px] w-full px-2.5 py-2 rounded-xl bg-indigo-900/80 hover:bg-indigo-800/90 border border-indigo-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          <span>Host {cer.shortLabel}</span>
+                          <span className="text-[10px] font-semibold break-words">
+                            {cer.disabledReason ?? '1-Tap Ceremony'}
+                          </span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </section>
             </>
           )}
         </div>

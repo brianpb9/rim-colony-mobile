@@ -297,6 +297,10 @@ import { runWave52RivalGeopoliticsTests } from './wave52RivalGeopolitics.test';
 import { runWave52LivingTownMemoirsTests } from './wave52LivingTownMemoirs.test';
 import { runWave52AppNewWorldLaunchTests } from './wave52AppNewWorldLaunch.test';
 import { runWave52AutonomousDistrictScaleTests } from './wave52AutonomousDistrictScale.test';
+import { runWave53LiveGeoTownBridgeTests } from './wave53LiveGeoTownBridge.test';
+import { runWave53GeoMemoirsUiTests } from './wave53GeoMemoirsUi.test';
+import { runWave53RendererFestivalGeoFxTests } from './wave53RendererFestivalGeoFx.test';
+import { runWave53LlmGeoFestivalTests } from './wave53LlmGeoFestival.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6182,6 +6186,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 345 (Wave 52 Seasonal Grand Festivals, Milestone Ceremonies & Colonist Life-Story Memoirs / Memorial Hall Core — Zero Freebies & <2.0KB Save)',fn:async()=>{const r=await runWave52LivingTownMemoirsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 346 (Wave 52 Live Playable New-World Exoplanet Touchdown Pipeline in App.tsx & WorldModal.tsx — All 4 Exoplanets, Save Continuity & >=44px)',fn:async()=>{const r=await runWave52AppNewWorldLaunchTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 347 (Wave 52 Cross-Biome Autonomous Multi-District Civilization Scaling, Thermal/Hydroponics Resilience & Zero-Stall Recovery across Temperate/Tundra/Desert)',fn:async()=>{const r=await runWave52AutonomousDistrictScaleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 348 (Wave 53 Live Rival Empire Geopolitics & Seasonal Town Festivals/Memoirs Bridge + Save Continuity — Day 1-7 Isolation, <105KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave53LiveGeoTownBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 349 (Wave 53 Mobile Rival Geopolitics Council in WorldModal & Colonist Memoirs / Memorial Hall / Town Festivals UI in CharacterProfileModal — >=44px & Zero Mutation)',fn:async()=>{const r=await runWave53GeoMemoirsUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 350 (Wave 53 2.5D Seasonal Grand Festival Parades, Floating Lanterns, Milestone Pavilions & Rival Crusade Banners in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=await runWave53RendererFestivalGeoFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 351 (Wave 53 Leader LLM & Autopilot Proactive Geopolitics Diplomacy & Seasonal Town Festivals in adviser.ts & autoIndustry.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave53LlmGeoFestivalTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

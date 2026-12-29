@@ -21,8 +21,9 @@ import {
   type KitKind, type Pattern, type Tailoring,
 } from './character/wardrobe';
 import { getColonyIndex, isTileEnclosed } from './colonyIndex';
-import { STRUCTURES, TECH_TREE, WEAPONS } from './constants';
+import { SECONDS_PER_DAY, STRUCTURES, TECH_TREE, WEAPONS } from './constants';
 import {
+  addThought,
   applyToolAtTile,
   craftChemfuelAtRefinery,
   craftColonyPowerArmor,
@@ -147,6 +148,35 @@ import {
   type DaughterColonySpecialization,
   type OffworldMigrationState,
 } from './systems/offworldMigration';
+import {
+  DIPLOMATIC_STANCE_LABELS,
+  RIVAL_EMPIRE_CATALOG,
+  RIVAL_GEOPOLITICS_MAX_SAVE_BYTES,
+  RIVAL_GEOPOLITICS_SAVE_VERSION,
+  convenePeaceSummit,
+  createGeopoliticsSupplyPool,
+  createRivalGeopoliticsState,
+  deserializeRivalGeopolitics,
+  dispatchCounterMissionary,
+  serializeRivalGeopolitics,
+  type RivalEmpireId,
+  type RivalGeopoliticsState,
+} from './systems/rivalGeopolitics';
+import {
+  LIVING_TOWN_MEMOIRS_MAX_SAVE_BYTES,
+  LIVING_TOWN_MEMOIRS_SAVE_VERSION,
+  MAX_FESTIVAL_MORALE_BOOST,
+  createLivingTownMemoirsState,
+  createTownFestivalSupplyPool,
+  deserializeLivingTownMemoirs,
+  getSeasonalFestivalForSeason,
+  hostTownFestival,
+  resolveTownSeason,
+  serializeLivingTownMemoirs,
+  type LivingTownMemoirsState,
+  type SeasonalFestivalId,
+  type TownSeasonType,
+} from './systems/livingTownMemoirs';
 import type { GameState, Pawn, Tile, RoleType, StructureType, TechId } from './types';
 
 type Tool=KitKind;
@@ -222,6 +252,8 @@ const civMissionTechCooldown=new WeakMap<GameState,number>();
 const synthKitchenCooldown=new WeakMap<GameState,number>();
 const daughterReinforceCooldown=new WeakMap<GameState,number>();
 const daughterFoundCooldown=new WeakMap<GameState,number>();
+const geoDiplomacyCooldown=new WeakMap<GameState,number>();
+const townFestivalCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -302,6 +334,8 @@ export function releaseIndustry(s:GameState) {
   synthKitchenCooldown.delete(s);
   daughterReinforceCooldown.delete(s);
   daughterFoundCooldown.delete(s);
+  geoDiplomacyCooldown.delete(s);
+  townFestivalCooldown.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -4406,6 +4440,748 @@ export function stepAutopilotDaughterColonyCare(
   }
 }
 
+// ── WAVE 53 TRACK 4: AUTOPILOT PROACTIVE GEOPOLITICS DIPLOMACY & SEASONAL TOWN FESTIVALS ──
+
+export const AUTO_GEO_FESTIVAL_MIN_DAY = 18;
+export const AUTO_GEO_SUMMIT_MAX_DAYS_LEFT = 1;
+export const AUTO_GEO_SUMMIT_MIN_SILVER = 140;
+export const AUTO_GEO_SUMMIT_MIN_MEAL = 28;
+export const AUTO_GEO_MISSIONARY_MIN_SILVER = 100;
+export const AUTO_GEO_BOOK_WOOD_COST = 10;
+export const AUTO_GEO_DIPLOMACY_COOLDOWN_SEC = 60;
+
+export const AUTO_TOWN_FESTIVAL_MOOD_THRESHOLD = 62;
+export const AUTO_TOWN_FESTIVAL_MIN_MEAL = 35;
+export const AUTO_TOWN_FESTIVAL_MIN_WOOD = 90;
+export const AUTO_TOWN_FESTIVAL_MIN_SILVER = 90;
+export const AUTO_TOWN_FESTIVAL_COOLDOWN_SEC = 120;
+const AUTO_WAVE53_COMPACT_TARGET_BYTES = 1400;
+
+export interface AutoGeopoliticsAndFestivalsResult {
+  acted: boolean;
+  kind?: 'peace_summit' | 'counter_missionary' | 'town_festival';
+  empireId?: RivalEmpireId;
+  empireName?: string;
+  festivalId?: SeasonalFestivalId;
+  festivalName?: string;
+  silverSpent?: number;
+  mealSpent?: number;
+  woodSpent?: number;
+  booksSpent?: number;
+  moraleBoost?: number;
+  note?: string;
+  reason?: string;
+}
+
+function resolveAutoTownSeason(s: GameState, day: number): TownSeasonType {
+  if (s.season === 'spring' || s.season === 'summer' || s.season === 'autumn' || s.season === 'winter') {
+    return s.season;
+  }
+  return resolveTownSeason(day).season;
+}
+
+/** Pure read-only decoder of persisted livingExpansion.rivalGeopolitics (zero state mutation). */
+function readAutoGeopoliticsState(s: GameState): {
+  state: RivalGeopoliticsState;
+  persisted: boolean;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 5301));
+  const aug = s as GameState & {
+    livingExpansion?: { rivalGeopolitics?: unknown };
+    wave53RivalGeopolitics?: unknown;
+  };
+  const raw = aug.livingExpansion?.rivalGeopolitics ?? aug.wave53RivalGeopolitics;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return { state: deserializeRivalGeopolitics(raw), persisted: true };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      if (typeof obj.p === 'string') {
+        return { state: deserializeRivalGeopolitics(obj.p), persisted: true };
+      }
+      if (obj.p && typeof obj.p === 'object') {
+        return { state: deserializeRivalGeopolitics(JSON.stringify(obj.p)), persisted: true };
+      }
+    }
+    if (Array.isArray(obj.e) && Array.isArray(obj.st)) {
+      return { state: deserializeRivalGeopolitics(JSON.stringify(obj)), persisted: true };
+    }
+    if (Array.isArray(obj.empires)) {
+      const base = createRivalGeopoliticsState(
+        typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        typeof obj.day === 'number' && Number.isFinite(obj.day)
+          ? Math.max(1, Math.floor(obj.day))
+          : fallbackDay
+      );
+      const merged: RivalGeopoliticsState = {
+        ...base,
+        ...(obj as Partial<RivalGeopoliticsState>),
+        empires: (obj.empires as RivalGeopoliticsState['empires']).map((e) => ({ ...e })),
+        blocs: Array.isArray(obj.blocs)
+          ? (obj.blocs as RivalGeopoliticsState['blocs']).map((b) => ({ ...b, memberIds: [...b.memberIds] }))
+          : [],
+        activeMissionaries: Array.isArray(obj.activeMissionaries)
+          ? (obj.activeMissionaries as RivalGeopoliticsState['activeMissionaries']).map((m) => ({
+              ...m,
+              counterCost: { ...m.counterCost },
+            }))
+          : [],
+        activeUltimatums: Array.isArray(obj.activeUltimatums)
+          ? (obj.activeUltimatums as RivalGeopoliticsState['activeUltimatums']).map((u) => ({
+              ...u,
+              tributeCost: { ...u.tributeCost },
+              summitCost: { ...u.summitCost },
+            }))
+          : [],
+        activeRaidAlerts: Array.isArray(obj.activeRaidAlerts)
+          ? (obj.activeRaidAlerts as RivalGeopoliticsState['activeRaidAlerts']).map((r) => ({ ...r }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as RivalGeopoliticsState['chronicle']).map((c) => ({ ...c }))
+          : [],
+        aiMindLog: Array.isArray(obj.aiMindLog)
+          ? (obj.aiMindLog as RivalGeopoliticsState['aiMindLog']).map((a) => ({ ...a }))
+          : [],
+      };
+      return {
+        state: deserializeRivalGeopolitics(serializeRivalGeopolitics(merged)),
+        persisted: true,
+      };
+    }
+  }
+  return {
+    state: createRivalGeopoliticsState(fallbackSeed, fallbackDay),
+    persisted: false,
+  };
+}
+
+function persistAutoGeopoliticsState(s: GameState, nextSt: RivalGeopoliticsState): void {
+  const payloadObj = JSON.parse(serializeRivalGeopolitics(nextSt)) as Record<string, unknown>;
+  const day = Math.max(1, Math.floor(nextSt.day));
+  const encoder = new TextEncoder();
+  const buildEnvelope = () => ({
+    v: RIVAL_GEOPOLITICS_SAVE_VERSION,
+    d: day,
+    p: payloadObj,
+  });
+
+  let envelope = buildEnvelope();
+  let bytes = encoder.encode(JSON.stringify(envelope)).length;
+  while (bytes > AUTO_WAVE53_COMPACT_TARGET_BYTES && Array.isArray(payloadObj.am) && payloadObj.am.length > 1) {
+    payloadObj.am.shift();
+    envelope = buildEnvelope();
+    bytes = encoder.encode(JSON.stringify(envelope)).length;
+  }
+  while (bytes > AUTO_WAVE53_COMPACT_TARGET_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 1) {
+    payloadObj.ch.shift();
+    envelope = buildEnvelope();
+    bytes = encoder.encode(JSON.stringify(envelope)).length;
+  }
+  while (bytes >= RIVAL_GEOPOLITICS_MAX_SAVE_BYTES && Array.isArray(payloadObj.am) && payloadObj.am.length > 0) {
+    payloadObj.am.shift();
+    envelope = buildEnvelope();
+    bytes = encoder.encode(JSON.stringify(envelope)).length;
+  }
+  while (bytes >= RIVAL_GEOPOLITICS_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    envelope = buildEnvelope();
+    bytes = encoder.encode(JSON.stringify(envelope)).length;
+  }
+
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave53RivalGeopolitics?: unknown;
+  };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.rivalGeopolitics = envelope;
+  if (aug.wave53RivalGeopolitics !== undefined) {
+    aug.wave53RivalGeopolitics = envelope;
+  }
+}
+
+/** Pure read-only decoder of persisted livingExpansion.townMemoirs (zero state mutation). */
+function readAutoTownMemoirsState(s: GameState): {
+  state: LivingTownMemoirsState;
+  persisted: boolean;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 5302));
+  const fallbackSeason = resolveAutoTownSeason(s, fallbackDay);
+  const aug = s as GameState & {
+    livingExpansion?: { townMemoirs?: unknown };
+    wave53TownMemoirs?: unknown;
+  };
+  const raw = aug.livingExpansion?.townMemoirs ?? aug.wave53TownMemoirs;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return { state: deserializeLivingTownMemoirs(raw), persisted: true };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      if (typeof obj.p === 'string') {
+        return { state: deserializeLivingTownMemoirs(obj.p), persisted: true };
+      }
+      if (obj.p && typeof obj.p === 'object') {
+        return { state: deserializeLivingTownMemoirs(JSON.stringify(obj.p)), persisted: true };
+      }
+    }
+    if (Array.isArray(obj.st) && ('af' in obj || Array.isArray(obj.lm))) {
+      return { state: deserializeLivingTownMemoirs(JSON.stringify(obj)), persisted: true };
+    }
+    if (Array.isArray(obj.livingMemoirs)) {
+      const base = createLivingTownMemoirsState(
+        typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        typeof obj.day === 'number' && Number.isFinite(obj.day)
+          ? Math.max(1, Math.floor(obj.day))
+          : fallbackDay,
+        fallbackSeason
+      );
+      const merged: LivingTownMemoirsState = {
+        ...base,
+        ...(obj as Partial<LivingTownMemoirsState>),
+        festivalCooldownUntilDay: {
+          ...(obj.festivalCooldownUntilDay as LivingTownMemoirsState['festivalCooldownUntilDay'] | undefined),
+        },
+        seasonFestivalsHostedThisYear: Array.isArray(obj.seasonFestivalsHostedThisYear)
+          ? [...(obj.seasonFestivalsHostedThisYear as LivingTownMemoirsState['seasonFestivalsHostedThisYear'])]
+          : [],
+        livingMemoirs: (obj.livingMemoirs as LivingTownMemoirsState['livingMemoirs']).map((m) => ({
+          ...m,
+          chapters: Array.isArray(m.chapters) ? m.chapters.map((ch) => ({ ...ch })) : [],
+        })),
+        memorialHall: Array.isArray(obj.memorialHall)
+          ? (obj.memorialHall as LivingTownMemoirsState['memorialHall']).map((m) => ({
+              ...m,
+              notableKinds: Array.isArray(m.notableKinds) ? [...m.notableKinds] : [],
+            }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as LivingTownMemoirsState['chronicle']).map((c) => ({ ...c }))
+          : [],
+      };
+      return {
+        state: deserializeLivingTownMemoirs(serializeLivingTownMemoirs(merged)),
+        persisted: true,
+      };
+    }
+  }
+  return {
+    state: createLivingTownMemoirsState(fallbackSeed, fallbackDay, fallbackSeason),
+    persisted: false,
+  };
+}
+
+function persistAutoTownMemoirsState(s: GameState, nextSt: LivingTownMemoirsState): void {
+  const payloadObj = JSON.parse(serializeLivingTownMemoirs(nextSt)) as Record<string, unknown>;
+  const day = Math.max(1, Math.floor(nextSt.day));
+  const encoder = new TextEncoder();
+  const buildEnvelope = () => ({
+    v: LIVING_TOWN_MEMOIRS_SAVE_VERSION,
+    d: day,
+    p: payloadObj,
+  });
+
+  let envelope = buildEnvelope();
+  let bytes = encoder.encode(JSON.stringify(envelope)).length;
+  while (bytes > AUTO_WAVE53_COMPACT_TARGET_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 1) {
+    payloadObj.ch.shift();
+    envelope = buildEnvelope();
+    bytes = encoder.encode(JSON.stringify(envelope)).length;
+  }
+  while (bytes >= LIVING_TOWN_MEMOIRS_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    envelope = buildEnvelope();
+    bytes = encoder.encode(JSON.stringify(envelope)).length;
+  }
+
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave53TownMemoirs?: unknown;
+  };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.townMemoirs = envelope;
+  if (aug.wave53TownMemoirs !== undefined) {
+    aug.wave53TownMemoirs = envelope;
+  }
+}
+
+/**
+ * Wave 53 Track 4 — Autopilot Proactive Geopolitics Diplomacy & Seasonal Town Festivals.
+ * Strictly Day 1-17 untouched (zero state/resource mutations). Requires Autopilot enabled
+ * (`permitted(s)`), safe home camp (`!unsafe(s)`), no active care (`!s.care?.active`), and
+ * empty `weaponQueue(s)` steel shield:
+ *
+ * - Priority 1 (Day 18+): If an active Crusade Ultimatum has <= 1 day remaining and colony
+ *   has strong reserves (`silver >= 140`, `meal >= 28`), autonomously convenes Peace Summit
+ *   (`convenePeaceSummit`, real cost, atomic rollback, 60s cooldown cleared in `releaseIndustry`)
+ *   — OR if an active Missionary wave exists and `silver >= 100`, autonomously runs
+ *   `dispatchCounterMissionary`.
+ * - Priority 2 (Day 18+): If average awake colonist mood < 62, no festival active today, and
+ *   colony has comfortable surplus (`meal >= 35`, `wood >= 90`, `silver >= 90`), autonomously
+ *   hosts the current season's Grand Festival (`hostTownFestival`, real cost, atomic rollback,
+ *   120s cooldown cleared in `releaseIndustry`) to prevent mental breaks.
+ */
+export function stepAutopilotGeopoliticsAndFestivals(
+  s: GameState
+): AutoGeopoliticsAndFestivalsResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_GEO_FESTIVAL_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (unsafe(s)) {
+    return { acted: false, reason: 'unsafe' };
+  }
+  if (s.care?.active) {
+    return { acted: false, reason: 'care_active' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  const silverBefore = Number(s.resources.silver ?? 0);
+  const mealBefore = Number(s.resources.meal ?? 0);
+  const woodBefore = Number(s.resources.wood ?? 0);
+  const steelBefore = Number(s.resources.steel ?? 0);
+  const availSilver = Math.max(0, Math.floor(silverBefore));
+  const availMeal = Math.max(0, Math.floor(mealBefore));
+  const availWood = Math.max(0, Math.floor(woodBefore));
+  const availSteel = Math.max(0, Math.floor(steelBefore));
+
+  const localCrew = s.pawns.filter(local);
+
+  // Priority 1 (Day 18+): Urgent Crusade Ultimatum (<= 1 day left) or active Missionary wave
+  const readGeo = readAutoGeopoliticsState(s);
+  if (readGeo.persisted) {
+    const geo = readGeo.state;
+    const marchingRaidEmpires = new Set(geo.activeRaidAlerts.map((r) => r.empireId));
+    const urgentUltimatums = [...geo.activeUltimatums]
+      .filter(
+        (u) =>
+          !marchingRaidEmpires.has(u.empireId) &&
+          Math.max(0, u.deadlineDay - dayInt) <= AUTO_GEO_SUMMIT_MAX_DAYS_LEFT
+      )
+      .sort(
+        (a, b) =>
+          a.deadlineDay - b.deadlineDay ||
+          b.projectedRaidStrength - a.projectedRaidStrength ||
+          a.empireId.localeCompare(b.empireId)
+      );
+
+    if (urgentUltimatums.length > 0) {
+      if (s.gameTime < (geoDiplomacyCooldown.get(s) ?? -Infinity)) {
+        return { acted: false, reason: 'cooldown' };
+      }
+      if (availSilver < AUTO_GEO_SUMMIT_MIN_SILVER || availMeal < AUTO_GEO_SUMMIT_MIN_MEAL) {
+        return { acted: false, reason: 'summit_reserve_shortfall' };
+      }
+
+      const targetUlt = urgentUltimatums[0];
+      const pawnSnapshots = localCrew.map((p) => ({
+        pawn: p,
+        mood: p.mood,
+        thoughts: p.thoughts.map((th) => ({ ...th })),
+      }));
+      const aug = s as GameState & {
+        livingExpansion?: Record<string, unknown>;
+        wave53RivalGeopolitics?: unknown;
+      };
+      const prevLivingExisted = Boolean(aug.livingExpansion);
+      const prevGeoEntry = aug.livingExpansion?.rivalGeopolitics;
+      const prevWave53Entry = aug.wave53RivalGeopolitics;
+
+      const rollbackSummit = () => {
+        s.resources.silver = silverBefore;
+        s.resources.meal = mealBefore;
+        s.resources.wood = woodBefore;
+        s.resources.steel = steelBefore;
+        for (const snap of pawnSnapshots) {
+          snap.pawn.mood = snap.mood;
+          snap.pawn.thoughts = snap.thoughts;
+        }
+        if (prevLivingExisted && aug.livingExpansion) {
+          if (prevGeoEntry === undefined) {
+            delete aug.livingExpansion.rivalGeopolitics;
+          } else {
+            aug.livingExpansion.rivalGeopolitics = prevGeoEntry;
+          }
+        } else if (
+          !prevLivingExisted &&
+          aug.livingExpansion &&
+          Object.keys(aug.livingExpansion).length <= 1
+        ) {
+          delete aug.livingExpansion;
+        }
+        if (prevWave53Entry === undefined) {
+          delete aug.wave53RivalGeopolitics;
+        } else {
+          aug.wave53RivalGeopolitics = prevWave53Entry;
+        }
+      };
+
+      try {
+        const supplies = createGeopoliticsSupplyPool({
+          silver: availSilver,
+          meal: availMeal,
+          steel: availSteel,
+          books: Math.floor(availWood / AUTO_GEO_BOOK_WOOD_COST),
+        });
+        const res = convenePeaceSummit(geo, targetUlt.empireId, supplies, dayInt);
+        if (!res.ok) {
+          rollbackSummit();
+          return { acted: false, reason: 'summit_cost_shortfall' };
+        }
+
+        const silverSpent = Math.max(0, Math.floor(res.costPaid.silver ?? 0));
+        const mealSpent = Math.max(0, Math.floor(res.costPaid.meal ?? 0));
+        s.resources.silver = Math.max(0, Math.round((silverBefore - silverSpent) * 100) / 100);
+        s.resources.meal = Math.max(0, Math.round((mealBefore - mealSpent) * 100) / 100);
+
+        persistAutoGeopoliticsState(s, geo);
+
+        if (res.moodDelta > 0) {
+          const moodGain = Math.min(6, Math.floor(res.moodDelta));
+          for (const member of localCrew) {
+            if (member.downed) continue;
+            member.mood = Math.max(0, Math.min(100, Math.round((member.mood ?? 65) + moodGain)));
+            addThought(
+              member,
+              'peace_summit_relief',
+              'Peace Summit Accord',
+              moodGain,
+              SECONDS_PER_DAY * 1.5,
+              s.gameTime
+            );
+          }
+        }
+
+        geoDiplomacyCooldown.set(s, s.gameTime + AUTO_GEO_DIPLOMACY_COOLDOWN_SEC);
+        const empireName = RIVAL_EMPIRE_CATALOG[targetUlt.empireId].name;
+        const stanceLabel = res.newStance ? DIPLOMATIC_STANCE_LABELS[res.newStance] : 'Neutral';
+        const note = `Convened emergency Peace Summit with ${empireName} (${stanceLabel}, -${silverSpent} Silver, -${mealSpent} Meals).`;
+        const leadActor = localCrew.find((p) => !p.downed);
+        if (leadActor && s.living) {
+          emitLiving(s, {
+            kind: 'effect',
+            actor: leadActor.id,
+            plan: `auto-peace-summit-${targetUlt.empireId.replace(/_/g, '-')}-d${dayInt}`,
+            action: 'peace_summit',
+            text: note,
+            x: Math.floor(leadActor.x),
+            y: Math.floor(leadActor.y),
+          });
+        }
+        return {
+          acted: true,
+          kind: 'peace_summit',
+          empireId: targetUlt.empireId,
+          empireName,
+          silverSpent,
+          mealSpent,
+          note,
+        };
+      } catch {
+        rollbackSummit();
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+    }
+
+    const sortedMissionaries = [...geo.activeMissionaries].sort(
+      (a, b) =>
+        a.expiresDay - b.expiresDay || b.intensity - a.intensity || a.id.localeCompare(b.id)
+    );
+    if (sortedMissionaries.length > 0) {
+      if (s.gameTime < (geoDiplomacyCooldown.get(s) ?? -Infinity)) {
+        return { acted: false, reason: 'cooldown' };
+      }
+      if (availSilver < AUTO_GEO_MISSIONARY_MIN_SILVER) {
+        return { acted: false, reason: 'missionary_reserve_shortfall' };
+      }
+
+      const wave = sortedMissionaries[0];
+      const pawnSnapshots = localCrew.map((p) => ({
+        pawn: p,
+        mood: p.mood,
+        thoughts: p.thoughts.map((th) => ({ ...th })),
+      }));
+      const aug = s as GameState & {
+        livingExpansion?: Record<string, unknown>;
+        wave53RivalGeopolitics?: unknown;
+      };
+      const prevLivingExisted = Boolean(aug.livingExpansion);
+      const prevGeoEntry = aug.livingExpansion?.rivalGeopolitics;
+      const prevWave53Entry = aug.wave53RivalGeopolitics;
+
+      const rollbackMissionary = () => {
+        s.resources.silver = silverBefore;
+        s.resources.wood = woodBefore;
+        s.resources.meal = mealBefore;
+        s.resources.steel = steelBefore;
+        for (const snap of pawnSnapshots) {
+          snap.pawn.mood = snap.mood;
+          snap.pawn.thoughts = snap.thoughts;
+        }
+        if (prevLivingExisted && aug.livingExpansion) {
+          if (prevGeoEntry === undefined) {
+            delete aug.livingExpansion.rivalGeopolitics;
+          } else {
+            aug.livingExpansion.rivalGeopolitics = prevGeoEntry;
+          }
+        } else if (
+          !prevLivingExisted &&
+          aug.livingExpansion &&
+          Object.keys(aug.livingExpansion).length <= 1
+        ) {
+          delete aug.livingExpansion;
+        }
+        if (prevWave53Entry === undefined) {
+          delete aug.wave53RivalGeopolitics;
+        } else {
+          aug.wave53RivalGeopolitics = prevWave53Entry;
+        }
+      };
+
+      try {
+        const supplies = createGeopoliticsSupplyPool({
+          silver: availSilver,
+          meal: availMeal,
+          steel: availSteel,
+          books: Math.floor(availWood / AUTO_GEO_BOOK_WOOD_COST),
+        });
+        const res = dispatchCounterMissionary(
+          geo,
+          wave.empireId,
+          supplies,
+          dayInt,
+          'counter_debate'
+        );
+        if (!res.ok) {
+          rollbackMissionary();
+          return { acted: false, reason: 'missionary_cost_shortfall' };
+        }
+
+        const silverSpent = Math.max(0, Math.floor(res.costPaid.silver ?? 0));
+        const booksSpent = Math.max(0, Math.floor(res.costPaid.books ?? 0));
+        const woodSpent = booksSpent * AUTO_GEO_BOOK_WOOD_COST;
+        s.resources.silver = Math.max(0, Math.round((silverBefore - silverSpent) * 100) / 100);
+        if (woodSpent > 0) {
+          s.resources.wood = Math.max(0, Math.round((woodBefore - woodSpent) * 100) / 100);
+        }
+
+        persistAutoGeopoliticsState(s, geo);
+
+        if (res.moodDelta > 0) {
+          const moodGain = Math.min(6, Math.floor(res.moodDelta));
+          for (const member of localCrew) {
+            if (member.downed) continue;
+            member.mood = Math.max(0, Math.min(100, Math.round((member.mood ?? 65) + moodGain)));
+            addThought(
+              member,
+              'counter_missionary_pride',
+              'Scholarly Envoy Debate',
+              moodGain,
+              SECONDS_PER_DAY * 1.5,
+              s.gameTime
+            );
+          }
+        }
+
+        geoDiplomacyCooldown.set(s, s.gameTime + AUTO_GEO_DIPLOMACY_COOLDOWN_SEC);
+        const empireName = RIVAL_EMPIRE_CATALOG[wave.empireId].name;
+        const note = `Dispatched scholars to debate ${empireName} missionaries (-${silverSpent} Silver, -${woodSpent} Wood for ${booksSpent} Book${booksSpent === 1 ? '' : 's'}).`;
+        const leadActor = localCrew.find((p) => !p.downed);
+        if (leadActor && s.living) {
+          emitLiving(s, {
+            kind: 'effect',
+            actor: leadActor.id,
+            plan: `auto-counter-missionary-${wave.empireId.replace(/_/g, '-')}-d${dayInt}`,
+            action: 'counter_missionary',
+            text: note,
+            x: Math.floor(leadActor.x),
+            y: Math.floor(leadActor.y),
+          });
+        }
+        return {
+          acted: true,
+          kind: 'counter_missionary',
+          empireId: wave.empireId,
+          empireName,
+          silverSpent,
+          woodSpent,
+          booksSpent,
+          note,
+        };
+      } catch {
+        rollbackMissionary();
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+    }
+  }
+
+  // Priority 2 (Day 18+): Autonomous Seasonal Grand Festival when average awake colonist mood < 62
+  const awakeCrew = localCrew.filter((p) => !p.downed && p.job.type !== 'sleep');
+  if (awakeCrew.length === 0) {
+    return { acted: false, reason: 'no_awake_colonists' };
+  }
+  const avgMood =
+    awakeCrew.reduce((sum, p) => sum + (Number.isFinite(p.mood) ? p.mood : 65), 0) /
+    awakeCrew.length;
+  if (avgMood >= AUTO_TOWN_FESTIVAL_MOOD_THRESHOLD) {
+    return { acted: false, reason: 'mood_healthy' };
+  }
+
+  const readTown = readAutoTownMemoirsState(s);
+  const town = readTown.state;
+  if (town.activeFestival && town.activeFestival.endsOnDay >= dayInt) {
+    return { acted: false, reason: 'festival_already_active' };
+  }
+  if (s.gameTime < (townFestivalCooldown.get(s) ?? -Infinity)) {
+    return { acted: false, reason: 'cooldown' };
+  }
+  if (
+    availMeal < AUTO_TOWN_FESTIVAL_MIN_MEAL ||
+    availWood < AUTO_TOWN_FESTIVAL_MIN_WOOD ||
+    availSilver < AUTO_TOWN_FESTIVAL_MIN_SILVER
+  ) {
+    return { acted: false, reason: 'festival_reserve_shortfall' };
+  }
+
+  const currentSeason = resolveAutoTownSeason(s, dayInt);
+  const seasonalId = getSeasonalFestivalForSeason(currentSeason);
+
+  const pawnSnapshots = awakeCrew.map((p) => ({
+    pawn: p,
+    mood: p.mood,
+    joy: p.joy,
+    thoughts: p.thoughts.map((th) => ({ ...th })),
+  }));
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave53TownMemoirs?: unknown;
+  };
+  const prevLivingExisted = Boolean(aug.livingExpansion);
+  const prevTownEntry = aug.livingExpansion?.townMemoirs;
+  const prevWave53TownEntry = aug.wave53TownMemoirs;
+
+  const rollbackFestival = () => {
+    s.resources.meal = mealBefore;
+    s.resources.wood = woodBefore;
+    s.resources.silver = silverBefore;
+    for (const snap of pawnSnapshots) {
+      snap.pawn.mood = snap.mood;
+      snap.pawn.joy = snap.joy;
+      snap.pawn.thoughts = snap.thoughts;
+    }
+    if (prevLivingExisted && aug.livingExpansion) {
+      if (prevTownEntry === undefined) {
+        delete aug.livingExpansion.townMemoirs;
+      } else {
+        aug.livingExpansion.townMemoirs = prevTownEntry;
+      }
+    } else if (
+      !prevLivingExisted &&
+      aug.livingExpansion &&
+      Object.keys(aug.livingExpansion).length <= 1
+    ) {
+      delete aug.livingExpansion;
+    }
+    if (prevWave53TownEntry === undefined) {
+      delete aug.wave53TownMemoirs;
+    } else {
+      aug.wave53TownMemoirs = prevWave53TownEntry;
+    }
+  };
+
+  try {
+    const supplies = createTownFestivalSupplyPool({
+      meal: availMeal,
+      wood: availWood,
+      silver: availSilver,
+    });
+    const festRes = hostTownFestival(town, seasonalId, supplies, {
+      day: dayInt,
+      season: currentSeason,
+      participants: awakeCrew.map((p) => ({ id: p.id, name: p.name })),
+      colonyPopulation: localCrew.length,
+      colonyName: s.colonyName,
+    });
+    if (!festRes.ok) {
+      rollbackFestival();
+      return { acted: false, reason: festRes.errorCode ?? 'festival_rejected' };
+    }
+
+    const mealSpent = Math.max(0, Math.floor(festRes.costPaid.meal));
+    const woodSpent = Math.max(0, Math.floor(festRes.costPaid.wood));
+    const silverSpent = Math.max(0, Math.floor(festRes.costPaid.silver));
+
+    s.resources.meal = Math.max(0, Math.round((mealBefore - mealSpent) * 100) / 100);
+    s.resources.wood = Math.max(0, Math.round((woodBefore - woodSpent) * 100) / 100);
+    s.resources.silver = Math.max(0, Math.round((silverBefore - silverSpent) * 100) / 100);
+
+    persistAutoTownMemoirsState(s, town);
+
+    const moraleBoost = Math.min(
+      MAX_FESTIVAL_MORALE_BOOST,
+      Math.max(1, Math.floor(festRes.effectiveMoraleApplied || festRes.moraleBoost))
+    );
+    for (const member of awakeCrew) {
+      member.mood = Math.max(0, Math.min(100, Math.round((member.mood ?? 65) + moraleBoost)));
+      member.joy = Math.max(0, Math.min(100, Math.round((member.joy ?? 75) + 6)));
+      addThought(
+        member,
+        'town_grand_festival',
+        festRes.festivalName,
+        festRes.moraleBoost,
+        SECONDS_PER_DAY * 1.5,
+        s.gameTime
+      );
+    }
+
+    townFestivalCooldown.set(s, s.gameTime + AUTO_TOWN_FESTIVAL_COOLDOWN_SEC);
+    const festivalName = sanitizeAutoPlainEnglish(festRes.festivalName, 40) || 'Grand Festival';
+    const note = `Hosted ${festivalName} to lift colony morale (+${festRes.moraleBoost} mood, -${mealSpent} Meals, -${woodSpent} Wood, -${silverSpent} Silver).`;
+    const leadActor = awakeCrew[0];
+    if (leadActor && s.living) {
+      emitLiving(s, {
+        kind: 'effect',
+        actor: leadActor.id,
+        plan: `auto-town-festival-${seasonalId.replace(/_/g, '-')}-d${dayInt}`,
+        action: 'town_festival',
+        text: note,
+        x: Math.floor(leadActor.x),
+        y: Math.floor(leadActor.y),
+      });
+    }
+    return {
+      acted: true,
+      kind: 'town_festival',
+      festivalId: seasonalId,
+      festivalName,
+      mealSpent,
+      woodSpent,
+      silverSpent,
+      moraleBoost: festRes.moraleBoost,
+      note,
+    };
+  } catch {
+    rollbackFestival();
+    return { acted: false, reason: 'persist_failed_rollback' };
+  }
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -4504,6 +5280,10 @@ export function stepAutoIndustry(s:GameState) {
   const daughterCare=stepAutopilotDaughterColonyCare(s);
   if(daughterCare.acted && daughterCare.note){
     r.note=daughterCare.note;
+  }
+  const geoFest=stepAutopilotGeopoliticsAndFestivals(s);
+  if(geoFest.acted && geoFest.note){
+    r.note=geoFest.note;
   }
   const civMission=stepAutonomousCivilizationMission(s);
   if(civMission.acted && civMission.note){
