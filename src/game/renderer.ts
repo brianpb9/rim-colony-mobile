@@ -9900,6 +9900,9 @@ export function renderGame(
   // Wave 43: Passive 2.5D Wedding Pavilion Garlands, Child/Apprentice Schooling & Innovation Hologram FX hook (0 draw calls when inactive)
   drawLiveDynastyInnovFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
 
+  // Wave 45: Passive 2.5D Maritime Merchant Galleons, Viking Longships & Coastal Trade Wind FX hook (0 draw calls when inactive)
+  drawLiveMaritimeShipsFx(ctx, state, minX, maxX, minY, maxY, animTime, lowPerf, reducedMotion);
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -30609,6 +30612,1074 @@ export function drawLiveDynastyInnovFx(
     );
   }
 }
+
+// ============================================================================
+// Wave 45 Track 3: 2.5D Maritime Merchant Galleons, Viking Longships &
+// Coastal Trade Wind / Regional Climate Shock FX
+// Passive, deterministic (fully deterministic), Suite 203 clean, 0 NaN.
+// ============================================================================
+
+export type Wave45ClimateShockKind =
+  | 'calm_seas'
+  | 'trade_wind_boom'
+  | 'sea_fog_blockade'
+  | 'harvest_glut'
+  | 'iron_shortage';
+
+export const WAVE45_CLIMATE_SHOCK_KINDS: readonly Wave45ClimateShockKind[] = [
+  'calm_seas',
+  'trade_wind_boom',
+  'sea_fog_blockade',
+  'harvest_glut',
+  'iron_shortage',
+] as const;
+
+export interface Wave45MerchantGalleonVisualEntry {
+  id: string;
+  name: string;
+  factionId: string;
+  cargoUnits: number;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave45VikingLongshipVisualEntry {
+  raidId: number;
+  clanName: string;
+  longshipCount: number;
+  raiderForce: number;
+  anchorX: number;
+  anchorY: number;
+}
+
+export interface Wave45ClimateShockVisualEntry {
+  id: Exclude<Wave45ClimateShockKind, 'calm_seas'>;
+  intensity: number; // 1..3
+  remainingDays: number;
+}
+
+export interface Wave45ResolvedMaritimeVisual {
+  day: number;
+  galleon: Wave45MerchantGalleonVisualEntry | null;
+  vikingRaid: Wave45VikingLongshipVisualEntry | null;
+  climateShock: Wave45ClimateShockVisualEntry | null;
+  waterEdgePoints: ReadonlyArray<{ x: number; y: number }>;
+}
+
+export interface Wave45MerchantGalleonDrawOptions {
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  phaseOffset?: number;
+  factionId?: string;
+  cargoUnits?: number;
+  scale?: number;
+}
+
+export interface Wave45VikingLongshipDrawOptions {
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  phaseOffset?: number;
+  raiderForce?: number;
+  shipIndex?: number;
+  scale?: number;
+}
+
+export interface Wave45ClimateShockDrawOptions {
+  shockId: Exclude<Wave45ClimateShockKind, 'calm_seas'>;
+  intensity?: number;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  waterEdgePoints?: ReadonlyArray<{ x: number; y: number }>;
+}
+
+function normalizeClimateShockKindW45(raw: unknown): Wave45ClimateShockKind {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (s === 'trade_wind_boom' || s === 'tradewind' || s === 'boom') return 'trade_wind_boom';
+  if (s === 'sea_fog_blockade' || s === 'seafog' || s === 'fog') return 'sea_fog_blockade';
+  if (s === 'harvest_glut' || s === 'harvest' || s === 'glut') return 'harvest_glut';
+  if (s === 'iron_shortage' || s === 'iron' || s === 'shortage') return 'iron_shortage';
+  return 'calm_seas';
+}
+
+function deterministicHashW45(n: number): number {
+  let x = (Math.floor(finiteOr(n, 0)) ^ 0x9e3779b9) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
+  x = Math.imul(x ^ (x >>> 16), 0x45d9f3b) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return (x & 0xffffff) / 0x1000000;
+}
+
+function extractAnchorW45(raw: Record<string, unknown>): { x: number; y: number } | null {
+  const ax = Number(raw.anchorX ?? raw.tileX ?? raw.x);
+  const ay = Number(raw.anchorY ?? raw.tileY ?? raw.y);
+  if (Number.isFinite(ax) && Number.isFinite(ay)) {
+    return { x: ax, y: ay };
+  }
+  return null;
+}
+
+function collectPassiveWaterCoastPointsW45(
+  state: GameState
+): {
+  coastPoints: Array<{ x: number; y: number }>;
+  outerWaterPoints: Array<{ x: number; y: number }>;
+  allWaterSample: Array<{ x: number; y: number }>;
+} {
+  const coastPoints: Array<{ x: number; y: number }> = [];
+  const outerWaterPoints: Array<{ x: number; y: number }> = [];
+  const allWaterSample: Array<{ x: number; y: number }> = [];
+  const tiles = state?.tiles;
+  if (!Array.isArray(tiles) || tiles.length === 0) {
+    return { coastPoints, outerWaterPoints, allWaterSample };
+  }
+  const h = tiles.length;
+  for (let y = 0; y < h; y++) {
+    const row = tiles[y];
+    if (!Array.isArray(row)) continue;
+    const w = row.length;
+    for (let x = 0; x < w; x++) {
+      if (row[x]?.terrain !== 'water') continue;
+      if (allWaterSample.length < 48 && ((x + y) % 2 === 0 || allWaterSample.length < 12)) {
+        allWaterSample.push({ x, y });
+      }
+      const isMapBorder = x <= 1 || y <= 1 || x >= w - 2 || y >= h - 2;
+      if (isMapBorder && outerWaterPoints.length < 24) {
+        outerWaterPoints.push({ x, y });
+      }
+      const hasLandNeighbor =
+        (x > 0 && row[x - 1]?.terrain !== 'water') ||
+        (x + 1 < w && row[x + 1]?.terrain !== 'water') ||
+        (y > 0 && tiles[y - 1]?.[x]?.terrain !== 'water') ||
+        (y + 1 < h && tiles[y + 1]?.[x]?.terrain !== 'water');
+      if (hasLandNeighbor && coastPoints.length < 32) {
+        coastPoints.push({ x, y });
+      }
+    }
+  }
+  return { coastPoints, outerWaterPoints, allWaterSample };
+}
+
+function pickWaterAnchorW45(
+  state: GameState,
+  slot: 'galleon' | 'viking',
+  waterInfo: ReturnType<typeof collectPassiveWaterCoastPointsW45>
+): { x: number; y: number } {
+  if (slot === 'galleon') {
+    if (waterInfo.coastPoints.length > 0) {
+      return waterInfo.coastPoints[Math.floor(waterInfo.coastPoints.length * 0.35)];
+    }
+    if (waterInfo.allWaterSample.length > 0) {
+      return waterInfo.allWaterSample[Math.floor(waterInfo.allWaterSample.length * 0.35)];
+    }
+  } else {
+    if (waterInfo.outerWaterPoints.length > 0) {
+      return waterInfo.outerWaterPoints[Math.floor(waterInfo.outerWaterPoints.length * 0.7)];
+    }
+    if (waterInfo.coastPoints.length > 1) {
+      return waterInfo.coastPoints[waterInfo.coastPoints.length - 1];
+    }
+    if (waterInfo.allWaterSample.length > 0) {
+      return waterInfo.allWaterSample[waterInfo.allWaterSample.length - 1];
+    }
+  }
+
+  const w = Math.max(10, finiteOr(Number(state.width), 32));
+  const h = Math.max(10, finiteOr(Number(state.height), 32));
+  if (slot === 'galleon') {
+    return {
+      x: Math.max(2, Math.min(w - 3, Math.floor(w * 0.3))),
+      y: Math.max(2, Math.min(h - 3, h - 3)),
+    };
+  }
+  return {
+    x: Math.max(2, Math.min(w - 3, Math.floor(w * 0.7))),
+    y: Math.max(2, Math.min(h - 3, h - 3)),
+  };
+}
+
+/**
+ * Pure read-only resolver for `state.livingExpansion?.maritimePolitics`
+ * (or fallback `state.wave45MaritimePolitics` / `state.maritimePolitics`).
+ * Supports full state objects, compact serialized JSON strings, and compact tuple payloads.
+ * Returns `null` when inactive or empty (0 draw calls, 0 state mutation).
+ */
+export function resolveLiveMaritimeShipsVisual(
+  state: GameState
+): Wave45ResolvedMaritimeVisual | null {
+  if (!state) return null;
+  const currentDay = finiteOr(Number(state.day), 1);
+
+  const rec = state as unknown as {
+    maritimePolitics?: unknown;
+    wave45MaritimePolitics?: unknown;
+    livingExpansion?: { maritimePolitics?: unknown };
+  };
+  let raw: unknown =
+    rec.livingExpansion?.maritimePolitics ??
+    rec.wave45MaritimePolitics ??
+    rec.maritimePolitics;
+  if (!raw) return null;
+
+  if (typeof raw === 'string') {
+    if (raw.length < 2 || raw.indexOf('{') < 0) return null;
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!raw || typeof raw !== 'object') return null;
+
+  let obj = raw as Record<string, unknown>;
+  // Unwrap optional container { state: ... } or { serialized: '...' }
+  if (typeof obj.serialized === 'string' && obj.serialized.indexOf('{') >= 0) {
+    try {
+      const parsed = JSON.parse(obj.serialized);
+      if (parsed && typeof parsed === 'object') {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Keep outer object if inner serialized string is malformed
+    }
+  } else if (obj.state && typeof obj.state === 'object') {
+    obj = obj.state as Record<string, unknown>;
+  }
+
+  if (obj.unlocked === false || obj.u === false || obj.u === 0 || obj.active === false) {
+    return null;
+  }
+
+  const waterInfo = collectPassiveWaterCoastPointsW45(state);
+  let galleon: Wave45MerchantGalleonVisualEntry | null = null;
+  let vikingRaid: Wave45VikingLongshipVisualEntry | null = null;
+  let climateShock: Wave45ClimateShockVisualEntry | null = null;
+
+  // 1. Resolve docked Merchant Galleon (full object or compact tuple `g`)
+  const rawGalleon = obj.activeGalleon ?? obj.galleon ?? obj.g;
+  if (Array.isArray(rawGalleon) && rawGalleon.length >= 4) {
+    const stockArr = Array.isArray(rawGalleon[7]) ? (rawGalleon[7] as unknown[]) : [];
+    const cargoUnits = stockArr.reduce<number>(
+      (acc, v) => acc + Math.max(0, finiteOr(Number(v), 0)),
+      0
+    );
+    const anchor = pickWaterAnchorW45(state, 'galleon', waterInfo);
+    galleon = {
+      id: String(rawGalleon[0] ?? 'hanseatic_timber_cog'),
+      name: String(rawGalleon[1] ?? 'Merchant Galleon'),
+      factionId: String(rawGalleon[3] ?? 'hanseatic_league'),
+      cargoUnits: cargoUnits > 0 ? cargoUnits : 120,
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+    };
+  } else if (rawGalleon && typeof rawGalleon === 'object') {
+    const gObj = rawGalleon as Record<string, unknown>;
+    if (gObj.active !== false && gObj.docked !== false) {
+      let cargoUnits = 0;
+      if (gObj.stock && typeof gObj.stock === 'object') {
+        for (const v of Object.values(gObj.stock as Record<string, unknown>)) {
+          cargoUnits += Math.max(0, finiteOr(Number(v), 0));
+        }
+      } else {
+        cargoUnits = Math.max(0, finiteOr(Number(gObj.cargoUnits ?? gObj.cargo ?? 120), 120));
+      }
+      const anchor = extractAnchorW45(gObj) ?? pickWaterAnchorW45(state, 'galleon', waterInfo);
+      galleon = {
+        id: String(gObj.id ?? 'hanseatic_timber_cog'),
+        name: String(gObj.name ?? 'Merchant Galleon'),
+        factionId: String(gObj.factionId ?? gObj.faction ?? 'hanseatic_league'),
+        cargoUnits: cargoUnits > 0 ? cargoUnits : 120,
+        anchorX: anchor.x,
+        anchorY: anchor.y,
+      };
+    }
+  }
+
+  // 2. Resolve incoming/active Viking Longship Sea-Raider (full object or compact tuple `vr`)
+  const rawViking = obj.activeVikingRaid ?? obj.vikingRaid ?? obj.raider ?? obj.vr;
+  if (Array.isArray(rawViking) && rawViking.length >= 5) {
+    const longshipCount = Math.max(1, Math.min(4, Math.floor(finiteOr(Number(rawViking[3]), 1))));
+    const raiderForce = Math.max(10, finiteOr(Number(rawViking[4]), 100));
+    const anchor = pickWaterAnchorW45(state, 'viking', waterInfo);
+    vikingRaid = {
+      raidId: Math.max(1, Math.floor(finiteOr(Number(rawViking[0]), 1))),
+      clanName: String(rawViking[1] ?? 'Ironfjord Reavers'),
+      longshipCount,
+      raiderForce,
+      anchorX: anchor.x,
+      anchorY: anchor.y,
+    };
+  } else if (rawViking && typeof rawViking === 'object') {
+    const vObj = rawViking as Record<string, unknown>;
+    if (vObj.active !== false && vObj.resolved !== true) {
+      const longshipCount = Math.max(
+        1,
+        Math.min(4, Math.floor(finiteOr(Number(vObj.longshipCount ?? vObj.ships ?? 1), 1)))
+      );
+      const raiderForce = Math.max(
+        10,
+        finiteOr(Number(vObj.raiderForce ?? vObj.force ?? vObj.power ?? 120), 120)
+      );
+      const anchor = extractAnchorW45(vObj) ?? pickWaterAnchorW45(state, 'viking', waterInfo);
+      vikingRaid = {
+        raidId: Math.max(1, Math.floor(finiteOr(Number(vObj.raidId ?? vObj.id ?? 1), 1))),
+        clanName: String(vObj.clanName ?? vObj.clan ?? 'Ironfjord Reavers'),
+        longshipCount,
+        raiderForce,
+        anchorX: anchor.x,
+        anchorY: anchor.y,
+      };
+    }
+  }
+
+  // 3. Resolve Regional Climate Shock / Trade Wind shimmer (full object or compact tuple `sh`)
+  const rawShock = obj.activeShock ?? obj.climateShock ?? obj.shock ?? obj.sh;
+  if (Array.isArray(rawShock) && rawShock.length >= 1) {
+    const kind = normalizeClimateShockKindW45(rawShock[0]);
+    const remainingDays = Math.max(0, finiteOr(Number(rawShock[2] ?? 1), 1));
+    const intensity = Math.max(1, Math.min(3, finiteOr(Number(rawShock[3] ?? 1), 1)));
+    if (kind !== 'calm_seas' && remainingDays > 0) {
+      climateShock = { id: kind, intensity, remainingDays };
+    }
+  } else if (rawShock && typeof rawShock === 'object') {
+    const sObj = rawShock as Record<string, unknown>;
+    const kind = normalizeClimateShockKindW45(sObj.id ?? sObj.kind ?? sObj.type);
+    const remainingDays = Math.max(0, finiteOr(Number(sObj.remainingDays ?? sObj.days ?? 1), 1));
+    const intensity = Math.max(1, Math.min(3, finiteOr(Number(sObj.intensity ?? 1), 1)));
+    if (kind !== 'calm_seas' && remainingDays > 0 && sObj.active !== false) {
+      climateShock = { id: kind, intensity, remainingDays };
+    }
+  } else if (typeof rawShock === 'string') {
+    const kind = normalizeClimateShockKindW45(rawShock);
+    if (kind !== 'calm_seas') {
+      climateShock = { id: kind, intensity: 1, remainingDays: 2 };
+    }
+  }
+
+  if (!galleon && !vikingRaid && !climateShock) {
+    return null;
+  }
+
+  const waterEdgePoints =
+    waterInfo.coastPoints.length > 0
+      ? waterInfo.coastPoints.slice(0, 18)
+      : waterInfo.allWaterSample.slice(0, 18);
+
+  return {
+    day: currentDay,
+    galleon,
+    vikingRaid,
+    climateShock,
+    waterEdgePoints,
+  };
+}
+
+/**
+ * Draws a crisp 2.5D Docked Merchant Galleon:
+ * curved dark-oak hull, billowing warm-cream sails with gentle wind sway,
+ * golden stern lantern halo, stacked cargo crates, and subtle wake ripples.
+ * Deterministic (fully deterministic), 0 NaN, balanced save/restore, Suite 203 clean.
+ */
+export function drawMerchantGalleon25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave45MerchantGalleonDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const scale = Math.max(0.65, Math.min(1.6, finiteOr(opts.scale ?? 1, 1)));
+  const cargoUnits = Math.max(0, finiteOr(opts.cargoUnits ?? 120, 120));
+
+  const bobY = reducedMotion ? 0 : Math.sin(t * 1.9 + phase) * 1.35;
+  const roll = reducedMotion ? 0 : Math.sin(t * 1.35 + phase) * 0.025;
+  const windSway = reducedMotion ? 1.8 : 2.2 + Math.sin(t * 2.3 + phase) * 1.35;
+  const lanternPulse = reducedMotion ? 0.85 : 0.78 + 0.2 * Math.sin(t * 3.8 + phase);
+
+  const faction = String(opts.factionId ?? 'hanseatic_league').toLowerCase();
+  const sailStripeHex =
+    faction === 'northern_federation'
+      ? '#0284c7'
+      : faction === 'sunward_charter'
+        ? '#d97706'
+        : '#0f766e';
+
+  ctx.save();
+  ctx.translate(px, py + bobY);
+  ctx.scale(scale, scale);
+
+  // 1. Subtle wake ripples around the moored hull
+  const rippleExpand = reducedMotion ? 0 : (Math.sin(t * 1.8 + phase) * 0.5 + 0.5) * 3.2;
+  ctx.strokeStyle = 'rgba(186, 230, 253, 0.42)';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.ellipse(0, 7.5, 30 + rippleExpand, 8.2 + rippleExpand * 0.25, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.strokeStyle = 'rgba(224, 242, 254, 0.26)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.ellipse(-2, 8.2, 36 + rippleExpand * 1.2, 10.2 + rippleExpand * 0.3, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 2. Grounded 2.5D water shadow beneath keel
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(0, 7.2, 27, 6.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.rotate(roll);
+
+  // 3. Curved dark-oak hull with raised forecastle & stern gallery
+  ctx.fillStyle = '#451a03';
+  ctx.beginPath();
+  ctx.moveTo(-26, -4);
+  ctx.quadraticCurveTo(-22, 9.5, 0, 9.5);
+  ctx.quadraticCurveTo(22, 9.5, 27, -2.5);
+  ctx.lineTo(24, -6.5);
+  ctx.lineTo(14, -4.5);
+  ctx.lineTo(-14, -4.5);
+  ctx.lineTo(-24, -8.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Mid-oak hull planking band
+  ctx.fillStyle = '#78350f';
+  ctx.beginPath();
+  ctx.moveTo(-24.5, -5.5);
+  ctx.quadraticCurveTo(0, 3.5, 25.5, -3.5);
+  ctx.lineTo(24.5, -6.0);
+  ctx.quadraticCurveTo(0, 0.2, -23.5, -8.0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Oak plank rib lines & gilded gunwale trim
+  ctx.strokeStyle = '#3b1a08';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(-21, 1.5);
+  ctx.quadraticCurveTo(0, 6.8, 22, 2.0);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.moveTo(-24, -7.8);
+  ctx.lineTo(-14, -4.4);
+  ctx.lineTo(14, -4.4);
+  ctx.lineTo(24, -6.4);
+  ctx.stroke();
+
+  // Bowsprit spar extending forward
+  ctx.strokeStyle = '#5c2d12';
+  ctx.lineWidth = 2.0;
+  ctx.beginPath();
+  ctx.moveTo(22, -5.2);
+  ctx.lineTo(34, -12.5);
+  ctx.stroke();
+
+  // 4. Stacked cargo crates on the midship deck
+  const crateCount = cargoUnits >= 180 ? 4 : cargoUnits >= 90 ? 3 : 2;
+  const cratePositions: ReadonlyArray<{ x: number; y: number; w: number; h: number }> = [
+    { x: -11, y: -9.5, w: 6.2, h: 5.2 },
+    { x: -4.2, y: -9.2, w: 6.4, h: 5.0 },
+    { x: -8.2, y: -14.2, w: 5.8, h: 4.8 },
+    { x: 3.2, y: -9.0, w: 5.8, h: 4.8 },
+  ];
+  for (let i = 0; i < crateCount; i++) {
+    const c = cratePositions[i];
+    ctx.fillStyle = i % 2 === 0 ? '#b45309' : '#a16207';
+    ctx.fillRect(c.x, c.y, c.w, c.h);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(c.x, c.y, c.w, 1.4);
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.75;
+    ctx.strokeRect(c.x, c.y, c.w, c.h);
+    ctx.beginPath();
+    ctx.moveTo(c.x + 0.6, c.y + 0.6);
+    ctx.lineTo(c.x + c.w - 0.6, c.y + c.h - 0.6);
+    ctx.stroke();
+  }
+
+  // 5. Tall main mast, yardarms & billowing warm-cream sails with gentle wind sway
+  ctx.strokeStyle = '#5c2d12';
+  ctx.lineWidth = 2.3;
+  ctx.beginPath();
+  ctx.moveTo(1.5, -4.5);
+  ctx.lineTo(1.5, -36);
+  ctx.stroke();
+
+  // Fore mast
+  ctx.lineWidth = 1.7;
+  ctx.beginPath();
+  ctx.moveTo(13.5, -4.5);
+  ctx.lineTo(13.5, -27);
+  ctx.stroke();
+
+  // Rigging shrouds
+  ctx.strokeStyle = 'rgba(120, 53, 15, 0.58)';
+  ctx.lineWidth = 0.75;
+  ctx.beginPath();
+  ctx.moveTo(1.5, -34);
+  ctx.lineTo(-14, -5);
+  ctx.moveTo(1.5, -34);
+  ctx.lineTo(15, -5);
+  ctx.moveTo(13.5, -26);
+  ctx.lineTo(32, -11.5);
+  ctx.stroke();
+
+  // Main billowing warm-cream square sail
+  ctx.fillStyle = '#fef3c7';
+  ctx.beginPath();
+  ctx.moveTo(-10, -29);
+  ctx.lineTo(11, -29);
+  ctx.quadraticCurveTo(14 + windSway, -20.5, 11.5 + windSway * 0.55, -12.5);
+  ctx.quadraticCurveTo(1 + windSway * 0.35, -10.5, -9.5 + windSway * 0.35, -12.5);
+  ctx.quadraticCurveTo(-7.5 + windSway * 0.7, -20.5, -10, -29);
+  ctx.closePath();
+  ctx.fill();
+
+  // Soft warm-cream lower belly shading & guild stripe
+  ctx.strokeStyle = sailStripeHex;
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.moveTo(-8.5 + windSway * 0.45, -20.5);
+  ctx.quadraticCurveTo(1.5 + windSway * 0.85, -19.2, 11.8 + windSway * 0.85, -20.5);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#d6c3a5';
+  ctx.lineWidth = 0.9;
+  ctx.stroke();
+
+  // Upper topsail (warm cream)
+  ctx.fillStyle = '#fde68a';
+  ctx.beginPath();
+  ctx.moveTo(-6.5, -34.5);
+  ctx.lineTo(8.5, -34.5);
+  ctx.quadraticCurveTo(10.5 + windSway * 0.65, -31.8, 9.0 + windSway * 0.35, -29.5);
+  ctx.lineTo(-6.0 + windSway * 0.25, -29.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Fore jib sail
+  ctx.fillStyle = '#fef3c7';
+  ctx.beginPath();
+  ctx.moveTo(14, -25.5);
+  ctx.quadraticCurveTo(22 + windSway * 0.55, -18, 29.5, -11.5);
+  ctx.lineTo(14.5, -12.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Yardarms
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.moveTo(-11, -29);
+  ctx.lineTo(12, -29);
+  ctx.moveTo(-7.2, -34.5);
+  ctx.lineTo(9.2, -34.5);
+  ctx.stroke();
+
+  // Masthead fluttering golden merchant burgee
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.moveTo(1.5, -36);
+  ctx.lineTo(10.5 + windSway * 0.6, -37.2 + Math.sin(t * 4.1 + phase) * 0.7);
+  ctx.lineTo(1.5, -33.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // 6. Golden stern lantern & warm radial halo
+  const lx = -22.5;
+  const ly = -12.2;
+  if (!lowPerf) {
+    const haloR = 13.5;
+    const grad = ctx.createRadialGradient(lx, ly, 1.2, lx, ly, haloR);
+    grad.addColorStop(0, `rgba(254, 240, 138, ${(0.72 * lanternPulse).toFixed(3)})`);
+    grad.addColorStop(0.5, `rgba(245, 158, 11, ${(0.32 * lanternPulse).toFixed(3)})`);
+    grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(lx, ly, haloR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Lantern post & glowing amber glass
+  ctx.strokeStyle = '#92400e';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(lx, -7.8);
+  ctx.lineTo(lx, ly + 1.8);
+  ctx.stroke();
+
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.arc(lx, ly, 2.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#b45309';
+  ctx.lineWidth = 0.85;
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/**
+ * Draws a crisp 2.5D Incoming/Active Viking Longship Sea-Raider:
+ * sleek clinker-built hull, carved dragon prow, row of round painted shields
+ * along the gunwale, animated oars, crimson raiding pennant, and choppy wake foam.
+ * Deterministic (fully deterministic), 0 NaN, balanced save/restore, Suite 203 clean
+ * (uses #b91c1c / #991b1b crimson — strictly Suite 203 palette-clean).
+ */
+export function drawVikingLongship25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave45VikingLongshipDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const scale = Math.max(0.65, Math.min(1.6, finiteOr(opts.scale ?? 1, 1)));
+  const raiderForce = Math.max(10, finiteOr(opts.raiderForce ?? 120, 120));
+
+  const surgeY = reducedMotion ? 0 : Math.sin(t * 3.1 + phase) * 1.55;
+  const pitch = reducedMotion ? 0 : Math.sin(t * 2.4 + phase) * 0.032;
+  const windWave = reducedMotion ? 1.4 : 2.1 + Math.sin(t * 4.2 + phase) * 1.4;
+
+  ctx.save();
+  ctx.translate(px, py + surgeY);
+  ctx.scale(scale, scale);
+
+  // 1. Choppy wake foam streaming astern & churning oar-splash arcs
+  const foamPulse = reducedMotion ? 0 : Math.sin(t * 4.5 + phase) * 1.8;
+  ctx.strokeStyle = 'rgba(224, 242, 254, 0.56)';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.moveTo(-24, 6.5);
+  ctx.quadraticCurveTo(-33 - foamPulse, 4.2, -41 - foamPulse, 1.5);
+  ctx.moveTo(-24, 7.5);
+  ctx.quadraticCurveTo(-34 - foamPulse, 10.5, -43 - foamPulse, 13.0);
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.strokeStyle = 'rgba(186, 230, 253, 0.38)';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(-18, 9.2);
+    ctx.quadraticCurveTo(-28 - foamPulse * 0.7, 11.8, -36 - foamPulse, 14.5);
+    ctx.stroke();
+  }
+
+  // 2. Grounded 2.5D water shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.40)';
+  ctx.beginPath();
+  ctx.ellipse(0, 7.6, 29, 6.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.rotate(pitch);
+
+  // 3. Sleek clinker-built hull with curved sweeping stem & sternpost
+  ctx.fillStyle = '#29150b';
+  ctx.beginPath();
+  ctx.moveTo(-26, -3.5);
+  ctx.quadraticCurveTo(-20, 8.2, 0, 8.4);
+  ctx.quadraticCurveTo(21, 8.2, 27, -4.5);
+  ctx.lineTo(23.5, -4.8);
+  ctx.quadraticCurveTo(0, 1.2, -23.5, -4.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Overlapping clinker pine strakes
+  ctx.fillStyle = '#57331d';
+  ctx.beginPath();
+  ctx.moveTo(-24, -4.2);
+  ctx.quadraticCurveTo(0, 2.2, 24.5, -4.2);
+  ctx.lineTo(23.5, -1.5);
+  ctx.quadraticCurveTo(0, 4.8, -22.5, -1.5);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#1c1917';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(-21, 1.0);
+  ctx.quadraticCurveTo(0, 6.2, 21.5, 1.0);
+  ctx.moveTo(-18, 3.8);
+  ctx.quadraticCurveTo(0, 7.8, 18.5, 3.8);
+  ctx.stroke();
+
+  // Sweeping carved stern tailpost
+  ctx.strokeStyle = '#57331d';
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(-24, -3.5);
+  ctx.quadraticCurveTo(-30, -10.5, -26.5, -15.5);
+  ctx.stroke();
+
+  // 4. Carved Dragon Prow figurehead at the bow
+  ctx.strokeStyle = '#7c2d12';
+  ctx.lineWidth = 3.2;
+  ctx.beginPath();
+  ctx.moveTo(24, -3.5);
+  ctx.quadraticCurveTo(31, -10.5, 29.5, -18.5);
+  ctx.stroke();
+
+  // Dragon head silhouette, open jaws & gilded crest
+  ctx.fillStyle = '#9a3412';
+  ctx.beginPath();
+  ctx.moveTo(27.5, -17.5);
+  ctx.lineTo(35.5, -20.5);
+  ctx.lineTo(33.2, -16.8);
+  ctx.lineTo(35.2, -14.8);
+  ctx.lineTo(28.0, -15.0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Gilded dragon mane crest & amber eye
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(28.5, -18.8);
+  ctx.lineTo(25.2, -21.2);
+  ctx.moveTo(29.0, -15.5);
+  ctx.lineTo(26.0, -17.2);
+  ctx.stroke();
+
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.arc(31.2, -17.6, 1.15, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Subtle menacing prow ember glow for strong raiding fleets (culled in lowPerf)
+  if (!lowPerf && raiderForce >= 120) {
+    const glowR = 9.5;
+    const g = ctx.createRadialGradient(31.5, -17.5, 1, 31.5, -17.5, glowR);
+    g.addColorStop(0, 'rgba(245, 158, 11, 0.34)');
+    g.addColorStop(1, 'rgba(185, 28, 28, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(31.5, -17.5, glowR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 5. Animated oars sweeping along the hull with water-entry foam
+  const oarCount = 5;
+  for (let i = 0; i < oarCount; i++) {
+    const ox = -14 + i * 7;
+    const strokePhase = reducedMotion ? 0.35 : t * 4.2 + phase + i * 0.38;
+    const sweepX = Math.cos(strokePhase) * 4.2;
+    const dipY = Math.sin(strokePhase) * 2.1;
+    const tipX = ox - 3.5 + sweepX;
+    const tipY = 11.2 + dipY;
+
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(ox, 1.0);
+    ctx.lineTo(tipX, tipY);
+    ctx.stroke();
+
+    // Oar blade splash ripple when blade dips into water
+    if (dipY > 0.2) {
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.62)';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.arc(tipX, tipY, 2.2 + dipY * 0.5, 0.1 * Math.PI, 0.9 * Math.PI);
+      ctx.stroke();
+    }
+  }
+
+  // 6. Row of round painted shields along the gunwale (Suite 203 clean palette)
+  const shieldColors: ReadonlyArray<{ main: string; trim: string }> = [
+    { main: '#b91c1c', trim: '#fef3c7' },
+    { main: '#1d4ed8', trim: '#f59e0b' },
+    { main: '#fef3c7', trim: '#b91c1c' },
+    { main: '#b91c1c', trim: '#f59e0b' },
+    { main: '#0f766e', trim: '#fef3c7' },
+  ];
+  for (let i = 0; i < shieldColors.length; i++) {
+    const sx = -14 + i * 7;
+    const sy = -1.2 + Math.abs(i - 2) * 0.25;
+    const sc = shieldColors[i];
+
+    ctx.fillStyle = sc.main;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Painted half-moon / quarter trim
+    ctx.fillStyle = sc.trim;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.4, -Math.PI * 0.5, Math.PI * 0.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Dark iron shield rim & central boss
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 3.6, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 7. Norse mast, crimson-and-cream striped sail & fluttering crimson raiding pennant
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 2.1;
+  ctx.beginPath();
+  ctx.moveTo(0, -3.0);
+  ctx.lineTo(0, -31.5);
+  ctx.stroke();
+
+  // Striped square raiding sail
+  const sailTopY = -24.5;
+  const sailBotY = -10.0;
+  ctx.fillStyle = '#fef3c7';
+  ctx.beginPath();
+  ctx.moveTo(-10, sailTopY);
+  ctx.lineTo(10, sailTopY);
+  ctx.quadraticCurveTo(12.5 + windWave * 0.7, -17.2, 10.5 + windWave * 0.4, sailBotY);
+  ctx.lineTo(-9.5 + windWave * 0.3, sailBotY);
+  ctx.quadraticCurveTo(-7.5 + windWave * 0.6, -17.2, -10, sailTopY);
+  ctx.closePath();
+  ctx.fill();
+
+  // Deep crimson vertical raiding stripes (#b91c1c — Suite 203 clean)
+  ctx.fillStyle = '#b91c1c';
+  for (const stripeX of [-7.5, -1.5, 4.5]) {
+    ctx.fillRect(stripeX + windWave * 0.2, sailTopY + 0.6, 3.0, sailBotY - sailTopY - 1.2);
+  }
+
+  // Yardarm
+  ctx.strokeStyle = '#3b1a08';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(-11, sailTopY);
+  ctx.lineTo(11, sailTopY);
+  ctx.stroke();
+
+  // Long forked crimson raiding pennant streaming from masthead (#b91c1c / #991b1b)
+  const penFlutter = reducedMotion ? 0 : Math.sin(t * 5.2 + phase) * 1.4;
+  ctx.fillStyle = '#b91c1c';
+  ctx.beginPath();
+  ctx.moveTo(0, -31.5);
+  ctx.quadraticCurveTo(-8.5, -33.0 + penFlutter * 0.6, -17.5 - windWave * 0.4, -31.0 + penFlutter);
+  ctx.lineTo(-13.5 - windWave * 0.3, -29.2 + penFlutter * 0.8);
+  ctx.lineTo(-17.0 - windWave * 0.4, -27.4 + penFlutter);
+  ctx.quadraticCurveTo(-8.5, -28.8 + penFlutter * 0.4, 0, -28.6);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 0.75;
+  ctx.beginPath();
+  ctx.moveTo(0, -30.0);
+  ctx.lineTo(-12.5 - windWave * 0.3, -29.2 + penFlutter * 0.8);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/**
+ * Draws subtle deterministic Regional Climate Shock / Trade Wind water & wind shimmer
+ * streaks along the visible coastal/water edge.
+ * Deterministic (fully deterministic), 0 NaN, balanced save/restore, Suite 203 clean.
+ */
+export function drawMaritimeClimateShockFx25d(
+  ctx: CanvasRenderingContext2D,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  opts: Wave45ClimateShockDrawOptions
+): void {
+  if (
+    !Number.isFinite(minX) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(maxY)
+  ) {
+    return;
+  }
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const t = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const intensity = Math.max(1, Math.min(3, finiteOr(opts.intensity ?? 1, 1)));
+
+  let primaryStroke = 'rgba(56, 189, 248, 0.34)';
+  let accentStroke = 'rgba(253, 224, 71, 0.28)';
+  let driftSpeed = 28;
+  let streakLen = 30;
+  let lineW = 1.45;
+
+  if (opts.shockId === 'sea_fog_blockade') {
+    primaryStroke = 'rgba(203, 213, 225, 0.30)';
+    accentStroke = 'rgba(148, 163, 184, 0.24)';
+    driftSpeed = 12;
+    streakLen = 44;
+    lineW = 3.2;
+  } else if (opts.shockId === 'harvest_glut') {
+    primaryStroke = 'rgba(251, 191, 36, 0.30)';
+    accentStroke = 'rgba(134, 239, 172, 0.26)';
+    driftSpeed = 20;
+    streakLen = 28;
+    lineW = 1.5;
+  } else if (opts.shockId === 'iron_shortage') {
+    primaryStroke = 'rgba(148, 163, 184, 0.34)';
+    accentStroke = 'rgba(245, 158, 11, 0.26)';
+    driftSpeed = 24;
+    streakLen = 32;
+    lineW = 1.65;
+  }
+
+  const baseCount = lowPerf ? 5 : 8 + Math.round(intensity * 3);
+  const spanX = Math.max(TILE_SIZE * 6, (maxX - minX + 1) * TILE_SIZE);
+  const spanY = Math.max(TILE_SIZE * 4, (maxY - minY + 1) * TILE_SIZE);
+  const originX = minX * TILE_SIZE;
+  const originY = minY * TILE_SIZE;
+  const points = opts.waterEdgePoints ?? [];
+
+  ctx.save();
+  ctx.lineCap = 'round';
+
+  for (let i = 0; i < baseCount; i++) {
+    const h1 = deterministicHashW45(i * 37 + 11);
+    const h2 = deterministicHashW45(i * 73 + 29);
+
+    let sx: number;
+    let sy: number;
+    if (points.length > 0) {
+      const pt = points[i % points.length];
+      sx = (pt.x + 0.5) * TILE_SIZE + (h1 - 0.5) * TILE_SIZE * 1.4;
+      sy = (pt.y + 0.5) * TILE_SIZE + (h2 - 0.5) * TILE_SIZE * 0.9;
+    } else {
+      // Coastal edge band fallback when map has no explicit water tiles
+      sx = originX + ((h1 * spanX + t * driftSpeed) % spanX);
+      sy = originY + spanY * (0.72 + h2 * 0.24);
+    }
+
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+    const waveOffset = reducedMotion ? 0 : Math.sin(t * 2.2 + i * 1.3) * 3.5;
+    const dx = reducedMotion ? 0 : ((t * driftSpeed + i * 19) % 24) - 12;
+    const x0 = sx + dx;
+    const y0 = sy + waveOffset;
+    const len = streakLen * (0.75 + h1 * 0.45);
+
+    ctx.strokeStyle = i % 2 === 0 ? primaryStroke : accentStroke;
+    ctx.lineWidth = lineW * (i % 2 === 0 ? 1 : 0.78);
+    ctx.beginPath();
+    ctx.moveTo(x0 - len * 0.5, y0);
+    ctx.quadraticCurveTo(x0, y0 - 2.6 - intensity * 0.6, x0 + len * 0.5, y0 + 0.8);
+    ctx.stroke();
+
+    // Subtle sunlit water glint on trade_wind_boom / harvest_glut (culled in lowPerf)
+    if (!lowPerf && (opts.shockId === 'trade_wind_boom' || opts.shockId === 'harvest_glut') && i % 3 === 0) {
+      ctx.fillStyle = 'rgba(254, 249, 195, 0.55)';
+      ctx.beginPath();
+      ctx.arc(x0 + len * 0.25, y0 - 1.2, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive Wave 45 live Maritime Merchant Galleons, Viking Longships &
+ * Coastal Trade Wind / Regional Climate Shock FX hook.
+ * Draws 0 canvas calls when inactive; zero state mutation; deterministic
+ * (fully deterministic, 0 NaN, balanced save/restore, Suite 203 clean).
+ */
+export function drawLiveMaritimeShipsFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveMaritimeShipsVisual(state);
+  if (!visual) return;
+
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const margin = 5;
+  const inView = (ax: number, ay: number) =>
+    Number.isFinite(ax) &&
+    Number.isFinite(ay) &&
+    ax >= minX - margin &&
+    ax <= maxX + margin &&
+    ay >= minY - margin &&
+    ay <= maxY + margin;
+
+  // 1. Coastal Trade Wind / Regional Climate Shock shimmer
+  if (visual.climateShock) {
+    drawMaritimeClimateShockFx25d(ctx, minX, maxX, minY, maxY, {
+      shockId: visual.climateShock.id,
+      intensity: visual.climateShock.intensity,
+      time: safeAnimT,
+      lowPerf,
+      reducedMotion,
+      waterEdgePoints: visual.waterEdgePoints,
+    });
+  }
+
+  // 2. Docked Merchant Galleon
+  if (visual.galleon && inView(visual.galleon.anchorX, visual.galleon.anchorY)) {
+    drawMerchantGalleon25d(
+      ctx,
+      (visual.galleon.anchorX + 0.5) * TILE_SIZE,
+      (visual.galleon.anchorY + 0.5) * TILE_SIZE,
+      {
+        time: safeAnimT,
+        lowPerf,
+        reducedMotion,
+        phaseOffset: 0.4,
+        factionId: visual.galleon.factionId,
+        cargoUnits: visual.galleon.cargoUnits,
+      }
+    );
+  }
+
+  // 3. Incoming/Active Viking Longship Sea-Raider(s)
+  if (visual.vikingRaid && inView(visual.vikingRaid.anchorX, visual.vikingRaid.anchorY)) {
+    const renderCount = lowPerf ? 1 : Math.min(2, visual.vikingRaid.longshipCount);
+    for (let i = 0; i < renderCount; i++) {
+      const offsetX = i === 0 ? 0 : -1.45;
+      const offsetY = i === 0 ? 0 : 0.75;
+      drawVikingLongship25d(
+        ctx,
+        (visual.vikingRaid.anchorX + 0.5 + offsetX) * TILE_SIZE,
+        (visual.vikingRaid.anchorY + 0.5 + offsetY) * TILE_SIZE,
+        {
+          time: safeAnimT,
+          lowPerf,
+          reducedMotion,
+          phaseOffset: i * 1.45 + visual.vikingRaid.raidId * 0.5,
+          raiderForce: visual.vikingRaid.raiderForce,
+          shipIndex: i,
+          scale: i === 0 ? 1.0 : 0.88,
+        }
+      );
+    }
+  }
+}
+
 
 
 

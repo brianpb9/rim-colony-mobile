@@ -322,6 +322,27 @@ import {
   type StrategicRaidPhase,
   type StrategicSiegeState,
 } from '../game/systems/strategicSiegeAi';
+import {
+  CLIMATE_TRADE_SHOCK_CATALOG,
+  createMaritimeTradePoliticsState,
+  deserializeMaritimeTradePoliticsState,
+  DIPLOMATIC_STANCE_LABELS,
+  executeMaritimeTrade,
+  FEDERATION_FACTION_IDS,
+  FEDERATION_FACTION_LABELS,
+  getCommodityQuote,
+  MARITIME_COMMODITY_CATALOG,
+  MARITIME_COMMODITY_IDS,
+  resolveVikingParley,
+  type ClimateTradeShockId,
+  type ColonyMaritimeInventory,
+  type DiplomaticStance,
+  type FederationFactionId,
+  type MaritimeCommodityId,
+  type MaritimeTradePoliticsState,
+  type SpeculationAlertLevel,
+  type VikingParleyChoice,
+} from '../game/systems/maritimeTradePolitics';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -7752,6 +7773,845 @@ export function orderWave41SortieAssaultAction(
   };
 }
 
+// ============================================================================
+// Wave 45 Track 4: Mobile Maritime Harbor, Viking Sea-Raid Parley & Norland
+// Market Speculation UI — Pure Zero-Mutation View-Model & Action Helpers
+// ============================================================================
+
+export interface Wave45MaritimeCommodityQuoteView {
+  id: MaritimeCommodityId;
+  label: string;
+  buyPrice: number;
+  sellPrice: number;
+  spreadSilver: number;
+  marketCapMultiplier: number;
+  marketCapPct: number;
+  alertLevel: SpeculationAlertLevel;
+  alertLabel: string;
+  galleonStock: number;
+  colonyStock: number;
+  tradeQty: number;
+  canBuy: boolean;
+  buyDisabledReason: string | null;
+  canSell: boolean;
+  sellDisabledReason: string | null;
+  embargoed: boolean;
+}
+
+export interface Wave45MerchantGalleonView {
+  docked: boolean;
+  name: string | null;
+  captainName: string | null;
+  factionId: FederationFactionId | null;
+  factionLabel: string | null;
+  stance: DiplomaticStance | null;
+  stanceLabel: string | null;
+  stayRemainingDays: number;
+  stayCountdownLabel: string;
+  nextArrivalDays: number;
+  silverPurse: number;
+  embargoed: boolean;
+}
+
+export interface Wave45VikingRaiderView {
+  active: boolean;
+  raidId: number | null;
+  clanName: string | null;
+  warlordName: string | null;
+  longshipCount: number;
+  baseRaiderForce: number;
+  effectiveRaiderForce: number;
+  colonyDefensePower: number;
+  deadlineRemainingDays: number;
+  deadlineLabel: string;
+  tributeSilver: number;
+  tributeCommodity: MaritimeCommodityId | null;
+  tributeCommodityLabel: string | null;
+  tributeCommodityQty: number;
+  tributeRequirementLabel: string;
+  canPayTribute: boolean;
+  tributeShortfallReason: string | null;
+  canRallyDefense: boolean;
+  defenseDisabledReason: string | null;
+  canRequestEscort: boolean;
+  escortFee: number;
+  escortBonus: number;
+  escortDisabledReason: string | null;
+  raidsRepelled: number;
+  raidsParleyed: number;
+  raidsLost: number;
+}
+
+export interface Wave45MarketSaturatedItemView {
+  id: MaritimeCommodityId;
+  label: string;
+  multiplier: number;
+  multiplierPct: number;
+  alertLevel: SpeculationAlertLevel;
+  alertLabel: string;
+}
+
+export interface Wave45MarketSpeculationView {
+  hasAlert: boolean;
+  highestLevel: SpeculationAlertLevel;
+  badgeLabel: string;
+  tone: 'good' | 'warn' | 'danger';
+  lowestMultiplier: number;
+  lowestMultiplierPct: number;
+  saturatedItems: Wave45MarketSaturatedItemView[];
+  summary: string;
+}
+
+export interface Wave45ClimateShockView {
+  id: ClimateTradeShockId;
+  label: string;
+  summary: string;
+  remainingDays: number;
+  intensity: number;
+  isActiveShock: boolean;
+  raiderForceBonusPct: number;
+  tone: 'calm' | 'boom' | 'hazard';
+}
+
+export interface Wave45MaritimeFactionView {
+  id: FederationFactionId;
+  label: string;
+  standing: number;
+  stance: DiplomaticStance;
+  stanceLabel: string;
+}
+
+export interface Wave45MaritimePortViewModel {
+  day: number;
+  isLiveState: boolean;
+  colonyInventory: ColonyMaritimeInventory;
+  galleon: Wave45MerchantGalleonView;
+  quotes: Wave45MaritimeCommodityQuoteView[];
+  vikingRaid: Wave45VikingRaiderView;
+  marketSpeculation: Wave45MarketSpeculationView;
+  climateShock: Wave45ClimateShockView;
+  factions: Wave45MaritimeFactionView[];
+  chronicle: Array<{ day: number; category: string; text: string }>;
+}
+
+export interface Wave45MaritimeTradeActionResult {
+  ok: boolean;
+  reason?: string;
+  side: 'buy' | 'sell';
+  commodity: MaritimeCommodityId;
+  quantity: number;
+  totalSilver: number;
+  averageUnitPrice: number;
+  multiplierAfter: number;
+  speculationAlertRaised: boolean;
+  summary: string;
+}
+
+export interface Wave45VikingParleyActionResult {
+  ok: boolean;
+  reason?: string;
+  choice: VikingParleyChoice;
+  outcome: 'tribute_paid' | 'raiders_repelled' | 'coast_breached' | 'rejected';
+  effectiveRaiderForce: number;
+  effectiveDefensePower: number;
+  defenderCasualties: number;
+  silverDelta: number;
+  summary: string;
+}
+
+type StateWithLivingMaritimePolitics = GameState & {
+  livingExpansion?: {
+    maritimePolitics?: MaritimeTradePoliticsState;
+    [key: string]: unknown;
+  };
+};
+
+const WAVE45_DEFAULT_TRADE_LOTS: Readonly<Record<MaritimeCommodityId, number>> = {
+  timber: 10,
+  steel: 5,
+  books: 2,
+  components: 2,
+};
+
+const WAVE45_ALERT_LABELS: Readonly<Record<SpeculationAlertLevel, string>> = {
+  normal: 'Balanced',
+  elevated: 'Elevated Supply',
+  saturated: 'Saturated',
+  crash_warning: 'Crash Warning',
+};
+
+const WAVE45_ALERT_RANK: Readonly<Record<SpeculationAlertLevel, number>> = {
+  normal: 0,
+  elevated: 1,
+  saturated: 2,
+  crash_warning: 3,
+};
+
+function wave45SafeNum(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function wave45SanitizePlainEnglish(text: string): string {
+  return text
+    .replace(/\bcalm_seas\b/g, 'Calm Seas')
+    .replace(/\btrade_wind_boom\b/g, 'Trade Wind Boom')
+    .replace(/\bsea_fog_blockade\b/g, 'Sea Fog Blockade')
+    .replace(/\bharvest_glut\b/g, 'Harvest Glut')
+    .replace(/\biron_shortage\b/g, 'Iron Shortage')
+    .replace(/\bcrash_warning\b/g, 'Crash Warning')
+    .replace(/\bpay_tribute\b/g, 'Pay Tribute Parley')
+    .replace(/\bdefend_clash\b/g, 'Rally Coastal Defense')
+    .replace(/\bfederation_escort\b/g, 'Federation Escort')
+    .replace(/\bnorthern_federation\b/g, 'Northern Trade Federation')
+    .replace(/\bhanseatic_league\b/g, 'Hanseatic Coastal League')
+    .replace(/\bsunward_charter\b/g, 'Sunward Merchant Charter')
+    .replace(/\bhanseatic_timber_cog\b/g, 'Hanseatic Timber Cog')
+    .replace(/\bironclad_foundry_barge\b/g, 'Ironclad Foundry Barge')
+    .replace(/\barchivist_caravel\b/g, 'Archivist Scholar Caravel')
+    .replace(/\bfreeport_guild_galleon\b/g, 'Freeport Guild Galleon')
+    .replace(/\bno_galleon_docked\b/g, 'no vessel docked')
+    .replace(/\binsufficient_tribute\b/g, 'insufficient tribute')
+    .replace(/\btribute_paid\b/g, 'Tribute Paid')
+    .replace(/\braiders_repelled\b/g, 'Raiders Repelled')
+    .replace(/\bcoast_breached\b/g, 'Coast Breached')
+    .replace(/\b([a-z]+)_([a-z0-9_]+)\b/g, (_m, a: string, b: string) => {
+      const words = `${a}_${b}`.split('_');
+      return words.map((w) => (w ? w[0].toUpperCase() + w.slice(1) : '')).join(' ');
+    });
+}
+
+function readExistingWave45MaritimePolitics(
+  state: GameState
+): MaritimeTradePoliticsState | null {
+  const host = state as StateWithLivingMaritimePolitics & {
+    wave45MaritimePolitics?: unknown;
+  };
+  const candidate: unknown =
+    host.livingExpansion?.maritimePolitics ?? host.wave45MaritimePolitics;
+  if (!candidate) return null;
+  if (typeof candidate === 'string') {
+    try {
+      return deserializeMaritimeTradePoliticsState(candidate);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof candidate === 'object') {
+    const obj = candidate as Record<string, unknown>;
+    if (
+      obj.market &&
+      obj.factions &&
+      obj.activeShock &&
+      typeof (obj.activeShock as Record<string, unknown>).id === 'string'
+    ) {
+      return candidate as MaritimeTradePoliticsState;
+    }
+    if (obj.p !== undefined) {
+      try {
+        const rawStr = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+        return deserializeMaritimeTradePoliticsState(rawStr);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function buildWave45FallbackMaritimePolitics(
+  state: GameState
+): MaritimeTradePoliticsState {
+  const day = Math.max(1, Math.floor(wave45SafeNum(state?.day, 1)));
+  const rawSeed =
+    wave45SafeNum((state as unknown as { mapSeed?: number }).mapSeed, 0) ||
+    wave45SafeNum((state as unknown as { seed?: number }).seed, 0) ||
+    4504;
+  const seed = Math.max(1, Math.trunc(rawSeed));
+  return createMaritimeTradePoliticsState(seed, day);
+}
+
+function readWave45ColonyInventory(state: GameState): ColonyMaritimeInventory {
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  const living = (state as StateWithLivingMaritimePolitics).livingExpansion;
+  const compactBooks =
+    living?.maritimePolitics &&
+    typeof living.maritimePolitics === 'object' &&
+    typeof (living.maritimePolitics as unknown as Record<string, unknown>).bk === 'number'
+      ? Math.max(
+          0,
+          Math.floor(
+            wave45SafeNum(
+              (living.maritimePolitics as unknown as Record<string, unknown>).bk,
+              0
+            )
+          )
+        )
+      : 0;
+  const resourceBooks = Math.max(0, Math.floor(wave45SafeNum(res.books, 0)));
+  return {
+    silver: Math.max(0, Math.floor(wave45SafeNum(res.silver, 0))),
+    timber: Math.max(0, Math.floor(wave45SafeNum(res.wood, 0))),
+    steel: Math.max(0, Math.floor(wave45SafeNum(res.steel, 0))),
+    books: Math.max(resourceBooks, compactBooks),
+    components: Math.max(0, Math.floor(wave45SafeNum(res.component, 0))),
+  };
+}
+
+function writeWave45ColonyInventory(
+  state: GameState,
+  inventory: ColonyMaritimeInventory
+): void {
+  const res = state.resources as unknown as Record<string, number>;
+  res.silver = Math.max(0, Math.floor(wave45SafeNum(inventory.silver, 0)));
+  res.wood = Math.max(0, Math.floor(wave45SafeNum(inventory.timber, 0)));
+  res.steel = Math.max(0, Math.floor(wave45SafeNum(inventory.steel, 0)));
+  res.component = Math.max(0, Math.floor(wave45SafeNum(inventory.components, 0)));
+  res.books = Math.max(0, Math.floor(wave45SafeNum(inventory.books, 0)));
+}
+
+function computeWave45CoastalTurretBonus(state: GameState): number {
+  let turretCount = 0;
+  const tiles = state?.tiles;
+  if (Array.isArray(tiles)) {
+    for (let y = 0; y < tiles.length; y += 1) {
+      const row = tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x += 1) {
+        const st = row[x]?.structure;
+        if (!st || st.brokenDown || st.switchOff) continue;
+        if (st.type === 'turret' && wave45SafeNum(st.hp, 0) > 0) {
+          turretCount += 1;
+        }
+      }
+    }
+  }
+  return Math.min(80, turretCount * 14);
+}
+
+function cloneWave45MaritimePolitics(
+  src: MaritimeTradePoliticsState
+): MaritimeTradePoliticsState {
+  return {
+    ...src,
+    activeGalleon: src.activeGalleon
+      ? {
+          ...src.activeGalleon,
+          stock: { ...src.activeGalleon.stock },
+        }
+      : null,
+    activeVikingRaid: src.activeVikingRaid ? { ...src.activeVikingRaid } : null,
+    activeShock: { ...src.activeShock },
+    market: {
+      timber: { ...src.market.timber },
+      steel: { ...src.market.steel },
+      books: { ...src.market.books },
+      components: { ...src.market.components },
+    },
+    factions: {
+      northern_federation: { ...src.factions.northern_federation },
+      hanseatic_league: { ...src.factions.hanseatic_league },
+      sunward_charter: { ...src.factions.sunward_charter },
+    },
+    speculationAlerts: src.speculationAlerts.map((a) => ({ ...a })),
+    chronicle: src.chronicle.map((c) => ({ ...c })),
+  };
+}
+
+export function buildWave45MaritimePortViewModel(
+  state: GameState
+): Wave45MaritimePortViewModel {
+  const existing = readExistingWave45MaritimePolitics(state);
+  const maritime = existing ?? buildWave45FallbackMaritimePolitics(state);
+  const day = Math.max(1, Math.floor(wave45SafeNum(state?.day, maritime.day)));
+  const colonyInventory = readWave45ColonyInventory(state);
+
+  const shockId: ClimateTradeShockId =
+    maritime.activeShock?.id && CLIMATE_TRADE_SHOCK_CATALOG[maritime.activeShock.id]
+      ? maritime.activeShock.id
+      : 'calm_seas';
+  const shockDef = CLIMATE_TRADE_SHOCK_CATALOG[shockId];
+  const shockRemaining = Math.max(
+    0,
+    Math.floor(wave45SafeNum(maritime.activeShock?.remainingDays, 0))
+  );
+  const shockIntensity = Math.max(
+    1,
+    Math.min(3, Math.floor(wave45SafeNum(maritime.activeShock?.intensity, 1)))
+  );
+  const shockTone: Wave45ClimateShockView['tone'] =
+    shockId === 'calm_seas'
+      ? 'calm'
+      : shockId === 'trade_wind_boom' || shockId === 'harvest_glut'
+        ? 'boom'
+        : 'hazard';
+
+  const climateShock: Wave45ClimateShockView = {
+    id: shockId,
+    label: shockDef.label,
+    summary: shockDef.summary,
+    remainingDays: shockRemaining,
+    intensity: shockIntensity,
+    isActiveShock: shockId !== 'calm_seas',
+    raiderForceBonusPct: shockDef.raiderForceBonusPct,
+    tone: shockTone,
+  };
+
+  const activeGalleon = maritime.activeGalleon;
+  const galleonFaction = activeGalleon
+    ? maritime.factions[activeGalleon.factionId]
+    : null;
+  const stayRemainingDays = activeGalleon
+    ? Math.max(0, Math.ceil(wave45SafeNum(activeGalleon.departureDay, day) - day))
+    : 0;
+  const nextArrivalDays = activeGalleon
+    ? 0
+    : Math.max(1, Math.ceil(wave45SafeNum(maritime.nextGalleonArrivalDay, day + 1) - day));
+  const stayCountdownLabel = activeGalleon
+    ? stayRemainingDays === 0
+      ? 'Sails today'
+      : stayRemainingDays === 1
+        ? 'Departs in 1 day'
+        : `Departs in ${stayRemainingDays} days`
+    : nextArrivalDays === 1
+      ? 'Next vessel in 1 day'
+      : `Next vessel in ${nextArrivalDays} days`;
+
+  const galleon: Wave45MerchantGalleonView = {
+    docked: Boolean(activeGalleon),
+    name: activeGalleon ? wave45SanitizePlainEnglish(activeGalleon.name) : null,
+    captainName: activeGalleon
+      ? wave45SanitizePlainEnglish(activeGalleon.captainName)
+      : null,
+    factionId: activeGalleon ? activeGalleon.factionId : null,
+    factionLabel: activeGalleon
+      ? FEDERATION_FACTION_LABELS[activeGalleon.factionId]
+      : null,
+    stance: galleonFaction ? galleonFaction.stance : null,
+    stanceLabel: galleonFaction
+      ? DIPLOMATIC_STANCE_LABELS[galleonFaction.stance]
+      : null,
+    stayRemainingDays,
+    stayCountdownLabel,
+    nextArrivalDays,
+    silverPurse: activeGalleon
+      ? Math.max(0, Math.floor(wave45SafeNum(activeGalleon.silverPurse, 0)))
+      : 0,
+    embargoed: galleonFaction?.stance === 'embargo',
+  };
+
+  const quotes: Wave45MaritimeCommodityQuoteView[] = MARITIME_COMMODITY_IDS.map((id) => {
+    const q = getCommodityQuote(maritime, id, activeGalleon);
+    const defaultLot = WAVE45_DEFAULT_TRADE_LOTS[id];
+    const colonyStock = colonyInventory[id];
+    const galleonStock = Math.max(0, Math.floor(wave45SafeNum(q.galleonStock, 0)));
+    const tradeQty = defaultLot;
+
+    let canBuy = true;
+    let buyDisabledReason: string | null = null;
+    const buyCost = q.buyPrice * tradeQty;
+    if (!activeGalleon) {
+      canBuy = false;
+      buyDisabledReason = 'No vessel docked';
+    } else if (q.embargoed) {
+      canBuy = false;
+      buyDisabledReason = 'Trade embargo active';
+    } else if (galleonStock < tradeQty) {
+      canBuy = false;
+      buyDisabledReason = `Vessel holds ${galleonStock} units`;
+    } else if (colonyInventory.silver < buyCost) {
+      canBuy = false;
+      buyDisabledReason = `Need ${buyCost} Silver`;
+    }
+
+    let canSell = true;
+    let sellDisabledReason: string | null = null;
+    const sellValue = q.sellPrice * tradeQty;
+    if (!activeGalleon) {
+      canSell = false;
+      sellDisabledReason = 'No vessel docked';
+    } else if (q.embargoed) {
+      canSell = false;
+      sellDisabledReason = 'Trade embargo active';
+    } else if (colonyStock < tradeQty) {
+      canSell = false;
+      sellDisabledReason = `Need ${tradeQty} ${q.label}`;
+    } else if (galleon.silverPurse < sellValue) {
+      canSell = false;
+      sellDisabledReason = 'Vessel purse too low';
+    }
+
+    const multPct = Math.round(q.marketCapMultiplier * 100);
+    return {
+      id,
+      label: q.label,
+      buyPrice: q.buyPrice,
+      sellPrice: q.sellPrice,
+      spreadSilver: Math.max(1, q.buyPrice - q.sellPrice),
+      marketCapMultiplier: q.marketCapMultiplier,
+      marketCapPct: multPct,
+      alertLevel: q.alertLevel,
+      alertLabel: WAVE45_ALERT_LABELS[q.alertLevel],
+      galleonStock,
+      colonyStock,
+      tradeQty,
+      canBuy,
+      buyDisabledReason,
+      canSell,
+      sellDisabledReason,
+      embargoed: q.embargoed,
+    };
+  });
+
+  // Market saturation & speculation summary
+  let highestLevel: SpeculationAlertLevel = 'normal';
+  let lowestMultiplier = 1.0;
+  const saturatedItems: Wave45MarketSaturatedItemView[] = [];
+  for (const q of quotes) {
+    if (q.marketCapMultiplier < lowestMultiplier) {
+      lowestMultiplier = q.marketCapMultiplier;
+    }
+    if (WAVE45_ALERT_RANK[q.alertLevel] > WAVE45_ALERT_RANK[highestLevel]) {
+      highestLevel = q.alertLevel;
+    }
+    if (q.alertLevel !== 'normal') {
+      saturatedItems.push({
+        id: q.id,
+        label: q.label,
+        multiplier: q.marketCapMultiplier,
+        multiplierPct: q.marketCapPct,
+        alertLevel: q.alertLevel,
+        alertLabel: q.alertLabel,
+      });
+    }
+  }
+  const lowestMultiplierPct = Math.round(lowestMultiplier * 100);
+  const marketSpeculation: Wave45MarketSpeculationView = {
+    hasAlert: highestLevel !== 'normal',
+    highestLevel,
+    badgeLabel:
+      highestLevel === 'crash_warning'
+        ? 'Speculation Crash Warning'
+        : highestLevel === 'saturated'
+          ? 'Market Saturated'
+          : highestLevel === 'elevated'
+            ? 'Supply Elevated'
+            : 'Market Balanced',
+    tone:
+      highestLevel === 'crash_warning'
+        ? 'danger'
+        : highestLevel === 'saturated' || highestLevel === 'elevated'
+          ? 'warn'
+          : 'good',
+    lowestMultiplier,
+    lowestMultiplierPct,
+    saturatedItems,
+    summary:
+      saturatedItems.length > 0
+        ? `Oversupply flagged on ${saturatedItems
+            .map((item) => `${item.label} (${item.multiplierPct}%)`)
+            .join(', ')}. Sellback rates recover daily as ports clear stock.`
+        : 'All four Norland sea-lane commodities trade at balanced 100% market-cap parity.',
+  };
+
+  // Viking Longship Sea-Raider card
+  const activeRaid = maritime.activeVikingRaid;
+  const alivePawns = (state?.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const baseDefensePower = computeWave33DefenderPower(alivePawns);
+  const coastalTurretBonus = computeWave45CoastalTurretBonus(state);
+  const colonyDefensePower = Math.round(baseDefensePower + coastalTurretBonus);
+  const fedFaction = maritime.factions.northern_federation;
+
+  let vikingRaid: Wave45VikingRaiderView;
+  if (activeRaid) {
+    const baseRaiderForce = Math.max(1, Math.round(wave45SafeNum(activeRaid.raiderForce, 60)));
+    // Zero enemy nerfs: climate shock can only keep or raise raider force.
+    const effectiveRaiderForce = Math.max(
+      baseRaiderForce,
+      Math.ceil(baseRaiderForce * (1 + shockDef.raiderForceBonusPct / 100))
+    );
+    const deadlineRemainingDays = Math.max(
+      0,
+      Math.ceil(wave45SafeNum(activeRaid.deadlineDay, day) - day)
+    );
+    const deadlineLabel =
+      deadlineRemainingDays === 0
+        ? 'Assault imminent today'
+        : deadlineRemainingDays === 1
+          ? '1 day to answer'
+          : `${deadlineRemainingDays} days to answer`;
+    const tributeCommodityDef =
+      MARITIME_COMMODITY_CATALOG[activeRaid.tributeCommodity] ??
+      MARITIME_COMMODITY_CATALOG.timber;
+    const tributeSilver = Math.max(0, Math.round(wave45SafeNum(activeRaid.tributeSilver, 0)));
+    const tributeCommodityQty = Math.max(
+      0,
+      Math.round(wave45SafeNum(activeRaid.tributeCommodityQty, 0))
+    );
+
+    const silverShortfall = Math.max(0, tributeSilver - colonyInventory.silver);
+    const commodityShortfall = Math.max(
+      0,
+      tributeCommodityQty - colonyInventory[activeRaid.tributeCommodity]
+    );
+    const canPayTribute = silverShortfall === 0 && commodityShortfall === 0;
+    let tributeShortfallReason: string | null = null;
+    if (silverShortfall > 0 && commodityShortfall > 0) {
+      tributeShortfallReason = `Short ${silverShortfall} Silver & ${commodityShortfall} ${tributeCommodityDef.label}`;
+    } else if (silverShortfall > 0) {
+      tributeShortfallReason = `Short ${silverShortfall} Silver`;
+    } else if (commodityShortfall > 0) {
+      tributeShortfallReason = `Short ${commodityShortfall} ${tributeCommodityDef.label}`;
+    }
+
+    const escortFee = Math.max(90, Math.round(tributeSilver * 0.65));
+    const escortStanceOk =
+      fedFaction.stance === 'allied' || fedFaction.stance === 'cordial';
+    const escortBonus =
+      fedFaction.stance === 'allied' ? 50 : fedFaction.stance === 'cordial' ? 28 : 0;
+    let canRequestEscort = true;
+    let escortDisabledReason: string | null = null;
+    if (!escortStanceOk) {
+      canRequestEscort = false;
+      escortDisabledReason = 'Requires Cordial Federation standing';
+    } else if (colonyInventory.silver < escortFee) {
+      canRequestEscort = false;
+      escortDisabledReason = `Short ${escortFee - colonyInventory.silver} Silver`;
+    }
+
+    const canRallyDefense = alivePawns.length > 0 || coastalTurretBonus > 0;
+    const defenseDisabledReason = canRallyDefense ? null : 'No able defenders ready';
+
+    vikingRaid = {
+      active: true,
+      raidId: activeRaid.raidId,
+      clanName: wave45SanitizePlainEnglish(activeRaid.clanName),
+      warlordName: wave45SanitizePlainEnglish(activeRaid.warlordName),
+      longshipCount: Math.max(1, Math.round(wave45SafeNum(activeRaid.longshipCount, 1))),
+      baseRaiderForce,
+      effectiveRaiderForce,
+      colonyDefensePower,
+      deadlineRemainingDays,
+      deadlineLabel,
+      tributeSilver,
+      tributeCommodity: activeRaid.tributeCommodity,
+      tributeCommodityLabel: tributeCommodityDef.label,
+      tributeCommodityQty,
+      tributeRequirementLabel: `${tributeSilver} Silver & ${tributeCommodityQty} ${tributeCommodityDef.label}`,
+      canPayTribute,
+      tributeShortfallReason,
+      canRallyDefense,
+      defenseDisabledReason,
+      canRequestEscort,
+      escortFee,
+      escortBonus,
+      escortDisabledReason,
+      raidsRepelled: Math.max(0, Math.floor(wave45SafeNum(maritime.raidsRepelled, 0))),
+      raidsParleyed: Math.max(0, Math.floor(wave45SafeNum(maritime.raidsParleyed, 0))),
+      raidsLost: Math.max(0, Math.floor(wave45SafeNum(maritime.raidsLost, 0))),
+    };
+  } else {
+    vikingRaid = {
+      active: false,
+      raidId: null,
+      clanName: null,
+      warlordName: null,
+      longshipCount: 0,
+      baseRaiderForce: 0,
+      effectiveRaiderForce: 0,
+      colonyDefensePower,
+      deadlineRemainingDays: 0,
+      deadlineLabel: 'Coastal waters clear',
+      tributeSilver: 0,
+      tributeCommodity: null,
+      tributeCommodityLabel: null,
+      tributeCommodityQty: 0,
+      tributeRequirementLabel: 'No tribute demanded',
+      canPayTribute: false,
+      tributeShortfallReason: 'No active sea raid',
+      canRallyDefense: false,
+      defenseDisabledReason: 'No active sea raid',
+      canRequestEscort: false,
+      escortFee: 0,
+      escortBonus: 0,
+      escortDisabledReason: 'No active sea raid',
+      raidsRepelled: Math.max(0, Math.floor(wave45SafeNum(maritime.raidsRepelled, 0))),
+      raidsParleyed: Math.max(0, Math.floor(wave45SafeNum(maritime.raidsParleyed, 0))),
+      raidsLost: Math.max(0, Math.floor(wave45SafeNum(maritime.raidsLost, 0))),
+    };
+  }
+
+  const factions: Wave45MaritimeFactionView[] = FEDERATION_FACTION_IDS.map((fid) => {
+    const f = maritime.factions[fid];
+    return {
+      id: fid,
+      label: FEDERATION_FACTION_LABELS[fid],
+      standing: Math.round(wave45SafeNum(f?.standing, 0)),
+      stance: f?.stance ?? 'neutral',
+      stanceLabel: DIPLOMATIC_STANCE_LABELS[f?.stance ?? 'neutral'],
+    };
+  });
+
+  const chronicle = (maritime.chronicle ?? []).slice(-3).map((entry) => ({
+    day: Math.max(1, Math.floor(wave45SafeNum(entry.day, day))),
+    category: wave45SanitizePlainEnglish(entry.category),
+    text: wave45SanitizePlainEnglish(entry.text),
+  }));
+
+  return {
+    day,
+    isLiveState: Boolean(existing),
+    colonyInventory,
+    galleon,
+    quotes,
+    vikingRaid,
+    marketSpeculation,
+    climateShock,
+    factions,
+    chronicle,
+  };
+}
+
+export function executeWave45MaritimeTradeAction(
+  state: GameState,
+  side: 'buy' | 'sell',
+  commodity: MaritimeCommodityId,
+  quantity?: number
+): Wave45MaritimeTradeActionResult {
+  const existing = readExistingWave45MaritimePolitics(state);
+  const working = existing
+    ? cloneWave45MaritimePolitics(existing)
+    : buildWave45FallbackMaritimePolitics(state);
+  const inventory = readWave45ColonyInventory(state);
+  const qty = Math.max(
+    1,
+    Math.trunc(quantity ?? WAVE45_DEFAULT_TRADE_LOTS[commodity] ?? 1)
+  );
+  const day = Math.max(1, Math.floor(wave45SafeNum(state?.day, working.day)));
+
+  const res = executeMaritimeTrade(working, {
+    side,
+    commodity,
+    quantity: qty,
+    inventory,
+    day,
+  });
+
+  const cleanSummary = wave45SanitizePlainEnglish(res.summary);
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: res.reason,
+      side,
+      commodity,
+      quantity: 0,
+      totalSilver: 0,
+      averageUnitPrice: 0,
+      multiplierAfter: res.multiplierAfter,
+      speculationAlertRaised: false,
+      summary: cleanSummary,
+    };
+  }
+
+  writeWave45ColonyInventory(state, inventory);
+  const host = state as StateWithLivingMaritimePolitics;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.maritimePolitics = working;
+
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    side === 'buy' ? 'Harbor Cargo Purchased' : 'Harbor Cargo Sold',
+    cleanSummary,
+    res.speculationAlertRaised ? 'warn' : 'good'
+  );
+
+  return {
+    ok: true,
+    side,
+    commodity,
+    quantity: res.quantity,
+    totalSilver: res.totalSilver,
+    averageUnitPrice: res.averageUnitPrice,
+    multiplierAfter: res.multiplierAfter,
+    speculationAlertRaised: res.speculationAlertRaised,
+    summary: cleanSummary,
+  };
+}
+
+export function resolveWave45VikingParleyAction(
+  state: GameState,
+  choice: VikingParleyChoice
+): Wave45VikingParleyActionResult {
+  const existing = readExistingWave45MaritimePolitics(state);
+  const working = existing
+    ? cloneWave45MaritimePolitics(existing)
+    : buildWave45FallbackMaritimePolitics(state);
+  const inventory = readWave45ColonyInventory(state);
+  const day = Math.max(1, Math.floor(wave45SafeNum(state?.day, working.day)));
+  const alivePawns = (state?.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const colonyDefensePower = computeWave33DefenderPower(alivePawns);
+  const coastalTurretBonus = computeWave45CoastalTurretBonus(state);
+
+  const res = resolveVikingParley(working, {
+    choice,
+    inventory,
+    colonyDefensePower,
+    coastalTurretBonus,
+    day,
+  });
+
+  const cleanSummary = wave45SanitizePlainEnglish(res.summary);
+  if (!res.ok) {
+    return {
+      ok: false,
+      reason: res.reason,
+      choice,
+      outcome: 'rejected',
+      effectiveRaiderForce: res.effectiveRaiderForce,
+      effectiveDefensePower: res.effectiveDefensePower,
+      defenderCasualties: 0,
+      silverDelta: 0,
+      summary: cleanSummary,
+    };
+  }
+
+  writeWave45ColonyInventory(state, inventory);
+  const host = state as StateWithLivingMaritimePolitics;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.maritimePolitics = working;
+
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    res.outcome === 'raiders_repelled'
+      ? 'Viking Sea-Raiders Repelled'
+      : res.outcome === 'tribute_paid'
+        ? 'Viking Tribute Parley Settled'
+        : 'Viking Longships Breached Coast',
+    cleanSummary,
+    res.outcome === 'raiders_repelled'
+      ? 'good'
+      : res.outcome === 'tribute_paid'
+        ? 'info'
+        : 'warn'
+  );
+
+  return {
+    ok: true,
+    choice,
+    outcome: res.outcome,
+    effectiveRaiderForce: res.effectiveRaiderForce,
+    effectiveDefensePower: res.effectiveDefensePower,
+    defenderCasualties: res.defenderCasualties,
+    silverDelta: res.silverDelta,
+    summary: cleanSummary,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -8511,6 +9371,48 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     const res = orderWave41SortieAssaultAction(state);
     setSiegeCmdFeedback({
       tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const [maritimeFeedback, setMaritimeFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const maritimePortVm = useMemo(
+    () => buildWave45MaritimePortViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleMaritimeTrade = (
+    side: 'buy' | 'sell',
+    commodity: MaritimeCommodityId,
+    quantity: number
+  ) => {
+    const res = executeWave45MaritimeTradeAction(state, side, commodity, quantity);
+    setMaritimeFeedback({
+      tone: res.ok ? (res.speculationAlertRaised ? 'warn' : 'good') : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleVikingParley = (choice: VikingParleyChoice) => {
+    const res = resolveWave45VikingParleyAction(state, choice);
+    setMaritimeFeedback({
+      tone: !res.ok
+        ? 'warn'
+        : res.outcome === 'raiders_repelled'
+          ? 'good'
+          : res.outcome === 'tribute_paid'
+            ? 'info'
+            : 'warn',
       text: res.summary,
     });
     setAtlasTick((t) => t + 1);
@@ -10597,6 +11499,338 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                             siegeCommandVm.sortieAssault.costLabel}
                         </span>
                       </button>
+                    </div>
+                  </section>
+
+                  {/* ============================================================== */}
+                  {/* WAVE 45 TRACK 4: MARITIME HARBOR, VIKING PARLEY & MARKET       */}
+                  {/* ============================================================== */}
+                  <section
+                    data-testid="wave45-maritime-port-panel"
+                    className="rounded-2xl bg-[#111C26] border border-sky-500/45 p-3.5 space-y-3 min-w-0"
+                  >
+                    {/* Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-sky-300">
+                          <Anchor className="w-3.5 h-3.5 shrink-0" />
+                          <span>Maritime Harbor, Viking Parley &amp; Norland Market</span>
+                        </div>
+                        <h3 className="rim-display text-base sm:text-lg font-bold text-[#F1EDE2] break-words">
+                          Coastal Wharf &amp; Sea-Lane Exchange
+                        </h3>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          data-testid="wave45-harbor-status"
+                          className={`px-2.5 py-1 rounded-full text-xs font-extrabold border ${
+                            maritimePortVm.galleon.docked
+                              ? 'bg-sky-950/80 text-sky-200 border-sky-400/55'
+                              : 'bg-slate-800/80 text-slate-200 border-slate-600/60'
+                          }`}
+                        >
+                          {maritimePortVm.galleon.docked
+                            ? 'Galleon Docked'
+                            : 'Wharf Open'}
+                        </span>
+                        <span
+                          data-testid="wave45-market-speculation-badge"
+                          className={`px-2.5 py-1 rounded-full text-xs font-extrabold border ${
+                            maritimePortVm.marketSpeculation.tone === 'danger'
+                              ? 'bg-rose-950/85 text-rose-200 border-rose-400/60'
+                              : maritimePortVm.marketSpeculation.tone === 'warn'
+                                ? 'bg-amber-950/80 text-amber-200 border-amber-400/55'
+                                : 'bg-emerald-950/75 text-emerald-200 border-emerald-500/45'
+                          }`}
+                        >
+                          {maritimePortVm.marketSpeculation.badgeLabel} ({maritimePortVm.marketSpeculation.lowestMultiplierPct}%)
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Regional Climate Shock Weather Banner */}
+                    <div
+                      data-testid="wave45-climate-shock-banner"
+                      role={maritimePortVm.climateShock.tone === 'hazard' ? 'alert' : undefined}
+                      className={`rounded-xl border p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0 ${
+                        maritimePortVm.climateShock.tone === 'hazard'
+                          ? 'bg-rose-950/55 border-rose-400/55'
+                          : maritimePortVm.climateShock.tone === 'boom'
+                            ? 'bg-emerald-950/50 border-emerald-400/50'
+                            : 'bg-[#162330] border-sky-500/30'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                            Sea Weather: {maritimePortVm.climateShock.label}
+                          </span>
+                          <span className="text-[11px] font-bold text-slate-300">
+                            • {maritimePortVm.climateShock.remainingDays}d remaining
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#B6C5D1] break-words">
+                          {maritimePortVm.climateShock.summary}
+                        </p>
+                      </div>
+                      {maritimePortVm.climateShock.raiderForceBonusPct > 0 && (
+                        <span className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-900/85 text-rose-100 border border-rose-400/55 self-start sm:self-center shrink-0">
+                          +{maritimePortVm.climateShock.raiderForceBonusPct}% Sea-Raider Force
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Action Feedback Banner */}
+                    {maritimeFeedback && (
+                      <div
+                        data-testid="wave45-maritime-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+                          maritimeFeedback.tone === 'good'
+                            ? 'bg-emerald-950/75 border-emerald-500/55 text-emerald-100'
+                            : maritimeFeedback.tone === 'info'
+                              ? 'bg-sky-950/75 border-sky-500/55 text-sky-100'
+                              : 'bg-amber-950/75 border-amber-500/55 text-amber-100'
+                        }`}
+                      >
+                        {maritimeFeedback.text}
+                      </div>
+                    )}
+
+                    {/* Active Viking Longship Sea-Raider Card */}
+                    <div
+                      data-testid="wave45-viking-raider-card"
+                      className={`rounded-xl border p-3 space-y-2.5 min-w-0 ${
+                        maritimePortVm.vikingRaid.active
+                          ? 'bg-rose-950/45 border-rose-400/60'
+                          : 'bg-[#101924] border-slate-700/70'
+                      }`}
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-rose-200">
+                            <ShieldAlert className="w-4 h-4 shrink-0" />
+                            <span>
+                              {maritimePortVm.vikingRaid.active
+                                ? `Viking Longship Sea-Raiders: ${maritimePortVm.vikingRaid.clanName}`
+                                : 'Viking Sea-Lane Watch'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#CBD8D9] break-words mt-0.5">
+                            {maritimePortVm.vikingRaid.active
+                              ? `${maritimePortVm.vikingRaid.warlordName} leads ${maritimePortVm.vikingRaid.longshipCount} longships off the coast. Demand: ${maritimePortVm.vikingRaid.tributeRequirementLabel}.`
+                              : `Coastal waters clear. Defense Power: ${maritimePortVm.vikingRaid.colonyDefensePower} • Repelled ${maritimePortVm.vikingRaid.raidsRepelled} • Parleyed ${maritimePortVm.vikingRaid.raidsParleyed}.`}
+                          </p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-slate-900/80 text-amber-200 border border-amber-400/45 self-start sm:self-center shrink-0">
+                          {maritimePortVm.vikingRaid.deadlineLabel}
+                        </span>
+                      </div>
+
+                      {maritimePortVm.vikingRaid.active && (
+                        <>
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs min-w-0">
+                            <div className="rounded-lg bg-[#111924] border border-rose-500/35 px-2.5 py-1.5 min-w-0">
+                              <div className="text-[11px] text-slate-300">Raid Power</div>
+                              <div className="font-extrabold text-rose-200">
+                                {maritimePortVm.vikingRaid.effectiveRaiderForce}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-[#111924] border border-sky-500/35 px-2.5 py-1.5 min-w-0">
+                              <div className="text-[11px] text-slate-300">Coastal Defense</div>
+                              <div className="font-extrabold text-sky-200">
+                                {maritimePortVm.vikingRaid.colonyDefensePower}
+                              </div>
+                            </div>
+                            <div className="rounded-lg bg-[#111924] border border-amber-500/35 px-2.5 py-1.5 min-w-0">
+                              <div className="text-[11px] text-slate-300">Tribute Demand</div>
+                              <div className="font-extrabold text-amber-200 break-words">
+                                {maritimePortVm.vikingRaid.tributeRequirementLabel}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+                            <button
+                              type="button"
+                              data-testid="wave45-viking-pay-tribute"
+                              disabled={!maritimePortVm.vikingRaid.canPayTribute}
+                              title={
+                                maritimePortVm.vikingRaid.tributeShortfallReason ??
+                                `Pay ${maritimePortVm.vikingRaid.tributeRequirementLabel}`
+                              }
+                              onClick={() => handleVikingParley('pay_tribute')}
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>Pay Tribute Parley</span>
+                              <span className="text-[11px] font-semibold">
+                                {maritimePortVm.vikingRaid.tributeShortfallReason ??
+                                  maritimePortVm.vikingRaid.tributeRequirementLabel}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="wave45-viking-rally-defense"
+                              disabled={!maritimePortVm.vikingRaid.canRallyDefense}
+                              title={
+                                maritimePortVm.vikingRaid.defenseDisabledReason ??
+                                `Defend with ${maritimePortVm.vikingRaid.colonyDefensePower} power`
+                              }
+                              onClick={() => handleVikingParley('defend_clash')}
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-rose-900/80 hover:bg-rose-800/90 border border-rose-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>Rally Coastal Defense</span>
+                              <span className="text-[11px] font-semibold">
+                                {maritimePortVm.vikingRaid.defenseDisabledReason ??
+                                  `Defense ${maritimePortVm.vikingRaid.colonyDefensePower} vs ${maritimePortVm.vikingRaid.effectiveRaiderForce}`}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="wave45-viking-federation-escort"
+                              disabled={!maritimePortVm.vikingRaid.canRequestEscort}
+                              title={
+                                maritimePortVm.vikingRaid.escortDisabledReason ??
+                                `Hire escort for ${maritimePortVm.vikingRaid.escortFee} Silver (+${maritimePortVm.vikingRaid.escortBonus} Defense)`
+                              }
+                              onClick={() => handleVikingParley('federation_escort')}
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-sky-900/80 hover:bg-sky-800/90 border border-sky-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>Federation Escort</span>
+                              <span className="text-[11px] font-semibold">
+                                {maritimePortVm.vikingRaid.escortDisabledReason ??
+                                  `${maritimePortVm.vikingRaid.escortFee} Silver (+${maritimePortVm.vikingRaid.escortBonus} Def)`}
+                              </span>
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                    {/* Docked Merchant Galleon Trade Summary */}
+                    <div
+                      data-testid="wave45-galleon-trade-card"
+                      className="rounded-xl bg-[#101924] border border-sky-500/35 p-3 space-y-2.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-xs font-extrabold text-sky-200">
+                            <Ship className="w-4 h-4 shrink-0" />
+                            <span className="break-words">
+                              {maritimePortVm.galleon.docked
+                                ? `${maritimePortVm.galleon.name} — ${maritimePortVm.galleon.captainName}`
+                                : 'No Merchant Galleon Anchored'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#9BB3BA] break-words mt-0.5">
+                            {maritimePortVm.galleon.docked
+                              ? `${maritimePortVm.galleon.factionLabel} (${maritimePortVm.galleon.stanceLabel}) • Vessel Purse: ${maritimePortVm.galleon.silverPurse} Silver • Colony Silver: ${maritimePortVm.colonyInventory.silver}`
+                              : `Coastal wharf awaits the next merchant arrival • Colony Silver: ${maritimePortVm.colonyInventory.silver}`}
+                          </p>
+                        </div>
+                        <span
+                          data-testid="wave45-galleon-countdown"
+                          className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-sky-950/80 text-sky-200 border border-sky-400/45 self-start sm:self-center shrink-0"
+                        >
+                          {maritimePortVm.galleon.stayCountdownLabel}
+                        </span>
+                      </div>
+
+                      {/* Zero-Arbitrage Commodity Grid */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                        {maritimePortVm.quotes.map((q) => (
+                          <div
+                            key={q.id}
+                            data-testid={`wave45-commodity-card-${q.id}`}
+                            className="rounded-xl bg-[#152130] border border-slate-700/75 p-2.5 space-y-2 min-w-0"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                              <span className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                {q.label}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold self-start sm:self-center shrink-0 ${
+                                  q.alertLevel === 'crash_warning'
+                                    ? 'bg-rose-950/85 text-rose-200 border border-rose-400/55'
+                                    : q.alertLevel === 'saturated' || q.alertLevel === 'elevated'
+                                      ? 'bg-amber-950/80 text-amber-200 border border-amber-400/50'
+                                      : 'bg-emerald-950/75 text-emerald-200 border border-emerald-500/40'
+                                }`}
+                              >
+                                {q.alertLabel} • {q.marketCapPct}%
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[#CBD8D9]">
+                              <span>
+                                Buy <strong className="text-amber-200">{q.buyPrice}</strong> / Sell{' '}
+                                <strong className="text-emerald-200">{q.sellPrice}</strong> Silver
+                              </span>
+                              <span className="text-slate-300">
+                                Ship {q.galleonStock} • Colony {q.colonyStock}
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-1.5 min-w-0">
+                              <button
+                                type="button"
+                                data-testid={`wave45-trade-buy-${q.id}`}
+                                disabled={!q.canBuy}
+                                title={
+                                  q.buyDisabledReason ??
+                                  `Buy ${q.tradeQty} ${q.label} for ${q.buyPrice * q.tradeQty} Silver`
+                                }
+                                onClick={() => handleMaritimeTrade('buy', q.id, q.tradeQty)}
+                                className="min-h-[44px] w-full px-2 py-1.5 rounded-lg bg-sky-900/80 hover:bg-sky-800/90 border border-sky-400/50 text-[11px] font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                              >
+                                <span>Buy {q.tradeQty}</span>
+                                <span className="text-[10px] font-semibold">
+                                  {q.buyDisabledReason ?? `${q.buyPrice * q.tradeQty} Silver`}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                data-testid={`wave45-trade-sell-${q.id}`}
+                                disabled={!q.canSell}
+                                title={
+                                  q.sellDisabledReason ??
+                                  `Sell ${q.tradeQty} ${q.label} for ${q.sellPrice * q.tradeQty} Silver`
+                                }
+                                onClick={() => handleMaritimeTrade('sell', q.id, q.tradeQty)}
+                                className="min-h-[44px] w-full px-2 py-1.5 rounded-lg bg-emerald-900/80 hover:bg-emerald-800/90 border border-emerald-400/50 text-[11px] font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                              >
+                                <span>Sell {q.tradeQty}</span>
+                                <span className="text-[10px] font-semibold">
+                                  {q.sellDisabledReason ?? `+${q.sellPrice * q.tradeQty} Silver`}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Norland Market Saturation & Speculation Summary */}
+                    <div
+                      data-testid="wave45-market-saturation-summary"
+                      className="rounded-xl bg-[#101924] border border-slate-700/75 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0"
+                    >
+                      <div className="flex items-start gap-2 min-w-0">
+                        {maritimePortVm.marketSpeculation.hasAlert ? (
+                          <TrendingDown className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                        ) : (
+                          <TrendingUp className="w-4 h-4 text-emerald-300 shrink-0 mt-0.5" />
+                        )}
+                        <p className="text-xs text-[#CBD8D9] break-words">
+                          <strong className="text-[#F1EDE2]">Norland Market Cap: </strong>
+                          {maritimePortVm.marketSpeculation.summary}
+                        </p>
+                      </div>
+                      <span className="text-[11px] font-bold text-slate-300 shrink-0">
+                        Fair Zero-Arbitrage Spread
+                      </span>
                     </div>
                   </section>
                 </>

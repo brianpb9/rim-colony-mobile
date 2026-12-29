@@ -14,7 +14,6 @@ import {
 import { computeColonyForecast, type ColdRiskLevel } from './ai/colonyForecast';
 import { emitLiving, handsFreeActive } from './ai/living';
 import {
-  DISTRICT_PLANNER_MIN_DAY,
   evaluateColonyDistrictQuarters,
   planAutonomousCityDistricts,
   type AutonomousDistrictPlanResult,
@@ -224,6 +223,40 @@ import {
   stepProactiveColonySteward,
   type ProactiveStewardStepResult,
 } from './systems/proactiveColonySteward';
+import {
+  CLIMATE_TRADE_SHOCK_CATALOG,
+  DIPLOMATIC_STANCE_LABELS,
+  FEDERATION_FACTION_IDS,
+  FEDERATION_FACTION_LABELS,
+  MARITIME_COMMODITY_CATALOG,
+  MARITIME_COMMODITY_IDS,
+  buildMaritimeAiMindDigest,
+  createMaritimeTradePoliticsState,
+  deserializeMaritimeTradePoliticsState,
+  executeMaritimeTrade,
+  formatMaritimeChronicleDigest,
+  getCommodityQuote,
+  resolveVikingParley,
+  serializeMaritimeTradePoliticsState,
+  stepMaritimeTradePoliticsDay,
+  type ActiveClimateShock,
+  type ActiveMerchantGalleon,
+  type ActiveVikingRaid,
+  type ClimateTradeShockId,
+  type ColonyMaritimeInventory,
+  type CommodityQuote,
+  type DiplomaticStance,
+  type ExecuteMaritimeTradeResult,
+  type FederationFactionId,
+  type MaritimeCommodityId,
+  type MaritimeTradePoliticsState,
+  type MaritimeTradeRejectReason,
+  type ResolveVikingParleyResult,
+  type SpeculationAlertEntry,
+  type StepMaritimeDayResult,
+  type VikingParleyChoice,
+  type VikingParleyRejectReason,
+} from './systems/maritimeTradePolitics';
 import {
   assignColonyCleaner,
   computeColonyCivicPride,
@@ -712,6 +745,8 @@ export interface LivingExpansionStorage {
   cityQuarters?: CompactLiveCityQuartersSave;
   /** Compact Live Dynasty (Marriages/Children/Schooling) & Colony Innovation save (strictly Day 12+, < 1.2 KB). */
   dynastyInnov?: CompactLiveDynastyInnovSave;
+  /** Compact Live Maritime Galleons, Viking Sea-Raiders & Norland Market Shocks save (strictly Day 10+, < 1.2 KB). */
+  maritimePolitics?: CompactLiveMaritimePoliticsSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -950,6 +985,7 @@ type BridgeAugmentedState = GameState & {
   wave41StrategicSiege?: CompactStrategicSiegeSave;
   wave42CityQuarters?: CompactLiveCityQuartersSave;
   wave43DynastyInnov?: CompactLiveDynastyInnovSave;
+  wave45MaritimePolitics?: CompactLiveMaritimePoliticsSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -4066,6 +4102,16 @@ export function compactLivingExpansionMetadata(
   }
   if (exp.dynastyInnov) {
     out.dynastyInnov = encodeCompactDynastyInnovForSave(exp.dynastyInnov);
+  }
+  if (exp.maritimePolitics) {
+    const decoded = decodeCompactMaritimePoliticsFromSave(exp.maritimePolitics);
+    if (decoded) {
+      out.maritimePolitics = encodeCompactMaritimePoliticsForSave(
+        decoded.state,
+        decoded.colonyBooks,
+        aggressivePrune
+      );
+    }
   }
 
   return out;
@@ -12282,7 +12328,7 @@ function stepLiveWave41StrategicSiegeDaily(s: GameState, clock: BridgeRuntimeClo
 // milestone logging, exact 30Hz === 60Hz parity, and zero nondeterministic RNG.
 // ============================================================================
 
-export const LIVE_CITY_QUARTERS_START_DAY = DISTRICT_PLANNER_MIN_DAY;
+export const LIVE_CITY_QUARTERS_START_DAY = 14;
 export const LIVE_CITY_QUARTERS_SAVE_VERSION = 1 as const;
 
 export interface CompactCityQuarterEntry {
@@ -13756,6 +13802,824 @@ function stepLiveWave43DynastyInnov(s: GameState, clock: BridgeRuntimeClock): vo
 }
 
 // ============================================================================
+// Wave 45 Track 2 — Live Maritime Galleons, Viking Sea-Raiders & Norland
+// Market Shocks Bridge
+//
+// Strictly lazy-initialized on Day >= 10 (100% untouched on Day 1-9 so legacy
+// and early-day saves remain bit-for-bit identical).
+// Deterministic 30Hz === 60Hz parity, zero non-seeded RNG, compact < 1.2 KB
+// save under livingExpansion.maritimePolitics (+ wave45MaritimePolitics mirror
+// deduplicated in storage.ts).
+// ============================================================================
+
+export const LIVE_MARITIME_POLITICS_START_DAY = 10;
+export const LIVE_MARITIME_POLITICS_SAVE_VERSION = 1;
+export const LIVE_MARITIME_POLITICS_MAX_SAVE_BYTES = 1180;
+
+export interface CompactLiveMaritimePoliticsSave {
+  v: 1;
+  /** Last integer day evaluated by the live maritime bridge. */
+  d: number;
+  /** Colony scholarly books stock tracked for maritime trade & tribute. */
+  bk: number;
+  /** Compact serialized MaritimeTradePoliticsState object (strictly < 1.2 KB). */
+  p: Record<string, unknown>;
+}
+
+export interface LiveMaritimeFactionView {
+  id: FederationFactionId;
+  label: string;
+  standing: number;
+  stance: DiplomaticStance;
+  stanceLabel: string;
+}
+
+export interface LiveMaritimeShockView {
+  id: ClimateTradeShockId;
+  label: string;
+  summary: string;
+  startedDay: number;
+  remainingDays: number;
+  intensity: number;
+}
+
+export interface LiveMaritimePoliticsSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  activeGalleon: ActiveMerchantGalleon | null;
+  nextGalleonArrivalDay: number;
+  activeVikingRaid: ActiveVikingRaid | null;
+  nextVikingRaidDay: number;
+  raiderBoldness: number;
+  raidsRepelled: number;
+  raidsParleyed: number;
+  raidsLost: number;
+  activeShock: LiveMaritimeShockView;
+  quotes: CommodityQuote[];
+  factions: LiveMaritimeFactionView[];
+  speculationAlerts: SpeculationAlertEntry[];
+  colonyBooks: number;
+  chronicleDigest: string;
+  aiMindDigest: string;
+  saveBytes: number;
+}
+
+export type LiveMaritimeTradeRejectReason = MaritimeTradeRejectReason | 'too_early';
+
+export interface LiveMaritimeTradeActionResult
+  extends Omit<ExecuteMaritimeTradeResult, 'reason'> {
+  reason?: LiveMaritimeTradeRejectReason;
+}
+
+export type LiveVikingParleyRejectReason = VikingParleyRejectReason | 'too_early';
+
+export interface LiveVikingParleyActionResult
+  extends Omit<ResolveVikingParleyResult, 'reason'> {
+  reason?: LiveVikingParleyRejectReason;
+}
+
+function toPlainMaritimeEnglish(text: string, maxLen = 180): string {
+  return sanitizePlainLabel(text.replace(/_/g, ' '), maxLen);
+}
+
+function deriveMaritimePoliticsSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x45a7c91b) >>> 0) || 4502;
+}
+
+function encodeCompactMaritimePoliticsForSave(
+  st: MaritimeTradePoliticsState,
+  colonyBooks: number,
+  aggressivePrune = false
+): CompactLiveMaritimePoliticsSave {
+  const maxChronicle = aggressivePrune ? 1 : 2;
+  const maxAlerts = aggressivePrune ? 2 : 3;
+  const trimmed: MaritimeTradePoliticsState = {
+    ...st,
+    speculationAlerts: st.speculationAlerts.slice(-maxAlerts),
+    chronicle: st.chronicle.slice(-maxChronicle).map((entry) => ({
+      day: entry.day,
+      category: entry.category,
+      text: toPlainMaritimeEnglish(entry.text, 88),
+    })),
+  };
+
+  const payloadObj = JSON.parse(
+    serializeMaritimeTradePoliticsState(trimmed)
+  ) as Record<string, unknown>;
+  const wrapped: CompactLiveMaritimePoliticsSave = {
+    v: LIVE_MARITIME_POLITICS_SAVE_VERSION,
+    d: Math.max(1, Math.floor(st.day)),
+    bk: Math.max(0, Math.floor(colonyBooks)),
+    p: payloadObj,
+  };
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  if (bytes > LIVE_MARITIME_POLITICS_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch)) {
+    while (bytes > LIVE_MARITIME_POLITICS_MAX_SAVE_BYTES && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > LIVE_MARITIME_POLITICS_MAX_SAVE_BYTES && Array.isArray(payloadObj.al)) {
+    while (bytes > LIVE_MARITIME_POLITICS_MAX_SAVE_BYTES && payloadObj.al.length > 0) {
+      payloadObj.al.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  return wrapped;
+}
+
+function decodeCompactMaritimePoliticsFromSave(
+  saved: CompactLiveMaritimePoliticsSave | undefined
+): { state: MaritimeTradePoliticsState; colonyBooks: number } | null {
+  if (!saved || typeof saved !== 'object' || !saved.p) return null;
+  try {
+    const rawStr = typeof saved.p === 'string' ? saved.p : JSON.stringify(saved.p);
+    const state = deserializeMaritimeTradePoliticsState(rawStr);
+    const colonyBooks =
+      typeof saved.bk === 'number' && Number.isFinite(saved.bk)
+        ? Math.max(0, Math.floor(saved.bk))
+        : 0;
+    return { state, colonyBooks };
+  } catch {
+    return null;
+  }
+}
+
+function setLiveMaritimePoliticsState(
+  s: GameState,
+  st: MaritimeTradePoliticsState,
+  colonyBooks: number
+): CompactLiveMaritimePoliticsSave {
+  const compact = encodeCompactMaritimePoliticsForSave(st, colonyBooks, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.maritimePolitics = compact;
+  (s as BridgeAugmentedState).wave45MaritimePolitics = compact;
+  return compact;
+}
+
+function readColonyMaritimeInventory(s: GameState, colonyBooks: number): ColonyMaritimeInventory {
+  return {
+    silver: Math.max(0, Math.floor(s.resources.silver ?? 0)),
+    timber: Math.max(0, Math.floor(s.resources.wood ?? 0)),
+    steel: Math.max(0, Math.floor(s.resources.steel ?? 0)),
+    books: Math.max(0, Math.floor(colonyBooks)),
+    components: Math.max(0, Math.floor(s.resources.component ?? 0)),
+  };
+}
+
+function applyColonyMaritimeInventory(s: GameState, inv: ColonyMaritimeInventory): number {
+  s.resources.silver = Math.max(0, Math.floor(inv.silver));
+  s.resources.wood = Math.max(0, Math.floor(inv.timber));
+  s.resources.steel = Math.max(0, Math.floor(inv.steel));
+  s.resources.component = Math.max(0, Math.floor(inv.components));
+  return Math.max(0, Math.floor(inv.books));
+}
+
+function computeLiveColonyMaritimeWealth(s: GameState, colonyBooks: number): number {
+  const r = s.resources;
+  return Math.max(
+    0,
+    Math.round(
+      (r.silver ?? 0) +
+        (r.wood ?? 0) * 1.5 +
+        (r.steel ?? 0) * 4 +
+        (r.component ?? 0) * 18 +
+        colonyBooks * 35
+    )
+  );
+}
+
+function computeLiveCoastalDefense(s: GameState): {
+  colonyDefensePower: number;
+  coastalTurretBonus: number;
+} {
+  const aliveColonists = (s.pawns ?? []).filter(
+    (p) => p.faction === 'colony' && !p.dead && !p.downed
+  );
+  let pawnPower = 0;
+  for (const p of aliveColonists) {
+    const combatSkill = Math.max(p.skills?.shooting ?? 0, p.skills?.melee ?? 0);
+    pawnPower += 18 + combatSkill * 4;
+  }
+  const idx = getColonyIndex(s);
+  const turrets = idx.structureCounts.turret ?? 0;
+  const sandbags = idx.structureCounts.sandbag ?? 0;
+  const coastalTurretBonus = Math.min(180, turrets * 28 + Math.min(10, sandbags) * 3);
+  return {
+    colonyDefensePower: Math.round(pawnPower),
+    coastalTurretBonus: Math.round(coastalTurretBonus),
+  };
+}
+
+function recordMaritimeThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    actorId: string;
+    actorName: string;
+    aiCategory: AiThoughtCategory;
+    newsCategory: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainMaritimeEnglish(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainMaritimeEnglish(opts.title, 96);
+  const cleanHeadline = toPlainMaritimeEnglish(opts.headline, 180);
+  const cleanSituation = toPlainMaritimeEnglish(opts.situation, 160);
+  const cleanDecision = toPlainMaritimeEnglish(opts.decision, 120);
+  const cleanOutcome = toPlainMaritimeEnglish(opts.outcome, 160);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 92, chosen: true },
+      {
+        label: 'Leave harbor shipping and coastal watch unmonitored',
+        score: 24,
+        rejectedReason: 'Active coastal commerce and Viking sea-raiders require prompt oversight',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: opts.actorId,
+    speakerName: opts.actorName,
+    speakerRole: 'Harbor Master AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: mayor.id ?? 'colony_steward',
+    speakerName: leaderName,
+    speakerRole: 'Leader AI',
+    targetName: opts.actorName,
+    intent: 'approval',
+    message: cleanOutcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+  announceWave32Chronicle(s, cleanTitle, cleanHeadline, opts.newsCategory, opts.plan);
+}
+
+/**
+ * Pure read-only snapshot of Wave 45 Live Maritime Galleons, Viking Sea-Raiders,
+ * Norland Market Saturation & Regional Climate Shocks.
+ * Strictly never mutates `s` on Day 1-9 or any day.
+ */
+export function getLiveMaritimePoliticsSnapshot(s: GameState): LiveMaritimePoliticsSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.maritimePolitics ?? aug.wave45MaritimePolitics;
+  const decoded = decodeCompactMaritimePoliticsFromSave(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+
+  if (!decoded) {
+    const calmDef = CLIMATE_TRADE_SHOCK_CATALOG.calm_seas;
+    return {
+      initialized: false,
+      unlocked: day >= LIVE_MARITIME_POLITICS_START_DAY,
+      unlockDay: LIVE_MARITIME_POLITICS_START_DAY,
+      day,
+      lastEvaluatedDay: 0,
+      activeGalleon: null,
+      nextGalleonArrivalDay: LIVE_MARITIME_POLITICS_START_DAY,
+      activeVikingRaid: null,
+      nextVikingRaidDay: LIVE_MARITIME_POLITICS_START_DAY + 5,
+      raiderBoldness: 1,
+      raidsRepelled: 0,
+      raidsParleyed: 0,
+      raidsLost: 0,
+      activeShock: {
+        id: 'calm_seas',
+        label: calmDef.label,
+        summary: calmDef.summary,
+        startedDay: day,
+        remainingDays: 0,
+        intensity: 1,
+      },
+      quotes: [],
+      factions: FEDERATION_FACTION_IDS.map((id) => ({
+        id,
+        label: FEDERATION_FACTION_LABELS[id],
+        standing: 0,
+        stance: 'neutral' as DiplomaticStance,
+        stanceLabel: DIPLOMATIC_STANCE_LABELS.neutral,
+      })),
+      speculationAlerts: [],
+      colonyBooks: 0,
+      chronicleDigest: `Coastal wharf and maritime shipping routes open on Day ${LIVE_MARITIME_POLITICS_START_DAY} (currently Day ${day}).`,
+      aiMindDigest: `Harbor Master AI stands by until Day ${LIVE_MARITIME_POLITICS_START_DAY} when merchant galleons begin coastal port calls.`,
+      saveBytes: 0,
+    };
+  }
+
+  const { state: st, colonyBooks } = decoded;
+  const shockDef = CLIMATE_TRADE_SHOCK_CATALOG[st.activeShock.id];
+  const quotes = MARITIME_COMMODITY_IDS.map((id) => getCommodityQuote(st, id));
+  const factions: LiveMaritimeFactionView[] = FEDERATION_FACTION_IDS.map((id) => {
+    const f = st.factions[id];
+    return {
+      id,
+      label: FEDERATION_FACTION_LABELS[id],
+      standing: f.standing,
+      stance: f.stance,
+      stanceLabel: DIPLOMATIC_STANCE_LABELS[f.stance],
+    };
+  });
+  const saveBytes = new TextEncoder().encode(
+    JSON.stringify(encodeCompactMaritimePoliticsForSave(st, colonyBooks, false))
+  ).length;
+
+  return {
+    initialized: true,
+    unlocked: true,
+    unlockDay: LIVE_MARITIME_POLITICS_START_DAY,
+    day,
+    lastEvaluatedDay: st.day,
+    activeGalleon: st.activeGalleon
+      ? { ...st.activeGalleon, stock: { ...st.activeGalleon.stock } }
+      : null,
+    nextGalleonArrivalDay: st.nextGalleonArrivalDay,
+    activeVikingRaid: st.activeVikingRaid ? { ...st.activeVikingRaid } : null,
+    nextVikingRaidDay: st.nextVikingRaidDay,
+    raiderBoldness: st.raiderBoldness,
+    raidsRepelled: st.raidsRepelled,
+    raidsParleyed: st.raidsParleyed,
+    raidsLost: st.raidsLost,
+    activeShock: {
+      id: st.activeShock.id,
+      label: shockDef.label,
+      summary: shockDef.summary,
+      startedDay: st.activeShock.startedDay,
+      remainingDays: st.activeShock.remainingDays,
+      intensity: st.activeShock.intensity,
+    },
+    quotes,
+    factions,
+    speculationAlerts: st.speculationAlerts.map((a) => ({ ...a })),
+    colonyBooks,
+    chronicleDigest: toPlainMaritimeEnglish(formatMaritimeChronicleDigest(st), 360),
+    aiMindDigest: toPlainMaritimeEnglish(buildMaritimeAiMindDigest(st), 360),
+    saveBytes,
+  };
+}
+
+/**
+ * Execute a zero-arbitrage buy/sell trade with the currently anchored Merchant Galleon.
+ * Deducts/credits real colony resources (`silver`, `wood`, `steel`, `component`) and
+ * `colonyBooks`, updates Norland domestic market saturation & speculation alerts, and
+ * logs plain-English milestones to Colony Chronicle and AI Mind stream.
+ */
+export function executeLiveMaritimeGalleonTrade(
+  s: GameState,
+  input: {
+    side: 'buy' | 'sell';
+    commodity: MaritimeCommodityId;
+    quantity: number;
+  }
+): LiveMaritimeTradeActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.maritimePolitics ?? aug.wave45MaritimePolitics;
+  const decoded = decodeCompactMaritimePoliticsFromSave(persisted);
+
+  if (day < LIVE_MARITIME_POLITICS_START_DAY && !decoded) {
+    return {
+      ok: false,
+      reason: 'too_early',
+      side: input.side,
+      commodity: input.commodity,
+      quantity: 0,
+      totalSilver: 0,
+      averageUnitPrice: 0,
+      multiplierBefore: 1,
+      multiplierAfter: 1,
+      speculationAlertRaised: false,
+      summary: `Maritime galleon commerce unlocks on Day ${LIVE_MARITIME_POLITICS_START_DAY}.`,
+    };
+  }
+
+  if (!decoded) {
+    return {
+      ok: false,
+      reason: 'no_galleon_docked',
+      side: input.side,
+      commodity: input.commodity,
+      quantity: 0,
+      totalSilver: 0,
+      averageUnitPrice: 0,
+      multiplierBefore: 1,
+      multiplierAfter: 1,
+      speculationAlertRaised: false,
+      summary: 'No merchant galleon is currently anchored at the wharf.',
+    };
+  }
+
+  const { state: st } = decoded;
+  const inv = readColonyMaritimeInventory(s, decoded.colonyBooks);
+  const res = executeMaritimeTrade(st, {
+    side: input.side,
+    commodity: input.commodity,
+    quantity: input.quantity,
+    inventory: inv,
+    day,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  const nextBooks = applyColonyMaritimeInventory(s, inv);
+  setLiveMaritimePoliticsState(s, st, nextBooks);
+
+  const commodityLabel = MARITIME_COMMODITY_CATALOG[input.commodity].label;
+  const multPct = Math.round(res.multiplierAfter * 100);
+  if (res.speculationAlertRaised) {
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'economy',
+      newsCategory: 'market',
+      title: `Norland Market Alert: ${commodityLabel} Saturated`,
+      headline: `${res.summary} Domestic ${commodityLabel} market cap dropped to ${multPct}%.`,
+      plan: `w45_maritime_sat_${input.commodity}_${day}`,
+      situation: `Heavy coastal selling pushed ${commodityLabel} domestic market multiplier down to ${multPct}%.`,
+      decision: `Issue Norland speculation watch on ${commodityLabel} and throttle surplus dumping`,
+      outcome: `Colony treasury holds ${inv.silver} silver; ${commodityLabel} market cap stands at ${multPct}%.`,
+    });
+  } else {
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'economy',
+      newsCategory: 'market',
+      title: `Maritime Cargo Trade: ${commodityLabel}`,
+      headline: res.summary,
+      plan: `w45_maritime_trade_${input.side}_${input.commodity}_${day}`,
+      situation: `Day ${day} coastal exchange completed at fair zero-arbitrage spread.`,
+      decision: `${input.side === 'buy' ? 'Purchase' : 'Sell'} ${res.quantity} ${commodityLabel} at the wharf`,
+      outcome: `Treasury now holds ${inv.silver} silver; ${commodityLabel} market cap is ${multPct}%.`,
+    });
+  }
+
+  return res;
+}
+
+/**
+ * Resolve an active Viking Longship sea-raider threat via paid Tribute Parley,
+ * zero-nerf Coastal Defense Clash, or Allied Federation Naval Escort.
+ */
+export function resolveLiveVikingSeaRaid(
+  s: GameState,
+  input: {
+    choice: VikingParleyChoice;
+    colonyDefensePower?: number;
+    coastalTurretBonus?: number;
+  }
+): LiveVikingParleyActionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.maritimePolitics ?? aug.wave45MaritimePolitics;
+  const decoded = decodeCompactMaritimePoliticsFromSave(persisted);
+
+  if (day < LIVE_MARITIME_POLITICS_START_DAY && !decoded) {
+    return {
+      ok: false,
+      reason: 'too_early',
+      choice: input.choice,
+      outcome: 'rejected',
+      effectiveRaiderForce: 0,
+      effectiveDefensePower: 0,
+      defenderCasualties: 0,
+      silverDelta: 0,
+      commodityDelta: {},
+      summary: `Coastal sea-raider watch unlocks on Day ${LIVE_MARITIME_POLITICS_START_DAY}.`,
+    };
+  }
+
+  if (!decoded) {
+    return {
+      ok: false,
+      reason: 'no_active_raid',
+      choice: input.choice,
+      outcome: 'rejected',
+      effectiveRaiderForce: 0,
+      effectiveDefensePower: 0,
+      defenderCasualties: 0,
+      silverDelta: 0,
+      commodityDelta: {},
+      summary: 'No Viking longships are currently threatening the coast.',
+    };
+  }
+
+  const { state: st } = decoded;
+  const inv = readColonyMaritimeInventory(s, decoded.colonyBooks);
+  const liveDef = computeLiveCoastalDefense(s);
+  const res = resolveVikingParley(st, {
+    choice: input.choice,
+    inventory: inv,
+    colonyDefensePower:
+      input.colonyDefensePower !== undefined ? input.colonyDefensePower : liveDef.colonyDefensePower,
+    coastalTurretBonus:
+      input.coastalTurretBonus !== undefined ? input.coastalTurretBonus : liveDef.coastalTurretBonus,
+    day,
+  });
+
+  if (!res.ok) {
+    return res;
+  }
+
+  const nextBooks = applyColonyMaritimeInventory(s, inv);
+  setLiveMaritimePoliticsState(s, st, nextBooks);
+
+  const title =
+    res.outcome === 'tribute_paid'
+      ? 'Viking Parley: Tribute Paid'
+      : res.outcome === 'raiders_repelled'
+        ? 'Coastal Defense Victory: Viking Raiders Repelled'
+        : 'Coastal Breach: Viking Raiders Plundered Wharf';
+  const decision =
+    input.choice === 'pay_tribute'
+      ? 'Pay Viking tribute parley to avert coastal bloodshed'
+      : input.choice === 'federation_escort'
+        ? 'Engage Viking longships with Federation naval escort'
+        : 'Meet Viking longships in full-strength coastal defense clash';
+
+  recordMaritimeThoughtAndChronicle(s, {
+    actorId: 'maritime_harbor_master',
+    actorName: 'Harbor Master AI',
+    aiCategory: input.choice === 'pay_tribute' ? 'diplomacy' : 'defense',
+    newsCategory: input.choice === 'pay_tribute' ? 'market' : 'ring',
+    title,
+    headline: res.summary,
+    plan: `w45_viking_${res.outcome}_${day}`,
+    situation: `Day ${day} Viking longship confrontation resolved (raider force ${res.effectiveRaiderForce}).`,
+    decision,
+    outcome: `Record: ${st.raidsRepelled} repelled, ${st.raidsParleyed} parleyed, ${st.raidsLost} breached.`,
+  });
+
+  return res;
+}
+
+/**
+ * Deterministic Day 10+ daily progression for Live Maritime Galleons, Viking
+ * Sea-Raiders, Norland Market Saturation recovery, and Regional Climate Shocks.
+ * Strictly returns null and leaves GameState 100% untouched on Day 1-9.
+ */
+export function stepMaritimeTradePoliticsDaily(
+  s: GameState,
+  opts?: { forceShockId?: ClimateTradeShockId }
+): StepMaritimeDayResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.maritimePolitics ?? aug.wave45MaritimePolitics;
+  const decoded = decodeCompactMaritimePoliticsFromSave(persisted);
+
+  // Strictly untouched on Day 1-9 unless already persisted
+  if (day < LIVE_MARITIME_POLITICS_START_DAY && !decoded) {
+    return null;
+  }
+
+  // First-time lazy initialization on Day >= 10
+  if (!decoded) {
+    const st = createMaritimeTradePoliticsState(deriveMaritimePoliticsSeed(s), day);
+    if (opts?.forceShockId && opts.forceShockId !== st.activeShock.id) {
+      st.activeShock = {
+        id: opts.forceShockId,
+        startedDay: day,
+        remainingDays: 4,
+        intensity: opts.forceShockId === 'calm_seas' ? 1 : 2,
+      };
+    }
+    setLiveMaritimePoliticsState(s, st, 0);
+
+    const g = st.activeGalleon;
+    const shockLabel = CLIMATE_TRADE_SHOCK_CATALOG[st.activeShock.id].label;
+    const headline = g
+      ? `${g.name} (${FEDERATION_FACTION_LABELS[g.factionId]}) under ${g.captainName} anchored at the wharf with ${g.silverPurse} silver purse under ${shockLabel}.`
+      : `Harbor watch established under ${shockLabel}; next merchant galleon expected Day ${st.nextGalleonArrivalDay}.`;
+
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'economy',
+      newsCategory: 'market',
+      title: g ? `Merchant Galleon Docked: ${g.name}` : 'Maritime Harbor Watch Open',
+      headline,
+      plan: `w45_maritime_init_${day}`,
+      situation: `Day ${day} coastal trade lanes opened with ${shockLabel} across the strait.`,
+      decision: 'Open harbor ledger for rotating merchant galleons and coastal sea-raider watch',
+      outcome: buildMaritimeAiMindDigest(st),
+    });
+
+    return {
+      day,
+      galleonArrived: Boolean(g),
+      galleonDeparted: false,
+      vikingRaidSpawned: false,
+      vikingAutoClashed: false,
+      shockChanged: Boolean(opts?.forceShockId && opts.forceShockId !== 'calm_seas'),
+      activeShockId: st.activeShock.id,
+      diplomaticShifts: [],
+      events: [headline],
+    };
+  }
+
+  const { state: st } = decoded;
+  let colonyBooks = decoded.colonyBooks;
+
+  if (day <= st.day && !opts?.forceShockId) {
+    return null;
+  }
+
+  // Step deterministically day-by-day (capped at 20 intermediate steps if a test jumps days)
+  const targetDay = Math.max(st.day + 1, day);
+  const startStepDay = Math.max(st.day + 1, targetDay - 19);
+  const inv = readColonyMaritimeInventory(s, colonyBooks);
+  const liveDef = computeLiveCoastalDefense(s);
+  const totalDefense = liveDef.colonyDefensePower + liveDef.coastalTurretBonus;
+
+  let lastResult: StepMaritimeDayResult | null = null;
+  let anyGalleonArrived = false;
+  let anyGalleonDeparted = false;
+  let anyVikingSpawned = false;
+  let anyVikingAutoClashed = false;
+  let anyShockChanged = false;
+  const allDipShifts: StepMaritimeDayResult['diplomaticShifts'] = [];
+  const allEvents: string[] = [];
+
+  for (let stepDay = startStepDay; stepDay <= targetDay; stepDay += 1) {
+    const isFinalStep = stepDay === targetDay;
+    const stepRes = stepMaritimeTradePoliticsDay(st, {
+      day: stepDay,
+      colonyWealth: computeLiveColonyMaritimeWealth(s, inv.books),
+      colonyDefensePower: totalDefense,
+      colonyInventory: inv,
+      forceShockId: isFinalStep ? opts?.forceShockId : undefined,
+    });
+    lastResult = stepRes;
+    if (stepRes.galleonArrived) anyGalleonArrived = true;
+    if (stepRes.galleonDeparted) anyGalleonDeparted = true;
+    if (stepRes.vikingRaidSpawned) anyVikingSpawned = true;
+    if (stepRes.vikingAutoClashed) anyVikingAutoClashed = true;
+    if (stepRes.shockChanged) anyShockChanged = true;
+    if (stepRes.diplomaticShifts.length > 0) {
+      allDipShifts.push(...stepRes.diplomaticShifts);
+    }
+    if (stepRes.events.length > 0) {
+      allEvents.push(...stepRes.events);
+    }
+  }
+
+  if (anyVikingAutoClashed) {
+    colonyBooks = applyColonyMaritimeInventory(s, inv);
+  }
+
+  setLiveMaritimePoliticsState(s, st, colonyBooks);
+
+  // Emit concise plain-English milestones to Colony Chronicle & AI Mind stream
+  if (anyVikingSpawned && st.activeVikingRaid) {
+    const raid = st.activeVikingRaid;
+    const tributeLabel = MARITIME_COMMODITY_CATALOG[raid.tributeCommodity].label;
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'defense',
+      newsCategory: 'ring',
+      title: `Viking Longships Sighted: ${raid.clanName}`,
+      headline: `${raid.warlordName} arrived with ${raid.longshipCount} longships (force ${raid.raiderForce}), demanding ${raid.tributeSilver} silver and ${raid.tributeCommodityQty} ${tributeLabel} by Day ${raid.deadlineDay}.`,
+      plan: `w45_viking_sight_${raid.raidId}`,
+      situation: `Viking sea-raiders are off the coast; deadline expires after Day ${raid.deadlineDay}.`,
+      decision: 'Alert colony leadership to choose tribute parley, coastal defense clash, or Federation escort',
+      outcome: `Colony coastal defense rated at ${totalDefense} against full-strength raider force ${raid.raiderForce}.`,
+    });
+  } else if (anyVikingAutoClashed) {
+    const latest =
+      st.chronicle.length > 0
+        ? st.chronicle[st.chronicle.length - 1].text
+        : 'Unanswered Viking longships clashed with coastal defenders at full strength.';
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'defense',
+      newsCategory: 'ring',
+      title: 'Coastal Defense Clash: Viking Deadline Expired',
+      headline: latest,
+      plan: `w45_viking_autoclash_${st.day}`,
+      situation: `Viking parley deadline passed on Day ${st.day}, triggering a full-strength coastal clash.`,
+      decision: 'Engage sea-raiders with active coastal garrison',
+      outcome: `Updated tally: ${st.raidsRepelled} repelled, ${st.raidsParleyed} parleyed, ${st.raidsLost} breached.`,
+    });
+  }
+
+  if (anyShockChanged) {
+    const shockDef = CLIMATE_TRADE_SHOCK_CATALOG[st.activeShock.id];
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'economy',
+      newsCategory: 'market',
+      title: `Maritime Climate Shift: ${shockDef.label}`,
+      headline: `${shockDef.label} settled across the strait for ${st.activeShock.remainingDays} days. ${shockDef.summary}`,
+      plan: `w45_climate_${st.activeShock.id}_${st.day}`,
+      situation: `Regional maritime weather shifted to ${shockDef.label} on Day ${st.day}.`,
+      decision: `Reprice harbor shipping forecasts for ${shockDef.label}`,
+      outcome: buildMaritimeAiMindDigest(st),
+    });
+  }
+
+  if (anyGalleonArrived && st.activeGalleon) {
+    const g = st.activeGalleon;
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'economy',
+      newsCategory: 'market',
+      title: `Merchant Galleon Docked: ${g.name}`,
+      headline: `${g.name} (${FEDERATION_FACTION_LABELS[g.factionId]}) anchored under ${g.captainName} with ${g.silverPurse} silver purse until Day ${g.departureDay}.`,
+      plan: `w45_galleon_arrive_${st.day}`,
+      situation: `Rotating merchant hull ${g.name} opened fair-spread cargo trade at the wharf.`,
+      decision: `Inspect ${g.name} bulk timber, forged steel, scholarly books, and components`,
+      outcome: formatMaritimeChronicleDigest(st),
+    });
+  } else if (anyGalleonDeparted && !st.activeGalleon) {
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'economy',
+      newsCategory: 'market',
+      title: 'Merchant Galleon Weighed Anchor',
+      headline: `The docked merchant galleon departed on Day ${st.day}; next hull expected Day ${st.nextGalleonArrivalDay}.`,
+      plan: `w45_galleon_depart_${st.day}`,
+      situation: `Harbor wharf cleared after scheduled merchant departure on Day ${st.day}.`,
+      decision: 'Prepare harbor stockpiles while domestic market saturation recovers',
+      outcome: `Next merchant galleon ETA: Day ${st.nextGalleonArrivalDay}.`,
+    });
+  }
+
+  if (allDipShifts.length > 0) {
+    const shift = allDipShifts[allDipShifts.length - 1];
+    const factionLabel = FEDERATION_FACTION_LABELS[shift.factionId];
+    const fromLabel = DIPLOMATIC_STANCE_LABELS[shift.from];
+    const toLabel = DIPLOMATIC_STANCE_LABELS[shift.to];
+    recordMaritimeThoughtAndChronicle(s, {
+      actorId: 'maritime_harbor_master',
+      actorName: 'Harbor Master AI',
+      aiCategory: 'diplomacy',
+      newsCategory: 'market',
+      title: `Federation Diplomacy Shift: ${factionLabel}`,
+      headline: `${factionLabel} shifted maritime diplomatic stance from ${fromLabel} to ${toLabel}.`,
+      plan: `w45_dip_shift_${shift.factionId}_${st.day}`,
+      situation: `Coastal trade politics adjusted ${factionLabel} standing to ${toLabel}.`,
+      decision: `Update maritime tariff and escort expectations with ${factionLabel}`,
+      outcome: buildMaritimeAiMindDigest(st),
+    });
+  }
+
+  return (
+    lastResult && {
+      day: st.day,
+      galleonArrived: anyGalleonArrived,
+      galleonDeparted: anyGalleonDeparted,
+      vikingRaidSpawned: anyVikingSpawned,
+      vikingAutoClashed: anyVikingAutoClashed,
+      shockChanged: anyShockChanged,
+      activeShockId: st.activeShock.id,
+      diplomaticShifts: allDipShifts,
+      events: allEvents,
+    }
+  );
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -13898,6 +14762,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5m. Wave 41 Track 1: Day-5+ Live Strategic Enemy Sieges, Sappers & Breachers AI
   //     (Lazy Day-5+ init + daily sync; active sieges step on 1s buckets above)
   stepLiveWave41StrategicSiegeDaily(s, clock);
+
+  // 5n. Wave 45 Track 2: Day-10+ Live Maritime Galleons, Viking Sea-Raiders & Norland
+  //     Market Shocks Bridge (strictly untouched on Day 1-9)
+  stepMaritimeTradePoliticsDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);
