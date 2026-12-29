@@ -305,6 +305,7 @@ import { runWave54MobileBuildHudPolishTests } from './wave54MobileBuildHudPolish
 import { runWave54AiMindDramaUxPolishTests } from './wave54AiMindDramaUxPolish.test';
 import { runWave54WatchResearchUxPolishTests } from './wave54WatchResearchUxPolish.test';
 import { runWave54SocietyTileUxPolishTests } from './wave54SocietyTileUxPolish.test';
+import { runWave55MultiBiomeStressBenchTests } from './wave55MultiBiomeStressBench.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6198,6 +6199,7 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 353 (Wave 54 Mobile AI Mind Clarity Filters, Plain-English Speaker Badges & Live Drama Ribbon Priority Pills — SSR Verified, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave54AiMindDramaUxPolishTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 354 (Wave 54 Mobile WatchBar Zero-Overlap Audit & Civilization Tech-to-Alien Ascension Path Strip in ResearchTradeModal — SSR Verified, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave54WatchResearchUxPolishTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 355 (Wave 54 Mobile Tile Inspector 6-Tile Power Proximity & Output Clarity + Society Overview Banner in TileContextCard & SocietyModal — SSR Verified, >=44px)',fn:async()=>{const r=await runWave54SocietyTileUxPolishTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 356 (Wave 55 Multi-Biome & World #2 Exoplanet Autopilot Stress Benchmark across Temperate/Tundra/Desert + Gaia/Archon — 0 Flags, Smooth Kids & Lossless Save)',fn:async()=>{const r=await runWave55MultiBiomeStressBenchTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {
