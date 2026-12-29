@@ -424,6 +424,9 @@ export interface WorldModalProps {
   onMutate: () => void;
   onPlans: () => void;
   onMigrateEcho: (newState: GameState) => void;
+  onEnterExoplanetWorld?: (manifest: NewWorldSeedManifest) => void | Promise<void>;
+  initialPendingLaunchManifest?: NewWorldSeedManifest | null;
+  autoEnterOnLaunch?: boolean;
 }
 
 export interface OrbitalProgramStageView {
@@ -10179,6 +10182,102 @@ export function executeWave50LaunchPlanetMigration(
   };
 }
 
+export function deriveWave52PendingLaunchManifest(
+  state: GameState
+): NewWorldSeedManifest | null {
+  const offworld = readExistingWave50OffworldState(state);
+  if (!offworld || offworld.worldNumber < 2) return null;
+  const exoId = offworld.currentExoplanetId;
+  if (!exoId || !EXOPLANET_CATALOG[exoId]) return null;
+  if (!Array.isArray(offworld.legacyArchive) || offworld.legacyArchive.length === 0) return null;
+
+  const host = state as unknown as {
+    livingExpansion?: { activeExoplanet?: { worldNumber?: unknown } };
+  };
+  const activeWorldNumber = host.livingExpansion?.activeExoplanet
+    ? Math.floor(wave50SafeNum(host.livingExpansion.activeExoplanet.worldNumber, 0))
+    : 0;
+  if (activeWorldNumber >= offworld.worldNumber) return null;
+
+  const spec = EXOPLANET_CATALOG[exoId];
+  const latest = offworld.legacyArchive[offworld.legacyArchive.length - 1];
+  const alienState = readWave50AlienAscensionState(state);
+  const launchCtx = readWave50LaunchContext(state, alienState);
+
+  const vesselMode: Exclude<LaunchVesselMode, 'none'> =
+    latest.vesselMode === 'modular_starship' ||
+    latest.vesselMode === 'xeno_drive_gravship' ||
+    latest.vesselMode === 'dual_fleet'
+      ? latest.vesselMode
+      : 'modular_starship';
+
+  const heirloomFounders: OffworldFounderManifestEntry[] =
+    launchCtx.manifest.founders.length > 0
+      ? launchCtx.manifest.founders.slice(0, MAX_CARRYOVER_FOUNDERS)
+      : latest.departedFounderNames.slice(0, MAX_CARRYOVER_FOUNDERS).map((name, idx) => ({
+          id: `founder-${idx + 1}`,
+          name: wave50SanitizePlainEnglish(name) || `Founder ${idx + 1}`,
+          dynastyRole: idx === 0 ? 'Colony Mayor' : 'Dynasty Founder',
+          generation: 1,
+          specialty: 'Pioneer',
+        }));
+
+  const mergedBlueprints: string[] = [];
+  const seenBlueprints = new Set<string>();
+  for (const bp of [
+    ...latest.alienBlueprintsCarried,
+    ...launchCtx.manifest.decodedAlienBlueprints,
+  ]) {
+    if (mergedBlueprints.length >= MAX_CARRYOVER_BLUEPRINTS) break;
+    if (!bp || seenBlueprints.has(bp)) continue;
+    seenBlueprints.add(bp);
+    mergedBlueprints.push(bp);
+  }
+
+  const baseSeed = wave50DeriveSeed(state);
+  let hash = (baseSeed ^ (offworld.worldNumber * 0x9e3779b1)) >>> 0;
+  for (let i = 0; i < exoId.length; i += 1) {
+    hash = Math.imul(hash ^ exoId.charCodeAt(i), 0x45d9f3b) >>> 0;
+  }
+  const seed = Math.max(1, hash);
+
+  const originColonyName =
+    wave50SanitizePlainEnglish(latest.colonyName || state.colonyName || 'Frontier Colony') ||
+    'Frontier Colony';
+  const dynastyName =
+    wave50SanitizePlainEnglish(latest.foundingDynastyName || launchCtx.dynastyName) ||
+    'Starborn Vanguard';
+
+  return {
+    worldNumber: offworld.worldNumber,
+    seed,
+    exoplanetId: exoId,
+    exoplanetName: spec.name,
+    recommendedBiome: spec.recommendedBiome,
+    startingDay: 1,
+    originColonyName,
+    originWorldNumber: Math.max(1, Math.floor(wave50SafeNum(latest.worldNumber, offworld.worldNumber - 1))),
+    vesselMode,
+    dynastyName,
+    heirloomFounders,
+    xenoAndroids: launchCtx.manifest.androids.slice(0, MAX_CARRYOVER_ANDROIDS),
+    knowledgeBooks: launchCtx.manifest.knowledgeBooks.slice(0, MAX_CARRYOVER_BOOKS),
+    decodedAlienBlueprints: mergedBlueprints,
+    alliedStarFederationPartners: Math.max(
+      0,
+      Math.floor(wave50SafeNum(offworld.alliedStarFederationPartners, 0))
+    ),
+    worldModifiers: { ...spec.worldModifiers },
+    legacyPrestigeTotal: Math.max(
+      spec.legacyPrestige,
+      Math.floor(wave50SafeNum(offworld.totalLegacyPrestige, spec.legacyPrestige))
+    ),
+    chronicleHeadline: wave50SanitizePlainEnglish(
+      `${dynastyName} departed ${originColonyName} for ${spec.name} (World #${offworld.worldNumber}).`
+    ),
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -10186,6 +10285,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
   onMutate,
   onPlans,
   onMigrateEcho,
+  onEnterExoplanetWorld,
+  initialPendingLaunchManifest = null,
+  autoEnterOnLaunch = false,
 }) => {
   const scrollBody = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -10991,11 +11093,38 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     tone: 'good' | 'warn' | 'info';
     text: string;
   } | null>(null);
+  const [pendingLaunchManifest, setPendingLaunchManifest] = useState<NewWorldSeedManifest | null>(
+    () => initialPendingLaunchManifest ?? null
+  );
+  const [isEnteringExoplanet, setIsEnteringExoplanet] = useState(false);
 
   const offworldVm = useMemo(
     () => buildWave50OffworldViewModel(state),
     [state, atlasTick, diplomacyTick]
   );
+
+  const derivedPendingLaunchManifest = useMemo(
+    () => (pendingLaunchManifest ? null : deriveWave52PendingLaunchManifest(state)),
+    [state, pendingLaunchManifest, atlasTick, diplomacyTick]
+  );
+  const effectiveLaunchManifest = pendingLaunchManifest ?? derivedPendingLaunchManifest;
+
+  const handleEnterExoplanetWorld = async (manifest: NewWorldSeedManifest) => {
+    if (isEnteringExoplanet || !manifest) return;
+    if (!onEnterExoplanetWorld) {
+      setOffworldFeedback({
+        tone: 'info',
+        text: `Touchdown manifest armed for ${wave50SanitizePlainEnglish(manifest.exoplanetName)} (World #${manifest.worldNumber}).`,
+      });
+      return;
+    }
+    setIsEnteringExoplanet(true);
+    try {
+      await onEnterExoplanetWorld(manifest);
+    } finally {
+      setIsEnteringExoplanet(false);
+    }
+  };
 
   const handleFoundDaughterColony = (specialization: DaughterColonySpecialization) => {
     const res = executeWave50FoundDaughterColony(state, specialization);
@@ -11036,9 +11165,17 @@ export const WorldModal: React.FC<WorldModalProps> = ({
       tone: res.ok ? 'good' : 'warn',
       text: res.summary,
     });
+    if (res.ok && res.seedManifest) {
+      setPendingLaunchManifest(res.seedManifest);
+    }
     setAtlasTick((t) => t + 1);
     setDiplomacyTick((t) => t + 1);
-    if (res.ok) onMutate();
+    if (res.ok) {
+      onMutate();
+      if (autoEnterOnLaunch && res.seedManifest && onEnterExoplanetWorld) {
+        void handleEnterExoplanetWorld(res.seedManifest);
+      }
+    }
   };
 
   const project = focusProject(state);
@@ -13782,6 +13919,51 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                           {offworldVm.vessel.vesselLabel}
                         </span>
                       </div>
+
+                      {/* Wave 52 Track 3: Playable Exoplanet Touchdown Transition Deck */}
+                      {effectiveLaunchManifest && (
+                        <div
+                          data-testid="wave52-exoplanet-touchdown-card"
+                          className="rounded-xl bg-gradient-to-r from-emerald-950/90 via-cyan-950/85 to-indigo-950/85 border border-emerald-400/65 p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 min-w-0"
+                        >
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wider text-emerald-200">
+                              <Rocket className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                World #{effectiveLaunchManifest.worldNumber} Orbital Descent Ready
+                              </span>
+                            </div>
+                            <div className="text-sm font-extrabold text-[#F1EDE2] break-words">
+                              {wave50SanitizePlainEnglish(effectiveLaunchManifest.exoplanetName)} ·{' '}
+                              {wave50SanitizePlainEnglish(effectiveLaunchManifest.dynastyName)}
+                            </div>
+                            <p className="text-[11px] text-emerald-100/90 break-words">
+                              {effectiveLaunchManifest.heirloomFounders.length} Founders ·{' '}
+                              {effectiveLaunchManifest.xenoAndroids.length} Xeno-Androids ·{' '}
+                              {effectiveLaunchManifest.knowledgeBooks.length} Books ·{' '}
+                              {effectiveLaunchManifest.decodedAlienBlueprints.length} Decoded Alien
+                              Blueprints. Your homeworld save stays safely preserved.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="wave52-enter-exoplanet-btn"
+                            disabled={isEnteringExoplanet}
+                            title={`Touch Down on ${wave50SanitizePlainEnglish(effectiveLaunchManifest.exoplanetName)} (World #${effectiveLaunchManifest.worldNumber})`}
+                            onClick={() => handleEnterExoplanetWorld(effectiveLaunchManifest)}
+                            className="min-h-[44px] w-full sm:w-auto shrink-0 px-4 py-2 rounded-xl bg-emerald-700/95 hover:bg-emerald-600/95 border border-emerald-300/75 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                          >
+                            <span className="break-words">
+                              {isEnteringExoplanet
+                                ? `Touching Down on ${wave50SanitizePlainEnglish(effectiveLaunchManifest.exoplanetName)}…`
+                                : `Touch Down on ${wave50SanitizePlainEnglish(effectiveLaunchManifest.exoplanetName)} (World #${effectiveLaunchManifest.worldNumber})`}
+                            </span>
+                            <span className="text-[10px] font-semibold text-emerald-100/90 break-words">
+                              Save Homeworld &amp; Enter Playable Day 1 Colony
+                            </span>
+                          </button>
+                        </div>
+                      )}
 
                       {/* Starship / Gravship Hull & Fuel Readiness Strip */}
                       <div

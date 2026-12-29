@@ -103,7 +103,8 @@ import {
   undoLastBuildBatch,
 } from './game/engine';
 import { pendingFavor, respondToReciprocityOffer } from './game/social/social';
-import { createInitialGameState } from './game/mapGen';
+import { createExoplanetNewWorldState, createInitialGameState } from './game/mapGen';
+import type { NewWorldSeedManifest } from './game/systems/offworldMigration';
 import { getPawnJourney, isAtCamp } from './game/character/journey';
 import type { Camera } from './game/renderer';
 import { sound } from './game/sound';
@@ -441,6 +442,209 @@ function buildWelcomeBackDelta(st: GameState): string {
   }
 
   return `${header}${eventPart}${leadPart}`;
+}
+
+const WAVE52_EXOPLANET_PLAIN_NAMES: Readonly<Record<string, string>> = {
+  verdant_gaia: 'Verdant Gaia-IV',
+  verdant_gaia_iv: 'Verdant Gaia-IV',
+  crystalline_forge: 'Crystalline Forge-IX',
+  crystalline_forge_ix: 'Crystalline Forge-IX',
+  archon_relic_world: 'Archon Prime',
+  archon_prime: 'Archon Prime',
+  crimson_frontier: 'Crimson Frontier',
+};
+
+function resolveWave52PlainExoplanetName(manifest: NewWorldSeedManifest): string {
+  const raw = typeof manifest?.exoplanetName === 'string' ? manifest.exoplanetName.trim() : '';
+  if (raw && !raw.includes('_')) return raw;
+  const mapped = manifest?.exoplanetId ? WAVE52_EXOPLANET_PLAIN_NAMES[manifest.exoplanetId] : undefined;
+  return mapped ?? 'Exoplanet Frontier';
+}
+
+export interface AppExoplanetSaveOutcome {
+  ok: boolean;
+  colonyId?: string;
+  error?: string;
+  conflict?: boolean;
+}
+
+export interface ExecuteAppExoplanetTouchdownParams {
+  currentState: GameState;
+  manifest: NewWorldSeedManifest;
+  createWorld?: (
+    manifest: NewWorldSeedManifest,
+    options?: {
+      difficulty?: DifficultyType;
+      originColonyName?: string;
+      colonyName?: string;
+    }
+  ) => GameState | Promise<GameState>;
+  saveOrigin?: (
+    originState: GameState
+  ) => AppExoplanetSaveOutcome | Promise<AppExoplanetSaveOutcome>;
+  saveNewWorld?: (
+    newWorldState: GameState
+  ) => AppExoplanetSaveOutcome | Promise<AppExoplanetSaveOutcome>;
+  onApplyNewState?: (
+    newWorldState: GameState,
+    meta: { toastMessage: string; exoplanetName: string; worldNumber: number }
+  ) => void | Promise<void>;
+}
+
+export interface ExecuteAppExoplanetTouchdownResult {
+  ok: boolean;
+  newWorldState: GameState | null;
+  originSaved: boolean;
+  newWorldSaved: boolean;
+  applied: boolean;
+  exoplanetName: string;
+  worldNumber: number;
+  toastMessage: string;
+  error?: string;
+}
+
+/**
+ * Wave 52 Track 3: Deterministic, zero-freebie App orchestration helper for
+ * touching down on a real playable Day-1 World #2+ Exoplanet colony.
+ * 1) Persists the origin homeworld save first so World #1 is never lost.
+ * 2) Generates the playable Exoplanet GameState via createExoplanetNewWorldState.
+ * 3) Auto-saves the new World #2+ slot so TitleDashboard shows Interstellar Legacy.
+ * 4) Transitions the active game state with a plain-English arrival toast.
+ */
+export async function executeAppExoplanetTouchdown(
+  params: ExecuteAppExoplanetTouchdownParams
+): Promise<ExecuteAppExoplanetTouchdownResult> {
+  const { currentState, manifest, createWorld, saveOrigin, saveNewWorld, onApplyNewState } = params;
+  const exoplanetName = resolveWave52PlainExoplanetName(manifest);
+  const worldNumber = Math.max(
+    2,
+    Math.floor(typeof manifest?.worldNumber === 'number' && Number.isFinite(manifest.worldNumber) ? manifest.worldNumber : 2)
+  );
+
+  if (!currentState || currentState.gameOver) {
+    return {
+      ok: false,
+      newWorldState: null,
+      originSaved: false,
+      newWorldSaved: false,
+      applied: false,
+      exoplanetName,
+      worldNumber,
+      toastMessage: '',
+      error: 'Cannot touch down on an exoplanet from an ended colony.',
+    };
+  }
+
+  if (!manifest || !manifest.exoplanetId) {
+    return {
+      ok: false,
+      newWorldState: null,
+      originSaved: false,
+      newWorldSaved: false,
+      applied: false,
+      exoplanetName,
+      worldNumber,
+      toastMessage: '',
+      error: 'Missing exoplanet touchdown manifest.',
+    };
+  }
+
+  // Step 1: Save the origin homeworld first so World #1 is always safely preserved.
+  const originSaveResult = await (saveOrigin
+    ? saveOrigin(currentState)
+    : saveProgress(currentState, false));
+
+  if (!originSaveResult?.ok) {
+    return {
+      ok: false,
+      newWorldState: null,
+      originSaved: false,
+      newWorldSaved: false,
+      applied: false,
+      exoplanetName,
+      worldNumber,
+      toastMessage: '',
+      error:
+        originSaveResult?.error ??
+        'Could not save your homeworld colony before exoplanet touchdown.',
+    };
+  }
+
+  // Step 2: Generate the real playable Day-1 World #2+ Exoplanet colony state.
+  const newWorldState = await (createWorld
+    ? createWorld(manifest, {
+        difficulty: currentState.difficulty,
+        originColonyName: currentState.colonyName,
+      })
+    : createExoplanetNewWorldState(manifest, {
+        difficulty: currentState.difficulty,
+        originColonyName: currentState.colonyName,
+      }));
+
+  if (currentState.hudPrefs) {
+    newWorldState.hudPrefs = { ...currentState.hudPrefs };
+  }
+
+  if (
+    currentState.colonyId &&
+    newWorldState.colonyId &&
+    newWorldState.colonyId === currentState.colonyId
+  ) {
+    newWorldState.colonyId = `${newWorldState.colonyId}_w${worldNumber}`;
+  }
+
+  // Step 3: Auto-save the new World #2+ Exoplanet slot so TitleDashboard reflects Interstellar Legacy.
+  const newWorldSaveResult = await (saveNewWorld
+    ? saveNewWorld(newWorldState)
+    : accessSaves(() => {
+        let saved = saveNewColony(newWorldState);
+        if (
+          !saved.ok &&
+          saved.error === 'A save with this ID already exists.' &&
+          newWorldState.colonyId
+        ) {
+          const baseId = newWorldState.colonyId;
+          for (let suffix = 2; suffix <= 9; suffix += 1) {
+            newWorldState.colonyId = `${baseId}_${suffix}`;
+            saved = saveNewColony(newWorldState);
+            if (saved.ok || saved.error !== 'A save with this ID already exists.') break;
+          }
+        }
+        return saved;
+      }));
+
+  if (!newWorldSaveResult?.ok) {
+    return {
+      ok: false,
+      newWorldState,
+      originSaved: true,
+      newWorldSaved: false,
+      applied: false,
+      exoplanetName,
+      worldNumber,
+      toastMessage: '',
+      error:
+        newWorldSaveResult?.error ??
+        'Could not save the new exoplanet colony. Check All colonies or free up browser storage.',
+    };
+  }
+
+  // Step 4: Transition active state & emit plain-English arrival toast.
+  const toastMessage = `Touched down on ${exoplanetName} · World #${worldNumber}`;
+  if (onApplyNewState) {
+    await onApplyNewState(newWorldState, { toastMessage, exoplanetName, worldNumber });
+  }
+
+  return {
+    ok: true,
+    newWorldState,
+    originSaved: true,
+    newWorldSaved: true,
+    applied: Boolean(onApplyNewState),
+    exoplanetName,
+    worldNumber,
+    toastMessage,
+  };
 }
 
 export function App() {
@@ -1256,6 +1460,82 @@ export function App() {
       forceUiSync();
     },
     [blockStaleSave,showToast,forceUiSync,stateRef]
+  );
+
+  const handleEnterExoplanetWorld = useCallback(
+    async (manifest: NewWorldSeedManifest) => {
+      const old = stateRef.current;
+      if (migrating.current || old.gameOver) return;
+      migrating.current = true;
+      try {
+        const result = await executeAppExoplanetTouchdown({
+          currentState: old,
+          manifest,
+          saveOrigin: async (origin) => {
+            if (conflicted.current === origin) {
+              return {
+                ok: false,
+                conflict: true,
+                error: 'This colony save is out of sync with another tab.',
+              };
+            }
+            const res = await performSave(true);
+            if (!res.ok) {
+              return {
+                ok: false,
+                conflict: 'conflict' in res ? Boolean(res.conflict) : false,
+                error:
+                  'error' in res && typeof res.error === 'string'
+                    ? res.error
+                    : 'Could not save the homeworld colony before exoplanet touchdown.',
+              };
+            }
+            if (!origin.victory) {
+              await accessSaves(() => {
+                archiveColonyLegacy(origin, 'active');
+              });
+            }
+            return { ok: true, colonyId: origin.colonyId };
+          },
+          onApplyNewState: (newWorld, { toastMessage }) => {
+            newWorld.hudPrefs = {
+              reducedMotion: settings.reducedMotion,
+              noShake: settings.noShake,
+              noHaptics: settings.noHaptics,
+              lowPerf: settings.lowPerf,
+            };
+            stateRef.current = newWorld;
+            conflicted.current = null;
+            setSaveConflict(false);
+            setWelcomeBackMsg(null);
+            archivedEndRef.current = null;
+            modalPausedSpeedRef.current = null;
+            cameraRef.current = {
+              x: ((newWorld.landing?.x ?? newWorld.width / 2) + 0.5) * TILE_SIZE,
+              y: ((newWorld.landing?.y ?? newWorld.height / 2) + 0.5) * TILE_SIZE,
+              zoom: window.innerWidth < 640 ? 0.85 : 1.0,
+            };
+            setWorldTab(null);
+            setSelectedPawnIds([]);
+            setInspectedStructureTile(null);
+            setMovingStructureFrom(null);
+            setStoryCardOpen(false);
+            setActiveTool({ category: 'select' });
+            setDockTab('select');
+            showToast(toastMessage, true);
+            forceUiSync();
+          },
+        });
+        if (!result.ok && result.error) {
+          showToast(result.error, false);
+        }
+      } catch {
+        showToast('Could not complete exoplanet touchdown. Check browser storage.', false);
+      } finally {
+        migrating.current = false;
+      }
+    },
+    [performSave, settings, showToast, forceUiSync, stateRef]
   );
 
   // Derived HUD snapshot (only evaluated when started)
@@ -4876,6 +5156,7 @@ export function App() {
             onClose={() => setWorldTab(null)}
             onMutate={() => { performSave(true); forceUiSync(); }}
             onMigrateEcho={handleMigrateEcho}
+            onEnterExoplanetWorld={handleEnterExoplanetWorld}
           />
         </Suspense>
       )}

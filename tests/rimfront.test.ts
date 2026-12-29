@@ -293,6 +293,10 @@ import { runWave51ExoplanetNewWorldTests } from './wave51ExoplanetNewWorld.test'
 import { runWave51LiveExoplanetBridgeTests } from './wave51LiveExoplanetBridge.test';
 import { runWave51RendererExoplanetFxTests } from './wave51RendererExoplanetFx.test';
 import { runWave51ExoplanetLegacyUiTests } from './wave51ExoplanetLegacyUi.test';
+import { runWave52RivalGeopoliticsTests } from './wave52RivalGeopolitics.test';
+import { runWave52LivingTownMemoirsTests } from './wave52LivingTownMemoirs.test';
+import { runWave52AppNewWorldLaunchTests } from './wave52AppNewWorldLaunch.test';
+import { runWave52AutonomousDistrictScaleTests } from './wave52AutonomousDistrictScale.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6174,6 +6178,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 341 (Wave 51 Live Active Exoplanet Daily World Modifiers & Legacy Save Continuity in liveRuntimeBridge.ts & storage.ts — World #1 Isolation, <105KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave51LiveExoplanetBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 342 (Wave 51 2.5D Volumetric Exoplanet Atmosphere, Alien Sky Tints & Planetary Landmarks in renderer.ts — World #1 No-Op, 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=await runWave51RendererExoplanetFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 343 (Wave 51 Interstellar Legacy TitleDashboard Banner & Active Exoplanet HUD in EraForgeRoadmapModal — SSR Verified, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave51ExoplanetLegacyUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 344 (Wave 52 Living World Rival Empire Geopolitics, Ideoligion Missionaries, Crusade Ultimatums & Peace Summits Core — Zero Nerfs & <2.0KB Save)',fn:async()=>{const r=await runWave52RivalGeopoliticsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 345 (Wave 52 Seasonal Grand Festivals, Milestone Ceremonies & Colonist Life-Story Memoirs / Memorial Hall Core — Zero Freebies & <2.0KB Save)',fn:async()=>{const r=await runWave52LivingTownMemoirsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 346 (Wave 52 Live Playable New-World Exoplanet Touchdown Pipeline in App.tsx & WorldModal.tsx — All 4 Exoplanets, Save Continuity & >=44px)',fn:async()=>{const r=await runWave52AppNewWorldLaunchTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 347 (Wave 52 Cross-Biome Autonomous Multi-District Civilization Scaling, Thermal/Hydroponics Resilience & Zero-Stall Recovery across Temperate/Tundra/Desert)',fn:async()=>{const r=await runWave52AutonomousDistrictScaleTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

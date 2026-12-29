@@ -114,12 +114,17 @@ function unsafe(s:GameState) {
 function unsafeForCivilization(s: GameState): boolean {
   const idx = getColonyIndex(s);
   const temp = getAmbientTemperature(s);
+  const hasIndoorHeat = idx.heatTiles.length > 0 || (idx.structureCounts.heater ?? 0) > 0;
   const extremeTemp =
-    s.biome === 'tundra'
-      ? s.weather.type === 'cold_snap' || temp <= -18 || !idx.heatTiles.length
-      : s.biome === 'desert'
-        ? temp >= 44
-        : temp <= 4 || temp >= 40;
+    s.day >= 10 && s.biome === 'tundra'
+      ? idx.shelteredBeds < 1 || !hasIndoorHeat
+      : s.day >= 10 && s.biome === 'desert'
+        ? idx.shelteredBeds < 1 && temp >= 44
+        : s.biome === 'tundra'
+          ? s.weather.type === 'cold_snap' || temp <= -18 || !idx.heatTiles.length
+          : s.biome === 'desert'
+            ? temp >= 44
+            : temp <= 4 || temp >= 40;
   return (
     !!s.defense ||
     !!s.pendingEvent ||
@@ -415,7 +420,11 @@ export function sweepStuckUnreachableBlueprints(s: GameState): StuckBlueprintSwe
       watchMap.set(key, rec);
     }
 
-    const unreachable = !hasReachableWalkableCardinalNeighbor(s, tile.x, tile.y);
+    const unreachable =
+      tile.terrain === 'water' ||
+      tile.natural === 'rock' ||
+      tile.natural === 'steel_ore' ||
+      !hasReachableWalkableCardinalNeighbor(s, tile.x, tile.y);
     const stalledSec = s.gameTime - rec.lastChangedAt;
     const stalledTimeout =
       calmForTimeout && awakeBuilders.length >= 1 && stalledSec >= STUCK_BLUEPRINT_TIMEOUT_SEC;
@@ -3144,6 +3153,30 @@ function buildMaterialsWarehouseCells(site: Point, useStone: boolean): Cell[] {
   return result;
 }
 
+/** Compact 5×4 Materials Warehouse fallback when mature city avenues & buildings leave no 6×5 plot inside radius. */
+function buildCompactMaterialsWarehouseCells(site: Point, useStone: boolean): Cell[] {
+  const wall: StructureType = useStone ? 'stone_wall' : 'wood_wall';
+  const floor: StructureType = useStone ? 'stone_floor' : 'wood_floor';
+  const result: Cell[] = [];
+  for (let dy = 0; dy < 4; dy++) {
+    for (let dx = 0; dx < 5; dx++) {
+      const frame = dx === 0 || dy === 0 || dx === 4 || dy === 3;
+      const isDoor = dy === 3 && dx === 2;
+      const structure: StructureType = isDoor
+        ? 'door'
+        : frame
+          ? wall
+          : dy === 1 && dx === 1
+            ? 'shelf'
+            : dy === 1 && dx === 3
+              ? 'torch'
+              : floor;
+      result.push({ x: site.x + dx, y: site.y + dy, structure });
+    }
+  }
+  return result;
+}
+
 export function hasGranaryColdStorage(s: GameState, rooms: RoomDynamicsReport[]): boolean {
   const ledger = civLedgers.get(s);
   if (ledger?.completedKeys.has('granary_cold_storage')) return true;
@@ -3327,6 +3360,8 @@ export function hasAlienSalvageOrTechUnlocked(s: GameState): AlienAscensionReadi
   let unlockedCount = 0;
   if (Array.isArray(obj.unlockedTechs)) unlockedCount += obj.unlockedTechs.length;
   else if (Array.isArray(obj.unlockedBlueprints)) unlockedCount += obj.unlockedBlueprints.length;
+  else if (Array.isArray(obj.decodedTechs)) unlockedCount += obj.decodedTechs.length;
+  else if (Array.isArray(obj.decodedBlueprints)) unlockedCount += obj.decodedBlueprints.length;
   else if (Array.isArray(obj.u)) unlockedCount += obj.u.length;
 
   const activeDecoding = Boolean(obj.activeDecoding || obj.ad);
@@ -3464,6 +3499,50 @@ function findMasterplanFacilitySite(
   }
   exteriorCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
   for (const c of exteriorCandidates.slice(0, 20)) {
+    if (
+      canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+      hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, {
+        minOpen: solid ? 2 : 1,
+        rejectSolidBlueprintNeighbors: true,
+      })
+    ) {
+      return { x: c.x, y: c.y };
+    }
+  }
+
+  // 3. Crowded-map fallback: clean non-avenue exterior pad nearest the target district center within policy radius
+  const fallbackR = Math.min(radius, 22);
+  const fallbackCandidates: Array<{ x: number; y: number; score: number }> = [];
+  for (let y = Math.max(2, home.y - fallbackR); y <= Math.min(s.height - 3, home.y + fallbackR); y++) {
+    for (let x = Math.max(2, home.x - fallbackR); x <= Math.min(s.width - 3, home.x + fallbackR); x++) {
+      if (isMasterplanAvenueTile(masterplan, x, y)) continue;
+      if (isTileInMasterplanDistrict(masterplan, role, x, y)) continue; // already checked in Step 2
+      const t = s.tiles[y]?.[x];
+      if (
+        !t ||
+        !free(t) ||
+        t.terrain === 'rich_soil' ||
+        paved(t) ||
+        isTileEnclosed(s, x, y) ||
+        isBlueprintTileAvoided(s, x, y) ||
+        !withinArea(s, t, radius)
+      ) {
+        continue;
+      }
+      if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+      if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+      const nearBlocker = offsets.some(([dx, dy]) => {
+        const n = s.tiles[y + dy]?.[x + dx];
+        const st = n?.structure?.type ?? n?.blueprint?.structure;
+        return st === 'door' || st === 'table' || st === 'sewing_table';
+      });
+      if (nearBlocker) continue;
+      const distToDistrict = Math.hypot(x - district.center.x, y - district.center.y);
+      fallbackCandidates.push({ x, y, score: distToDistrict });
+    }
+  }
+  fallbackCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const c of fallbackCandidates.slice(0, 16)) {
     if (
       canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
       hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, {
@@ -3733,16 +3812,25 @@ export interface ProactiveGatheringResult {
   mineSteel: number;
   mineStone: number;
   chopWood: number;
+  clearedDeadDesignations?: number;
 }
 
 /**
- * Day 8+ Proactive Mining & Chopping Designations:
- * Keeps mining (`steel_ore` & `rock`) and timber (`tree`) designations active within the
- * colony's work radius whenever city expansion, defenses, or Modular Starship assembly
- * draw down Steel, Stone, or Wood reserves — never bypassing real labor or work radius.
+ * Day 8+ Proactive Mining & Chopping Designations (Hardened Wave 52 Track 4):
+ * - Sweeps dead/unreachable or blacklisted `mine`/`chop` designations so blocked tiles
+ *   never clog active caps.
+ * - Keeps mining (`steel_ore` & `rock`) and mature timber (`tree`) designations active
+ *   within the colony's work radius first, and on Day 10+ expands deterministically across
+ *   reachable tiles on `temperate`, `tundra`, and `desert` maps when inner veins/groves are
+ *   depleted — never bypassing real colonist travel or labor (zero freebies!).
  */
 export function stepProactiveResourceGathering(s: GameState): ProactiveGatheringResult {
-  const empty: ProactiveGatheringResult = { mineSteel: 0, mineStone: 0, chopWood: 0 };
+  const empty: ProactiveGatheringResult = {
+    mineSteel: 0,
+    mineStone: 0,
+    chopWood: 0,
+    clearedDeadDesignations: 0,
+  };
   if (
     s.day < STUCK_BLUEPRINT_SWEEP_MIN_DAY ||
     s.gameOver ||
@@ -3782,12 +3870,49 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
     (p) => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime && p.roles.grower && p.priorities?.grower !== 0
   );
 
+  // Wave 52 Anti-Stall: cleanly cancel unreachable or blacklisted mine/chop designations
+  // so blocked orders never permanently cap out real reachable gathering!
+  let clearedDeadDesignations = 0;
+  for (const t of idx.designations.mine.slice()) {
+    if (
+      (t.natural !== 'steel_ore' && t.natural !== 'rock') ||
+      isWorkTileBlacklisted(s, t.x, t.y) ||
+      !hasReachableWalkableCardinalNeighbor(s, t.x, t.y, home)
+    ) {
+      if (applyToolAtTile(s, t.x, t.y, { category: 'orders', action: 'cancel' }, true)) {
+        clearedDeadDesignations++;
+      }
+    }
+  }
+  for (const t of idx.designations.chop.slice()) {
+    if (
+      t.natural !== 'tree' ||
+      isWorkTileBlacklisted(s, t.x, t.y) ||
+      !hasReachableWalkableCardinalNeighbor(s, t.x, t.y, home)
+    ) {
+      if (applyToolAtTile(s, t.x, t.y, { category: 'orders', action: 'cancel' }, true)) {
+        clearedDeadDesignations++;
+      }
+    }
+  }
+  const freshIdx = clearedDeadDesignations > 0 ? getColonyIndex(s) : idx;
+  const activeHostiles = s.pawns.filter(
+    (p) =>
+      !p.dead &&
+      !p.downed &&
+      !p.fleeing &&
+      isAtCamp(p) &&
+      (p.faction === 'raider' || p.faction === 'animal')
+  );
+  const isNearHostile = (x: number, y: number): boolean =>
+    activeHostiles.some((h) => Math.hypot(h.x - x, h.y - y) <= 6.5);
+
   let mineSteel = 0;
   let mineStone = 0;
   let chopWood = 0;
 
   const markOreOrRock = (naturalKind: 'steel_ore' | 'rock', desiredActive: number): number => {
-    const active = idx.designations.mine.filter(
+    const active = freshIdx.designations.mine.filter(
       (t) =>
         t.natural === naturalKind &&
         !isWorkTileBlacklisted(s, t.x, t.y) &&
@@ -3795,34 +3920,54 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
     ).length;
     const needed = desiredActive - active;
     if (needed <= 0) return 0;
-    const veins: Array<{ t: Tile; dist: number }> = [];
-    for (let y = Math.max(1, home.y - maxR); y <= Math.min(s.height - 2, home.y + maxR); y++) {
-      for (let x = Math.max(1, home.x - maxR); x <= Math.min(s.width - 2, home.x + maxR); x++) {
-        const t = s.tiles[y]?.[x];
-        if (
-          !t ||
-          t.natural !== naturalKind ||
-          t.designation !== 'none' ||
-          t.structure ||
-          t.blueprint ||
-          t.zone !== 'none' ||
-          t.zonePolicy ||
-          (t.fire ?? 0) > 0 ||
-          isWorkTileBlacklisted(s, x, y) ||
-          !withinArea(s, t, maxR)
-        ) {
-          continue;
+
+    const collectVeins = (useFullMap: boolean): Array<{ t: Tile; dist: number }> => {
+      const veins: Array<{ t: Tile; dist: number }> = [];
+      const yMin = useFullMap ? 1 : Math.max(1, home.y - maxR);
+      const yMax = useFullMap ? s.height - 2 : Math.min(s.height - 2, home.y + maxR);
+      const xMin = useFullMap ? 1 : Math.max(1, home.x - maxR);
+      const xMax = useFullMap ? s.width - 2 : Math.min(s.width - 2, home.x + maxR);
+      for (let y = yMin; y <= yMax; y++) {
+        for (let x = xMin; x <= xMax; x++) {
+          const t = s.tiles[y]?.[x];
+          if (
+            !t ||
+            t.natural !== naturalKind ||
+            t.designation !== 'none' ||
+            t.structure ||
+            t.blueprint ||
+            t.zone !== 'none' ||
+            t.zonePolicy ||
+            (t.fire ?? 0) > 0 ||
+            isWorkTileBlacklisted(s, x, y) ||
+            (!useFullMap && !withinArea(s, t, maxR)) ||
+            isNearHostile(x, y)
+          ) {
+            continue;
+          }
+          if (!hasReachableWalkableCardinalNeighbor(s, x, y, home)) continue;
+          veins.push({ t, dist: Math.hypot(x - home.x, y - home.y) });
         }
-        if (!hasReachableWalkableCardinalNeighbor(s, x, y, home)) continue;
-        veins.push({ t, dist: Math.hypot(x - home.x, y - home.y) });
       }
-    }
-    veins.sort((a, b) => a.dist - b.dist || a.t.y - b.t.y || a.t.x - b.t.x);
+      veins.sort((a, b) => a.dist - b.dist || a.t.y - b.t.y || a.t.x - b.t.x);
+      return veins;
+    };
+
     let placed = 0;
-    for (const v of veins) {
+    for (const v of collectVeins(false)) {
       if (placed >= needed) break;
       if (applyToolAtTile(s, v.t.x, v.t.y, { category: 'orders', action: 'mine' }, true)) {
         placed++;
+      }
+    }
+    // Day 10+ anti-stall fallback: if inner work radius veins are mined out, expand to nearest
+    // reachable veins anywhere on the map (critical for long temperate/tundra/desert runs).
+    if (placed < needed && s.day >= 10) {
+      for (const v of collectVeins(true)) {
+        if (placed >= needed) break;
+        if (applyToolAtTile(s, v.t.x, v.t.y, { category: 'orders', action: 'mine' }, true)) {
+          placed++;
+        }
       }
     }
     return placed;
@@ -3838,8 +3983,11 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
   }
 
   if (hasWoodcutter && goalDelegated(s, 'wood') && pol.woodTarget > 0 && s.resources.wood < woodTarget) {
-    const activeChop = idx.designations.chop.filter(
-      (t) => t.natural === 'tree' && !isWorkTileBlacklisted(s, t.x, t.y)
+    const activeChop = freshIdx.designations.chop.filter(
+      (t) =>
+        t.natural === 'tree' &&
+        !isWorkTileBlacklisted(s, t.x, t.y) &&
+        hasReachableWalkableCardinalNeighbor(s, t.x, t.y, home)
     ).length;
     const needed = 3 - activeChop;
     if (needed > 0) {
@@ -3853,10 +4001,260 @@ export function stepProactiveResourceGathering(s: GameState): ProactiveGathering
           chopWood++;
         }
       }
+      // Day 10+ anti-stall mature tree fallback across temperate, tundra, and desert maps
+      // whenever inner timber has been harvested or oasis/boreal trees sit beyond inner radius.
+      if (chopWood < needed && s.day >= 10) {
+        const outerTrees: Array<{ t: Tile; dist: number }> = [];
+        for (let y = 1; y <= s.height - 2; y++) {
+          for (let x = 1; x <= s.width - 2; x++) {
+            const t = s.tiles[y]?.[x];
+            if (
+              !t ||
+              t.natural !== 'tree' ||
+              t.designation !== 'none' ||
+              t.structure ||
+              t.blueprint ||
+              t.zone !== 'none' ||
+              t.zonePolicy ||
+              (t.fire ?? 0) > 0 ||
+              isTileEnclosed(s, x, y) ||
+              isWorkTileBlacklisted(s, x, y) ||
+              isNearHostile(x, y)
+            ) {
+              continue;
+            }
+            if (!hasReachableWalkableCardinalNeighbor(s, x, y, home)) continue;
+            outerTrees.push({ t, dist: Math.hypot(x - home.x, y - home.y) });
+          }
+        }
+        outerTrees.sort((a, b) => a.dist - b.dist || a.t.y - b.t.y || a.t.x - b.t.x);
+        for (const cand of outerTrees) {
+          if (chopWood >= needed) break;
+          if (applyToolAtTile(s, cand.t.x, cand.t.y, { category: 'orders', action: 'chop' }, true)) {
+            chopWood++;
+          }
+        }
+      }
     }
   }
 
-  return { mineSteel, mineStone, chopWood };
+  return { mineSteel, mineStone, chopWood, clearedDeadDesignations };
+}
+
+// ============================================================================
+// Wave 52 Track 4 — Cross-Biome Thermal Comfort & Indoor Hydroponics Helpers
+// ============================================================================
+
+export const CROSS_BIOME_THERMAL_MIN_DAY = 10;
+
+/**
+ * Computes effective steady electrical generation capacity (W), properly accounting
+ * for Solar Panels (daytime 420W each when paired with batteries), +5,000W Zero-Point
+ * Reactors, +3,600W Geothermal Generators, Wind Turbines, and Fuel Generators so
+ * nighttime solar sleep never deadlocks late-game grid/thermal/alien scaling.
+ */
+function getEffectiveGridGenerationW(s: GameState): number {
+  const idx = getColonyIndex(s);
+  const c = idx.structureCounts;
+  const pwr = getColonyPowerBreakdown(s);
+  const steadyDaytimeEstimate =
+    420 * (c.solar_panel ?? 0) +
+    pwr.zeroPointW +
+    pwr.geothermalW +
+    pwr.windW +
+    pwr.woodGenW +
+    pwr.chemfuelGenW +
+    pwr.watermillW +
+    pwr.vanometricW;
+  return Math.max(pwr.totalGeneratedW, steadyDaytimeEstimate);
+}
+
+function hasSteadyElectricGrid(s: GameState): boolean {
+  const c = getColonyIndex(s).structureCounts;
+  return (
+    ((c.solar_panel ?? 0) >= 1 && (c.battery ?? 0) >= 1) ||
+    (c.zero_point_gen ?? 0) >= 1 ||
+    (c.geothermal_generator ?? 0) >= 1 ||
+    (c.wind_turbine ?? 0) >= 1 ||
+    (c.chemfuel_generator ?? 0) >= 1 ||
+    (c.wood_generator ?? 0) >= 1
+  );
+}
+
+/**
+ * Finds an accessible, non-doorway, non-avoided site for Day 10+ cross-biome indoor
+ * thermal & hydroponics structures (`heater`, `cooler`, `hydroponics_basin`, `sun_lamp`)
+ * while STRICTLY preserving Suite 159 uncooled insulated stone cellars for `cooler` only.
+ */
+function findCrossBiomeThermalOrHydroSite(
+  s: GameState,
+  structure: 'heater' | 'cooler' | 'hydroponics_basin' | 'sun_lamp',
+  radius: number,
+  builder: { x: number; y: number },
+  rooms: RoomDynamicsReport[]
+): Point | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const solid = !STRUCTURES[structure].walkable;
+
+  // For coolers: prioritize existing uncooled insulated stone cellars (Suite 159 compatible!)
+  if (structure === 'cooler') {
+    const cellarSpot = findStoneStorageCoolerSite(s, radius, builder, rooms);
+    if (cellarSpot) return cellarSpot;
+  }
+
+  // For sun_lamp: prefer an accessible indoor/nearby tile within 4 tiles of an operational hydroponics_basin
+  if (structure === 'sun_lamp') {
+    const basins = (idx.structureTiles.hydroponics_basin ?? []).filter(
+      (t) => t.structure && t.structure.hp > 0 && !t.fire && t.designation !== 'deconstruct'
+    );
+    if (basins.length === 0) return null;
+    const masterplan = computeCityMasterplan(s);
+    const candidates: Array<{ x: number; y: number; score: number }> = [];
+    const seen = new Set<string>();
+    for (const basin of basins) {
+      const basinRoom = idx.roomGrid[basin.y * s.width + basin.x];
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const dist = Math.hypot(dx, dy);
+          if (dist > 4.0) continue;
+          const x = basin.x + dx;
+          const y = basin.y + dy;
+          const key = `${x},${y}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (x < 2 || y < 2 || x >= s.width - 2 || y >= s.height - 2) continue;
+          const t = s.tiles[y]?.[x];
+          if (
+            !t ||
+            t.structure ||
+            t.blueprint ||
+            t.fire ||
+            t.terrain === 'water' ||
+            t.natural !== 'none' ||
+            t.designation !== 'none' ||
+            t.zone !== 'none' ||
+            t.zonePolicy ||
+            isMasterplanAvenueTile(masterplan, x, y) ||
+            isBlueprintTileAvoided(s, x, y) ||
+            !withinArea(s, t, radius)
+          ) {
+            continue;
+          }
+          const rid = idx.roomGrid[y * s.width + x];
+          if (rid > 0 && idx.rooms.get(rid)?.kind === 'storage') continue;
+          if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+          const nearDoor = offsets.some(([ox, oy]) => {
+            const n = s.tiles[y + oy]?.[x + ox];
+            return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+          });
+          if (nearDoor) continue;
+          let coveredBasins = 0;
+          for (const b2 of basins) {
+            if (Math.hypot(b2.x - x, b2.y - y) <= 4.0) coveredBasins++;
+          }
+          const sameRoomBonus = basinRoom > 0 && rid === basinRoom ? -18 : 0;
+          candidates.push({ x, y, score: sameRoomBonus - coveredBasins * 8 + dist });
+        }
+      }
+    }
+    candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (const c of candidates.slice(0, 16)) {
+      if (
+        canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+        hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, { rejectSolidBlueprintNeighbors: true })
+      ) {
+        return { x: c.x, y: c.y };
+      }
+    }
+    return null;
+  }
+
+  // For heater / cooler: target an enclosed room lacking that thermal unit (never heating storage cellars!)
+  if (structure === 'heater' || structure === 'cooler') {
+    const roomsWithUnit = new Set<number>();
+    for (const t of idx.structureTiles[structure] ?? []) {
+      const rid = idx.roomGrid[t.y * s.width + t.x];
+      if (rid > 0) roomsWithUnit.add(rid);
+    }
+    for (const bp of idx.blueprints) {
+      if (bp.blueprint?.structure === structure) {
+        const rid = idx.roomGrid[bp.y * s.width + bp.x];
+        if (rid > 0) roomsWithUnit.add(rid);
+      }
+    }
+    const candidates: Array<{ x: number; y: number; score: number }> = [];
+    for (let y = 1; y < s.height - 1; y++) {
+      for (let x = 1; x < s.width - 1; x++) {
+        const rid = idx.roomGrid[y * s.width + x];
+        if (rid <= 0 || roomsWithUnit.has(rid)) continue;
+        const room = idx.rooms.get(rid);
+        if (!room || !room.enclosed || room.tileCount < (structure === 'cooler' ? 6 : 4)) continue;
+        if (room.kind === 'storage' || room.kind === 'prison') continue;
+        const t = s.tiles[y]?.[x];
+        if (
+          !t ||
+          t.structure ||
+          t.blueprint ||
+          t.fire ||
+          t.natural !== 'none' ||
+          t.designation !== 'none' ||
+          t.zone !== 'none' ||
+          t.zonePolicy ||
+          isBlueprintTileAvoided(s, x, y) ||
+          !withinArea(s, t, radius)
+        ) {
+          continue;
+        }
+        if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+        if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+        const nearDoor = offsets.some(([ox, oy]) => {
+          const n = s.tiles[y + oy]?.[x + ox];
+          return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+        });
+        if (nearDoor) continue;
+        if (solid) {
+          let openAdj = 0;
+          for (const [ox, oy] of offsets) {
+            const nt = s.tiles[y + oy]?.[x + ox];
+            if (nt && idx.roomGrid[(y + oy) * s.width + (x + ox)] === rid && !nt.structure && !nt.blueprint) {
+              openAdj++;
+            }
+          }
+          if (openAdj < 2) continue;
+        }
+        const priorityBonus =
+          room.kind === 'bedroom' || room.kind === 'barracks'
+            ? -20
+            : room.kind === 'workshop' || room.kind === 'lab'
+              ? -14
+              : -6;
+        candidates.push({ x, y, score: priorityBonus + Math.hypot(x - home.x, y - home.y) * 0.4 });
+      }
+    }
+    candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (const c of candidates.slice(0, 14)) {
+      if (
+        canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+        hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, { rejectSolidBlueprintNeighbors: true })
+      ) {
+        return { x: c.x, y: c.y };
+      }
+    }
+    return findCivicBuildSite(s, structure, radius, builder);
+  }
+
+  // For hydroponics_basin: prefer indoor enclosed workshop/lab/dining tiles (NEVER storage cellars or bedrooms!),
+  // then clean non-avenue tiles inside industrial_xeno or civic build area.
+  const indoor = findIndoorDistrictSite(s, 'hydroponics_basin', ['workshop', 'lab', 'dining'], radius, builder);
+  if (indoor) {
+    const rid = idx.roomGrid[indoor.y * s.width + indoor.x];
+    if (rid <= 0 || idx.rooms.get(rid)?.kind !== 'storage') {
+      return indoor;
+    }
+  }
+  return findMasterplanFacilitySite(s, 'hydroponics_basin', 'industrial_xeno', radius, builder, false);
 }
 
 // ============================================================================
@@ -4026,6 +4424,8 @@ function findModularShipReactorSite(
   const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
   const maxR = Math.min(radius, 20);
 
+  const masterplan = s.day >= 3 ? computeCityMasterplan(s) : null;
+
   const searchWithPad = (minDx: number, maxDx: number, minDy: number, maxDy: number): Point | null => {
     const candidates: Array<{ x: number; y: number; score: number }> = [];
     for (let y = Math.max(4, home.y - maxR); y <= Math.min(s.height - 4, home.y + maxR); y++) {
@@ -4033,16 +4433,20 @@ function findModularShipReactorSite(
         const dist = Math.hypot(x - home.x, y - home.y);
         if (dist < 4.0 || dist > maxR) continue;
         let ok = true;
+        let avePenalty = 0;
         for (let dy = minDy; dy <= maxDy && ok; dy++) {
           for (let dx = minDx; dx <= maxDx; dx++) {
             if (!isOpenFlatShipGround(s, x + dx, y + dy, radius)) {
               ok = false;
               break;
             }
+            if (masterplan && isPrimaryAvenueTile(masterplan, x + dx, y + dy)) {
+              avePenalty += 3.5;
+            }
           }
         }
         if (!ok) continue;
-        candidates.push({ x, y, score: Math.abs(dist - 8.5) + dist * 0.15 });
+        candidates.push({ x, y, score: Math.abs(dist - 8.5) + dist * 0.15 + avePenalty });
       }
     }
     candidates.sort((a, b) => a.score - b.score);
@@ -5494,8 +5898,9 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       const pwr = getColonyPower(s);
       const solarEstimate = s.hour >= 6 && s.hour <= 19 ? (c.solar_panel ?? 0) * 420 : 0;
       const batterySupply = pwr.storedWh >= 60 ? (c.battery ?? 0) * 320 : 0;
+      const hasSolarBatteryLaunchPower = solarEstimate + batterySupply >= pwr.demand + 200;
       const hasReactorPower =
-        pwr.powered && (pwr.generated >= pwr.demand + 200 || solarEstimate + batterySupply >= pwr.demand + 200);
+        pwr.powered && (pwr.generated >= pwr.demand + 200 || hasSolarBatteryLaunchPower);
       if (hasReactorPower && startShipLaunch(s)) {
         const actor = residents[0];
         const rx = checklist.reactorTile?.x ?? Math.floor(actor.x);
@@ -5513,7 +5918,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         });
         return true;
       }
-      if (!hasReactorPower) {
+      if (!hasReactorPower || !hasSolarBatteryLaunchPower) {
         completedShipNeedsLaunchPower = true;
       }
     }
@@ -6386,18 +6791,18 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
   }
 
-  // Priority B: Desert / Hot-Season Cooling (Freezer Cooler indoors once Solar + Battery grid is online).
+  // Priority B: Desert / Hot-Season Cooling (Freezer Cooler indoors once steady electric grid is online).
   if (
     (s.biome === 'desert' || (s.season === 'summer' && (s.foodWatch?.spoiled ?? 0) >= 4)) &&
     s.research.unlocked.electricity &&
-    (c.solar_panel ?? 0) >= 1 &&
-    (c.battery ?? 0) >= 1 &&
+    hasSteadyElectricGrid(s) &&
     !(c.cooler ?? 0) &&
     goalDelegated(s, 'heater') &&
-    power.demand + (STRUCTURES.cooler.powerUse ?? 110) <= 420 * (c.solar_panel ?? 0)
+    power.demand + (STRUCTURES.cooler.powerUse ?? 110) <= getEffectiveGridGenerationW(s)
   ) {
     const site =
       findStoneStorageCoolerSite(s, pol.radius, builder, rooms) ??
+      findCrossBiomeThermalOrHydroSite(s, 'cooler', pol.radius, builder, rooms) ??
       findCivicBuildSite(s, 'cooler', pol.radius, builder);
     const coolerSteelShield =
       s.biome === 'desert' ? 0 : s.autopilot?.enabled ? coreReadinessSteelShield : 0;
@@ -6409,6 +6814,34 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         'Freezer Cooler',
         'High heat spoils meals and strains colonists; install indoor cooling on the solar grid.',
         coolerSteelShield
+      )
+    ) {
+      return true;
+    }
+  }
+
+  // Priority B2 (Wave 52 Track 4): Day 10+ Tundra Indoor Heating (Electric Heater once steady grid is online).
+  // Strictly gated to Day 10+ Tundra Autopilot so Day 1-9 & temperate tests stay 100% untouched!
+  if (
+    s.day >= CROSS_BIOME_THERMAL_MIN_DAY &&
+    s.biome === 'tundra' &&
+    s.autopilot?.enabled === true &&
+    s.research.unlocked.electricity &&
+    hasSteadyElectricGrid(s) &&
+    !(c.heater ?? 0) &&
+    !(s.weaponOrders?.items?.length) &&
+    goalDelegated(s, 'heater') &&
+    power.demand + (STRUCTURES.heater.powerUse ?? 90) <= getEffectiveGridGenerationW(s)
+  ) {
+    const site = findCrossBiomeThermalOrHydroSite(s, 'heater', pol.radius, builder, rooms);
+    if (
+      placeSingle(
+        'tundra_heater_1',
+        'heater',
+        site,
+        'Tundra Electric Heater',
+        'Harsh tundra cold threatens colonist sleep and research; install a powered Electric Heater indoors.',
+        0
       )
     ) {
       return true;
@@ -7541,6 +7974,125 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     );
     const totalDefenseSteelShield = readinessSteelShield + wqSteelShield;
 
+    // 52A. Cross-Biome Thermal & Food Resilience (Day 10+ Tundra & Desert ONLY):
+    // Proactively schedules secondary indoor heater/cooler, climate-proof hydroponics_basin
+    // (up to 2), and linked sun_lamp (1) when electricity is unlocked and reserves/power headroom
+    // are strictly safe — zero freebies, Day 1-9 & temperate Suite 159/161 100% untouched!
+    if (
+      s.day >= CROSS_BIOME_THERMAL_MIN_DAY &&
+      s.autopilot?.enabled === true &&
+      (s.biome === 'tundra' || s.biome === 'desert') &&
+      s.research.unlocked.electricity &&
+      s.weather.type !== 'solar_flare' &&
+      hasSteadyElectricGrid(s) &&
+      wqSteelShield === 0 &&
+      !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+    ) {
+      const effectiveGenW = getEffectiveGridGenerationW(s);
+      const pwrBio = getColonyPowerBreakdown(s);
+
+      // 1. Secondary Tundra Electric Heater (keep both residential quarters & production/research hall warm)
+      if (
+        s.biome === 'tundra' &&
+        goalDelegated(s, 'heater') &&
+        (c.heater ?? 0) < 2 &&
+        effectiveGenW >= pwrBio.demandW + (STRUCTURES.heater.powerUse ?? 90)
+      ) {
+        const site = findCrossBiomeThermalOrHydroSite(s, 'heater', pol.radius, builder, rooms);
+        if (
+          placeSingle(
+            `tundra_heater_${(c.heater ?? 0) + 1}`,
+            'heater',
+            site,
+            'Tundra Electric Heater',
+            'Maintain warm indoor living and research rooms across harsh tundra winters.',
+            coreReadinessSteelShield,
+            steelReserve,
+            false
+          )
+        ) {
+          return true;
+        }
+      }
+
+      // 2. Secondary Desert Freezer Cooler (cold storage + living/research thermal comfort in heatwaves)
+      if (
+        s.biome === 'desert' &&
+        goalDelegated(s, 'heater') &&
+        (c.cooler ?? 0) < 2 &&
+        effectiveGenW >= pwrBio.demandW + (STRUCTURES.cooler.powerUse ?? 110)
+      ) {
+        const site = findCrossBiomeThermalOrHydroSite(s, 'cooler', pol.radius, builder, rooms);
+        if (
+          placeSingle(
+            `desert_cooler_${(c.cooler ?? 0) + 1}`,
+            'cooler',
+            site,
+            'Desert Freezer Cooler',
+            'Keep indoor living, research, and cold storage rooms safe through desert heatwaves.',
+            coreReadinessSteelShield,
+            steelReserve,
+            false
+          )
+        ) {
+          return true;
+        }
+      }
+
+      // 3. Climate-Proof Indoor Hydroponics Basins (up to 2 basins: 35 steel + 1 comp, 70W, keeps >= 2 comp reserve)
+      const hydroDef = STRUCTURES.hydroponics_basin;
+      const hydroCompCost = hydroDef.cost.component ?? 1;
+      const hydroPowerW = hydroDef.powerUse ?? 70;
+      if (
+        (c.hydroponics_basin ?? 0) < 2 &&
+        (s.resources.component ?? 0) >= hydroCompCost + 2 &&
+        effectiveGenW >= pwrBio.demandW + hydroPowerW
+      ) {
+        const site = findCrossBiomeThermalOrHydroSite(s, 'hydroponics_basin', pol.radius, builder, rooms);
+        if (
+          placeSingle(
+            `biome_hydroponics_${(c.hydroponics_basin ?? 0) + 1}`,
+            'hydroponics_basin',
+            site,
+            'Indoor Hydroponics Basin',
+            `Ensure year-round indoor food harvests on ${s.biome} maps regardless of winter frost or desert heatwaves.`,
+            totalDefenseSteelShield,
+            steelReserve,
+            false
+          )
+        ) {
+          return true;
+        }
+      }
+
+      // 4. Linked Horticultural Sun Lamp (+35% daytime hydroponics yield, 35 steel + 1 comp, 350W daytime + 50W margin)
+      const sunDef = STRUCTURES.sun_lamp;
+      const sunCompCost = sunDef.cost.component ?? 1;
+      const sunPowerW = sunDef.powerUse ?? 350;
+      if (
+        (c.hydroponics_basin ?? 0) >= 1 &&
+        (c.sun_lamp ?? 0) < 1 &&
+        (s.resources.component ?? 0) >= sunCompCost + 2 &&
+        effectiveGenW >= pwrBio.demandW + sunPowerW + 50
+      ) {
+        const site = findCrossBiomeThermalOrHydroSite(s, 'sun_lamp', pol.radius, builder, rooms);
+        if (
+          placeSingle(
+            'biome_sun_lamp_1',
+            'sun_lamp',
+            site,
+            'Horticultural Sun Lamp',
+            'Boost nearby indoor Hydroponics Basins by +35% during daylight hours with verified power headroom.',
+            totalDefenseSteelShield,
+            steelReserve,
+            false
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+
     // 47A. Three Specialized Enclosed Storage Rooms (Granary & Cold Storage, Armory & Wardrobe Vault, Materials Warehouse)
     if (!hasArmoryWardrobeVault(s) && !ledger.vetoedKeys.has('armory_wardrobe_vault')) {
       const useStone = s.resources.stone >= 85;
@@ -7567,9 +8119,8 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       const useStone = s.resources.stone >= 85;
       const canCool =
         Boolean(s.research.unlocked.electricity) &&
-        (c.solar_panel ?? 0) >= 1 &&
-        (c.battery ?? 0) >= 1 &&
-        power.demand + (STRUCTURES.cooler.powerUse ?? 110) <= 420 * (c.solar_panel ?? 0) &&
+        hasSteadyElectricGrid(s) &&
+        power.demand + (STRUCTURES.cooler.powerUse ?? 110) <= getEffectiveGridGenerationW(s) &&
         s.resources.steel >= (STRUCTURES.cooler.cost.steel ?? 18) + steelReserve + totalDefenseSteelShield;
       const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22, 'storage_quarter');
       if (plot) {
@@ -7594,9 +8145,15 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
     if (s.day >= 12 && !hasMaterialsWarehouse(s) && !ledger.vetoedKeys.has('materials_warehouse')) {
       const useStone = s.resources.stone >= 105;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, 6, 5, 22, 'storage_quarter');
+      const plot6x5 = findSpaciousHallPlot(s, pol.radius, builder, 6, 5, 22, 'storage_quarter');
+      const plot5x4 = !plot6x5
+        ? findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22, 'storage_quarter')
+        : null;
+      const plot = plot6x5 ?? plot5x4;
       if (plot) {
-        const cells = buildMaterialsWarehouseCells(plot, useStone);
+        const cells = plot6x5
+          ? buildMaterialsWarehouseCells(plot, useStone)
+          : buildCompactMaterialsWarehouseCells(plot, useStone);
         if (
           placeMulti(
             'materials_warehouse',
@@ -7751,7 +8308,8 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       const alienStatus = hasAlienSalvageOrTechUnlocked(s);
       if (alienStatus.hasAccess) {
         const pwrAlien = getColonyPowerBreakdown(s);
-        const headroomW = pwrAlien.totalGeneratedW - pwrAlien.demandW;
+        const effectiveAlienGenW = getEffectiveGridGenerationW(s);
+        const headroomW = effectiveAlienGenW - pwrAlien.demandW;
         const needZeroPointFirst = (c.zero_point_gen ?? 0) === 0 && headroomW < 500;
 
         type AlienFacilitySpec = {
@@ -7834,7 +8392,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
           const def = STRUCTURES[spec.structure];
           const powerUse = def.powerUse ?? 0;
-          if (powerUse > 0 && pwrAlien.totalGeneratedW < pwrAlien.demandW + powerUse) {
+          if (powerUse > 0 && (!hasSteadyElectricGrid(s) || effectiveAlienGenW < pwrAlien.demandW + powerUse)) {
             continue;
           }
 
@@ -7915,14 +8473,18 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
     ) {
       const masterplan = computeCityMasterplan(s);
-      const plannedAvenueTiles = findMasterplanAvenuePavingTiles(s, masterplan, 6).filter((pt) => {
-        const tile = s.tiles[pt.y]?.[pt.x];
-        return Boolean(
-          tile &&
-            !isBlueprintTileAvoided(s, pt.x, pt.y) &&
-            withinArea(s, tile, pol.radius)
-        );
-      });
+      const plannedAvenueTiles = findMasterplanAvenuePavingTiles(s, masterplan, 12)
+        .filter((pt) => {
+          const tile = s.tiles[pt.y]?.[pt.x];
+          return Boolean(
+            tile &&
+              !isBlueprintTileAvoided(s, pt.x, pt.y) &&
+              withinArea(s, tile, pol.radius) &&
+              hasReachableWalkableCardinalNeighbor(s, pt.x, pt.y) &&
+              canColonyReach(s, builder.x, builder.y, pt.x, pt.y, true)
+          );
+        })
+        .slice(0, 6);
       if (plannedAvenueTiles.length > 0) {
         const batchCells: Cell[] = plannedAvenueTiles.map((pt) => ({
           x: pt.x,
@@ -9134,6 +9696,9 @@ function findQuarterAnchoredSite(
     if (st === 'multi_analyzer') {
       const linked = findMultiAnalyzerLinkSite(s, radius, builder);
       if (linked) candidatePoints.push(linked);
+    } else if (st === 'sun_lamp') {
+      const linkedLamp = findCrossBiomeThermalOrHydroSite(s, 'sun_lamp', radius, builder, analyzeAllRooms(s));
+      if (linkedLamp) candidatePoints.push(linkedLamp);
     }
     const indoor = findIndoorDistrictSite(s, st, ['clinic', 'lab', 'workshop'], radius, builder);
     if (indoor) candidatePoints.push(indoor);

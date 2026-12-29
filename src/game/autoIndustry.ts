@@ -57,10 +57,12 @@ import {
   buildStructure,
   checkPlacementClearance,
   COMFORT_LINK_RADIUS,
+  createInitialStructuresTempState,
   deserializeStructuresTempState,
   evaluateBedComfortAndLinks,
   PASSIVE_COOLER_FUEL_WOOD,
   refuelPassiveCooler,
+  registerRoom,
   serializeStructuresTempState,
   STRUCTURE_CATALOG,
   STRUCTURES_TEMP_SAVE_VERSION,
@@ -243,6 +245,33 @@ function unsafe(s:GameState) {
     s.pawns.some(p=>!p.dead && isAtCamp(p) && (p.faction==='colony'?
       p.downed || p.bleeding>.05 || p.food<22 || p.hp<35 :
       (p.faction==='raider'||p.faction==='animal') && !p.downed&&!p.fleeing));
+}
+/**
+ * Wave 52 Track 4 — Cross-Biome Thermal Resilience Safety Gate:
+ * Identical to `unsafe(s)` for Days 1-9 and all temperate maps; on Day 10+
+ * tundra and desert maps with enclosed shelter (and indoor heat on tundra),
+ * harsh seasonal temperatures never stall indoor food, gear, thermal, or
+ * research autonomy while still strictly halting on raids, fires, or injuries.
+ */
+function unsafeForBiomeResilience(s:GameState):boolean {
+  if(s.day<10 || s.biome==='temperate')return Boolean(unsafe(s));
+  const idx=getColonyIndex(s);
+  const nonTempDanger=Boolean(
+    s.pendingEvent || s.pendingRaidNegotiation || s.defense || s.shipLaunch.active ||
+    idx.fireTiles.length ||
+    s.pawns.some(p=>!p.dead && isAtCamp(p) && (p.faction==='colony'?
+      p.downed || p.bleeding>.05 || p.food<22 || p.hp<35 :
+      (p.faction==='raider'||p.faction==='animal') && !p.downed&&!p.fleeing))
+  );
+  if(nonTempDanger)return true;
+  if(s.biome==='tundra'){
+    const hasIndoorHeat=idx.heatTiles.length>0 || (idx.structureCounts.heater??0)>0;
+    return idx.shelteredBeds<1 || !hasIndoorHeat;
+  }
+  if(s.biome==='desert'){
+    return idx.shelteredBeds<1 && getAmbientTemperature(s)>=40;
+  }
+  return Boolean(unsafe(s));
 }
 export function industryOnHold(s:GameState,t:Tile) {
   const site=s.autoIndustry?.site;
@@ -673,7 +702,7 @@ export function ensureAutoSupplyQuotas(
   const queued:string[]=[];
   const skipped:string[]=[];
   let manualsAuthored=0;
-  if(!permitted(s) || unsafe(s))return {queued,skipped,manualsAuthored};
+  if(!permitted(s) || unsafeForBiomeResilience(s))return {queued,skipped,manualsAuthored};
 
   const quotas=getAutoSupplyQuotas(s);
   const hasBoosted=quotas.some(q=>q.boosted && !q.paused);
@@ -965,7 +994,7 @@ export function ensureAutoSupplyQuotas(
  * Caps spare clothes at `pop + 2` and always verifies real fiber/cloth funding (ZERO freebies).
  */
 export function planSpareWardrobeOrder(s:GameState):{pattern:Pattern;reason:string}|null {
-  if(!permitted(s) || unsafe(s) || !materials(s))return null;
+  if(!permitted(s) || unsafeForBiomeResilience(s) || !materials(s))return null;
   const idx=getColonyIndex(s);
   const hasSewingTable=(idx.structureCounts.sewing_table??0)>0;
   const hasLoom=(idx.structureCounts.loom??0)>0;
@@ -1074,7 +1103,7 @@ export interface AutoGearMaintenanceResult {
  * tattered apparel (`< 50%`) using real material debits and a bounded cooldown.
  */
 export function stepAutonomousGearMaintenance(s: GameState): AutoGearMaintenanceResult {
-  if (!permitted(s) || unsafe(s)) {
+  if (!permitted(s) || unsafeForBiomeResilience(s)) {
     return { acted: false, reason: 'not_permitted_or_unsafe' };
   }
   const nextAllowed = gearMaintenanceCooldown.get(s) ?? -Infinity;
@@ -1254,7 +1283,7 @@ export function stepAutonomousMachineMaintenance(s: GameState): AutoMachineMaint
   if (s.care?.active?.kind === 'trader') {
     return { acted: false, reason: 'trader_care' };
   }
-  if (!permitted(s) || unsafe(s)) {
+  if (!permitted(s) || unsafeForBiomeResilience(s)) {
     return { acted: false, reason: 'not_permitted_or_unsafe' };
   }
   const hasCapableCrew = s.pawns.some(
@@ -1638,7 +1667,7 @@ export function stepAutonomousPowerArmor(s: GameState): AutoPowerArmorResult {
   if (s.care?.active?.kind === 'trader') {
     return { acted: false, reason: 'trader_care' };
   }
-  if (!permitted(s) || unsafe(s)) {
+  if (!permitted(s) || unsafeForBiomeResilience(s)) {
     return { acted: false, reason: 'not_permitted_or_unsafe' };
   }
   if (s.autoIndustry?.quotas?.armor?.paused) {
@@ -1871,7 +1900,11 @@ const AUTO_BIOTECH_MECH_LABELS: Readonly<Record<AutoBiotechHelperMechKind, strin
 
 export interface AutoStructuresColdChainResult {
   acted: boolean;
-  kind?: 'refuel_passive_cooler' | 'build_comfort_furniture' | 'build_autodoor';
+  kind?:
+    | 'refuel_passive_cooler'
+    | 'build_passive_cooler'
+    | 'build_comfort_furniture'
+    | 'build_autodoor';
   structureId?: StructureId;
   uid?: string;
   woodSpent?: number;
@@ -2025,7 +2058,7 @@ export function stepAutonomousStructuresColdChain(s: GameState): AutoStructuresC
   if (s.care?.active?.kind === 'trader') {
     return { acted: false, reason: 'trader_care' };
   }
-  if (!permitted(s) || unsafe(s)) {
+  if (!permitted(s) || unsafeForBiomeResilience(s)) {
     return { acted: false, reason: 'not_permitted_or_unsafe' };
   }
   if (weaponQueue(s).length > 0) {
@@ -2041,19 +2074,29 @@ export function stepAutonomousStructuresColdChain(s: GameState): AutoStructuresC
     return { acted: false, reason: 'cooldown' };
   }
 
-  const st = getAutoStructuresTempState(s);
-  if (!st) {
-    return { acted: false, reason: 'no_structures_state' };
-  }
-
   const availWood = Math.floor(s.resources.wood ?? 0);
   const availSteel = Math.floor(s.resources.steel ?? 0);
   const availComp = Math.floor(s.resources.component ?? 0);
   const woodFloor = Math.max(AUTO_COLD_MECHS_WOOD_RESERVE, s.autonomy!.policy.reserve);
+  const ambientTemp = getAmbientTemperature(s);
+  const hotThermalDemand =
+    s.biome === 'desert' ||
+    s.weather?.type === 'heatwave' ||
+    ambientTemp >= 34;
+
+  const persistedSt = getAutoStructuresTempState(s);
+  const gridPowered = getColonyPower(s).powered;
+  const buildPool: ResourceStockpile = {
+    wood: availWood,
+    steel: availSteel,
+    stone: Math.floor(s.resources.stone ?? 0),
+    cloth: Math.floor(s.wardrobe?.cloth ?? 0),
+    component: availComp,
+  };
 
   // 1. Auto-refuel low passive_cooler units when wood >= 60 (real wood debit, zero freebies)
-  if (availWood >= AUTO_COLD_MECHS_WOOD_RESERVE) {
-    const lowCoolers = st.placements
+  if (persistedSt && availWood >= AUTO_COLD_MECHS_WOOD_RESERVE) {
+    const lowCoolers = persistedSt.placements
       .filter(
         (p) =>
           p.id === 'passive_cooler' &&
@@ -2065,7 +2108,7 @@ export function stepAutonomousStructuresColdChain(s: GameState): AutoStructuresC
 
     if (lowCoolers.length > 0) {
       const target = lowCoolers[0];
-      const refuelRes = refuelPassiveCooler(st, target.uid, { wood: availWood });
+      const refuelRes = refuelPassiveCooler(persistedSt, target.uid, { wood: availWood });
       if (refuelRes.ok && refuelRes.woodUsed > 0 && availWood >= refuelRes.woodUsed) {
         s.resources.wood = Math.max(0, s.resources.wood - refuelRes.woodUsed);
         setAutoStructuresTempState(s, refuelRes.state);
@@ -2081,14 +2124,67 @@ export function stepAutonomousStructuresColdChain(s: GameState): AutoStructuresC
     }
   }
 
-  const gridPowered = getColonyPower(s).powered;
-  const buildPool: ResourceStockpile = {
-    wood: availWood,
-    steel: availSteel,
-    stone: Math.floor(s.resources.stone ?? 0),
-    cloth: Math.floor(s.wardrobe?.cloth ?? 0),
-    component: availComp,
-  };
+  // 1B. Wave 52 Track 4 — Proactive Desert / Heatwave Passive Cooler (0W, 50 wood real debit)
+  // Schedules indoor evaporative cooling on Day 10+ desert/heatwave colonies when no passive_cooler
+  // exists yet and wood reserves remain strictly >= woodFloor post-debit (zero freebies!).
+  if (hotThermalDemand) {
+    const idxNow = getColonyIndex(s);
+    const electricCoolers = idxNow.structureCounts.cooler ?? 0;
+    const passiveCoolerCount = persistedSt
+      ? persistedSt.placements.filter((p) => p.id === 'passive_cooler' && p.hp > 0).length
+      : 0;
+    const passiveCoolerWoodCost = STRUCTURE_CATALOG.passive_cooler.buildCost.wood ?? PASSIVE_COOLER_FUEL_WOOD;
+    const needsEvapBackup =
+      passiveCoolerCount === 0 &&
+      (!gridPowered || electricCoolers === 0 || ambientTemp >= 38);
+
+    if (needsEvapBackup && availWood - passiveCoolerWoodCost >= woodFloor) {
+      let targetSt = persistedSt;
+      if (!targetSt) {
+        targetSt = createInitialStructuresTempState(Math.max(1, Math.floor(s.day)), Math.floor(s.hour));
+        targetSt = registerRoom(targetSt, {
+          id: 'barracks',
+          name: 'Colony Quarters',
+          areaTiles: Math.max(16, idxNow.shelteredBeds * 6),
+          currentTempC: Math.max(24, ambientTemp - 2),
+          ambientTempC: ambientTemp,
+          isRoofed: true,
+          insulation: 0.75,
+        });
+      }
+      const targetRoomId =
+        targetSt.rooms.find((rm) => rm.id === 'barracks')?.id ??
+        targetSt.rooms[0]?.id ??
+        null;
+      const spot = findDeterministicClearGridSpot('passive_cooler', 2, 2, 8, targetSt);
+      if (spot) {
+        const built = buildStructure(targetSt, buildPool, {
+          id: 'passive_cooler',
+          x: spot.x,
+          y: spot.y,
+          roomId: targetRoomId,
+          unlockedTechs: s.research.unlocked,
+        });
+        if (built.ok && built.placed) {
+          s.resources.wood = Math.max(0, s.resources.wood - passiveCoolerWoodCost);
+          setAutoStructuresTempState(s, built.state);
+          structuresColdChainCooldown.set(s, s.gameTime + AUTO_STRUCTURES_COOLDOWN_SEC);
+          return {
+            acted: true,
+            kind: 'build_passive_cooler',
+            structureId: 'passive_cooler',
+            uid: built.placed.uid,
+            woodSpent: passiveCoolerWoodCost,
+          };
+        }
+      }
+    }
+  }
+
+  const st = persistedSt;
+  if (!st) {
+    return { acted: false, reason: 'no_structures_state' };
+  }
 
   // 2. Auto-build bedroom comfort furniture (end_table / dresser) when wood surplus keeps >= 60 reserve
   const intactBeds = st.placements
@@ -2230,7 +2326,7 @@ export function stepAutonomousBiotechMechs(s: GameState): AutoBiotechMechResult 
   if (s.care?.active?.kind === 'trader') {
     return { acted: false, reason: 'trader_care' };
   }
-  if (!permitted(s) || unsafe(s)) {
+  if (!permitted(s) || unsafeForBiomeResilience(s)) {
     return { acted: false, reason: 'not_permitted_or_unsafe' };
   }
   if (weaponQueue(s).length > 0) {
@@ -3313,7 +3409,7 @@ export function stepAutonomousInnovationAndDynasty(
   if (!permitted(s)) {
     return { acted: false, reason: 'not_permitted' };
   }
-  if (unsafe(s)) {
+  if (unsafeForBiomeResilience(s)) {
     return { acted: false, reason: 'unsafe' };
   }
   if (s.care?.active?.kind === 'trader') {
@@ -3568,7 +3664,7 @@ export function stepAutonomousSynthKitchen(s: GameState): AutoSynthKitchenResult
   if (!permitted(s)) {
     return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'not_permitted' };
   }
-  if (unsafe(s)) {
+  if (unsafeForBiomeResilience(s)) {
     return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'unsafe' };
   }
   if (s.care?.active?.kind === 'trader') {
@@ -3665,7 +3761,7 @@ export function stepAutonomousCivilizationMission(
   if (!permitted(s)) {
     return { acted: false, reason: 'not_permitted' };
   }
-  if (unsafe(s)) {
+  if (unsafeForBiomeResilience(s)) {
     return { acted: false, reason: 'unsafe' };
   }
   if (s.care?.active?.kind === 'trader') {
@@ -4345,7 +4441,7 @@ export function stepAutoIndustry(s:GameState) {
   if(siegeResp.acted && siegeResp.note){
     r.note=siegeResp.note;
   }
-  if(unsafe(s))return;
+  if(unsafeForBiomeResilience(s))return;
   const machineMaint=stepAutonomousMachineMaintenance(s);
   if(machineMaint.acted){
     r.note=machineMaint.kind==='repair'
@@ -4391,9 +4487,11 @@ export function stepAutoIndustry(s:GameState) {
   if(coldChain.acted){
     r.note=coldChain.kind==='refuel_passive_cooler'
       ? `Refueled Passive Cooler with ${coldChain.woodSpent ?? 0} wood.`
-      : coldChain.kind==='build_autodoor'
-        ? 'Upgraded colony doorway with a powered Autodoor.'
-        : `Built ${coldChain.structureId==='dresser'?'Dresser':'End Table'} to boost bedroom comfort.`;
+      : coldChain.kind==='build_passive_cooler'
+        ? `Built Passive Cooler with ${coldChain.woodSpent ?? 0} wood to shelter against heatwaves.`
+        : coldChain.kind==='build_autodoor'
+          ? 'Upgraded colony doorway with a powered Autodoor.'
+          : `Built ${coldChain.structureId==='dresser'?'Dresser':'End Table'} to boost bedroom comfort.`;
   }
   const biotechMech=stepAutonomousBiotechMechs(s);
   if(biotechMech.acted && biotechMech.mech){
