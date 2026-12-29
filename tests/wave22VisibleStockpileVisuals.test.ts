@@ -86,6 +86,7 @@ function makeStockpileVisualState(seed = 220322): GameState {
     if (cloned.appearance) {
       cloned.appearance = {
         ...cloned.appearance,
+        outfitStyle: 'tunic',
         shirtColor: '#334155',
         outfitColor: '#334155',
         accentColor: '#64748b',
@@ -98,6 +99,7 @@ function makeStockpileVisualState(seed = 220322): GameState {
       id: `w22_col_${i + 1}`,
       name: ['Sera', 'Bram', 'Kael', 'Tessa'][i] ?? `Settler ${i + 1}`,
       faction: 'colony',
+      look: { ...(cloned.look ?? {}), top: 'scout_tunic', accessory: 'none' },
       x: 11.5 + i * 2.0,
       y: 19.5,
       hp: 100,

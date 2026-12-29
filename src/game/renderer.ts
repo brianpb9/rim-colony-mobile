@@ -5522,6 +5522,19 @@ function drawPawnBody(
           lowPerf
         );
       }
+
+      // Wave 47: Passive 2.5D Xeno-Android cybernetic chassis seams, glowing optical visor & shoulder trim (0 calls when inactive)
+      const xenoAndroidOverlay = resolveColonistXenoAndroidVisual(state, pawn);
+      if (xenoAndroidOverlay) {
+        drawXenoAndroidOverlay25d(ctx, {
+          bob,
+          time: animTime,
+          lowPerf,
+          reducedMotion,
+          stance: xenoAndroidOverlay.stance,
+          hasExoArmor: xenoAndroidOverlay.hasExoArmor,
+        });
+      }
     }
 
     // Subtle cold frost breath puff when shivering in freezing air
@@ -5546,12 +5559,27 @@ function drawPawnBody(
     // Job-specific visible held tools & animated work VFX when working
     if (isWorking && !pawn.drafted && !carryVisual) {
       drawWorkToolAndVfx(ctx, pawn, bob, workSwing, animTime, reducedMotion, lowPerf);
-    } else if (!isSleeping && !pawn.downed && !pawn.dead && !carryVisual && pawn.weapon !== 'fists') {
-      // Visible held weapon matching portrait loadout (aimed in combat/draft, relaxed side-carry otherwise)
-      const combatStance =
-        pawn.drafted || pawn.faction === 'raider' || pawn.job.type === 'attack' || pawn.job.type === 'hunt';
-      const weaponAngle = combatStance ? pawn.facing : 0.45;
-      drawHeldWeapon(ctx, pawn, bob, weaponAngle);
+    } else if (!isSleeping && !pawn.downed && !pawn.dead && !carryVisual) {
+      const alienWeapon =
+        pawn.faction === 'colony' ? resolveColonistAlienWeaponVisual(state, pawn) : null;
+      if (alienWeapon) {
+        const combatStance =
+          pawn.drafted || pawn.job.type === 'attack' || pawn.job.type === 'hunt';
+        const weaponAngle = combatStance ? pawn.facing : 0.42;
+        drawAlienWeaponFx25d(ctx, alienWeapon, {
+          bob,
+          angle: weaponAngle,
+          time: animTime,
+          lowPerf,
+          reducedMotion,
+        });
+      } else if (pawn.weapon !== 'fists') {
+        // Visible held weapon matching portrait loadout (aimed in combat/draft, relaxed side-carry otherwise)
+        const combatStance =
+          pawn.drafted || pawn.faction === 'raider' || pawn.job.type === 'attack' || pawn.job.type === 'hunt';
+        const weaponAngle = combatStance ? pawn.facing : 0.45;
+        drawHeldWeapon(ctx, pawn, bob, weaponAngle);
+      }
     }
 
     // Wave 15: Subtle carved timber walking staff for elders when idle/walking
@@ -9667,6 +9695,10 @@ export function renderGame(
   drawLiveAnomalyOdyssey(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
   // Wave 39: Passive 2.5D Biotech Helper Mechs & Mech Gestator hook (draws nothing on empty state)
   drawLiveMechsCourt(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
+  // Wave 47: 2.5D Rich Organized Room Interior Props (Granary/Freezer, Armory Vault, Materials Warehouse & Furnished Bedrooms)
+  drawOrganizedRoomProps25d(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, darkness, lowPerf, reducedMotion);
+  // Wave 47: Passive 2.5D Alien Ascension Structures & Bio-Alloy Citadel Wall Trim (0 draw calls when inactive)
+  drawAlienAscensionStructures25d(ctx, state, minX, maxX, minY, maxY, animTime, colonyPowered, lowPerf, reducedMotion);
 
   // Layer 5: Pass 1 Living Pawns (Y-sorted for 2.5D depth)
   const focusIds = new Set(
@@ -24158,31 +24190,62 @@ export function drawWave36StructTempSprite(
     }
 
     case 'dresser': {
-      // Hardwood chest of drawers with brass pulls + comfort shimmer
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
-      ctx.fillRect(px + 5, py + TILE_SIZE - 6.5, TILE_SIZE - 10, 4);
+      // Wave 47 upgraded 2.5D carved hardwood dresser cabinet with ground shadow, tapered feet, linen runner & brass pulls
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+      ctx.beginPath();
+      ctx.ellipse(cx + 0.8, py + TILE_SIZE - 4.6, 15.2, 4.4, 0, 0, Math.PI * 2);
+      ctx.fill();
 
-      // Main cabinet body
+      // Tapered carved walnut corner feet
+      ctx.fillStyle = '#451a03';
+      ctx.fillRect(px + 6.6, py + TILE_SIZE - 7.8, 3.0, 3.4);
+      ctx.fillRect(px + TILE_SIZE - 9.6, py + TILE_SIZE - 7.8, 3.0, 3.4);
+
+      // Main extruded cabinet body
       ctx.fillStyle = '#78350f';
       ctx.strokeStyle = '#451a03';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.roundRect(px + 5.5, py + 7, TILE_SIZE - 11, TILE_SIZE - 13, 2.0);
+      ctx.roundRect(px + 5.2, py + 6.8, TILE_SIZE - 10.4, TILE_SIZE - 13.4, 2.2);
       ctx.fill();
       ctx.stroke();
 
-      // 2.5D beveled top surface
-      ctx.fillStyle = '#b45309';
-      ctx.fillRect(px + 6.2, py + 7.8, TILE_SIZE - 12.4, 4.6);
+      // Lower carved plinth molding shadow
+      ctx.fillStyle = '#5c280a';
+      ctx.fillRect(px + 5.8, py + TILE_SIZE - 8.6, TILE_SIZE - 11.6, 1.8);
 
-      // 3 stacked drawer fronts with brass pulls
-      for (let d = 0; d < 3; d++) {
-        const dy = py + 14.0 + d * 6.2;
+      // 2.5D beveled cornice tabletop
+      ctx.fillStyle = '#b45309';
+      ctx.beginPath();
+      ctx.roundRect(px + 4.8, py + 6.2, TILE_SIZE - 9.6, 5.6, 1.6);
+      ctx.fill();
+      ctx.fillStyle = '#d97706';
+      ctx.fillRect(px + 6.0, py + 6.9, TILE_SIZE - 12.0, 1.6);
+
+      // Folded ivory linen dresser runner + miniature vanity mirror crest
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(cx - 5.5, py + 7.4, 11.0, 3.4);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(cx - 5.5, py + 9.8, 11.0, 1.0);
+      if (!lowPerf) {
         ctx.fillStyle = '#92400e';
-        ctx.fillRect(px + 7.5, dy, TILE_SIZE - 15, 4.8);
+        ctx.fillRect(cx + 5.6, py + 6.8, 3.6, 3.2);
+        ctx.fillStyle = '#bae6fd';
+        ctx.fillRect(cx + 6.3, py + 7.3, 2.2, 2.0);
+      }
+
+      // 3 stacked carved drawer fronts with recessed shadow lines & twin brass pulls
+      for (let d = 0; d < 3; d++) {
+        const dy = py + 13.2 + d * 6.0;
+        ctx.fillStyle = '#5c280a';
+        ctx.fillRect(px + 7.2, dy + 4.4, TILE_SIZE - 14.4, 0.9);
+        ctx.fillStyle = '#92400e';
+        ctx.fillRect(px + 7.2, dy, TILE_SIZE - 14.4, 4.4);
+        ctx.fillStyle = '#b45309';
+        ctx.fillRect(px + 7.8, dy + 0.5, TILE_SIZE - 15.6, 0.9);
         ctx.fillStyle = '#fbbf24';
-        ctx.fillRect(cx - 5.5, dy + 1.8, 3.0, 1.2);
-        ctx.fillRect(cx + 2.5, dy + 1.8, 3.0, 1.2);
+        ctx.fillRect(cx - 5.6, dy + 1.8, 3.1, 1.2);
+        ctx.fillRect(cx + 2.5, dy + 1.8, 3.1, 1.2);
       }
 
       // Comfort-link shimmer halo (culled in lowPerf)
@@ -24203,50 +24266,74 @@ export function drawWave36StructTempSprite(
     }
 
     case 'end_table': {
-      // Compact bedside nightstand with brass knob, lamp & comfort shimmer
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.26)';
+      // Wave 47 upgraded 2.5D bedside end_table with ground shadow, tapered legs, brass knob & warm amber lamp glow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
       ctx.beginPath();
-      ctx.ellipse(cx, py + TILE_SIZE - 7.5, 10.5, 3.8, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 0.6, py + TILE_SIZE - 6.6, 11.4, 4.1, 0, 0, Math.PI * 2);
       ctx.fill();
+
+      // Tapered hardwood legs
+      ctx.fillStyle = '#451a03';
+      ctx.fillRect(cx - 8.6, py + 28.4, 2.3, 4.6);
+      ctx.fillRect(cx + 6.3, py + 28.4, 2.3, 4.6);
 
       // Nightstand body
       ctx.fillStyle = '#78350f';
       ctx.strokeStyle = '#451a03';
       ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ctx.roundRect(cx - 9.5, py + 12, 19, 19.5, 2.0);
+      ctx.roundRect(cx - 9.5, py + 12.2, 19, 17.6, 2.0);
       ctx.fill();
       ctx.stroke();
 
-      // Beveled tabletop
+      // Beveled warm walnut tabletop with sunlit front lip
       ctx.fillStyle = '#a16207';
-      ctx.fillRect(cx - 8.6, py + 12.8, 17.2, 5.2);
+      ctx.beginPath();
+      ctx.roundRect(cx - 10.2, py + 11.6, 20.4, 5.8, 1.5);
+      ctx.fill();
+      ctx.fillStyle = '#d97706';
+      ctx.fillRect(cx - 9.0, py + 12.2, 18.0, 1.5);
 
-      // Single front drawer + brass knob
+      // Carved front drawer + brass knob + open lower book cubby
       ctx.fillStyle = '#92400e';
-      ctx.fillRect(cx - 7.2, py + 19.8, 14.4, 7.6);
+      ctx.fillRect(cx - 7.4, py + 18.8, 14.8, 5.6);
+      ctx.fillStyle = '#5c280a';
+      ctx.fillRect(cx - 7.2, py + 25.4, 14.4, 3.0);
       ctx.fillStyle = '#fbbf24';
       ctx.beginPath();
-      ctx.arc(cx, py + 23.6, 1.4, 0, Math.PI * 2);
+      ctx.arc(cx, py + 21.6, 1.4, 0, Math.PI * 2);
       ctx.fill();
 
-      // Ceramic bedside lamp cup + warm flame/bulb
+      // Sculpted ceramic bedside lamp stem + pleated warm amber lampshade + glowing bulb
       ctx.fillStyle = '#e2e8f0';
-      ctx.fillRect(cx - 2.2, py + 10.2, 4.4, 3.8);
+      ctx.fillRect(cx - 1.8, py + 11.0, 3.6, 3.2);
+      ctx.fillStyle = '#fde68a';
+      ctx.strokeStyle = '#b45309';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(cx - 4.6, py + 11.3);
+      ctx.lineTo(cx - 3.0, py + 6.6);
+      ctx.lineTo(cx + 3.0, py + 6.6);
+      ctx.lineTo(cx + 4.6, py + 11.3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
       ctx.fillStyle = '#fef08a';
       ctx.beginPath();
-      ctx.arc(cx, py + 9.2, 2.1, 0, Math.PI * 2);
+      ctx.arc(cx, py + 9.2, 2.2, 0, Math.PI * 2);
       ctx.fill();
 
-      // Warm comfort shimmer (culled in lowPerf)
+      // Warm amber bedside lamp glow + comfort shimmer (culled in lowPerf)
       if (comfortLinked && !lowPerf) {
-        const shim = 0.24 + Math.sin(animT * 3.5 + seed * 6.28) * 0.1;
-        const halo = ctx.createRadialGradient(cx, py + 9.5, 1.5, cx, py + 9.5, 10.5);
-        halo.addColorStop(0, `rgba(251, 191, 36, ${shim.toFixed(3)})`);
+        const shim = 0.28 + Math.sin(animT * 3.5 + seed * 6.28) * 0.1;
+        const halo = ctx.createRadialGradient(cx, py + 9.5, 1.6, cx, py + 9.5, 12.2);
+        halo.addColorStop(0, `rgba(254, 240, 138, ${(shim + 0.12).toFixed(3)})`);
+        halo.addColorStop(0.55, `rgba(251, 191, 36, ${shim.toFixed(3)})`);
         halo.addColorStop(1, 'rgba(251, 191, 36, 0)');
         ctx.fillStyle = halo;
         ctx.beginPath();
-        ctx.arc(cx, py + 9.5, 10.5, 0, Math.PI * 2);
+        ctx.arc(cx, py + 9.5, 12.2, 0, Math.PI * 2);
         ctx.fill();
       }
       break;
@@ -33222,11 +33309,2379 @@ export function drawVolumetricWildAnimal25d(
   ctx.restore();
 }
 
+// ============================================================================
+// Wave 47 Track 4: 2.5D Alien Tech, Xeno-Androids & Rich Organized Room Interiors
+// Passive, strictly deterministic, Suite-203-safe, 0 NaN, balanced save/restore.
+// ============================================================================
 
+export const WAVE47_ALIEN_STRUCTURE_IDS = [
+  'holographic_dream_dome',
+  'anti_grav_skimmer',
+  'phase_gate_teleporter',
+  'zero_point_generator',
+  'bio_alloy_wall',
+] as const;
 
+export type Wave47AlienStructureId = (typeof WAVE47_ALIEN_STRUCTURE_IDS)[number];
 
+export const WAVE47_ALIEN_WEAPON_IDS = [
+  'phase_lance_rifle',
+  'singularity_arc_cannon',
+  'plasma_edge_glaive',
+] as const;
 
+export type Wave47AlienWeaponId = (typeof WAVE47_ALIEN_WEAPON_IDS)[number];
 
+export const WAVE47_ORGANIZED_ROOM_PROP_KINDS = [
+  'granary_freezer',
+  'armory_vault',
+  'materials_warehouse',
+  'furnished_bedroom',
+] as const;
 
+export type Wave47OrganizedRoomPropKind = (typeof WAVE47_ORGANIZED_ROOM_PROP_KINDS)[number];
 
+export interface Wave47ResolvedAlienAndroidEntry {
+  colonistId: string;
+  colonistName: string;
+  stance: string;
+}
 
+export interface Wave47ResolvedAlienPlacement {
+  id: Wave47AlienStructureId;
+  x: number;
+  y: number;
+}
+
+export interface Wave47ResolvedAlienAscensionVisual {
+  day: number;
+  androids: Wave47ResolvedAlienAndroidEntry[];
+  weapons: {
+    phase_lance_rifle: number;
+    singularity_arc_cannon: number;
+    plasma_edge_glaive: number;
+  };
+  exoArmorCount: number;
+  structures: {
+    holographic_dream_dome: number;
+    anti_grav_skimmer: number;
+    phase_gate_teleporter: number;
+    zero_point_generator: number;
+    bio_alloy_wall: number;
+  };
+  explicitPlacements: Wave47ResolvedAlienPlacement[];
+}
+
+export interface Wave47XenoAndroidOverlayOptions {
+  bob?: number;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  stance?: string;
+  hasExoArmor?: boolean;
+}
+
+export interface Wave47AlienWeaponFxOptions {
+  bob?: number;
+  angle?: number;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave47AlienStructureDrawOptions {
+  time?: number;
+  powered?: boolean;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  phaseOffset?: number;
+  tileX?: number;
+  tileY?: number;
+}
+
+export interface Wave47RoomPropDrawOptions {
+  time?: number;
+  powered?: boolean;
+  darkness?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  seed?: number;
+  hasWood?: boolean;
+  hasSteel?: boolean;
+  hasComponents?: boolean;
+  hasAlienGear?: boolean;
+  variant?: 'suite' | 'end_table' | 'dresser';
+}
+
+const WAVE47_ALIEN_STRUCTURE_SET: ReadonlySet<string> = new Set(WAVE47_ALIEN_STRUCTURE_IDS);
+const WAVE47_ALIEN_WEAPON_SET: ReadonlySet<string> = new Set(WAVE47_ALIEN_WEAPON_IDS);
+const WAVE47_ANDROID_STANCES = ['revered', 'celebrated', 'pragmatic', 'debated'] as const;
+
+function readNonNegIntW47(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function normalizeAlienWeaponIdW47(raw: unknown): Wave47AlienWeaponId | null {
+  if (typeof raw !== 'string') return null;
+  const k = raw.trim().toLowerCase();
+  return WAVE47_ALIEN_WEAPON_SET.has(k) ? (k as Wave47AlienWeaponId) : null;
+}
+
+function normalizeAlienStructureIdW47(raw: unknown): Wave47AlienStructureId | null {
+  if (typeof raw !== 'string') return null;
+  const k = raw.trim().toLowerCase();
+  return WAVE47_ALIEN_STRUCTURE_SET.has(k) ? (k as Wave47AlienStructureId) : null;
+}
+
+/**
+ * Pure read-only passive resolver for `state.livingExpansion?.alienAscension`
+ * (or mirror `state.wave46AlienAscension` / `state.alienAscension`).
+ * Decodes compact wrapped `{v,d,p}`, unwrapped compact `{an,eq,tr,cv}`, JSON
+ * strings, and full state objects with zero state mutation.
+ * Returns `null` when absent or inactive so callers emit 0 draw calls.
+ */
+export function resolveLiveAlienAscensionVisual(
+  state: GameState
+): Wave47ResolvedAlienAscensionVisual | null {
+  if (!state) return null;
+  const rec = state as unknown as {
+    livingExpansion?: { alienAscension?: unknown };
+    wave46AlienAscension?: unknown;
+    alienAscension?: unknown;
+  };
+  let raw: unknown =
+    rec.livingExpansion?.alienAscension ?? rec.wave46AlienAscension ?? rec.alienAscension;
+  if (!raw) return null;
+
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!raw || typeof raw !== 'object') return null;
+
+  let obj = raw as Record<string, unknown>;
+  if (obj.unlocked === false || obj.active === false) return null;
+
+  // Unwrap compact live envelope `{ v, d, p }` while preserving explicit placements if attached
+  const topPlacements = Array.isArray(obj.structures) ? obj.structures : null;
+  if (obj.p !== undefined && obj.p !== null) {
+    let inner: unknown = obj.p;
+    if (typeof inner === 'string') {
+      try {
+        inner = JSON.parse(inner);
+      } catch {
+        return null;
+      }
+    }
+    if (inner && typeof inner === 'object') {
+      obj = inner as Record<string, unknown>;
+    }
+  }
+
+  const day = Math.max(1, Math.floor(finiteOr(Number(obj.day ?? obj.d ?? state.day), 1)));
+
+  // 1. Ascended Xeno-Androids (full `androids` array OR compact `an` tuple array)
+  const androids: Wave47ResolvedAlienAndroidEntry[] = [];
+  if (Array.isArray(obj.androids)) {
+    for (let i = 0; i < obj.androids.length && androids.length < 12; i++) {
+      const a = obj.androids[i];
+      if (!a || typeof a !== 'object') continue;
+      const aRec = a as Record<string, unknown>;
+      const cid = String(aRec.colonistId ?? aRec.id ?? '').trim();
+      const cname = String(aRec.colonistName ?? aRec.name ?? '').trim();
+      if (!cid && !cname) continue;
+      androids.push({
+        colonistId: cid,
+        colonistName: cname,
+        stance: String(aRec.ideoligionStance ?? aRec.stance ?? 'pragmatic'),
+      });
+    }
+  } else if (Array.isArray(obj.an)) {
+    for (let i = 0; i < obj.an.length && androids.length < 12; i++) {
+      const row = obj.an[i];
+      if (!Array.isArray(row) || row.length < 2) continue;
+      const cid = String(row[0] ?? '').trim();
+      const cname = String(row[1] ?? '').trim();
+      if (!cid && !cname) continue;
+      const stanceIdx = readNonNegIntW47(row[3]);
+      androids.push({
+        colonistId: cid,
+        colonistName: cname,
+        stance: WAVE47_ANDROID_STANCES[stanceIdx] ?? 'pragmatic',
+      });
+    }
+  }
+
+  // 2. Forged Alien Arsenal & Exo-Armor (full `craftedEquipment` OR compact `eq` tuple)
+  const weapons = {
+    phase_lance_rifle: 0,
+    singularity_arc_cannon: 0,
+    plasma_edge_glaive: 0,
+  };
+  let exoArmorCount = 0;
+  if (obj.craftedEquipment && typeof obj.craftedEquipment === 'object') {
+    const eq = obj.craftedEquipment as Record<string, unknown>;
+    weapons.phase_lance_rifle = readNonNegIntW47(eq.phase_lance_rifle);
+    weapons.singularity_arc_cannon = readNonNegIntW47(eq.singularity_arc_cannon);
+    weapons.plasma_edge_glaive = readNonNegIntW47(eq.plasma_edge_glaive);
+    exoArmorCount = readNonNegIntW47(eq.adaptive_phase_exo_armor);
+  } else if (Array.isArray(obj.eq)) {
+    weapons.phase_lance_rifle = readNonNegIntW47(obj.eq[0]);
+    weapons.singularity_arc_cannon = readNonNegIntW47(obj.eq[1]);
+    weapons.plasma_edge_glaive = readNonNegIntW47(obj.eq[2]);
+    exoArmorCount = readNonNegIntW47(obj.eq[3]);
+  }
+
+  // 3. Built Alien Transports & Civic Marvels (full `builtTransports`/`builtCivics` OR compact `tr`/`cv`)
+  const structures = {
+    holographic_dream_dome: 0,
+    anti_grav_skimmer: 0,
+    phase_gate_teleporter: 0,
+    zero_point_generator: 0,
+    bio_alloy_wall: 0,
+  };
+  if (obj.builtTransports && typeof obj.builtTransports === 'object') {
+    const tr = obj.builtTransports as Record<string, unknown>;
+    structures.anti_grav_skimmer = readNonNegIntW47(tr.anti_grav_skimmer);
+    structures.phase_gate_teleporter = readNonNegIntW47(tr.phase_gate_teleporter);
+  } else if (Array.isArray(obj.tr)) {
+    structures.anti_grav_skimmer = readNonNegIntW47(obj.tr[0]);
+    structures.phase_gate_teleporter = readNonNegIntW47(obj.tr[1]);
+  }
+
+  if (obj.builtCivics && typeof obj.builtCivics === 'object') {
+    const cv = obj.builtCivics as Record<string, unknown>;
+    structures.holographic_dream_dome = readNonNegIntW47(cv.holographic_dream_dome);
+    structures.zero_point_generator = readNonNegIntW47(cv.zero_point_generator);
+    structures.bio_alloy_wall = readNonNegIntW47(cv.bio_alloy_wall);
+  } else if (Array.isArray(obj.cv)) {
+    structures.holographic_dream_dome = readNonNegIntW47(obj.cv[0]);
+    structures.zero_point_generator = readNonNegIntW47(obj.cv[3]);
+    structures.bio_alloy_wall = readNonNegIntW47(obj.cv[4]);
+  }
+
+  // 4. Optional explicit placement coordinates
+  const explicitPlacements: Wave47ResolvedAlienPlacement[] = [];
+  const rawPlacements = Array.isArray(obj.structures) ? obj.structures : topPlacements;
+  if (Array.isArray(rawPlacements)) {
+    for (let i = 0; i < rawPlacements.length && explicitPlacements.length < 16; i++) {
+      const entry = rawPlacements[i];
+      if (!entry || typeof entry !== 'object') continue;
+      const eRec = entry as Record<string, unknown>;
+      const sid = normalizeAlienStructureIdW47(eRec.id ?? eRec.type);
+      const tx = Number(eRec.x);
+      const ty = Number(eRec.y);
+      if (!sid || !Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+      explicitPlacements.push({ id: sid, x: tx, y: ty });
+    }
+  }
+
+  const totalWeapons =
+    weapons.phase_lance_rifle + weapons.singularity_arc_cannon + weapons.plasma_edge_glaive;
+  const totalStructures =
+    structures.holographic_dream_dome +
+    structures.anti_grav_skimmer +
+    structures.phase_gate_teleporter +
+    structures.zero_point_generator +
+    structures.bio_alloy_wall +
+    explicitPlacements.length;
+
+  if (
+    androids.length === 0 &&
+    totalWeapons === 0 &&
+    exoArmorCount === 0 &&
+    totalStructures === 0
+  ) {
+    return null;
+  }
+
+  return {
+    day,
+    androids,
+    weapons,
+    exoArmorCount,
+    structures,
+    explicitPlacements,
+  };
+}
+
+/**
+ * Passively determines whether a colonist is an ascended Xeno-Android (reading
+ * from `state.livingExpansion?.alienAscension` / `state.wave46AlienAscension`
+ * or an explicit pawn flag). Returns `null` for non-androids (0 draw calls).
+ */
+export function resolveColonistXenoAndroidVisual(
+  state: GameState,
+  pawn: Pawn
+): { stance: string; hasExoArmor: boolean } | null {
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead) return null;
+  const pawnRec = pawn as unknown as {
+    isXenoAndroid?: unknown;
+    xenoAndroid?: unknown;
+    ideoligionStance?: unknown;
+    alienExoArmor?: unknown;
+  };
+  const resolved = resolveLiveAlienAscensionVisual(state);
+  const hasExoArmor =
+    pawnRec.alienExoArmor === true || (resolved !== null && resolved.exoArmorCount > 0);
+
+  if (pawnRec.isXenoAndroid === true || pawnRec.xenoAndroid === true) {
+    return {
+      stance: typeof pawnRec.ideoligionStance === 'string' ? pawnRec.ideoligionStance : 'pragmatic',
+      hasExoArmor,
+    };
+  }
+  if (!resolved || resolved.androids.length === 0) return null;
+
+  for (let i = 0; i < resolved.androids.length; i++) {
+    const entry = resolved.androids[i];
+    if (
+      (entry.colonistId && entry.colonistId === pawn.id) ||
+      (entry.colonistName && entry.colonistName.toLowerCase() === pawn.name.toLowerCase())
+    ) {
+      return { stance: entry.stance, hasExoArmor };
+    }
+  }
+  return null;
+}
+
+/**
+ * Passively resolves an Alien Arsenal weapon held by a colonist (explicit pawn
+ * weapon tag or deterministic assignment from forged `craftedEquipment`).
+ * Returns `null` when no alien weapons are forged/equipped.
+ */
+export function resolveColonistAlienWeaponVisual(
+  state: GameState,
+  pawn: Pawn
+): Wave47AlienWeaponId | null {
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead) return null;
+  const pawnRec = pawn as unknown as { alienWeapon?: unknown; weapon?: unknown };
+  const direct =
+    normalizeAlienWeaponIdW47(pawnRec.alienWeapon) ?? normalizeAlienWeaponIdW47(pawnRec.weapon);
+  if (direct) return direct;
+
+  const resolved = resolveLiveAlienAscensionVisual(state);
+  if (!resolved) return null;
+
+  const pool: Wave47AlienWeaponId[] = [];
+  for (let i = 0; i < Math.min(6, resolved.weapons.singularity_arc_cannon); i++) {
+    pool.push('singularity_arc_cannon');
+  }
+  for (let i = 0; i < Math.min(6, resolved.weapons.phase_lance_rifle); i++) {
+    pool.push('phase_lance_rifle');
+  }
+  for (let i = 0; i < Math.min(6, resolved.weapons.plasma_edge_glaive); i++) {
+    pool.push('plasma_edge_glaive');
+  }
+  if (pool.length === 0) return null;
+
+  const androidIdSet = new Set(resolved.androids.map((a) => a.colonistId).filter(Boolean));
+  const eligible = (state.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead && !p.downed)
+    .sort((a, b) => {
+      const aAnd = androidIdSet.has(a.id) ? 1 : 0;
+      const bAnd = androidIdSet.has(b.id) ? 1 : 0;
+      if (bAnd !== aAnd) return bAnd - aAnd;
+      const aDraft = a.drafted ? 1 : 0;
+      const bDraft = b.drafted ? 1 : 0;
+      if (bDraft !== aDraft) return bDraft - aDraft;
+      return a.id.localeCompare(b.id);
+    });
+
+  const idx = eligible.findIndex((p) => p.id === pawn.id);
+  if (idx < 0 || idx >= pool.length) return null;
+  return pool[idx];
+}
+
+/**
+ * 2.5D Xeno-Android Colonist Overlay (local pawn coordinates matching
+ * `drawColonistPowerArmorOverlay`).
+ * Renders sleek chrome/obsidian cybernetic chassis seams, glowing cyan/violet
+ * optical visor, and subtle energy shoulder trim on ascended Xeno-Androids.
+ */
+export function drawXenoAndroidOverlay25d(
+  ctx: CanvasRenderingContext2D,
+  opts: Wave47XenoAndroidOverlayOptions = {}
+): void {
+  const safeBob = finiteOr(opts.bob ?? 0, 0);
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const hasExoArmor = Boolean(opts.hasExoArmor);
+
+  const scanOffset = reducedMotion ? 0 : Math.sin(safeTime * 2.8) * 3.2;
+  const pulse = reducedMotion ? 0.85 : 0.72 + Math.sin(safeTime * 3.6) * 0.24;
+
+  ctx.save();
+
+  // 1. Sleek Obsidian & Chrome Cybernetic Chassis Collar + Sternum Seam Geometry
+  ctx.fillStyle = '#0f172a';
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 0.95;
+  ctx.beginPath();
+  ctx.roundRect(-6.8, -2.6 + safeBob, 13.6, 3.0, 1.3);
+  ctx.fill();
+  ctx.stroke();
+
+  // Obsidian chest plate chevron & brushed chrome chassis seams
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(-4.8, 0.4 + safeBob);
+  ctx.lineTo(0, 3.4 + safeBob);
+  ctx.lineTo(4.8, 0.4 + safeBob);
+  ctx.moveTo(0, 3.4 + safeBob);
+  ctx.lineTo(0, 7.6 + safeBob);
+  ctx.stroke();
+
+  // Subtle dark obsidian recessed seam border alongside chrome line
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 0.7;
+  ctx.beginPath();
+  ctx.moveTo(-4.4, 1.2 + safeBob);
+  ctx.lineTo(0, 4.1 + safeBob);
+  ctx.lineTo(4.4, 1.2 + safeBob);
+  ctx.stroke();
+
+  // Glowing cyan micro-core at sternum seam junction
+  ctx.fillStyle = '#22d3ee';
+  ctx.beginPath();
+  ctx.arc(0, 3.4 + safeBob, 1.45, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ecfeff';
+  ctx.beginPath();
+  ctx.arc(-0.35, 3.05 + safeBob, 0.55, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Contoured Chrome/Obsidian Shoulder Pauldrons with Subtle Energy Trim
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.05;
+  // Left aerodynamic cybernetic shoulder
+  ctx.beginPath();
+  ctx.moveTo(-5.8, -2.2 + safeBob);
+  ctx.lineTo(-10.8, -1.0 + safeBob);
+  ctx.lineTo(-9.9, 3.4 + safeBob);
+  ctx.lineTo(-5.6, 2.5 + safeBob);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  // Right aerodynamic cybernetic shoulder
+  ctx.beginPath();
+  ctx.moveTo(5.8, -2.2 + safeBob);
+  ctx.lineTo(10.8, -1.0 + safeBob);
+  ctx.lineTo(9.9, 3.4 + safeBob);
+  ctx.lineTo(5.6, 2.5 + safeBob);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Brushed chrome bevels on shoulder tops
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillRect(-9.7, -1.1 + safeBob, 3.4, 1.15);
+  ctx.fillRect(6.3, -1.1 + safeBob, 3.4, 1.15);
+
+  // Subtle cyan/violet energy shoulder trim strips
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(-9.8, 1.6 + safeBob);
+  ctx.lineTo(-6.2, 1.2 + safeBob);
+  ctx.moveTo(6.2, 1.2 + safeBob);
+  ctx.lineTo(9.8, 1.6 + safeBob);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#a78bfa';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(-9.4, 2.6 + safeBob);
+  ctx.lineTo(-6.4, 2.2 + safeBob);
+  ctx.moveTo(6.4, 2.2 + safeBob);
+  ctx.lineTo(9.4, 2.6 + safeBob);
+  ctx.stroke();
+
+  // 3. Glowing Cyan/Violet Optical Visor + Obsidian Brow Frame
+  ctx.fillStyle = '#0f172a';
+  ctx.strokeStyle = '#94a3b8';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.roundRect(-7.2, -12.3 + safeBob, 14.4, 4.1, 1.8);
+  ctx.fill();
+  ctx.stroke();
+
+  // Dual-tone luminous optical visor band (cyan core + violet lateral gradient)
+  ctx.fillStyle = '#7c3aed';
+  ctx.beginPath();
+  ctx.roundRect(-6.0, -11.3 + safeBob, 12.0, 2.1, 1.0);
+  ctx.fill();
+
+  ctx.fillStyle = '#22d3ee';
+  ctx.beginPath();
+  ctx.roundRect(-4.6, -11.0 + safeBob, 9.2, 1.5, 0.75);
+  ctx.fill();
+
+  // Deterministic sweeping optical scanner glint inside the visor
+  ctx.fillStyle = '#ecfeff';
+  ctx.beginPath();
+  ctx.ellipse(scanOffset, -10.3 + safeBob, 2.1, 0.65, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 4. Secondary Optical Bloom, Temple Circuit Nodes & Adaptive Exo-Armor Arc (culled in lowPerf)
+  if (!lowPerf) {
+    const glowAlpha = 0.24 * pulse;
+    const visorGlow = ctx.createRadialGradient(0, -10.3 + safeBob, 1.2, 0, -10.3 + safeBob, 9.2);
+    visorGlow.addColorStop(0, `rgba(34, 211, 238, ${glowAlpha.toFixed(3)})`);
+    visorGlow.addColorStop(0.55, `rgba(139, 92, 246, ${(glowAlpha * 0.65).toFixed(3)})`);
+    visorGlow.addColorStop(1, 'rgba(34, 211, 238, 0)');
+    ctx.fillStyle = visorGlow;
+    ctx.beginPath();
+    ctx.arc(0, -10.3 + safeBob, 9.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Shoulder emitter nodes + cybernetic temple ticks
+    ctx.fillStyle = '#67e8f9';
+    ctx.beginPath();
+    ctx.arc(-8.6, 0.2 + safeBob, 0.95, 0, Math.PI * 2);
+    ctx.arc(8.6, 0.2 + safeBob, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(196, 181, 253, 0.68)';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.moveTo(-7.2, -10.4 + safeBob);
+    ctx.lineTo(-8.4, -9.2 + safeBob);
+    ctx.moveTo(7.2, -10.4 + safeBob);
+    ctx.lineTo(8.4, -9.2 + safeBob);
+    ctx.stroke();
+
+    if (hasExoArmor) {
+      ctx.strokeStyle = `rgba(167, 139, 250, ${(0.45 * pulse).toFixed(3)})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(0, -1.0 + safeBob, 14.4, Math.PI * 1.15, Math.PI * 1.85);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Held Alien Weapons FX (`phase_lance_rifle`, `singularity_arc_cannon`,
+ * `plasma_edge_glaive`) in local pawn coordinates.
+ */
+export function drawAlienWeaponFx25d(
+  ctx: CanvasRenderingContext2D,
+  weaponKind: Wave47AlienWeaponId,
+  opts: Wave47AlienWeaponFxOptions = {}
+): void {
+  const safeBob = finiteOr(opts.bob ?? 0, 0);
+  const safeAngle = finiteOr(opts.angle ?? 0.42, 0.42);
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const pulse = reducedMotion ? 0.85 : 0.72 + Math.sin(safeTime * 5.0) * 0.24;
+
+  ctx.save();
+  ctx.translate(0, 2 + safeBob);
+  ctx.rotate(safeAngle);
+
+  if (weaponKind === 'phase_lance_rifle') {
+    // Sleek obsidian-chrome chassis + glowing twin cyan/violet phase lance coils
+    ctx.fillStyle = '#0f172a';
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.roundRect(-1.5, -2.5, 16.5, 5.0, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(0.5, -2.0, 11.5, 1.1);
+    ctx.fillStyle = '#22d3ee';
+    ctx.fillRect(4.5, -0.8, 12.2, 1.6);
+    ctx.fillStyle = '#a78bfa';
+    ctx.fillRect(6.2, -2.1, 1.6, 4.2);
+    ctx.fillRect(10.0, -2.1, 1.6, 4.2);
+
+    if (!lowPerf) {
+      const muzzleGlow = ctx.createRadialGradient(17.2, 0, 0.6, 17.2, 0, 5.2);
+      muzzleGlow.addColorStop(0, `rgba(103, 232, 249, ${(0.55 * pulse).toFixed(3)})`);
+      muzzleGlow.addColorStop(1, 'rgba(34, 211, 238, 0)');
+      ctx.fillStyle = muzzleGlow;
+      ctx.beginPath();
+      ctx.arc(17.2, 0, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (weaponKind === 'singularity_arc_cannon') {
+    // Heavy twin-prong gravimetric emitter suspending a violet-cyan singularity core
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.roundRect(-2.0, -3.4, 13.5, 6.8, 1.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Twin emitter prongs
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(10.5, -3.4, 6.8, 1.6);
+    ctx.fillRect(10.5, 1.8, 6.8, 1.6);
+
+    // Suspended singularity plasma core
+    ctx.fillStyle = '#8b5cf6';
+    ctx.beginPath();
+    ctx.arc(14.6, 0, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#67e8f9';
+    ctx.beginPath();
+    ctx.arc(14.6, 0, 1.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (!lowPerf) {
+      const arcR = 3.2 + (reducedMotion ? 0 : Math.sin(safeTime * 6.0) * 0.6);
+      ctx.strokeStyle = `rgba(167, 139, 250, ${(0.65 * pulse).toFixed(3)})`;
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.arc(14.6, 0, arcR, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  } else {
+    // Plasma-Edge Glaive: metallic polearm shaft + luminous plasma blade bevel
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(-4.0, -1.1, 15.0, 2.2);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(-3.6, -0.9, 14.0, 0.7);
+
+    // Glowing swept plasma glaive blade
+    ctx.fillStyle = '#06b6d4';
+    ctx.strokeStyle = '#67e8f9';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(9.5, -1.6);
+    ctx.lineTo(19.6, -0.4);
+    ctx.lineTo(15.2, 2.8);
+    ctx.lineTo(9.5, 1.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ecfeff';
+    ctx.fillRect(11.0, -0.7, 6.4, 0.8);
+
+    if (!lowPerf) {
+      ctx.fillStyle = `rgba(167, 139, 250, ${(0.55 * pulse).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(9.4, 0, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Holographic Dream-Dome: volumetric translucent iridescent dome with
+ * floating holographic stardust rings and grounded obsidian-chrome plinth.
+ */
+export function drawHolographicDreamDome25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47AlienStructureDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const powered = opts.powered !== false;
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.54;
+  const shimmer = reducedMotion ? 0.85 : 0.72 + Math.sin(safeTime * 2.4 + phase) * 0.22;
+
+  ctx.save();
+
+  // 1. Soft 2.5D ground contact shadow
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.2, cy + 12.2, 22.5, 9.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Extruded obsidian-chrome foundation plinth
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 9.2, 20.6, 8.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#334155';
+  ctx.strokeStyle = '#94a3b8';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 6.4, 19.4, 7.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Luminous foundation collar ring
+  ctx.strokeStyle = powered ? '#22d3ee' : '#64748b';
+  ctx.lineWidth = 1.35;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 6.0, 16.8, 6.1, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 3. Volumetric translucent iridescent dome hemisphere
+  const domeR = 17.8;
+  const domeGrad = ctx.createRadialGradient(
+    cx - 5.2,
+    cy - 6.8,
+    2.2,
+    cx,
+    cy + 2.0,
+    domeR + 2.5
+  );
+  if (powered) {
+    domeGrad.addColorStop(0, `rgba(224, 242, 254, ${(0.58 * shimmer).toFixed(3)})`);
+    domeGrad.addColorStop(0.42, `rgba(34, 211, 238, ${(0.34 * shimmer).toFixed(3)})`);
+    domeGrad.addColorStop(0.78, `rgba(139, 92, 246, ${(0.32 * shimmer).toFixed(3)})`);
+    domeGrad.addColorStop(1, 'rgba(14, 116, 144, 0.16)');
+  } else {
+    domeGrad.addColorStop(0, 'rgba(203, 213, 225, 0.34)');
+    domeGrad.addColorStop(1, 'rgba(51, 65, 85, 0.22)');
+  }
+  ctx.fillStyle = domeGrad;
+  ctx.beginPath();
+  ctx.arc(cx, cy + 5.6, domeR, Math.PI, Math.PI * 2);
+  ctx.ellipse(cx, cy + 5.6, domeR, 5.8, 0, 0, Math.PI);
+  ctx.closePath();
+  ctx.fill();
+
+  // Crisp geodesic iridescent dome shell outline & meridian ribs
+  ctx.strokeStyle = powered ? '#67e8f9' : '#94a3b8';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.arc(cx, cy + 5.6, domeR, Math.PI, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = powered ? 'rgba(167, 139, 250, 0.55)' : 'rgba(148, 163, 184, 0.35)';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 5.6, 8.2, domeR, 0, Math.PI, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - 2.2, 15.2, 4.2, 0, Math.PI * 0.08, Math.PI * 0.92);
+  ctx.stroke();
+
+  // Curved pearl specular glass highlight crescent
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.arc(cx, cy + 5.6, domeR - 2.6, Math.PI * 1.14, Math.PI * 1.42);
+  ctx.stroke();
+
+  // 4. Floating holographic stardust rings orbiting gently around the dome
+  if (powered) {
+    const ringHover = reducedMotion ? 0 : Math.sin(safeTime * 2.1 + phase) * 1.8;
+    const ringY = cy - 8.4 + ringHover;
+
+    ctx.strokeStyle = 'rgba(103, 232, 249, 0.78)';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(cx, ringY, 21.8, 5.4, -0.14, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(196, 181, 253, 0.65)';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.ellipse(cx, ringY - 4.2, 15.4, 3.6, 0.16, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Orbiting stardust motes & prism corona (culled in lowPerf)
+    if (!lowPerf) {
+      const moteCount = 6;
+      for (let i = 0; i < moteCount; i++) {
+        const ang = safeTime * 1.35 + phase + (i * Math.PI * 2) / moteCount;
+        const mx = cx + Math.cos(ang) * 21.8;
+        const my = ringY + Math.sin(ang) * 5.4;
+        ctx.fillStyle = i % 3 === 0 ? '#fde047' : i % 2 === 0 ? '#67e8f9' : '#c4b5fd';
+        ctx.beginPath();
+        ctx.arc(mx, my, i % 3 === 0 ? 1.55 : 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const topBloom = ctx.createRadialGradient(cx, cy - 11.2, 1.5, cx, cy - 11.2, 12.5);
+      topBloom.addColorStop(0, `rgba(196, 181, 253, ${(0.28 * shimmer).toFixed(3)})`);
+      topBloom.addColorStop(1, 'rgba(34, 211, 238, 0)');
+      ctx.fillStyle = topBloom;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 11.2, 12.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Anti-Grav Skimmer Pad: beveled metallic landing pad with hovering sleek
+ * silver-cyan skimmer craft casting a soft azure repulsion glow & ground shadow.
+ */
+export function drawAntiGravSkimmerPad25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47AlienStructureDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const powered = opts.powered !== false;
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.55;
+
+  const hoverLift = powered ? (reducedMotion ? 5.2 : 5.2 + Math.sin(safeTime * 2.7 + phase) * 2.2) : 0.8;
+  const shadowScale = 1 - Math.min(0.24, hoverLift * 0.024);
+
+  ctx.save();
+
+  // 1. Beveled octagonal metallic landing pad deck
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.30)';
+  ctx.beginPath();
+  ctx.roundRect(px + 2.5, py + 7.5, TILE_SIZE - 5, TILE_SIZE - 9, 5.5);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(px + 3.0, py + 5.0, TILE_SIZE - 6, TILE_SIZE - 10, 5.0);
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner metallic bay bevel & cyan landing guide brackets
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.roundRect(px + 6.0, py + 8.0, TILE_SIZE - 12, TILE_SIZE - 16, 3.5);
+  ctx.fill();
+
+  ctx.strokeStyle = powered ? '#38bdf8' : '#64748b';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(px + 7.5, py + 12.5);
+  ctx.lineTo(px + 7.5, py + 9.2);
+  ctx.lineTo(px + 11.2, py + 9.2);
+  ctx.moveTo(px + TILE_SIZE - 11.2, py + 9.2);
+  ctx.lineTo(px + TILE_SIZE - 7.5, py + 9.2);
+  ctx.lineTo(px + TILE_SIZE - 7.5, py + 12.5);
+  ctx.moveTo(px + 7.5, py + TILE_SIZE - 12.5);
+  ctx.lineTo(px + 7.5, py + TILE_SIZE - 9.2);
+  ctx.lineTo(px + 11.2, py + TILE_SIZE - 9.2);
+  ctx.moveTo(px + TILE_SIZE - 11.2, py + TILE_SIZE - 9.2);
+  ctx.lineTo(px + TILE_SIZE - 7.5, py + TILE_SIZE - 9.2);
+  ctx.lineTo(px + TILE_SIZE - 7.5, py + TILE_SIZE - 12.5);
+  ctx.stroke();
+
+  // 2. Soft azure anti-grav repulsion glow + dynamic elliptical ground shadow
+  if (powered) {
+    const repulseAlpha = reducedMotion ? 0.36 : 0.28 + Math.sin(safeTime * 4.2 + phase) * 0.1;
+    const azureGlow = ctx.createRadialGradient(cx, cy + 2.5, 2.0, cx, cy + 2.5, 16.5);
+    azureGlow.addColorStop(0, `rgba(56, 189, 248, ${(repulseAlpha + 0.14).toFixed(3)})`);
+    azureGlow.addColorStop(0.6, `rgba(34, 211, 238, ${repulseAlpha.toFixed(3)})`);
+    azureGlow.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = azureGlow;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 2.5, 16.5, 9.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.38)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 0.8, cy + 3.6, 12.8 * shadowScale, 5.2 * shadowScale, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 3. Hovering Sleek Silver-Cyan Anti-Grav Skimmer Craft
+  const craftY = cy - hoverLift;
+
+  // Lower extruded dark titanium hull shadow
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.moveTo(cx + 15.2, craftY + 1.8);
+  ctx.lineTo(cx - 8.6, craftY - 6.0);
+  ctx.lineTo(cx - 13.8, craftY + 1.8);
+  ctx.lineTo(cx - 8.6, craftY + 9.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Main sleek silver-chrome swept delta-wing fuselage
+  ctx.fillStyle = '#cbd5e1';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(cx + 15.6, craftY);
+  ctx.lineTo(cx - 8.2, craftY - 7.4);
+  ctx.lineTo(cx - 13.6, craftY);
+  ctx.lineTo(cx - 8.2, craftY + 7.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Sunlit silver nose ridge highlight
+  ctx.fillStyle = '#f8fafc';
+  ctx.beginPath();
+  ctx.moveTo(cx + 13.4, craftY - 0.5);
+  ctx.lineTo(cx - 4.2, craftY - 5.2);
+  ctx.lineTo(cx - 7.6, craftY - 0.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Sleek cyan wing trim chevrons
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(cx - 2.0, craftY - 4.6);
+  ctx.lineTo(cx - 9.4, craftY - 2.2);
+  ctx.moveTo(cx - 2.0, craftY + 4.6);
+  ctx.lineTo(cx - 9.4, craftY + 2.2);
+  ctx.stroke();
+
+  // Dark tinted wraparound canopy + cyan reflection glint
+  ctx.fillStyle = '#0c4a6e';
+  ctx.strokeStyle = '#67e8f9';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.ellipse(cx + 2.4, craftY - 0.6, 5.4, 2.7, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#e0f2fe';
+  ctx.beginPath();
+  ctx.ellipse(cx + 3.8, craftY - 1.4, 2.1, 0.8, -0.1, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Twin glowing cyan thruster nacelles + wash rings (wash rings culled in lowPerf)
+  ctx.fillStyle = powered ? '#22d3ee' : '#64748b';
+  ctx.beginPath();
+  ctx.arc(cx - 11.4, craftY - 2.6, 1.5, 0, Math.PI * 2);
+  ctx.arc(cx - 11.4, craftY + 2.6, 1.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (powered && !lowPerf) {
+    const ringPhase = reducedMotion ? 0.35 : (safeTime * 1.1 + phase) % 1;
+    const ringR = 6.5 + ringPhase * 9.5;
+    const ringA = (1 - ringPhase) * 0.42;
+    ctx.strokeStyle = `rgba(56, 189, 248, ${ringA.toFixed(3)})`;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + 2.8, ringR, ringR * 0.45, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Phase-Gate Teleporter: tall sculpted obsidian-chrome 2.5D archway with
+ * rotating cyan/violet phase vortex ring suspended inside.
+ */
+export function drawPhaseGateTeleporter25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47AlienStructureDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const powered = opts.powered !== false;
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const cx = px + TILE_SIZE * 0.5;
+  const baseY = py + TILE_SIZE - 5.5;
+  const portalY = py + TILE_SIZE * 0.36;
+  const spin = reducedMotion ? 0.4 : safeTime * 2.3 + phase;
+
+  ctx.save();
+
+  // 1. Grounded 2.5D shadow & stepped circular teleporter plinth
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.4, baseY + 3.2, 20.5, 6.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.ellipse(cx, baseY, 18.8, 6.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.strokeStyle = powered ? '#22d3ee' : '#64748b';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.ellipse(cx, baseY - 0.6, 13.8, 4.0, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 2. Rotating Cyan/Violet Phase Vortex Ring inside the arch
+  if (powered) {
+    const vortexGrad = ctx.createRadialGradient(cx, portalY, 1.5, cx, portalY, 12.6);
+    vortexGrad.addColorStop(0, 'rgba(236, 254, 255, 0.72)');
+    vortexGrad.addColorStop(0.45, 'rgba(34, 211, 238, 0.52)');
+    vortexGrad.addColorStop(0.8, 'rgba(139, 92, 246, 0.42)');
+    vortexGrad.addColorStop(1, 'rgba(139, 92, 246, 0)');
+    ctx.fillStyle = vortexGrad;
+    ctx.beginPath();
+    ctx.ellipse(cx, portalY, 11.4, 13.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rotating segmented cyan & violet vortex rings
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    ctx.arc(cx, portalY, 9.6, spin, spin + Math.PI * 1.15);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#a78bfa';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(cx, portalY, 7.2, -spin * 1.3, -spin * 1.3 + Math.PI * 1.25);
+    ctx.stroke();
+
+    if (!lowPerf) {
+      // Swirling inner cyan spiral ribbon & orbiting phase sparks
+      ctx.strokeStyle = '#67e8f9';
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.arc(cx, portalY, 4.4, spin * 1.7, spin * 1.7 + Math.PI * 1.35);
+      ctx.stroke();
+
+      for (let i = 0; i < 4; i++) {
+        const a = spin * 1.2 + (i * Math.PI) / 2;
+        const sx = cx + Math.cos(a) * 10.6;
+        const sy = portalY + Math.sin(a) * 11.6;
+        ctx.fillStyle = i % 2 === 0 ? '#67e8f9' : '#c4b5fd';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 1.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // 3. Tall Sculpted 2.5D Monumental Archway Pillars & Crown Keystone
+  ctx.fillStyle = '#334155';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  // Left angled 2.5D pillar
+  ctx.beginPath();
+  ctx.moveTo(cx - 15.2, baseY - 0.5);
+  ctx.lineTo(cx - 12.6, portalY - 11.8);
+  ctx.lineTo(cx - 8.2, portalY - 11.8);
+  ctx.lineTo(cx - 10.2, baseY - 0.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Right angled 2.5D pillar
+  ctx.beginPath();
+  ctx.moveTo(cx + 15.2, baseY - 0.5);
+  ctx.lineTo(cx + 12.6, portalY - 11.8);
+  ctx.lineTo(cx + 8.2, portalY - 11.8);
+  ctx.lineTo(cx + 10.2, baseY - 0.5);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Metallic chrome inner pillar bevels
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillRect(cx - 11.6, portalY - 9.0, 1.6, baseY - portalY + 6.5);
+  ctx.fillRect(cx + 10.0, portalY - 9.0, 1.6, baseY - portalY + 6.5);
+
+  // Arch crown bridge & violet-cyan keystone crystal
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(cx - 13.4, portalY - 10.8);
+  ctx.lineTo(cx - 6.0, portalY - 17.4);
+  ctx.lineTo(cx + 6.0, portalY - 17.4);
+  ctx.lineTo(cx + 13.4, portalY - 10.8);
+  ctx.lineTo(cx + 8.4, portalY - 9.4);
+  ctx.lineTo(cx + 4.2, portalY - 13.4);
+  ctx.lineTo(cx - 4.2, portalY - 13.4);
+  ctx.lineTo(cx - 8.4, portalY - 9.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Crown keystone diamond
+  ctx.fillStyle = powered ? '#8b5cf6' : '#64748b';
+  ctx.beginPath();
+  ctx.moveTo(cx, portalY - 19.6);
+  ctx.lineTo(cx + 3.2, portalY - 15.6);
+  ctx.lineTo(cx, portalY - 12.2);
+  ctx.lineTo(cx - 3.2, portalY - 15.6);
+  ctx.closePath();
+  ctx.fill();
+  if (powered) {
+    ctx.fillStyle = '#67e8f9';
+    ctx.beginPath();
+    ctx.arc(cx, portalY - 15.8, 1.25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Zero-Point Generator: reinforced 3D containment pylons suspending a
+ * pulsing golden-cyan vacuum plasma sphere.
+ */
+export function drawZeroPointGenerator25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47AlienStructureDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const powered = opts.powered !== false;
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.52;
+  const pulse = reducedMotion ? 1.0 : 0.88 + Math.sin(safeTime * 4.2 + phase) * 0.16;
+
+  ctx.save();
+
+  // 1. Ground contact shadow & octagonal titanium reactor deck
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.2, cy + 12.0, 20.5, 8.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 8.6, 18.4, 7.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 6.4, 15.6, 5.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. Back containment pylons (drawn behind plasma sphere for true 2.5D depth)
+  const drawPylon = (bx: number, by: number, leanX: number, topH: number) => {
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(bx - 3.2, by);
+    ctx.lineTo(bx + leanX - 1.8, by - topH);
+    ctx.lineTo(bx + leanX + 1.8, by - topH);
+    ctx.lineTo(bx + 3.2, by);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Brushed metallic highlight edge
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(bx + leanX - 0.8, by - topH + 1.5, 1.4, topH - 3.2);
+
+    // Magnetic emitter tip
+    ctx.fillStyle = powered ? '#22d3ee' : '#64748b';
+    ctx.beginPath();
+    ctx.arc(bx + leanX, by - topH, 1.65, 0, Math.PI * 2);
+    ctx.fill();
+  };
+
+  drawPylon(cx - 10.8, cy + 3.6, 3.2, 18.0);
+  drawPylon(cx + 10.8, cy + 3.6, -3.2, 18.0);
+
+  // 3. Suspended Pulsing Golden-Cyan Plasma Sphere
+  const coreY = cy - 4.6;
+  const sphereR = 6.8 * pulse;
+
+  if (powered && !lowPerf) {
+    const coronaGrad = ctx.createRadialGradient(cx, coreY, 2.0, cx, coreY, 16.5 * pulse);
+    coronaGrad.addColorStop(0, 'rgba(254, 240, 138, 0.52)');
+    coronaGrad.addColorStop(0.45, 'rgba(251, 191, 36, 0.34)');
+    coronaGrad.addColorStop(0.75, 'rgba(34, 211, 238, 0.24)');
+    coronaGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
+    ctx.fillStyle = coronaGrad;
+    ctx.beginPath();
+    ctx.arc(cx, coreY, 16.5 * pulse, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  const coreGrad = ctx.createRadialGradient(cx - 2.0, coreY - 2.0, 1.0, cx, coreY, sphereR);
+  if (powered) {
+    coreGrad.addColorStop(0, '#fef9c3');
+    coreGrad.addColorStop(0.45, '#fbbf24');
+    coreGrad.addColorStop(0.82, '#22d3ee');
+    coreGrad.addColorStop(1, '#0e7490');
+  } else {
+    coreGrad.addColorStop(0, '#94a3b8');
+    coreGrad.addColorStop(1, '#334155');
+  }
+  ctx.fillStyle = coreGrad;
+  ctx.beginPath();
+  ctx.arc(cx, coreY, sphereR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Orbiting golden-cyan magnetic containment bands
+  if (powered) {
+    const tilt = reducedMotion ? 0.35 : safeTime * 1.4 + phase;
+    ctx.strokeStyle = '#67e8f9';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(cx, coreY, sphereR + 3.4, 3.1, Math.sin(tilt) * 0.45, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (!lowPerf) {
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.ellipse(cx, coreY, sphereR + 2.6, 2.8, -0.55 + Math.cos(tilt) * 0.3, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // 4. Front containment pylons (occluding lower plasma rim for 2.5D layering)
+  drawPylon(cx - 13.6, cy + 9.2, 4.2, 16.2);
+  drawPylon(cx + 13.6, cy + 9.2, -4.2, 16.2);
+
+  // Golden power output conduit ring at front deck
+  ctx.fillStyle = powered ? '#f59e0b' : '#64748b';
+  ctx.fillRect(cx - 5.2, cy + 7.2, 10.4, 2.0);
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Bio-Alloy Self-Healing Wall Trim: subtle hexagonal iridescent lattice
+ * sheen & extruded metallic alloy crest along fortified alien citadel walls.
+ */
+export function drawBioAlloyWallTrim25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47AlienStructureDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const tx = finiteOr(opts.tileX ?? 0, 0);
+  const ty = finiteOr(opts.tileY ?? 0, 0);
+  const wave = reducedMotion ? 0.75 : 0.55 + Math.sin(safeTime * 2.2 + tx * 0.75 + ty * 0.55) * 0.35;
+
+  ctx.save();
+
+  // 1. Sleek extruded bio-alloy metallic cap rail along wall crown
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+  ctx.fillRect(px + 2.0, py + 2.5, TILE_SIZE - 4.0, 5.2);
+  ctx.fillStyle = '#14b8a6';
+  ctx.fillRect(px + 3.0, py + 3.2, TILE_SIZE - 6.0, 2.2);
+  ctx.fillStyle = '#67e8f9';
+  ctx.fillRect(px + 4.0, py + 3.5, TILE_SIZE - 8.0, 0.9);
+
+  // 2. Subtle hexagonal iridescent lattice sheen across the wall facade
+  const hexAlpha = 0.24 + wave * 0.24;
+  ctx.strokeStyle = `rgba(45, 212, 191, ${hexAlpha.toFixed(3)})`;
+  ctx.lineWidth = 0.95;
+
+  const drawHexCell = (hx: number, hy: number, r: number) => {
+    ctx.beginPath();
+    for (let k = 0; k < 6; k++) {
+      const a = (k * Math.PI) / 3 + Math.PI / 6;
+      const vx = hx + Math.cos(a) * r;
+      const vy = hy + Math.sin(a) * r;
+      if (k === 0) ctx.moveTo(vx, vy);
+      else ctx.lineTo(vx, vy);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  };
+
+  drawHexCell(px + 12.0, py + 17.5, 5.4);
+  drawHexCell(px + 28.0, py + 17.5, 5.4);
+
+  if (!lowPerf) {
+    // Interlocking violet-cyan center hex + self-healing shimmer nodes
+    ctx.strokeStyle = `rgba(167, 139, 250, ${(0.22 + wave * 0.22).toFixed(3)})`;
+    drawHexCell(px + 20.0, py + 25.5, 5.4);
+
+    ctx.fillStyle = `rgba(94, 234, 212, ${(0.45 + wave * 0.35).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(px + 6.5, py + 8.0, 1.35, 0, Math.PI * 2);
+    ctx.arc(px + TILE_SIZE - 6.5, py + 8.0, 1.35, 0, Math.PI * 2);
+    ctx.arc(px + TILE_SIZE * 0.5, py + 25.5, 1.25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Passive Wave 47 live hook for 2.5D Alien Ascension Structures & Bio-Alloy
+ * Self-Healing Wall Trim (reading passively from `state.livingExpansion?.alienAscension`
+ * / `state.wave46AlienAscension`).
+ * Hooked into `renderGame`: emits strictly 0 draw calls when inactive!
+ */
+export function drawAlienAscensionStructures25d(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  colonyPowered: boolean,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveAlienAscensionVisual(state);
+  if (!visual) return;
+
+  const { structures, explicitPlacements } = visual;
+  const totalBuilt =
+    structures.holographic_dream_dome +
+    structures.anti_grav_skimmer +
+    structures.phase_gate_teleporter +
+    structures.zero_point_generator +
+    structures.bio_alloy_wall +
+    explicitPlacements.length;
+  if (totalBuilt === 0) return;
+
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const w = Math.max(8, finiteOr(Number(state.width), 32));
+  const h = Math.max(8, finiteOr(Number(state.height), 32));
+  const margin = 3;
+  const inView = (tx: number, ty: number) =>
+    Number.isFinite(tx) &&
+    Number.isFinite(ty) &&
+    tx >= minX - margin &&
+    tx <= maxX + margin &&
+    ty >= minY - margin &&
+    ty <= maxY + margin;
+
+  const drawnKeys = new Set<string>();
+  const drawOne = (id: Wave47AlienStructureId, tx: number, ty: number, phaseOffset: number) => {
+    if (!inView(tx, ty)) return;
+    const key = `${id}:${Math.round(tx)},${Math.round(ty)}`;
+    if (drawnKeys.has(key)) return;
+    drawnKeys.add(key);
+
+    const px = tx * TILE_SIZE;
+    const py = ty * TILE_SIZE;
+    const opts: Wave47AlienStructureDrawOptions = {
+      time: safeAnimT,
+      powered: colonyPowered,
+      lowPerf,
+      reducedMotion,
+      phaseOffset,
+      tileX: tx,
+      tileY: ty,
+    };
+
+    if (id === 'holographic_dream_dome') {
+      drawHolographicDreamDome25d(ctx, px, py, opts);
+    } else if (id === 'anti_grav_skimmer') {
+      drawAntiGravSkimmerPad25d(ctx, px, py, opts);
+    } else if (id === 'phase_gate_teleporter') {
+      drawPhaseGateTeleporter25d(ctx, px, py, opts);
+    } else if (id === 'zero_point_generator') {
+      drawZeroPointGenerator25d(ctx, px, py, opts);
+    } else if (id === 'bio_alloy_wall') {
+      drawBioAlloyWallTrim25d(ctx, px, py, opts);
+    }
+  };
+
+  // 1. Explicit placement entries (if supplied)
+  const explicitById = new Set<Wave47AlienStructureId>();
+  for (let i = 0; i < explicitPlacements.length; i++) {
+    const p = explicitPlacements[i];
+    explicitById.add(p.id);
+    drawOne(p.id, p.x, p.y, i * 1.15);
+  }
+
+  // 2. Deterministic citadel courtyard anchors for live built structures
+  const anchor = findPassiveStructureAnchorW43(
+    state,
+    ['research_bench', 'fabrication_bench', 'multi_analyzer', 'table', 'campfire'],
+    0,
+    0
+  );
+  const clampX = (x: number) => Math.max(2, Math.min(w - 3, x));
+  const clampY = (y: number) => Math.max(2, Math.min(h - 3, y));
+
+  if (structures.holographic_dream_dome > 0 && !explicitById.has('holographic_dream_dome')) {
+    drawOne('holographic_dream_dome', clampX(anchor.x - 3), clampY(anchor.y - 2), 0.4);
+  }
+  if (structures.anti_grav_skimmer > 0 && !explicitById.has('anti_grav_skimmer')) {
+    drawOne('anti_grav_skimmer', clampX(anchor.x + 3), clampY(anchor.y - 2), 1.3);
+  }
+  if (structures.phase_gate_teleporter > 0 && !explicitById.has('phase_gate_teleporter')) {
+    drawOne('phase_gate_teleporter', clampX(anchor.x - 3), clampY(anchor.y + 3), 2.1);
+  }
+  if (structures.zero_point_generator > 0 && !explicitById.has('zero_point_generator')) {
+    drawOne('zero_point_generator', clampX(anchor.x + 3), clampY(anchor.y + 3), 2.9);
+  }
+
+  // 3. Bio-Alloy Self-Healing Trim along visible fortified citadel walls
+  if (structures.bio_alloy_wall > 0 && !explicitById.has('bio_alloy_wall')) {
+    const wallCap = lowPerf ? 18 : 44;
+    let trimmedCount = 0;
+    const y0 = Math.max(0, Math.floor(minY));
+    const y1 = Math.min(h - 1, Math.ceil(maxY));
+    const x0 = Math.max(0, Math.floor(minX));
+    const x1 = Math.min(w - 1, Math.ceil(maxX));
+
+    // Prefer fortified stone walls first, then wood walls if no stone walls are visible
+    for (let pass = 0; pass < 2 && trimmedCount === 0; pass++) {
+      const targetWall = pass === 0 ? 'stone_wall' : 'wood_wall';
+      for (let ty = y0; ty <= y1 && trimmedCount < wallCap; ty++) {
+        const row = state.tiles[ty];
+        if (!row) continue;
+        for (let tx = x0; tx <= x1 && trimmedCount < wallCap; tx++) {
+          if (row[tx]?.structure?.type === targetWall) {
+            drawOne('bio_alloy_wall', tx, ty, trimmedCount * 0.25);
+            trimmedCount++;
+          }
+        }
+      }
+    }
+
+    // Fallback citadel bulwark trim segment when built on an open map with no walls yet
+    if (trimmedCount === 0) {
+      drawOne('bio_alloy_wall', clampX(anchor.x), clampY(anchor.y - 4), 3.4);
+    }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Part 2: 2.5D Rich Organized Room Interior Props
+// (Granary/Freezer, Armory Vault, Materials Warehouse & Furnished Bedrooms)
+// ----------------------------------------------------------------------------
+
+/**
+ * 2.5D Granary/Freezer Interior Prop: frosty cold-air mist & stacked 3D wooden
+ * grain crates beside coolers.
+ */
+export function drawGranaryFreezerProp25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47RoomPropDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const powered = opts.powered !== false;
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const seed = finiteOr(opts.seed ?? 0.35, 0.35);
+
+  ctx.save();
+
+  // 1. Frosty chilled air mist ribbons across granary floor
+  if (powered) {
+    const drift = reducedMotion ? 0 : Math.sin(safeTime * 1.9 + seed * 6.28) * 2.2;
+    ctx.fillStyle = 'rgba(186, 230, 253, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(px + 20 + drift * 0.5, py + 29.5, 16.2, 6.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (!lowPerf) {
+      const mistGrad = ctx.createRadialGradient(px + 20, py + 22, 2.0, px + 20, py + 22, 18.5);
+      mistGrad.addColorStop(0, 'rgba(224, 242, 254, 0.30)');
+      mistGrad.addColorStop(1, 'rgba(186, 230, 253, 0)');
+      ctx.fillStyle = mistGrad;
+      ctx.beginPath();
+      ctx.arc(px + 20, py + 22, 18.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Drifting icy mist curl + frost glints
+      ctx.strokeStyle = 'rgba(224, 242, 254, 0.58)';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(px + 6 + drift, py + 14.5);
+      ctx.quadraticCurveTo(px + 14 + drift * 0.4, py + 11.5, px + 22 + drift, py + 14.0);
+      ctx.moveTo(px + 16 - drift * 0.7, py + 32.5);
+      ctx.quadraticCurveTo(px + 24 - drift * 0.3, py + 30.0, px + 33 - drift * 0.7, py + 32.2);
+      ctx.stroke();
+    }
+  }
+
+  // 2. Soft 2.5D ground drop shadow under stacked grain crates
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(px + 20.8, py + 31.8, 14.4, 4.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const drawGrainCrate3d = (cx: number, cy: number, cw: number, ch: number, withGrain: boolean) => {
+    // Extruded darker lower crate front face
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(cx, cy + 3.2, cw, ch - 3.2, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Sunlit 2.5D top rim
+    ctx.fillStyle = '#b45309';
+    ctx.beginPath();
+    ctx.roundRect(cx, cy, cw, 4.4, 1.2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Diagonal crate bracing slat
+    ctx.strokeStyle = '#92400e';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(cx + 2.0, cy + 4.8);
+    ctx.lineTo(cx + cw - 2.0, cy + ch - 1.4);
+    ctx.stroke();
+
+    if (withGrain) {
+      // Golden heaped grain / tied flour sack nestled inside the top rim
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath();
+      ctx.ellipse(cx + cw * 0.5, cy + 2.1, cw * 0.36, 1.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.ellipse(cx + cw * 0.42, cy + 1.6, cw * 0.18, 0.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+
+  // Lower paired 3D grain crates + upper offset crate
+  drawGrainCrate3d(px + 6.5, py + 18.5, 13.5, 12.2, false);
+  drawGrainCrate3d(px + 20.5, py + 19.2, 13.0, 11.5, true);
+  drawGrainCrate3d(px + 12.2, py + 9.2, 14.2, 11.0, true);
+
+  // Subtle icy rime highlight on crate crown when freezer is powered
+  if (powered && !lowPerf) {
+    ctx.fillStyle = 'rgba(224, 242, 254, 0.65)';
+    ctx.fillRect(px + 13.2, py + 9.8, 12.2, 1.1);
+    ctx.fillStyle = '#bae6fd';
+    ctx.beginPath();
+    ctx.arc(px + 9.2, py + 19.5, 1.1, 0, Math.PI * 2);
+    ctx.arc(px + 31.2, py + 20.2, 1.0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Armory Vault Interior Prop: 3D armor torso mannequin & upright weapon
+ * stand on/beside armory shelves.
+ */
+export function drawArmoryVaultProp25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47RoomPropDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const hasAlienGear = Boolean(opts.hasAlienGear);
+
+  ctx.save();
+
+  // 1. Ground contact shadows under mannequin pedestal & weapon rack
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(px + 12.2, py + 33.4, 7.6, 3.0, 0, 0, Math.PI * 2);
+  ctx.ellipse(px + 28.4, py + 33.2, 8.2, 3.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 2. 3D Armor Torso Mannequin (left side of tile)
+  const mx = px + 12.0;
+  // Turned walnut cross-base & stand post
+  ctx.fillStyle = '#5c371a';
+  ctx.strokeStyle = '#27170b';
+  ctx.lineWidth = 0.95;
+  ctx.beginPath();
+  ctx.ellipse(mx, py + 32.0, 6.2, 2.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(mx - 1.5, py + 21.5, 3.0, 10.2);
+
+  // Sculpted 3D metallic cuirass torso + pauldrons
+  ctx.fillStyle = '#475569';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.moveTo(mx - 6.8, py + 11.4);
+  ctx.lineTo(mx + 6.8, py + 11.4);
+  ctx.lineTo(mx + 5.0, py + 22.8);
+  ctx.lineTo(mx, py + 25.0);
+  ctx.lineTo(mx - 5.0, py + 22.8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Mid-steel chest plate bevel + sunlit ridge
+  ctx.fillStyle = '#94a3b8';
+  ctx.beginPath();
+  ctx.moveTo(mx - 4.8, py + 12.2);
+  ctx.lineTo(mx + 4.8, py + 12.2);
+  ctx.lineTo(mx + 3.6, py + 21.2);
+  ctx.lineTo(mx, py + 22.8);
+  ctx.lineTo(mx - 3.6, py + 21.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Rounded shoulder pauldrons & brass waist trim
+  ctx.fillStyle = '#64748b';
+  ctx.beginPath();
+  ctx.ellipse(mx - 6.2, py + 13.0, 2.6, 3.1, -0.2, 0, Math.PI * 2);
+  ctx.ellipse(mx + 6.2, py + 13.0, 2.6, 3.1, 0.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(mx - 4.4, py + 21.0, 8.8, 1.5);
+
+  // Helm crest perched on mannequin neck post
+  ctx.fillStyle = '#64748b';
+  ctx.beginPath();
+  ctx.arc(mx, py + 8.6, 3.4, Math.PI, Math.PI * 2);
+  ctx.lineTo(mx + 3.4, py + 10.6);
+  ctx.lineTo(mx - 3.4, py + 10.6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  if (!lowPerf) {
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(mx - 3.2, py + 13.2, 2.0, 6.2);
+    if (hasAlienGear) {
+      ctx.fillStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(mx, py + 16.5, 1.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 3. Upright Weapon Stand (right side of tile)
+  const rx = px + 28.4;
+  // Dark walnut vertical frame & slotted crossbars
+  ctx.fillStyle = '#78350f';
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 1.0;
+  ctx.fillRect(rx - 7.4, py + 29.8, 14.8, 3.4);
+  ctx.strokeRect(rx - 7.4, py + 29.8, 14.8, 3.4);
+  ctx.fillRect(rx - 6.8, py + 11.2, 2.0, 18.8);
+  ctx.fillRect(rx + 4.8, py + 11.2, 2.0, 18.8);
+  ctx.fillStyle = '#92400e';
+  ctx.fillRect(rx - 6.8, py + 14.6, 13.6, 2.2);
+
+  // Upright rifle with walnut stock + steel barrel
+  ctx.fillStyle = '#9a5824';
+  ctx.fillRect(rx - 3.8, py + 21.8, 2.8, 8.0);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillRect(rx - 3.2, py + 8.6, 1.7, 13.6);
+
+  // Upright polearm/blade with polished steel spearhead
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(rx - 0.3, py + 13.0, 1.6, 16.8);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.beginPath();
+  ctx.moveTo(rx + 0.5, py + 5.6);
+  ctx.lineTo(rx + 2.4, py + 11.8);
+  ctx.lineTo(rx + 0.5, py + 13.5);
+  ctx.lineTo(rx - 1.4, py + 11.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Upright tactical carbine / phase lance barrel
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(rx + 2.2, py + 19.6, 2.6, 10.2);
+  ctx.fillStyle = hasAlienGear ? '#22d3ee' : '#94a3b8';
+  ctx.fillRect(rx + 2.7, py + 9.4, 1.7, 10.6);
+
+  if (!lowPerf) {
+    // Metallic specular blade & barrel glints
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(rx + 0.1, py + 7.4, 0.8, 3.8);
+    ctx.fillRect(rx - 3.0, py + 9.8, 0.7, 4.5);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Materials Warehouse Interior Prop: 3D stacked timber beams, steel ingot
+ * pallets & reinforced component crates.
+ */
+export function drawMaterialsWarehouseProp25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47RoomPropDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const hasWood = opts.hasWood !== false;
+  const hasSteel = opts.hasSteel !== false;
+  const hasComponents = opts.hasComponents !== false;
+  if (!hasWood && !hasSteel && !hasComponents) return;
+
+  ctx.save();
+
+  // 1. Soft 2.5D warehouse pallet ground shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+  ctx.beginPath();
+  ctx.roundRect(px + 3.5, py + 7.8, TILE_SIZE - 6.5, TILE_SIZE - 9.2, 3.2);
+  ctx.fill();
+
+  // 2. 3D Stacked Timber Beams (upper-left bay)
+  if (hasWood) {
+    const beamOffsets: ReadonlyArray<readonly [number, number]> = [
+      [4.5, 11.8],
+      [4.5, 16.4],
+      [6.2, 8.2],
+    ];
+    for (let i = 0; i < beamOffsets.length; i++) {
+      const bx = px + beamOffsets[i][0];
+      const by = py + beamOffsets[i][1];
+      // Lower extruded bark face
+      ctx.fillStyle = '#7c2d12';
+      ctx.strokeStyle = '#3b1f0b';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, 17.5, 4.6, 1.8);
+      ctx.fill();
+      ctx.stroke();
+      // Sunlit timber top
+      ctx.fillStyle = '#b45309';
+      ctx.fillRect(bx + 1.2, by + 0.6, 13.4, 1.6);
+      // Pale wood end-grain circle
+      ctx.fillStyle = '#f3d5a5';
+      ctx.beginPath();
+      ctx.arc(bx + 15.6, by + 2.3, 1.75, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (!lowPerf) {
+      // Twine binding straps across timber stack
+      ctx.fillStyle = '#d6c3a5';
+      ctx.fillRect(px + 9.6, py + 8.2, 1.4, 12.8);
+      ctx.fillRect(px + 15.8, py + 8.2, 1.4, 12.8);
+    }
+  }
+
+  // 3. Steel Ingot Pallet (lower-left / center bay)
+  if (hasSteel) {
+    // Slatted wooden warehouse pallet
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.95;
+    ctx.fillRect(px + 4.5, py + 25.0, 17.8, 9.6);
+    ctx.strokeRect(px + 4.5, py + 25.0, 17.8, 9.6);
+    ctx.fillStyle = '#92400e';
+    ctx.fillRect(px + 5.2, py + 26.2, 16.4, 2.2);
+    ctx.fillRect(px + 5.2, py + 30.8, 16.4, 2.2);
+
+    // 3D stacked forged steel ingots
+    const ingots: ReadonlyArray<readonly [number, number]> = [
+      [6.0, 26.4],
+      [13.4, 26.4],
+      [9.4, 22.8],
+    ];
+    for (let i = 0; i < ingots.length; i++) {
+      const ix = px + ingots[i][0];
+      const iy = py + ingots[i][1];
+      ctx.fillStyle = '#475569';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(ix, iy + 4.4);
+      ctx.lineTo(ix + 1.1, iy);
+      ctx.lineTo(ix + 6.5, iy);
+      ctx.lineTo(ix + 7.6, iy + 4.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(ix + 1.5, iy + 0.7, 4.6, 1.5);
+      if (!lowPerf) {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(ix + 2.0, iy + 0.9, 2.4, 0.7);
+      }
+    }
+  }
+
+  // 4. Reinforced Component Crate (right bay)
+  if (hasComponents) {
+    const cx = px + 23.4;
+    const cy = py + 14.4;
+    // Lower extruded metallic-slate crate body
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(cx, cy + 3.0, 13.0, 16.5, 1.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Beveled top crate lid
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.roundRect(cx, cy, 13.0, 5.2, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Brass reinforcement corner brackets
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(cx + 0.8, cy + 0.8, 2.4, 2.0);
+    ctx.fillRect(cx + 9.8, cy + 0.8, 2.4, 2.0);
+    ctx.fillRect(cx + 0.8, cy + 16.8, 2.4, 2.0);
+    ctx.fillRect(cx + 9.8, cy + 16.8, 2.4, 2.0);
+
+    // Precision gear/component stencil badge on front panel
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(cx + 6.5, cy + 11.4, 2.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(cx + 6.5, cy + 11.4, 1.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (!lowPerf) {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillRect(cx + 2.2, cy + 1.4, 8.6, 1.0);
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Furnished Bedroom Interior Prop: warm 3D bedside `end_table` + amber
+ * lamp glow + carved `dresser` cabinet with ground shadows.
+ */
+export function drawFurnishedBedroomProp25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave47RoomPropDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const darkness = Math.max(0, Math.min(1, finiteOr(opts.darkness ?? 0.35, 0.35)));
+  const seed = finiteOr(opts.seed ?? 0.4, 0.4);
+  const variant = opts.variant ?? 'suite';
+
+  const drawEndTablePiece = (ox: number, oy: number, scale: number) => {
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
+
+    // Soft cast ground shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(0.6, 11.2, 10.6, 3.9, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tapered walnut legs
+    ctx.fillStyle = '#451a03';
+    ctx.fillRect(-7.8, 6.2, 2.2, 4.6);
+    ctx.fillRect(5.6, 6.2, 2.2, 4.6);
+
+    // Extruded bedside nightstand body
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.roundRect(-8.8, -7.2, 17.6, 14.8, 1.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Warm sunlit beveled tabletop
+    ctx.fillStyle = '#a16207';
+    ctx.beginPath();
+    ctx.roundRect(-9.5, -8.2, 19.0, 5.2, 1.4);
+    ctx.fill();
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(-8.2, -7.6, 16.4, 1.4);
+
+    // Front drawer + brass pull knob
+    ctx.fillStyle = '#92400e';
+    ctx.fillRect(-6.8, -1.2, 13.6, 5.6);
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(0, 1.6, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ceramic bedside lamp + pleated cream-amber shade + warm bulb
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(-1.7, -9.2, 3.4, 3.2);
+    ctx.fillStyle = '#fde68a';
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(-4.4, -8.8);
+    ctx.lineTo(-2.8, -13.4);
+    ctx.lineTo(2.8, -13.4);
+    ctx.lineTo(4.4, -8.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(0, -10.8, 2.0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Warm amber radial lamp glow (culled in lowPerf)
+    if (!lowPerf) {
+      const flick = reducedMotion ? 0 : Math.sin(safeTime * 3.4 + seed * 6.28) * 0.06;
+      const glowA = Math.max(0.18, Math.min(0.55, 0.26 + darkness * 0.22 + flick));
+      const halo = ctx.createRadialGradient(0, -10.5, 1.6, 0, -10.5, 13.4);
+      halo.addColorStop(0, `rgba(254, 240, 138, ${(glowA + 0.12).toFixed(3)})`);
+      halo.addColorStop(0.55, `rgba(251, 191, 36, ${glowA.toFixed(3)})`);
+      halo.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = halo;
+      ctx.beginPath();
+      ctx.arc(0, -10.5, 13.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+  };
+
+  const drawDresserPiece = (ox: number, oy: number, scale: number) => {
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.scale(scale, scale);
+
+    // Soft cast ground shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(0.8, 12.2, 13.6, 4.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Carved hardwood corner feet
+    ctx.fillStyle = '#451a03';
+    ctx.fillRect(-10.8, 8.6, 2.8, 3.2);
+    ctx.fillRect(8.0, 8.6, 2.8, 3.2);
+
+    // Carved walnut cabinet carcass
+    ctx.fillStyle = '#78350f';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.roundRect(-12.2, -10.6, 24.4, 20.4, 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Beveled cornice top + folded ivory linen runner
+    ctx.fillStyle = '#b45309';
+    ctx.beginPath();
+    ctx.roundRect(-12.8, -11.4, 25.6, 5.2, 1.5);
+    ctx.fill();
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(-11.4, -10.7, 22.8, 1.4);
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(-4.8, -10.2, 9.6, 3.0);
+
+    // 3 stepped carved drawers with twin brass pulls
+    for (let d = 0; d < 3; d++) {
+      const dy = -4.8 + d * 4.8;
+      ctx.fillStyle = '#5c280a';
+      ctx.fillRect(-10.2, dy + 3.4, 20.4, 0.8);
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(-10.2, dy, 20.4, 3.4);
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(-5.0, dy + 1.3, 2.6, 1.0);
+      ctx.fillRect(2.4, dy + 1.3, 2.6, 1.0);
+    }
+
+    if (!lowPerf) {
+      // Framed miniature mirror keepsake on dresser top
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(5.2, -10.8, 3.4, 3.0);
+      ctx.fillStyle = '#bae6fd';
+      ctx.fillRect(5.9, -10.3, 2.0, 1.8);
+    }
+
+    ctx.restore();
+  };
+
+  ctx.save();
+  if (variant === 'end_table') {
+    drawEndTablePiece(px + TILE_SIZE * 0.5, py + TILE_SIZE * 0.56, 1.0);
+  } else if (variant === 'dresser') {
+    drawDresserPiece(px + TILE_SIZE * 0.5, py + TILE_SIZE * 0.54, 1.0);
+  } else {
+    // Cozy paired suite (carved dresser on left + bedside end_table with glowing lamp on right)
+    drawDresserPiece(px + 13.0, py + 21.5, 0.78);
+    drawEndTablePiece(px + 29.5, py + 23.2, 0.82);
+  }
+  ctx.restore();
+}
+
+/**
+ * Passive Wave 47 live hook for 2.5D Rich Organized Room Interior Props across
+ * enclosed Granary/Freezer, Armory Vault, Materials Warehouse, and Furnished
+ * Bedrooms.
+ * Strictly 0 draw calls on empty maps or empty depots (preserves Suite 203).
+ */
+export function drawOrganizedRoomProps25d(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  animTime: number,
+  colonyPowered: boolean,
+  darkness: number,
+  lowPerf: boolean,
+  reducedMotion = false
+): void {
+  if (!state) return;
+  const idx = getColonyIndex(state);
+  if (idx.rooms.size === 0) return;
+
+  const reports = analyzeAllRooms(state);
+  if (reports.length === 0) return;
+
+  const geoMap = getRoomGeometryMap(idx);
+  const w = idx.width;
+  const h = idx.height;
+  const safeAnimT = reducedMotion ? 0 : finiteOr(animTime, 0);
+  const safeDark = Math.max(0, Math.min(1, finiteOr(darkness, 0)));
+
+  // Collect real inventory signals (zero fake props in empty Suite 203 depots)
+  const res = state.resources ?? ({} as GameState['resources']);
+  const hasWood = (res.wood ?? 0) > 0;
+  const hasSteel = (res.steel ?? 0) > 0;
+  const hasComponents = (res.component ?? 0) > 0 || (res.stone ?? 0) > 0;
+  const hasMaterials = hasWood || hasSteel || hasComponents;
+  const hasFood =
+    (res.raw_food ?? 0) > 0 ||
+    (res.meal ?? 0) > 0 ||
+    (state.productionQueue?.flour ?? 0) > 0;
+
+  const stashValues = state.weaponStash ? Object.values(state.weaponStash) : [];
+  const hasWeapons = stashValues.some((v) => typeof v === 'number' && v > 0);
+  const hasHelmets = Array.isArray(state.helmetStash) && state.helmetStash.length > 0;
+  const hasArmorTools =
+    Array.isArray(state.wardrobe?.tools) && state.wardrobe.tools.length > 0;
+  const hasArmoryTech = Boolean(state.research?.unlocked?.armory);
+  const hasArmoryGear = hasWeapons || hasHelmets || hasArmorTools || hasArmoryTech;
+
+  const alienVisual = resolveLiveAlienAscensionVisual(state);
+  const hasAlienGear =
+    alienVisual !== null &&
+    (alienVisual.exoArmorCount > 0 ||
+      alienVisual.weapons.phase_lance_rifle > 0 ||
+      alienVisual.weapons.singularity_arc_cannon > 0 ||
+      alienVisual.weapons.plasma_edge_glaive > 0);
+
+  // Track existing Wave 36 furniture placements so bedroom props never double-draw
+  const stRec = state as unknown as {
+    livingExpansion?: { structuresTemp?: { placements?: Array<Record<string, unknown>> } };
+    structuresTemp?: { placements?: Array<Record<string, unknown>> };
+  };
+  const stPlacements =
+    stRec.livingExpansion?.structuresTemp?.placements ?? stRec.structuresTemp?.placements;
+  const occupiedFurnitureKeys = new Set<string>();
+  const roomHasExplicitDresser = new Set<number>();
+  const roomHasExplicitEndTable = new Set<number>();
+  if (Array.isArray(stPlacements)) {
+    for (let i = 0; i < stPlacements.length; i++) {
+      const p = stPlacements[i];
+      if (!p) continue;
+      const pxTile = Math.floor(Number(p.x));
+      const pyTile = Math.floor(Number(p.y));
+      if (!Number.isFinite(pxTile) || !Number.isFinite(pyTile)) continue;
+      occupiedFurnitureKeys.add(`${pxTile},${pyTile}`);
+      if (pxTile >= 0 && pxTile < w && pyTile >= 0 && pyTile < h) {
+        const rid = idx.roomGrid[pyTile * w + pxTile];
+        if (rid > 0) {
+          if (p.id === 'dresser') roomHasExplicitDresser.add(rid);
+          if (p.id === 'end_table') roomHasExplicitEndTable.add(rid);
+        }
+      }
+    }
+  }
+
+  const inView = (tx: number, ty: number) =>
+    tx >= minX - 1 && tx <= maxX + 1 && ty >= minY - 1 && ty <= maxY + 1;
+
+  for (let i = 0; i < reports.length; i++) {
+    const report = reports[i];
+    const roomInfo = idx.rooms.get(report.roomId);
+    if (!roomInfo || !roomInfo.enclosed || report.area < 4) continue;
+    const geo = geoMap.get(report.roomId);
+    if (!geo) continue;
+    if (geo.maxX < minX - 1 || geo.minX > maxX + 1 || geo.maxY < minY - 1 || geo.minY > maxY + 1) {
+      continue;
+    }
+
+    const coolers: Tile[] = [];
+    const shelves: Tile[] = [];
+    const beds: Tile[] = [];
+    const stockTiles: Tile[] = [];
+    const openFloors: Tile[] = [];
+    let hasTileDresser = roomHasExplicitDresser.has(report.roomId);
+    let hasTileEndTable = roomHasExplicitEndTable.has(report.roomId);
+
+    for (let ty = geo.minY; ty <= geo.maxY; ty++) {
+      const row = state.tiles[ty];
+      if (!row) continue;
+      for (let tx = geo.minX; tx <= geo.maxX; tx++) {
+        if (idx.roomGrid[ty * w + tx] !== report.roomId) continue;
+        const tile = row[tx];
+        if (!tile) continue;
+        const stType = tile.structure?.type as string | undefined;
+        if (stType === 'cooler') coolers.push(tile);
+        else if (stType === 'shelf') shelves.push(tile);
+        else if (stType === 'bed' || stType === 'double_bed' || stType === 'royal_bed') {
+          beds.push(tile);
+        } else if (stType === 'dresser') hasTileDresser = true;
+        else if (stType === 'end_table') hasTileEndTable = true;
+        else if (!stType) {
+          if (tile.zone === 'stockpile') stockTiles.push(tile);
+          else openFloors.push(tile);
+        }
+      }
+    }
+
+    // Check walls bordering this room for coolers built into the room perimeter wall
+    for (let ty = Math.max(0, geo.minY - 1); ty <= Math.min(h - 1, geo.maxY + 1); ty++) {
+      const row = state.tiles[ty];
+      if (!row) continue;
+      for (let tx = Math.max(0, geo.minX - 1); tx <= Math.min(w - 1, geo.maxX + 1); tx++) {
+        const t = row[tx];
+        if (t?.structure?.type === 'cooler' && !coolers.includes(t)) {
+          const adj =
+            (tx > 0 && idx.roomGrid[ty * w + (tx - 1)] === report.roomId) ||
+            (tx + 1 < w && idx.roomGrid[ty * w + (tx + 1)] === report.roomId) ||
+            (ty > 0 && idx.roomGrid[(ty - 1) * w + tx] === report.roomId) ||
+            (ty + 1 < h && idx.roomGrid[(ty + 1) * w + tx] === report.roomId);
+          if (adj) coolers.push(t);
+        }
+      }
+    }
+
+    const usedInRoom = new Set<string>();
+    const markUsed = (tx: number, ty: number) => {
+      usedInRoom.add(`${tx},${ty}`);
+    };
+    const isFree = (tx: number, ty: number) =>
+      !usedInRoom.has(`${tx},${ty}`) && !occupiedFurnitureKeys.has(`${tx},${ty}`);
+
+    const dyn = report.dynamicFunction;
+    const isActiveFreezer = dyn === 'cold_storage' || coolers.length > 0;
+    const isStoneArmoryVault =
+      !isActiveFreezer && dyn === 'cellar_storage' && shelves.length > 0 && hasArmoryGear;
+    const isStoneMaterialsWh =
+      !isActiveFreezer &&
+      !isStoneArmoryVault &&
+      dyn === 'cellar_storage' &&
+      stockTiles.length > 0 &&
+      hasMaterials &&
+      !hasFood;
+    const isGranaryFreezer =
+      isActiveFreezer ||
+      (dyn === 'cellar_storage' && !isStoneArmoryVault && !isStoneMaterialsWh && hasFood);
+    const isBedroom =
+      dyn === 'private_bedroom' ||
+      dyn === 'couple_bedroom' ||
+      dyn === 'barracks' ||
+      beds.length > 0;
+    const isStorageLike =
+      !isGranaryFreezer &&
+      !isBedroom &&
+      (dyn === 'storage' ||
+        isStoneArmoryVault ||
+        isStoneMaterialsWh ||
+        shelves.length > 0 ||
+        stockTiles.length > 0);
+
+    // 1. Enclosed Granary / Freezer: frosty mist & stacked 3D grain crates beside coolers
+    if (isGranaryFreezer) {
+      const candidates = [...openFloors, ...stockTiles].filter((t) => isFree(t.x, t.y));
+      let placed = 0;
+      const maxGranaryProps = lowPerf ? 1 : 2;
+      for (let c = 0; c < coolers.length && placed < maxGranaryProps; c++) {
+        const cooler = coolers[c];
+        // Pick closest open interior floor/stockpile tile next to this cooler
+        let bestTile: Tile | null = null;
+        let bestDist = Infinity;
+        for (let k = 0; k < candidates.length; k++) {
+          const cand = candidates[k];
+          if (!isFree(cand.x, cand.y)) continue;
+          const d = Math.hypot(cand.x - cooler.x, cand.y - cooler.y);
+          if (d < bestDist) {
+            bestDist = d;
+            bestTile = cand;
+          }
+        }
+        const target = bestTile ?? cooler;
+        if (inView(target.x, target.y)) {
+          drawGranaryFreezerProp25d(ctx, target.x * TILE_SIZE, target.y * TILE_SIZE, {
+            time: safeAnimT,
+            powered: colonyPowered,
+            lowPerf,
+            reducedMotion,
+            seed: tileHash(target.x, target.y),
+          });
+          markUsed(target.x, target.y);
+          placed++;
+        }
+      }
+      if (placed === 0 && candidates.length > 0) {
+        const t = candidates[0];
+        if (inView(t.x, t.y)) {
+          drawGranaryFreezerProp25d(ctx, t.x * TILE_SIZE, t.y * TILE_SIZE, {
+            time: safeAnimT,
+            powered: colonyPowered,
+            lowPerf,
+            reducedMotion,
+            seed: tileHash(t.x, t.y),
+          });
+          markUsed(t.x, t.y);
+        }
+      }
+    }
+
+    // 2. Enclosed Armory Vault: 3D armor torso mannequin & upright weapon stand on/beside shelves
+    if (isStorageLike && shelves.length > 0 && hasArmoryGear) {
+      const armoryCap = lowPerf ? 1 : 2;
+      let armoryPlaced = 0;
+      for (let sIdx = 0; sIdx < shelves.length && armoryPlaced < armoryCap; sIdx++) {
+        const sh = shelves[sIdx];
+        // Prefer an adjacent open interior tile beside the shelf so shelf goods stay unobscured
+        let spot: Tile | null = null;
+        for (let k = 0; k < openFloors.length; k++) {
+          const cand = openFloors[k];
+          if (!isFree(cand.x, cand.y)) continue;
+          if (Math.abs(cand.x - sh.x) + Math.abs(cand.y - sh.y) === 1) {
+            spot = cand;
+            break;
+          }
+        }
+        const target = spot ?? sh;
+        if (isFree(target.x, target.y) && inView(target.x, target.y)) {
+          drawArmoryVaultProp25d(ctx, target.x * TILE_SIZE, target.y * TILE_SIZE, {
+            time: safeAnimT,
+            lowPerf,
+            reducedMotion,
+            hasAlienGear,
+            seed: tileHash(target.x, target.y),
+          });
+          markUsed(target.x, target.y);
+          armoryPlaced++;
+        }
+      }
+    }
+
+    // 3. Enclosed Materials Warehouse: 3D stacked timber beams, steel ingot pallets & component crates
+    if (isStorageLike && (stockTiles.length > 0 || shelves.length > 0) && hasMaterials) {
+      const whCap = lowPerf ? 1 : 2;
+      let whPlaced = 0;
+      const whCandidates = [...stockTiles, ...openFloors].filter((t) => isFree(t.x, t.y));
+      for (let k = 0; k < whCandidates.length && whPlaced < whCap; k++) {
+        const target = whCandidates[k];
+        if (!inView(target.x, target.y)) continue;
+        drawMaterialsWarehouseProp25d(ctx, target.x * TILE_SIZE, target.y * TILE_SIZE, {
+          time: safeAnimT,
+          lowPerf,
+          reducedMotion,
+          hasWood,
+          hasSteel,
+          hasComponents,
+          seed: tileHash(target.x, target.y),
+        });
+        markUsed(target.x, target.y);
+        whPlaced++;
+      }
+    }
+
+    // 4. Enclosed Furnished Bedrooms: warm 3D bedside end_table + amber lamp glow + carved dresser
+    if (isBedroom && beds.length > 0 && openFloors.length > 0) {
+      const bed = beds[0];
+      // Bedside end_table adjacent to the bed (if room does not already have an end_table)
+      if (!hasTileEndTable) {
+        let bedsideTile: Tile | null = null;
+        let bestD = Infinity;
+        for (let k = 0; k < openFloors.length; k++) {
+          const cand = openFloors[k];
+          if (!isFree(cand.x, cand.y)) continue;
+          const d = Math.abs(cand.x - bed.x) + Math.abs(cand.y - bed.y);
+          if (d >= 1 && d <= 2 && d < bestD) {
+            bestD = d;
+            bedsideTile = cand;
+          }
+        }
+        if (bedsideTile && inView(bedsideTile.x, bedsideTile.y)) {
+          drawFurnishedBedroomProp25d(
+            ctx,
+            bedsideTile.x * TILE_SIZE,
+            bedsideTile.y * TILE_SIZE,
+            {
+              variant: 'end_table',
+              time: safeAnimT,
+              darkness: safeDark,
+              lowPerf,
+              reducedMotion,
+              seed: tileHash(bedsideTile.x, bedsideTile.y),
+            }
+          );
+          markUsed(bedsideTile.x, bedsideTile.y);
+        }
+      }
+
+      // Carved dresser cabinet on a secondary open floor tile (if room does not already have a dresser)
+      if (!hasTileDresser) {
+        let dresserTile: Tile | null = null;
+        for (let k = 0; k < openFloors.length; k++) {
+          const cand = openFloors[k];
+          if (!isFree(cand.x, cand.y)) continue;
+          dresserTile = cand;
+          break;
+        }
+        if (dresserTile && inView(dresserTile.x, dresserTile.y)) {
+          drawFurnishedBedroomProp25d(
+            ctx,
+            dresserTile.x * TILE_SIZE,
+            dresserTile.y * TILE_SIZE,
+            {
+              variant: 'dresser',
+              time: safeAnimT,
+              darkness: safeDark,
+              lowPerf,
+              reducedMotion,
+              seed: tileHash(dresserTile.x, dresserTile.y),
+            }
+          );
+          markUsed(dresserTile.x, dresserTile.y);
+        }
+      }
+    }
+  }
+}

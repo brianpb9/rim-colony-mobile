@@ -1,7 +1,13 @@
 import { releasePickups, stepAutoEquip } from './autoEquip';
 import {canDispatch} from './ai/stockDelivery';
 import { emitLiving, handsFreeActive } from './ai/living';
-import { civilizationWoodDemand, findIndoorWorkshopSite, neighborhoodDemand } from './ai/neighborhood';
+import {
+  civilizationWoodDemand,
+  findIndoorWorkshopSite,
+  hasReachableWalkableCardinalNeighbor,
+  isBlueprintTileAvoided,
+  neighborhoodDemand,
+} from './ai/neighborhood';
 import { findSites, safeTrees, withinArea } from './ai/projectSites';
 import { isScheduleSleepHour } from './ai/utility';
 import { availableForAssignment, isAtCamp } from './character/journey';
@@ -14,7 +20,7 @@ import {
   stepIndoorWardrobeAndArmoryPickup, TATTERED_COAT_THRESHOLD,
   type KitKind, type Pattern, type Tailoring,
 } from './character/wardrobe';
-import { getColonyIndex } from './colonyIndex';
+import { getColonyIndex, isTileEnclosed } from './colonyIndex';
 import { STRUCTURES, TECH_TREE, WEAPONS } from './constants';
 import {
   applyToolAtTile,
@@ -26,6 +32,7 @@ import {
   getColonyPower,
   getColonyPowerArmorState,
   getColonyPowerBreakdown,
+  getModularShipChecklist,
   isColonyLoadShedActive,
   isElectricMachineStructure,
   refuelPowerGenerator,
@@ -2514,7 +2521,8 @@ function findDeterministicFortifySpot(
   anchorY: number,
   centerX: number,
   centerY: number,
-  maxRadius = 4
+  maxRadius = 4,
+  buildKind: 'turret' | 'sandbag' = 'turret'
 ): { x: number; y: number } | null {
   const candidates: Array<{ x: number; y: number; distSq: number; centerDistSq: number }> = [];
   for (let dy = -maxRadius; dy <= maxRadius; dy++) {
@@ -2523,7 +2531,7 @@ function findDeterministicFortifySpot(
       if (distSq === 0 || distSq > maxRadius * maxRadius) continue;
       const cx = anchorX + dx;
       const cy = anchorY + dy;
-      if (cx < 1 || cy < 1 || cx >= s.width - 1 || cy >= s.height - 1) continue;
+      if (cx < 2 || cy < 2 || cx >= s.width - 2 || cy >= s.height - 2) continue;
       const centerDistSq = (cx - centerX) * (cx - centerX) + (cy - centerY) * (cy - centerY);
       candidates.push({ x: cx, y: cy, distSq, centerDistSq });
     }
@@ -2532,16 +2540,59 @@ function findDeterministicFortifySpot(
     (a, b) => a.distSq - b.distSq || a.centerDistSq - b.centerDistSq || a.y - b.y || a.x - b.x
   );
 
+  const policyRadius = s.autonomy?.policy.radius ?? 24;
+  const existingTurrets = buildKind === 'turret' ? (getColonyIndex(s).structureTiles.turret ?? []) : [];
+  const cardinals: ReadonlyArray<readonly [number, number]> = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+
   for (const c of candidates) {
     const tile = s.tiles[c.y]?.[c.x];
     if (!tile) continue;
     const terr = String(tile.terrain ?? '');
-    if (terr === 'water' || terr === 'deep_water' || terr === 'river') continue;
-    if ((tile.natural && tile.natural !== 'none') || tile.structure || tile.blueprint || tile.zonePolicy) continue;
+    if (terr === 'water' || terr === 'deep_water' || terr === 'river' || terr === 'rich_soil') continue;
+    if (
+      (tile.natural && tile.natural !== 'none') ||
+      tile.structure ||
+      tile.blueprint ||
+      tile.zone !== 'none' ||
+      tile.zonePolicy ||
+      tile.cropPlan ||
+      tile.designation !== 'none' ||
+      (tile.fire ?? 0) > 0 ||
+      isTileEnclosed(s, c.x, c.y) ||
+      isBlueprintTileAvoided(s, c.x, c.y) ||
+      !withinArea(s, tile, policyRadius)
+    ) {
+      continue;
+    }
+    const blocksAccess = cardinals.some(([dx, dy]) => {
+      const n = s.tiles[c.y + dy]?.[c.x + dx];
+      const st = n?.structure?.type ?? n?.blueprint?.structure;
+      return st === 'door' || st === 'table' || st === 'sewing_table';
+    });
+    if (blocksAccess) continue;
+    if (
+      buildKind === 'turret' &&
+      existingTurrets.some((et) => Math.hypot(et.x - c.x, et.y - c.y) < 3.0)
+    ) {
+      continue;
+    }
     const pawnHere = s.pawns.some(
       (p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === c.x && Math.floor(p.y) === c.y
     );
     if (pawnHere) continue;
+    if (
+      !hasReachableWalkableCardinalNeighbor(s, c.x, c.y, undefined, {
+        minOpen: buildKind === 'turret' ? 2 : 1,
+        rejectSolidBlueprintNeighbors: true,
+      })
+    ) {
+      continue;
+    }
     return { x: c.x, y: c.y };
   }
   return null;
@@ -2811,7 +2862,7 @@ export function stepAutonomousSiegeResponse(s: GameState): AutoSiegeResponseResu
   if ((s.wardrobe?.orders?.length ?? 0) > 0) {
     return { acted: false, reason: 'wardrobe_order_pending' };
   }
-  if (s.research?.unlocked?.starship && (index.structureCounts.ship_reactor ?? 0) === 0) {
+  if (s.research?.unlocked?.starship && !getModularShipChecklist(s).hullComplete) {
     return { acted: false, reason: 'starship_priority' };
   }
   if (s.season === 'winter' && s.pawns.some((p) => local(p) && p.worn?.pattern === 'wrap')) {
@@ -2834,16 +2885,24 @@ export function stepAutonomousSiegeResponse(s: GameState): AutoSiegeResponseResu
   const sandbagCost = STRUCTURES.sandbag.cost;
   const turretSteelCost = turretCost.steel ?? 32;
   const turretWoodCost = turretCost.wood ?? 10;
+  const turretPowerUse = STRUCTURES.turret.powerUse ?? 150;
   const sandbagWoodCost = sandbagCost.wood ?? 4;
   const sandbagStoneCost = sandbagCost.stone ?? 3;
+  const turretCount = index.structureCounts.turret ?? 0;
+  const sandbagCount = index.structureCounts.sandbag ?? 0;
+  const hasTurretPowerHeadroom =
+    turretCount === 0 || powerSnap.generated >= powerSnap.demand + turretPowerUse;
 
   const canBuildTurret =
     unlocked.has('precision_turrets') &&
     gridPowered &&
+    turretCount < 4 &&
+    hasTurretPowerHeadroom &&
     availSteel >= Math.max(AUTO_SIEGE_FORTIFY_STEEL_RESERVE, turretSteelCost + 32) &&
     availWood >= Math.max(AUTO_SIEGE_FORTIFY_WOOD_RESERVE, turretWoodCost + 60);
 
   const canBuildSandbag =
+    sandbagCount < 10 &&
     availWood >= AUTO_SIEGE_FORTIFY_WOOD_RESERVE &&
     availStone >= sandbagStoneCost;
 
@@ -2863,7 +2922,8 @@ export function stepAutonomousSiegeResponse(s: GameState): AutoSiegeResponseResu
     analysis.bestSapperTarget.y,
     analysis.colonyCenter.x,
     analysis.colonyCenter.y,
-    4
+    4,
+    buildKind
   );
   if (!spot) {
     return { acted: false, reason: 'no_fortify_spot' };
@@ -2878,6 +2938,10 @@ export function stepAutonomousSiegeResponse(s: GameState): AutoSiegeResponseResu
   );
   if (!placed) {
     return { acted: false, reason: 'fortify_build_rejected' };
+  }
+  const bp = s.tiles[spot.y]?.[spot.x]?.blueprint;
+  if (bp && !bp.projectId) {
+    bp.projectId = 'auto-siege-fortify';
   }
 
   siegeFortifyCooldown.set(s, s.gameTime + AUTO_SIEGE_FORTIFY_COOLDOWN_SEC);
@@ -3706,9 +3770,10 @@ export function stepAutoIndustry(s:GameState) {
   // Otherwise reuse the access-preserving survey and keep player clearings and job sites free.
   const pt=indoorPt ?? findSites(s,'desk',a.policy.radius).find(({x,y})=>{
     const t=s.tiles[y][x];
-    return !t.zonePolicy && t.terrain!=='rich_soil' &&
+    return !t.zonePolicy && t.terrain!=='rich_soil' && !isBlueprintTileAvoided(s,x,y) &&
       !s.pawns.some(p=>!p.dead&&isAtCamp(p)&&Math.floor(p.x)===x&&Math.floor(p.y)===y) &&
-      !a.projects.some(p=>p.site?.x===x&&p.site.y===y) && canColonyReach(s,builder.x,builder.y,x,y,true);
+      !a.projects.some(p=>p.site?.x===x&&p.site.y===y) && canColonyReach(s,builder.x,builder.y,x,y,true) &&
+      hasReachableWalkableCardinalNeighbor(s,x,y,undefined,{minOpen:1,rejectSolidBlueprintNeighbors:true});
   });
   if(!pt){r.note='Leave an accessible space near camp.';return;}
   if(!canDispatch(s,pt)){r.note='Waiting for a hauler and accessible storage.';return;}

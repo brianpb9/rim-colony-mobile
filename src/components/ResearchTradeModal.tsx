@@ -165,6 +165,49 @@ import {
   type PodMissionKind,
   type StockpileTile,
 } from '../game/systems/commsOrbitalPods';
+import {
+  ALIEN_ASCENSION_SAVE_VERSION,
+  ALIEN_BLUEPRINT_CATALOG,
+  ALIEN_BLUEPRINT_IDS,
+  ALIEN_CIVIC_IDS,
+  ALIEN_DOMAINS,
+  ALIEN_EQUIPMENT_IDS,
+  ALIEN_EQUIPMENT_STATS,
+  ALIEN_SALVAGE_CATALOG,
+  ALIEN_SALVAGE_IDS,
+  ALIEN_TRANSPORT_IDS,
+  MAX_ANDROIDS,
+  MIN_RAID_DISCOVERY_DAY,
+  ascendColonistToAndroid,
+  buildAlienAscensionAiMindDigest,
+  constructAlienCivicMarvel,
+  constructAlienTransport,
+  craftAlienEquipment,
+  createAlienTechAscensionState,
+  deserializeAlienTechAscension,
+  evaluateAndroidIdeoligionReaction,
+  getAlienAscensionModifiers,
+  serializeAlienTechAscension,
+  startXenoDecoding,
+  type AlienAscensionModifiers,
+  type AlienBlueprintDef,
+  type AlienBlueprintId,
+  type AlienChronicleKind,
+  type AlienCivicId,
+  type AlienDomain,
+  type AlienEquipmentId,
+  type AlienSalvageId,
+  type AlienSalvagePool,
+  type AlienTechAscensionState,
+  type AlienTransportId,
+  type AndroidIdeoligionReaction,
+  type AscendedXenoAndroid,
+  type CivilizationEra,
+  type ColonyMaterialPool,
+  type IdeoligionReactionStance,
+  type MaterialCost,
+  type SalvageCost,
+} from '../game/systems/alienTechAscension';
 import { FrontierSculpture, GameState, StructureType, TechId, WeaponType } from '../game/types';
 import {
   bluntTrade,
@@ -2660,6 +2703,10 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
     ok: boolean;
     text: string;
   } | null>(null);
+  const [alienLabFeedback, setAlienLabFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
@@ -2674,6 +2721,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const powerGridVm = buildPowerGridUiViewModel(state);
   const wave32Vm = buildWave32TechBooksLabViewModel(state);
   const wave37Vm = buildWave37OrbitalPodsViewModel(state);
+  const wave47AlienVm = buildWave47AlienLabViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -3199,6 +3247,36 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                     setContractTick((t) => t + 1);
                     onMutate();
                   }
+                }}
+              />
+
+              {/* Wave 47 Track 3: Mobile Xeno-Decoding Lab, Alien Arsenal & Xeno-Android Ascension */}
+              <Wave47AlienLabSection
+                vm={wave47AlienVm}
+                feedback={alienLabFeedback}
+                onStartDecoding={(techId) => {
+                  const res = executeWave47StartXenoDecodingAction(state, techId);
+                  setAlienLabFeedback({ ok: res.ok, text: res.message });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+                onForgeGear={(itemId) => {
+                  const res = executeWave47ForgeAlienGearAction(state, itemId);
+                  setAlienLabFeedback({ ok: res.ok, text: res.message });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+                onAscendAndroid={(pawnId) => {
+                  const res = executeWave47AscendAndroidAction(state, pawnId);
+                  setAlienLabFeedback({ ok: res.ok, text: res.message });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+                onBuildStructure={(structureId) => {
+                  const res = executeWave47BuildAlienStructureAction(state, structureId);
+                  setAlienLabFeedback({ ok: res.ok, text: res.message });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
                 }}
               />
             </div>
@@ -6426,6 +6504,1783 @@ export const Wave37OrbitalPodsSection: React.FC<Wave37OrbitalPodsSectionProps> =
   );
 };
 
+// ============================================================================
+// WAVE 47 TRACK 3: MOBILE XENO-DECODING LAB, ALIEN ARSENAL & ANDROID ASCENSION
+// ============================================================================
+
+const WAVE47_ALIEN_COMPACT_MAX_BYTES = 1180;
+
+const WAVE47_ALIEN_SALVAGE_LABELS: Readonly<Record<AlienSalvageId, string>> = {
+  xeno_core: 'Xeno-Core Shard',
+  phase_alloy: 'Phase-Alloy',
+  bio_circuit: 'Bio-Circuit Matrix',
+  zero_point_cell: 'Zero-Point Cell',
+};
+
+const WAVE47_ALIEN_DOMAIN_LABELS: Readonly<Record<AlienDomain, string>> = {
+  weapons_armor: 'Alien Arsenal & Exo-Armor',
+  xeno_android: 'Xeno-Android Ascension',
+  alien_transport: 'Alien Transport',
+  alien_civic: 'Alien Entertainment & Civic',
+};
+
+const WAVE47_CIV_ERA_LABELS: Readonly<Record<CivilizationEra, string>> = {
+  primitive: 'Primitive Era',
+  industrial: 'Industrial Era',
+  spacer: 'Spacer Era',
+  alien: 'Alien Ascension Era',
+};
+
+const WAVE47_CHRONICLE_KIND_LABELS: Readonly<Record<AlienChronicleKind, string>> = {
+  discovery: 'Raid Vault Discovery',
+  decoding_start: 'Decoding Started',
+  eureka: 'Lab Eureka',
+  glitch: 'Calibration Glitch',
+  unlocked: 'Blueprint Decoded',
+  crafted: 'Arsenal Forged',
+  android: 'Android Ascension',
+  transport: 'Transport Commissioned',
+  civic: 'Civic Marvel Built',
+};
+
+const WAVE47_MATERIAL_LABELS: Readonly<Record<'steel' | 'silver' | 'component', string>> = {
+  steel: 'Steel',
+  silver: 'Silver',
+  component: 'Components',
+};
+
+interface Wave47AlienCompactWrapper {
+  v: number;
+  d: number;
+  p: Record<string, unknown> | string;
+}
+
+type Wave47AlienAugmentedState = GameState & {
+  livingExpansion?: {
+    alienAscension?: unknown;
+    ideoligion?: {
+      colonyCreed?: string;
+    };
+    [key: string]: unknown;
+  };
+  wave46AlienAscension?: unknown;
+  ideoligion?: {
+    colonyCreed?: string;
+  };
+};
+
+export interface Wave47AlienSalvageItemView {
+  id: AlienSalvageId;
+  label: string;
+  description: string;
+  count: number;
+  sellValue: number;
+  ordinaryMerchantBuyAllowed: false;
+  provenanceHint: string;
+}
+
+export interface Wave47RaidProvenanceView {
+  raidDay: number;
+  sourceFaction: string;
+  artifactLabels: string[];
+  chronicleLine: string;
+}
+
+export interface Wave47ActiveDecodingView {
+  blueprintId: AlienBlueprintId;
+  blueprintName: string;
+  domain: AlienDomain;
+  domainLabel: string;
+  scientistName: string;
+  startedDay: number;
+  progressDays: number;
+  durationDays: number;
+  progressPct: number;
+  progressText: string;
+  eurekaCount: number;
+  glitchCount: number;
+  labPowered: boolean;
+  statusLabel: string;
+}
+
+export interface Wave47AlienBlueprintView {
+  id: AlienBlueprintId;
+  name: string;
+  domain: AlienDomain;
+  domainLabel: string;
+  summary: string;
+  decodeDays: number;
+  requiredIntellectual: number;
+  status: 'locked' | 'decoding' | 'unlocked';
+  statusLabel: string;
+  decodeCostLabel: string;
+  buildCostLabel: string;
+  statsSummary: string;
+  builtOrCraftedCount: number;
+  canDecode: boolean;
+  decodeDisabledReason: string | null;
+  actionKind: 'forge' | 'build' | 'ascend';
+  canProduce: boolean;
+  produceDisabledReason: string | null;
+}
+
+export interface Wave47AlienDomainGroupView {
+  domain: AlienDomain;
+  label: string;
+  unlockedCount: number;
+  totalCount: number;
+  blueprints: Wave47AlienBlueprintView[];
+}
+
+export interface Wave47AscendedAndroidView {
+  colonistId: string;
+  colonistName: string;
+  ascendedDay: number;
+  ideoligionStance: IdeoligionReactionStance;
+  stanceBadgeLabel: string;
+  moraleImpact: number;
+  perksLabel: string;
+}
+
+export interface Wave47AndroidCandidateView {
+  pawnId: string;
+  name: string;
+  intellectual: number;
+  mood: number;
+  alreadyAscended: boolean;
+  ideoligionReaction: AndroidIdeoligionReaction;
+  stanceBadgeLabel: string;
+  canAscend: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave47AlienLabViewModel {
+  day: number;
+  unlockDay: number;
+  isEraUnlocked: boolean;
+  fromLiveExpansion: boolean;
+  civEra: CivilizationEra;
+  civEraLabel: string;
+  hasResearchLab: boolean;
+  labPowered: boolean;
+  hasMedicalOrCyberLab: boolean;
+  leadScientistName: string;
+  leadScientistIntellectual: number;
+  colonyMaterials: ColonyMaterialPool;
+  totalSalvageCount: number;
+  totalRaidsDiscovered: number;
+  unlockedCount: number;
+  totalBlueprints: number;
+  salvageVault: Wave47AlienSalvageItemView[];
+  provenanceNotice: string;
+  provenanceRecords: Wave47RaidProvenanceView[];
+  activeDecoding: Wave47ActiveDecodingView | null;
+  domains: Wave47AlienDomainGroupView[];
+  androidChassisUnlocked: boolean;
+  androidChassisCostLabel: string;
+  colonyCreedLabel: string;
+  colonyIdeoligionStance: IdeoligionReactionStance;
+  colonyIdeoligionBadgeLabel: string;
+  colonyIdeoligionSummary: string;
+  maxAndroids: number;
+  ascendedAndroids: Wave47AscendedAndroidView[];
+  eligibleColonists: Wave47AndroidCandidateView[];
+  modifiers: AlienAscensionModifiers;
+  aiMindDigest: string;
+  recentChronicle: Array<{ day: number; kindLabel: string; text: string }>;
+}
+
+export interface Wave47AlienActionResult {
+  ok: boolean;
+  message: string;
+  missingMaterials?: MaterialCost;
+  missingSalvage?: SalvageCost;
+  craftedCount?: number;
+  builtCount?: number;
+  android?: AscendedXenoAndroid | null;
+  ideoligionReaction?: AndroidIdeoligionReaction | null;
+}
+
+function sanitizeWave47PlainText(raw: string | undefined, fallback: string, maxLen = 140): string {
+  const cleaned = String(raw ?? '')
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+function formatWave47SalvageName(id: AlienSalvageId): string {
+  return WAVE47_ALIEN_SALVAGE_LABELS[id] ?? ALIEN_SALVAGE_CATALOG[id]?.name ?? 'Alien Relic';
+}
+
+function formatWave47CostLabel(
+  materials: Readonly<MaterialCost>,
+  salvage: Readonly<SalvageCost>
+): string {
+  const parts: string[] = [];
+  for (const sid of ALIEN_SALVAGE_IDS) {
+    const qty = Math.max(0, Math.floor(salvage[sid] ?? 0));
+    if (qty > 0) parts.push(`${qty} ${formatWave47SalvageName(sid)}`);
+  }
+  const matKeys: Array<'steel' | 'silver' | 'component'> = ['steel', 'silver', 'component'];
+  for (const key of matKeys) {
+    const qty = Math.max(0, Math.floor(materials[key] ?? 0));
+    if (qty > 0) {
+      const label = key === 'component' && qty === 1 ? 'Component' : WAVE47_MATERIAL_LABELS[key];
+      parts.push(`${qty} ${label}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'No cost';
+}
+
+function findWave47Shortfall(
+  haveMaterials: Readonly<ColonyMaterialPool>,
+  haveSalvage: Readonly<AlienSalvagePool>,
+  reqMaterials: Readonly<MaterialCost>,
+  reqSalvage: Readonly<SalvageCost>
+): {
+  missingMaterials: MaterialCost;
+  missingSalvage: SalvageCost;
+  reason: string | null;
+} {
+  const missingMaterials: MaterialCost = {};
+  const missingSalvage: SalvageCost = {};
+  const labels: string[] = [];
+
+  for (const sid of ALIEN_SALVAGE_IDS) {
+    const need = Math.max(0, Math.floor(reqSalvage[sid] ?? 0));
+    const have = Math.max(0, Math.floor(haveSalvage[sid] ?? 0));
+    if (have < need) {
+      const diff = need - have;
+      missingSalvage[sid] = diff;
+      labels.push(`${diff} ${formatWave47SalvageName(sid)}`);
+    }
+  }
+
+  const matKeys: Array<'steel' | 'silver' | 'component'> = ['steel', 'silver', 'component'];
+  for (const key of matKeys) {
+    const need = Math.max(0, Math.floor(reqMaterials[key] ?? 0));
+    const have = Math.max(0, Math.floor(haveMaterials[key] ?? 0));
+    if (have < need) {
+      const diff = need - have;
+      missingMaterials[key] = diff;
+      const unit = key === 'component' && diff === 1 ? 'Component' : WAVE47_MATERIAL_LABELS[key];
+      labels.push(`${diff} ${unit}`);
+    }
+  }
+
+  return {
+    missingMaterials,
+    missingSalvage,
+    reason: labels.length > 0 ? `Need ${labels.join(', ')}` : null,
+  };
+}
+
+function formatWave47BlueprintStats(def: AlienBlueprintDef): string {
+  if (def.domain === 'weapons_armor') {
+    const stats = ALIEN_EQUIPMENT_STATS[def.id as AlienEquipmentId];
+    if (stats && stats.kind === 'weapon') {
+      const apPct = Math.round(stats.armorPenetration * 100);
+      if (stats.isRanged) {
+        const burst = stats.burstCount > 1 ? ` · ${stats.burstCount}-shot burst` : ' · EMP Shock';
+        return `${stats.damage} DMG · ${apPct}% AP · Range ${stats.range}${burst}`;
+      }
+      return `${stats.damage} Melee DMG · ${apPct}% AP · Fast Recovery`;
+    }
+    if (stats && stats.kind === 'armor') {
+      return `${Math.round(stats.sharpArmor * 100)}% Sharp · ${Math.round(stats.bluntArmor * 100)}% Blunt · 0 Speed Penalty · +${stats.shieldRegenPerSec}/s Shield`;
+    }
+  }
+
+  if (def.domain === 'xeno_android') {
+    return 'Zero Bleeding · -70C to +80C Immunity · +28% Work & Combat Efficiency';
+  }
+
+  const grants = def.modifierGrants;
+  if (!grants) return def.summary;
+  const parts: string[] = [];
+  if (grants.cleanPowerWatts) parts.push(`+${grants.cleanPowerWatts}W Clean Power`);
+  if (grants.gravshipRangeBonusPct) parts.push(`+${grants.gravshipRangeBonusPct}% Gravship Range`);
+  if (grants.raidSpeedBonusPct) parts.push(`+${grants.raidSpeedBonusPct}% Raid Speed`);
+  if (grants.caravanSpeedBonusPct) parts.push(`+${grants.caravanSpeedBonusPct}% Caravan Speed`);
+  if (grants.logisticsCapacityBonusPct) parts.push(`+${grants.logisticsCapacityBonusPct}% Logistics`);
+  if (grants.recreationBonusPct) parts.push(`+${grants.recreationBonusPct}% Recreation`);
+  if (grants.colonyMoodBonus) parts.push(`+${grants.colonyMoodBonus} Colony Mood`);
+  if (grants.socialHarmonyBonusPct) parts.push(`+${grants.socialHarmonyBonusPct}% Social Harmony`);
+  if (grants.wallSelfHealPerDayPct) parts.push(`+${grants.wallSelfHealPerDayPct}%/day Wall Self-Heal`);
+  if (grants.perimeterDefenseBonusPct) parts.push(`+${grants.perimeterDefenseBonusPct}% Perimeter Defense`);
+  if (grants.foodEfficiencyBonusPct) parts.push(`+${grants.foodEfficiencyBonusPct}% Food Efficiency`);
+  if (grants.combatPowerBonusPct) parts.push(`+${grants.combatPowerBonusPct}% Combat Power`);
+  return parts.length > 0 ? parts.join(' · ') : def.summary;
+}
+
+function formatWave47IdeoligionBadge(
+  stance: IdeoligionReactionStance,
+  moraleDelta: number
+): string {
+  const moraleText = moraleDelta >= 0 ? `+${moraleDelta} Morale` : `${moraleDelta} Morale`;
+  if (stance === 'revered') {
+    return `Revered · Machine/Singularity Cult (${moraleText})`;
+  }
+  if (stance === 'celebrated') {
+    return `Celebrated · Transhumanist Order (${moraleText})`;
+  }
+  if (stance === 'debated') {
+    return `Debated · Hearth Faith (${moraleText})`;
+  }
+  return `Pragmatic · Frontier Creed (${moraleText})`;
+}
+
+function decodeWave47AlienPayload(raw: unknown, fallbackDay: number): AlienTechAscensionState | null {
+  if (!raw) return null;
+
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && 'p' in parsed && parsed.p) {
+        return decodeWave47AlienPayload(parsed, fallbackDay);
+      }
+      return deserializeAlienTechAscension(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+
+  // Format 1: Compact wrapped live save `{ v, d, p }`
+  if ('p' in obj && obj.p) {
+    try {
+      const rawPayload = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      const decoded = deserializeAlienTechAscension(rawPayload);
+      if (typeof obj.d === 'number' && Number.isFinite(obj.d)) {
+        decoded.day = Math.max(decoded.day, Math.floor(obj.d));
+      }
+      return decoded;
+    } catch {
+      return null;
+    }
+  }
+
+  // Format 2: Unwrapped compact serialized object `{ v, s, d, sv, u, ... }`
+  if (Array.isArray(obj.sv)) {
+    try {
+      return deserializeAlienTechAscension(JSON.stringify(obj));
+    } catch {
+      return null;
+    }
+  }
+
+  // Format 3: Full AlienTechAscensionState object (cloned purely without mutation)
+  if (obj.salvage && typeof obj.salvage === 'object' && Array.isArray(obj.unlockedTechs)) {
+    const full = obj as Partial<AlienTechAscensionState>;
+    const seed =
+      typeof full.seed === 'number' && Number.isFinite(full.seed) ? full.seed >>> 0 : 4703;
+    const day =
+      typeof full.day === 'number' && Number.isFinite(full.day)
+        ? Math.max(1, Math.floor(full.day))
+        : fallbackDay;
+    const clone = createAlienTechAscensionState(seed, day);
+
+    for (const sid of ALIEN_SALVAGE_IDS) {
+      clone.salvage[sid] = Math.max(0, Math.floor(Number(full.salvage?.[sid]) || 0));
+    }
+    const seenTechs = new Set<AlienBlueprintId>();
+    for (const id of full.unlockedTechs ?? []) {
+      if (id in ALIEN_BLUEPRINT_CATALOG && !seenTechs.has(id)) {
+        seenTechs.add(id);
+        clone.unlockedTechs.push(id);
+      }
+    }
+    if (full.activeDecoding && full.activeDecoding.blueprintId in ALIEN_BLUEPRINT_CATALOG) {
+      clone.activeDecoding = {
+        blueprintId: full.activeDecoding.blueprintId,
+        startedDay: Math.max(1, Math.floor(full.activeDecoding.startedDay || day)),
+        durationDays: Math.max(1, Math.floor(full.activeDecoding.durationDays || 2)),
+        progressDays: Math.max(0, Number(full.activeDecoding.progressDays) || 0),
+        scientistName: sanitizeWave47PlainText(full.activeDecoding.scientistName, 'Lead Scientist', 24),
+        eurekaCount: Math.max(0, Math.floor(full.activeDecoding.eurekaCount || 0)),
+        glitchCount: Math.max(0, Math.floor(full.activeDecoding.glitchCount || 0)),
+      };
+    }
+    for (const eqId of ALIEN_EQUIPMENT_IDS) {
+      clone.craftedEquipment[eqId] = Math.max(0, Math.floor(Number(full.craftedEquipment?.[eqId]) || 0));
+    }
+    if (Array.isArray(full.androids)) {
+      clone.androids = full.androids.slice(0, MAX_ANDROIDS).map((a) => ({
+        colonistId: String(a.colonistId ?? 'col'),
+        colonistName: sanitizeWave47PlainText(a.colonistName, 'Colonist', 24),
+        ascendedDay: Math.max(1, Math.floor(a.ascendedDay || day)),
+        bleedingImmunity: true,
+        minSafeTempC: -70,
+        maxSafeTempC: 80,
+        workEfficiencyBonusPct: 28,
+        combatEfficiencyBonusPct: 28,
+        immuneToInfection: true,
+        ideoligionStance: a.ideoligionStance ?? 'pragmatic',
+        moraleImpact: Math.floor(Number(a.moraleImpact) || 0),
+      }));
+    }
+    for (const trId of ALIEN_TRANSPORT_IDS) {
+      clone.builtTransports[trId] = Math.max(0, Math.floor(Number(full.builtTransports?.[trId]) || 0));
+    }
+    for (const cvId of ALIEN_CIVIC_IDS) {
+      clone.builtCivics[cvId] = Math.max(0, Math.floor(Number(full.builtCivics?.[cvId]) || 0));
+    }
+    if (Array.isArray(full.provenance)) {
+      clone.provenance = full.provenance.map((p) => ({
+        raidDay: Math.max(1, Math.floor(p.raidDay || day)),
+        sourceFaction: sanitizeWave47PlainText(p.sourceFaction, 'Rival Stronghold', 32),
+        artifacts: Array.isArray(p.artifacts)
+          ? p.artifacts.filter((sid): sid is AlienSalvageId => sid in ALIEN_SALVAGE_CATALOG)
+          : [],
+        chronicleLine: sanitizeWave47PlainText(p.chronicleLine, '', 140),
+      }));
+    }
+    if (Array.isArray(full.chronicle)) {
+      clone.chronicle = full.chronicle.map((c) => ({
+        day: Math.max(1, Math.floor(c.day || day)),
+        kind: c.kind ?? 'discovery',
+        text: sanitizeWave47PlainText(c.text, '', 140),
+      }));
+    }
+    clone.totalRaidsDiscovered = Math.max(0, Math.floor(Number(full.totalRaidsDiscovered) || 0));
+    clone.dryRaidStreak = Math.max(0, Math.floor(Number(full.dryRaidStreak) || 0));
+    clone.totalEurekas = Math.max(0, Math.floor(Number(full.totalEurekas) || 0));
+    clone.totalGlitches = Math.max(0, Math.floor(Number(full.totalGlitches) || 0));
+    return clone;
+  }
+
+  return null;
+}
+
+function readWave47AlienAscensionReadOnly(state: GameState): {
+  alien: AlienTechAscensionState;
+  fromLiveExpansion: boolean;
+} {
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const aug = state as Wave47AlienAugmentedState | null | undefined;
+  const rawCandidate = aug?.livingExpansion?.alienAscension ?? aug?.wave46AlienAscension;
+  const decoded = decodeWave47AlienPayload(rawCandidate, day);
+  if (decoded) {
+    return { alien: decoded, fromLiveExpansion: true };
+  }
+  const seed = Math.max(
+    1,
+    Math.floor((state as { seed?: number } | null | undefined)?.seed ?? 4703)
+  );
+  return {
+    alien: createAlienTechAscensionState(seed, day),
+    fromLiveExpansion: false,
+  };
+}
+
+function writeWave47AlienAscensionState(
+  state: GameState,
+  nextSt: AlienTechAscensionState
+): Wave47AlienCompactWrapper {
+  const trimmed: AlienTechAscensionState = {
+    ...nextSt,
+    provenance: nextSt.provenance.slice(-4).map((p) => ({
+      ...p,
+      sourceFaction: sanitizeWave47PlainText(p.sourceFaction, 'Rival Stronghold', 20),
+      chronicleLine: sanitizeWave47PlainText(p.chronicleLine, '', 80),
+    })),
+    chronicle: nextSt.chronicle.slice(-4).map((c) => ({
+      ...c,
+      text: sanitizeWave47PlainText(c.text, '', 80),
+    })),
+  };
+
+  const payloadObj = JSON.parse(serializeAlienTechAscension(trimmed)) as Record<string, unknown>;
+  const wrapped: Wave47AlienCompactWrapper = {
+    v: ALIEN_ASCENSION_SAVE_VERSION,
+    d: Math.max(1, Math.floor(nextSt.day)),
+    p: payloadObj,
+  };
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  if (bytes > WAVE47_ALIEN_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch)) {
+    while (bytes > WAVE47_ALIEN_COMPACT_MAX_BYTES && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > WAVE47_ALIEN_COMPACT_MAX_BYTES && Array.isArray(payloadObj.pr)) {
+    while (bytes > WAVE47_ALIEN_COMPACT_MAX_BYTES && payloadObj.pr.length > 0) {
+      payloadObj.pr.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+
+  const aug = state as Wave47AlienAugmentedState;
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.alienAscension = wrapped;
+  aug.wave46AlienAscension = wrapped;
+  return wrapped;
+}
+
+function readWave47ColonyMaterials(state: GameState): ColonyMaterialPool {
+  const res = state?.resources as
+    | { steel?: number; silver?: number; component?: number }
+    | undefined;
+  return {
+    steel:
+      typeof res?.steel === 'number' && Number.isFinite(res.steel)
+        ? Math.max(0, Math.floor(res.steel))
+        : 0,
+    silver:
+      typeof res?.silver === 'number' && Number.isFinite(res.silver)
+        ? Math.max(0, Math.floor(res.silver))
+        : 0,
+    component:
+      typeof res?.component === 'number' && Number.isFinite(res.component)
+        ? Math.max(0, Math.floor(res.component))
+        : 0,
+  };
+}
+
+function applyWave47ColonyMaterials(state: GameState, pool: ColonyMaterialPool): void {
+  if (!state.resources) return;
+  state.resources.steel = Math.max(0, Math.floor(pool.steel));
+  state.resources.silver = Math.max(0, Math.floor(pool.silver));
+  state.resources.component = Math.max(0, Math.floor(pool.component));
+}
+
+function scanWave47ColonyFacilitiesReadOnly(state: GameState): {
+  hasResearchLab: boolean;
+  hasMedicalOrCyberLab: boolean;
+  hasPowerGenerator: boolean;
+} {
+  let hasResearchLab = false;
+  let hasMedicalOrCyberLab = false;
+  let hasPowerGenerator = false;
+
+  if (Array.isArray(state?.tiles)) {
+    for (const row of state.tiles) {
+      if (!Array.isArray(row)) continue;
+      for (const tile of row) {
+        const st = tile?.structure;
+        if (!st || (st.hp ?? 1) <= 0 || tile.blueprint || tile.fire) continue;
+        const kind = String(st.type);
+        if (
+          kind === 'research_bench' ||
+          kind === 'multi_analyzer' ||
+          kind === 'fabrication_bench'
+        ) {
+          hasResearchLab = true;
+          hasMedicalOrCyberLab = true;
+        } else if (kind === 'drug_lab' || kind === 'bed' || kind === 'hospital_bed') {
+          hasMedicalOrCyberLab = true;
+        }
+        if (
+          kind === 'solar_panel' ||
+          kind === 'geothermal_generator' ||
+          kind === 'wood_generator' ||
+          kind === 'chemfuel_generator' ||
+          kind === 'wind_turbine' ||
+          kind === 'vanometric_cell'
+        ) {
+          hasPowerGenerator = true;
+        }
+      }
+    }
+  }
+
+  return { hasResearchLab, hasMedicalOrCyberLab, hasPowerGenerator };
+}
+
+function getWave47LeadScientistReadOnly(state: GameState): {
+  name: string;
+  intellectual: number;
+} {
+  const alive = Array.isArray(state?.pawns)
+    ? state.pawns
+        .filter((p) => p && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId)
+        .sort(
+          (a, b) =>
+            Math.floor(b.skills?.intellectual ?? 0) - Math.floor(a.skills?.intellectual ?? 0) ||
+            String(a.id).localeCompare(String(b.id))
+        )
+    : [];
+  const lead = alive[0];
+  if (!lead) {
+    return { name: 'Lead Scientist', intellectual: 0 };
+  }
+  return {
+    name: sanitizeWave47PlainText(lead.name, 'Lead Scientist', 24),
+    intellectual: Math.max(0, Math.floor(lead.skills?.intellectual ?? 0)),
+  };
+}
+
+function getWave47LeadEngineerNameReadOnly(state: GameState, fallback: string): string {
+  const alive = Array.isArray(state?.pawns)
+    ? state.pawns
+        .filter((p) => p && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId)
+        .sort(
+          (a, b) =>
+            Math.floor(b.skills?.construction ?? 0) - Math.floor(a.skills?.construction ?? 0) ||
+            String(a.id).localeCompare(String(b.id))
+        )
+    : [];
+  return sanitizeWave47PlainText(alive[0]?.name, fallback, 24);
+}
+
+function readWave47ColonyCreedReadOnly(state: GameState): string | undefined {
+  const aug = state as Wave47AlienAugmentedState | null | undefined;
+  return aug?.livingExpansion?.ideoligion?.colonyCreed ?? aug?.ideoligion?.colonyCreed;
+}
+
+/**
+ * Pure zero-mutation view-model builder for the Research tab's
+ * Mobile Xeno-Decoding Lab, Alien Arsenal & Xeno-Android Ascension panel.
+ * Reads passively from `state.livingExpansion?.alienAscension` (or `wave46AlienAscension`)
+ * and deserializes compact or full payloads directly via `alienTechAscension`.
+ */
+export function buildWave47AlienLabViewModel(state: GameState): Wave47AlienLabViewModel {
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const { alien, fromLiveExpansion } = readWave47AlienAscensionReadOnly(state);
+  const materials = readWave47ColonyMaterials(state);
+  const facilities = scanWave47ColonyFacilitiesReadOnly(state);
+  const leadScientist = getWave47LeadScientistReadOnly(state);
+  const colonyCreed = readWave47ColonyCreedReadOnly(state);
+
+  const modifiers = getAlienAscensionModifiers(alien, 'spacer');
+  const labPowered =
+    isWave37GridPoweredReadOnly(state) ||
+    facilities.hasPowerGenerator ||
+    modifiers.cleanPowerWatts > 0;
+  const isEraUnlocked = day >= MIN_RAID_DISCOVERY_DAY;
+
+  const totalSalvageCount = ALIEN_SALVAGE_IDS.reduce(
+    (sum, sid) => sum + Math.max(0, Math.floor(alien.salvage[sid] ?? 0)),
+    0
+  );
+
+  const salvageVault: Wave47AlienSalvageItemView[] = ALIEN_SALVAGE_IDS.map((sid) => {
+    const spec = ALIEN_SALVAGE_CATALOG[sid];
+    return {
+      id: sid,
+      label: formatWave47SalvageName(sid),
+      description: spec.description,
+      count: Math.max(0, Math.floor(alien.salvage[sid] ?? 0)),
+      sellValue: spec.sellValue,
+      ordinaryMerchantBuyAllowed: false,
+      provenanceHint: 'Offensive Raid Vault Only',
+    };
+  });
+
+  const provenanceRecords: Wave47RaidProvenanceView[] = alien.provenance
+    .slice(-4)
+    .reverse()
+    .map((record) => ({
+      raidDay: Math.max(1, Math.floor(record.raidDay)),
+      sourceFaction: sanitizeWave47PlainText(record.sourceFaction, 'Rival Stronghold', 32),
+      artifactLabels: record.artifacts.map((sid) => formatWave47SalvageName(sid)),
+      chronicleLine: sanitizeWave47PlainText(
+        record.chronicleLine,
+        `Recovered alien salvage from a rival crash vault on Day ${record.raidDay}.`,
+        160
+      ),
+    }));
+
+  const provenanceNotice =
+    'Recovered strictly from Offensive Raid Crash Journeys against rival vaults (Day 10+) — ordinary frontier merchants never sell alien artifacts.';
+
+  const activeDecoding: Wave47ActiveDecodingView | null = alien.activeDecoding
+    ? (() => {
+        const active = alien.activeDecoding;
+        const def = ALIEN_BLUEPRINT_CATALOG[active.blueprintId];
+        const duration = Math.max(1, active.durationDays);
+        const progress = Math.max(0, Math.min(duration, active.progressDays));
+        const pct = Math.min(100, Math.round((progress / duration) * 100));
+        return {
+          blueprintId: active.blueprintId,
+          blueprintName: def.name,
+          domain: def.domain,
+          domainLabel: WAVE47_ALIEN_DOMAIN_LABELS[def.domain],
+          scientistName: sanitizeWave47PlainText(active.scientistName, 'Lead Scientist', 24),
+          startedDay: active.startedDay,
+          progressDays: progress,
+          durationDays: duration,
+          progressPct: pct,
+          progressText: `${progress.toFixed(1)} / ${duration}d (${pct}%)`,
+          eurekaCount: active.eurekaCount,
+          glitchCount: active.glitchCount,
+          labPowered,
+          statusLabel: !facilities.hasResearchLab
+            ? 'Paused · Build Research Lab'
+            : !labPowered
+              ? 'Paused · Lab Unpowered'
+              : 'Reverse-Engineering Active',
+        };
+      })()
+    : null;
+
+  const unlockedSet = new Set<AlienBlueprintId>(alien.unlockedTechs);
+
+  const domains: Wave47AlienDomainGroupView[] = ALIEN_DOMAINS.map((domain) => {
+    const domainIds = ALIEN_BLUEPRINT_IDS.filter(
+      (id) => ALIEN_BLUEPRINT_CATALOG[id].domain === domain
+    );
+    const blueprints: Wave47AlienBlueprintView[] = domainIds.map((id) => {
+      const def = ALIEN_BLUEPRINT_CATALOG[id];
+      const isUnlocked = unlockedSet.has(id);
+      const isDecoding = activeDecoding?.blueprintId === id;
+      const status: 'locked' | 'decoding' | 'unlocked' = isUnlocked
+        ? 'unlocked'
+        : isDecoding
+          ? 'decoding'
+          : 'locked';
+
+      const decodeShortfall = findWave47Shortfall(
+        materials,
+        alien.salvage,
+        def.decodeMaterials,
+        def.decodeSalvage
+      );
+
+      let decodeDisabledReason: string | null = null;
+      if (campaignLocked) {
+        decodeDisabledReason = 'Campaign has ended.';
+      } else if (isUnlocked) {
+        decodeDisabledReason = 'Already decoded.';
+      } else if (isDecoding) {
+        decodeDisabledReason = 'Currently decoding in lab.';
+      } else if (activeDecoding !== null) {
+        decodeDisabledReason = `Lab busy decoding ${activeDecoding.blueprintName}.`;
+      } else if (!isEraUnlocked) {
+        decodeDisabledReason = `Unlocks on Day ${MIN_RAID_DISCOVERY_DAY} after Offensive Raid discovery.`;
+      } else if (!facilities.hasResearchLab) {
+        decodeDisabledReason = 'Build a Research Bench, Multi-Analyzer, or Fabrication Bench first.';
+      } else if (leadScientist.intellectual < def.requiredIntellectual) {
+        decodeDisabledReason = `Needs Scientist Intellectual ${def.requiredIntellectual} (best: ${leadScientist.intellectual}).`;
+      } else if (decodeShortfall.reason) {
+        decodeDisabledReason = decodeShortfall.reason;
+      }
+
+      const buildShortfall = findWave47Shortfall(
+        materials,
+        alien.salvage,
+        def.buildMaterials,
+        def.buildSalvage
+      );
+
+      const actionKind: 'forge' | 'build' | 'ascend' =
+        domain === 'weapons_armor'
+          ? 'forge'
+          : domain === 'xeno_android'
+            ? 'ascend'
+            : 'build';
+
+      let produceDisabledReason: string | null = null;
+      if (campaignLocked) {
+        produceDisabledReason = 'Campaign has ended.';
+      } else if (!isUnlocked) {
+        produceDisabledReason = `Decode ${def.name} first.`;
+      } else if (buildShortfall.reason) {
+        produceDisabledReason = buildShortfall.reason;
+      }
+
+      const builtOrCraftedCount =
+        domain === 'weapons_armor'
+          ? Math.max(0, Math.floor(alien.craftedEquipment[id as AlienEquipmentId] ?? 0))
+          : domain === 'xeno_android'
+            ? alien.androids.length
+            : domain === 'alien_transport'
+              ? Math.max(0, Math.floor(alien.builtTransports[id as AlienTransportId] ?? 0))
+              : Math.max(0, Math.floor(alien.builtCivics[id as AlienCivicId] ?? 0));
+
+      return {
+        id,
+        name: def.name,
+        domain,
+        domainLabel: WAVE47_ALIEN_DOMAIN_LABELS[domain],
+        summary: def.summary,
+        decodeDays: def.decodeDays,
+        requiredIntellectual: def.requiredIntellectual,
+        status,
+        statusLabel:
+          status === 'unlocked'
+            ? 'Decoded'
+            : status === 'decoding'
+              ? 'Decoding'
+              : `Locked · ${def.decodeDays}d`,
+        decodeCostLabel: formatWave47CostLabel(def.decodeMaterials, def.decodeSalvage),
+        buildCostLabel: formatWave47CostLabel(def.buildMaterials, def.buildSalvage),
+        statsSummary: formatWave47BlueprintStats(def),
+        builtOrCraftedCount,
+        canDecode: decodeDisabledReason === null,
+        decodeDisabledReason,
+        actionKind,
+        canProduce: actionKind !== 'ascend' && produceDisabledReason === null,
+        produceDisabledReason,
+      };
+    });
+
+    return {
+      domain,
+      label: WAVE47_ALIEN_DOMAIN_LABELS[domain],
+      unlockedCount: blueprints.filter((bp) => bp.status === 'unlocked').length,
+      totalCount: blueprints.length,
+      blueprints,
+    };
+  });
+
+  // Xeno-Android Ascension Roster & Ideoligion Reaction
+  const androidChassisDef = ALIEN_BLUEPRINT_CATALOG.xeno_android_chassis;
+  const androidChassisUnlocked = unlockedSet.has('xeno_android_chassis');
+  const androidChassisCostLabel = formatWave47CostLabel(
+    androidChassisDef.buildMaterials,
+    androidChassisDef.buildSalvage
+  );
+  const androidShortfall = findWave47Shortfall(
+    materials,
+    alien.salvage,
+    androidChassisDef.buildMaterials,
+    androidChassisDef.buildSalvage
+  );
+
+  const colonyPreviewReaction = evaluateAndroidIdeoligionReaction(colonyCreed, 'Colonist');
+  const colonyIdeoligionBadgeLabel = formatWave47IdeoligionBadge(
+    colonyPreviewReaction.stance,
+    colonyPreviewReaction.colonyMoraleDelta
+  );
+  const colonyIdeoligionSummary =
+    colonyPreviewReaction.stance === 'revered'
+      ? 'Machine & Singularity Cult reveres Xeno-Android ascension as sacred perfection (+14 morale, -5 tension), unlike Traditional Hearth Faith debates.'
+      : colonyPreviewReaction.stance === 'debated'
+        ? 'Traditional Hearth Faith sparks solemn moral debate over Xeno-Android bodies (-8 morale, +18 tension), unlike Machine/Singularity Cult reverence.'
+        : colonyPreviewReaction.stance === 'celebrated'
+          ? 'Transhumanist Order celebrates synthetic ascension (+10 morale), whereas Hearth Faith colonies debate its ethics.'
+          : 'Frontier Pragmatism greets ascension calmly (+3 morale); Machine/Singularity Cult reveres it (+14) while Hearth Faith debates it (-8).';
+
+  const ascendedIds = new Set(alien.androids.map((a) => a.colonistId));
+  const ascendedAndroids: Wave47AscendedAndroidView[] = alien.androids.map((a) => ({
+    colonistId: a.colonistId,
+    colonistName: sanitizeWave47PlainText(a.colonistName, 'Colonist', 24),
+    ascendedDay: a.ascendedDay,
+    ideoligionStance: a.ideoligionStance,
+    stanceBadgeLabel: formatWave47IdeoligionBadge(a.ideoligionStance, a.moraleImpact),
+    moraleImpact: a.moraleImpact,
+    perksLabel: 'Zero Bleeding · -70C to +80C · +28% Work & Combat',
+  }));
+
+  const livingColonists = Array.isArray(state?.pawns)
+    ? state.pawns
+        .filter((p) => p && p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId)
+        .sort((a, b) => String(a.name ?? a.id).localeCompare(String(b.name ?? b.id)))
+    : [];
+
+  const eligibleColonists: Wave47AndroidCandidateView[] = livingColonists.map((pawn) => {
+    const cleanName = sanitizeWave47PlainText(pawn.name, 'Colonist', 24);
+    const alreadyAscended = ascendedIds.has(pawn.id);
+    const reaction = evaluateAndroidIdeoligionReaction(colonyCreed, cleanName);
+    const stanceBadgeLabel = formatWave47IdeoligionBadge(
+      reaction.stance,
+      reaction.colonyMoraleDelta
+    );
+
+    let disabledReason: string | null = null;
+    if (campaignLocked) {
+      disabledReason = 'Campaign has ended.';
+    } else if (alreadyAscended) {
+      disabledReason = 'Already inhabits a Xeno-Android chassis.';
+    } else if (!androidChassisUnlocked) {
+      disabledReason = 'Decode Xeno-Android Chassis in the lab first.';
+    } else if (!facilities.hasMedicalOrCyberLab) {
+      disabledReason = 'Requires a built Cybernetics, Research, Drug Lab, or Medical Bed.';
+    } else if (alien.androids.length >= MAX_ANDROIDS) {
+      disabledReason = `Maximum ${MAX_ANDROIDS} Xeno-Androids reached.`;
+    } else if (androidShortfall.reason) {
+      disabledReason = androidShortfall.reason;
+    }
+
+    return {
+      pawnId: pawn.id,
+      name: cleanName,
+      intellectual: Math.max(0, Math.floor(pawn.skills?.intellectual ?? 0)),
+      mood: Math.max(0, Math.min(100, Math.round(pawn.mood ?? 70))),
+      alreadyAscended,
+      ideoligionReaction: reaction,
+      stanceBadgeLabel,
+      canAscend: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  const recentChronicle = alien.chronicle
+    .slice(-4)
+    .reverse()
+    .map((entry) => ({
+      day: Math.max(1, Math.floor(entry.day)),
+      kindLabel: WAVE47_CHRONICLE_KIND_LABELS[entry.kind] ?? 'Xeno Lab Log',
+      text: sanitizeWave47PlainText(entry.text, 'Xeno-Decoding Lab activity logged.', 160),
+    }));
+
+  return {
+    day,
+    unlockDay: MIN_RAID_DISCOVERY_DAY,
+    isEraUnlocked,
+    fromLiveExpansion,
+    civEra: modifiers.civEra,
+    civEraLabel: WAVE47_CIV_ERA_LABELS[modifiers.civEra],
+    hasResearchLab: facilities.hasResearchLab,
+    labPowered,
+    hasMedicalOrCyberLab: facilities.hasMedicalOrCyberLab,
+    leadScientistName: leadScientist.name,
+    leadScientistIntellectual: leadScientist.intellectual,
+    colonyMaterials: materials,
+    totalSalvageCount,
+    totalRaidsDiscovered: alien.totalRaidsDiscovered,
+    unlockedCount: alien.unlockedTechs.length,
+    totalBlueprints: ALIEN_BLUEPRINT_IDS.length,
+    salvageVault,
+    provenanceNotice,
+    provenanceRecords,
+    activeDecoding,
+    domains,
+    androidChassisUnlocked,
+    androidChassisCostLabel,
+    colonyCreedLabel: colonyPreviewReaction.creedLabel,
+    colonyIdeoligionStance: colonyPreviewReaction.stance,
+    colonyIdeoligionBadgeLabel,
+    colonyIdeoligionSummary,
+    maxAndroids: MAX_ANDROIDS,
+    ascendedAndroids,
+    eligibleColonists,
+    modifiers,
+    aiMindDigest: sanitizeWave47PlainText(buildAlienAscensionAiMindDigest(alien), '', 200),
+    recentChronicle,
+  };
+}
+
+/**
+ * Paid zero-freebie UI action to begin multi-day Xeno-Decoding Lab reverse-engineering.
+ * Validates all gates & real colony Steel/Silver/Components + Alien Salvage before
+ * performing an atomic deduction and compact persistence update.
+ */
+export function executeWave47StartXenoDecodingAction(
+  state: GameState,
+  techId: AlienBlueprintId
+): Wave47AlienActionResult {
+  if (state?.gameOver || state?.victory) {
+    return { ok: false, message: 'Campaign has ended.' };
+  }
+  if (!(techId in ALIEN_BLUEPRINT_CATALOG)) {
+    return { ok: false, message: 'Unknown alien blueprint requested.' };
+  }
+
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const { alien } = readWave47AlienAscensionReadOnly(state);
+  const facilities = scanWave47ColonyFacilitiesReadOnly(state);
+  const leadScientist = getWave47LeadScientistReadOnly(state);
+  const materials = readWave47ColonyMaterials(state);
+
+  const res = startXenoDecoding(alien, techId, {
+    day,
+    hasResearchLab: facilities.hasResearchLab,
+    scientistName: leadScientist.name,
+    scientistIntellectual: leadScientist.intellectual,
+    materials,
+  });
+
+  if (!res.ok) {
+    const def = ALIEN_BLUEPRINT_CATALOG[techId];
+    const shortfall = findWave47Shortfall(
+      materials,
+      alien.salvage,
+      def.decodeMaterials,
+      def.decodeSalvage
+    );
+    return {
+      ok: false,
+      message:
+        res.missingMaterials || res.missingSalvage
+          ? `${shortfall.reason ?? 'Insufficient materials or alien salvage'} to decode ${def.name}.`
+          : sanitizeWave47PlainText(res.reason, `Unable to start decoding ${def.name}.`, 160),
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+    };
+  }
+
+  applyWave47ColonyMaterials(state, materials);
+  writeWave47AlienAscensionState(state, alien);
+  return {
+    ok: true,
+    message: sanitizeWave47PlainText(
+      res.chronicleLine ?? res.reason,
+      `Started Xeno-Decoding for ${ALIEN_BLUEPRINT_CATALOG[techId].name}.`,
+      160
+    ),
+  };
+}
+
+/**
+ * Paid zero-freebie UI action to forge a decoded Alien Weapon or Adaptive Phase Exo-Armor.
+ */
+export function executeWave47ForgeAlienGearAction(
+  state: GameState,
+  itemId: AlienEquipmentId
+): Wave47AlienActionResult {
+  if (state?.gameOver || state?.victory) {
+    return { ok: false, message: 'Campaign has ended.' };
+  }
+  if (!(ALIEN_EQUIPMENT_IDS as readonly string[]).includes(itemId)) {
+    return { ok: false, message: 'Unknown alien arsenal blueprint requested.' };
+  }
+
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const { alien } = readWave47AlienAscensionReadOnly(state);
+  const materials = readWave47ColonyMaterials(state);
+  const builderName = getWave47LeadEngineerNameReadOnly(state, 'Master Armorer');
+
+  const res = craftAlienEquipment(alien, itemId, {
+    day,
+    materials,
+    builderName,
+  });
+
+  if (!res.ok) {
+    const def = ALIEN_BLUEPRINT_CATALOG[itemId];
+    const shortfall = findWave47Shortfall(
+      materials,
+      alien.salvage,
+      def.buildMaterials,
+      def.buildSalvage
+    );
+    return {
+      ok: false,
+      message:
+        res.missingMaterials || res.missingSalvage
+          ? `${shortfall.reason ?? 'Insufficient materials or alien salvage'} to forge ${def.name}.`
+          : sanitizeWave47PlainText(res.reason, `Unable to forge ${def.name}.`, 160),
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+    };
+  }
+
+  applyWave47ColonyMaterials(state, materials);
+  writeWave47AlienAscensionState(state, alien);
+  return {
+    ok: true,
+    message: sanitizeWave47PlainText(
+      res.chronicleLine ?? res.reason,
+      `Forged ${ALIEN_BLUEPRINT_CATALOG[itemId].name}.`,
+      160
+    ),
+    craftedCount: alien.craftedEquipment[itemId],
+  };
+}
+
+/**
+ * Paid zero-freebie UI action to ascend an eligible living colonist into a Xeno-Android Chassis
+ * with Ideoligion cultural reaction, bleeding/infection immunity, and +28% efficiency.
+ */
+export function executeWave47AscendAndroidAction(
+  state: GameState,
+  pawnId: string
+): Wave47AlienActionResult {
+  if (state?.gameOver || state?.victory) {
+    return {
+      ok: false,
+      message: 'Campaign has ended.',
+      android: null,
+      ideoligionReaction: null,
+    };
+  }
+
+  const pawn = Array.isArray(state?.pawns)
+    ? state.pawns.find(
+        (p) => p && p.id === pawnId && p.faction === 'colony' && !p.dead && !p.awayOnExpeditionId
+      )
+    : undefined;
+  if (!pawn) {
+    return {
+      ok: false,
+      message: 'Selected colonist is not available at the settlement for Xeno-Android Ascension.',
+      android: null,
+      ideoligionReaction: null,
+    };
+  }
+
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const { alien } = readWave47AlienAscensionReadOnly(state);
+  const facilities = scanWave47ColonyFacilitiesReadOnly(state);
+  const materials = readWave47ColonyMaterials(state);
+  const colonyCreed = readWave47ColonyCreedReadOnly(state);
+
+  const res = ascendColonistToAndroid(alien, {
+    colonistId: pawn.id,
+    colonistName: pawn.name,
+    day,
+    hasMedicalOrCyberLab: facilities.hasMedicalOrCyberLab,
+    materials,
+    colonyCreed,
+  });
+
+  if (!res.ok || !res.android) {
+    const def = ALIEN_BLUEPRINT_CATALOG.xeno_android_chassis;
+    const shortfall = findWave47Shortfall(
+      materials,
+      alien.salvage,
+      def.buildMaterials,
+      def.buildSalvage
+    );
+    return {
+      ok: false,
+      message:
+        res.missingMaterials || res.missingSalvage
+          ? `${shortfall.reason ?? 'Insufficient materials or alien salvage'} for Xeno-Android Ascension.`
+          : sanitizeWave47PlainText(res.reason, 'Unable to perform Xeno-Android Ascension.', 160),
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+      android: null,
+      ideoligionReaction: null,
+    };
+  }
+
+  applyWave47ColonyMaterials(state, materials);
+  pawn.bleeding = 0;
+  pawn.illness = null;
+  pawn.hasBionic = true;
+  pawn.epithet = 'Xeno-Android';
+  if (res.ideoligionReaction) {
+    const moodDelta = Math.max(-10, Math.min(12, res.ideoligionReaction.colonyMoraleDelta));
+    for (const p of state.pawns ?? []) {
+      if (p && p.faction === 'colony' && !p.dead) {
+        p.mood = Math.max(15, Math.min(100, (p.mood ?? 70) + moodDelta));
+      }
+    }
+  }
+  writeWave47AlienAscensionState(state, alien);
+
+  return {
+    ok: true,
+    message: sanitizeWave47PlainText(
+      res.chronicleLine ?? res.reason,
+      `${res.android.colonistName} ascended into a Xeno-Android chassis.`,
+      200
+    ),
+    android: res.android,
+    ideoligionReaction: res.ideoligionReaction,
+  };
+}
+
+/**
+ * Paid zero-freebie UI action to build a decoded Alien Transport or Alien Civic Marvel.
+ */
+export function executeWave47BuildAlienStructureAction(
+  state: GameState,
+  structureId: AlienTransportId | AlienCivicId
+): Wave47AlienActionResult {
+  if (state?.gameOver || state?.victory) {
+    return { ok: false, message: 'Campaign has ended.' };
+  }
+
+  const isTransport = (ALIEN_TRANSPORT_IDS as readonly string[]).includes(structureId);
+  const isCivic = (ALIEN_CIVIC_IDS as readonly string[]).includes(structureId);
+  if (!isTransport && !isCivic) {
+    return { ok: false, message: 'Unknown alien structure blueprint requested.' };
+  }
+
+  const day = Math.max(1, Math.floor(state?.day ?? 1));
+  const { alien } = readWave47AlienAscensionReadOnly(state);
+  const materials = readWave47ColonyMaterials(state);
+  const builderName = getWave47LeadEngineerNameReadOnly(
+    state,
+    isTransport ? 'Chief Engineer' : 'Master Architect'
+  );
+
+  const res = isTransport
+    ? constructAlienTransport(alien, structureId as AlienTransportId, {
+        day,
+        materials,
+        builderName,
+      })
+    : constructAlienCivicMarvel(alien, structureId as AlienCivicId, {
+        day,
+        materials,
+        builderName,
+      });
+
+  if (!res.ok) {
+    const def = ALIEN_BLUEPRINT_CATALOG[structureId];
+    const shortfall = findWave47Shortfall(
+      materials,
+      alien.salvage,
+      def.buildMaterials,
+      def.buildSalvage
+    );
+    return {
+      ok: false,
+      message:
+        res.missingMaterials || res.missingSalvage
+          ? `${shortfall.reason ?? 'Insufficient materials or alien salvage'} to build ${def.name}.`
+          : sanitizeWave47PlainText(res.reason, `Unable to build ${def.name}.`, 160),
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+    };
+  }
+
+  applyWave47ColonyMaterials(state, materials);
+  writeWave47AlienAscensionState(state, alien);
+  const builtCount = isTransport
+    ? alien.builtTransports[structureId as AlienTransportId]
+    : alien.builtCivics[structureId as AlienCivicId];
+
+  return {
+    ok: true,
+    message: sanitizeWave47PlainText(
+      res.chronicleLine ?? res.reason,
+      `Constructed ${ALIEN_BLUEPRINT_CATALOG[structureId].name}.`,
+      160
+    ),
+    builtCount,
+  };
+}
+
+export interface Wave47AlienLabSectionProps {
+  vm: Wave47AlienLabViewModel;
+  feedback: { ok: boolean; text: string } | null;
+  onStartDecoding: (techId: AlienBlueprintId) => void;
+  onForgeGear: (itemId: AlienEquipmentId) => void;
+  onAscendAndroid: (pawnId: string) => void;
+  onBuildStructure: (structureId: AlienTransportId | AlienCivicId) => void;
+}
+
+export const Wave47AlienLabSection: React.FC<Wave47AlienLabSectionProps> = ({
+  vm,
+  feedback,
+  onStartDecoding,
+  onForgeGear,
+  onAscendAndroid,
+  onBuildStructure,
+}) => {
+  const stanceBadgeClasses = (stance: IdeoligionReactionStance): string => {
+    if (stance === 'revered') {
+      return 'bg-[#152B2B] border-[#5CE1E6]/55 text-[#8EEFF2]';
+    }
+    if (stance === 'celebrated') {
+      return 'bg-[#182536] border-[#65B5CE]/55 text-[#9EE3FA]';
+    }
+    if (stance === 'debated') {
+      return 'bg-[#2E2119] border-[#F1A543]/55 text-[#F5BE6B]';
+    }
+    return 'bg-[#1D2A2E] border-[#AEC0C1]/35 text-[#D7E0DF]';
+  };
+
+  return (
+    <div data-testid="wave47-alien-lab-panel" className="space-y-3 pt-1 min-w-0">
+      {feedback && (
+        <div
+          data-testid="wave47-alien-lab-feedback"
+          className={`rounded-xl px-3 py-2 text-xs font-semibold border break-words ${
+            feedback.ok
+              ? 'bg-[#182923] border-[#71BD88]/50 text-[#9BE3B2]'
+              : 'bg-[#2A1E20] border-[#E56358]/50 text-[#F08076]'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* ================================================================ */}
+      {/* CARD 1: ALIEN SALVAGE VAULT & OFFENSIVE RAID PROVENANCE          */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave47-salvage-vault-card"
+        className="rim-panel rounded-2xl border border-[#5CE1E6]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#16272B] border border-[#5CE1E6]/45 flex items-center justify-center text-[#5CE1E6] shrink-0">
+              <Sparkles className="w-4 h-4" aria-hidden />
+            </div>
+            <div className="min-w-0">
+              <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                Alien Salvage Vault
+              </h3>
+              <p className="text-[11px] text-[#AEC0C1] break-words">
+                {vm.provenanceNotice}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto shrink-0">
+            <span className="px-2.5 py-1 rounded-lg bg-[#1A2632] border border-[#A799D6]/45 text-[11px] font-bold text-[#C9BEF0]">
+              {vm.civEraLabel}
+            </span>
+            <span className="px-2.5 py-1 rounded-lg bg-[#16272B] border border-[#5CE1E6]/45 text-[11px] font-bold text-[#8EEFF2] rf-nums">
+              {vm.totalSalvageCount} Relics
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 min-w-0">
+          {vm.salvageVault.map((artifact) => (
+            <div
+              key={artifact.id}
+              data-testid={`wave47-salvage-${artifact.id}`}
+              className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 flex flex-col justify-between gap-1.5 min-w-0"
+            >
+              <div className="flex items-start justify-between gap-1.5 min-w-0">
+                <span className="text-xs font-bold text-[#F1EDE2] leading-tight break-words">
+                  {artifact.label}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-xs font-extrabold rf-nums shrink-0 ${
+                    artifact.count > 0
+                      ? 'bg-[#5CE1E6]/20 text-[#8EEFF2] border border-[#5CE1E6]/40'
+                      : 'bg-[#26363B] text-[#9EB4B5]'
+                  }`}
+                >
+                  {artifact.count}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                {artifact.description}
+              </p>
+              <div className="text-[10px] font-semibold text-[#E8AD55] break-words">
+                {artifact.provenanceHint} · Not sold by merchants
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div
+          data-testid="wave47-raid-provenance"
+          className="rounded-xl bg-[#11191C] border border-[#5CE1E6]/20 p-2.5 space-y-1.5 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+            <span className="text-[11px] font-bold uppercase tracking-wide text-[#8EEFF2]">
+              Offensive Raid Crash Journey Provenance
+            </span>
+            <span className="text-[11px] text-[#AEC0C1] rf-nums">
+              {vm.totalRaidsDiscovered} Vault Breach{vm.totalRaidsDiscovered === 1 ? '' : 'es'} Logged
+            </span>
+          </div>
+          {vm.provenanceRecords.length > 0 ? (
+            <div className="space-y-1">
+              {vm.provenanceRecords.map((rec, idx) => (
+                <div
+                  key={`${rec.raidDay}-${rec.sourceFaction}-${idx}`}
+                  className="text-[11px] text-[#D7E0DF] leading-snug break-words"
+                >
+                  <span className="text-[#5CE1E6] font-semibold rf-nums">Day {rec.raidDay}</span> ·{' '}
+                  <span className="text-[#E8AD55] font-semibold">{rec.sourceFaction}</span>:{' '}
+                  {rec.chronicleLine}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+              {vm.isEraUnlocked
+                ? 'No rival vaults breached yet. Launch victorious Offensive Raids against rival strongholds to uncover scorched Alien Crash Journey relics. Ordinary merchants never carry alien salvage.'
+                : `Offensive Raid Crash Journey discoveries unlock on Day ${vm.unlockDay} (currently Day ${vm.day}). Ordinary merchants never carry alien salvage.`}
+            </p>
+          )}
+        </div>
+      </section>
+
+      {/* ================================================================ */}
+      {/* CARD 2: XENO-DECODING LAB (ACTIVE PROGRESS + 4 ALIEN DOMAINS)    */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave47-xeno-decoding-card"
+        className="rim-panel rounded-2xl border border-[#A799D6]/40 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#272238] border border-[#A799D6]/50 flex items-center justify-center text-[#C9BEF0] shrink-0">
+              <Cpu className="w-4 h-4" aria-hidden />
+            </div>
+            <div className="min-w-0">
+              <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                Xeno-Decoding Lab
+              </h3>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+                Lead Scientist: {vm.leadScientistName} (Int {vm.leadScientistIntellectual}) ·{' '}
+                {vm.unlockedCount}/{vm.totalBlueprints} Decoded · Reserves: {vm.colonyMaterials.steel} Steel,{' '}
+                {vm.colonyMaterials.silver} Silver, {vm.colonyMaterials.component} Comp
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`inline-flex items-center gap-1 self-start sm:self-auto px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 border ${
+              vm.hasResearchLab && vm.labPowered
+                ? 'bg-[#182923] border-[#71BD88]/45 text-[#9BE3B2]'
+                : vm.hasResearchLab
+                  ? 'bg-[#2E2419] border-[#F1A543]/45 text-[#F5BE6B]'
+                  : 'bg-[#2A1E20] border-[#E56358]/45 text-[#F08076]'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5" aria-hidden />
+            {vm.hasResearchLab
+              ? vm.labPowered
+                ? 'Lab Online'
+                : 'Lab Unpowered'
+              : 'Build Research Bench'}
+          </span>
+        </div>
+
+        {/* Active Reverse-Engineering Progress Bar */}
+        <div
+          data-testid="wave47-active-decoding-banner"
+          className="rounded-xl bg-[#151E22] border border-[#A799D6]/35 p-3 space-y-2 min-w-0"
+        >
+          {vm.activeDecoding ? (
+            <>
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-bold text-[#F1EDE2] break-words">
+                      Decoding: {vm.activeDecoding.blueprintName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#272238] border border-[#A799D6]/45 text-[10px] font-bold text-[#C9BEF0]">
+                      {vm.activeDecoding.domainLabel}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+                    {vm.activeDecoding.scientistName} · {vm.activeDecoding.statusLabel} · Eurekas:{' '}
+                    {vm.activeDecoding.eurekaCount} · Glitches: {vm.activeDecoding.glitchCount}
+                  </div>
+                </div>
+                <span className="text-xs font-extrabold text-[#C9BEF0] rf-nums shrink-0">
+                  {vm.activeDecoding.progressText}
+                </span>
+              </div>
+              <div className="w-full h-2.5 rounded-full bg-[#11191C] border border-[#A799D6]/30 overflow-hidden">
+                <div
+                  data-testid="wave47-active-decoding-bar"
+                  className="h-full rounded-full bg-gradient-to-r from-[#5CE1E6] to-[#A799D6] transition-all"
+                  style={{ width: `${vm.activeDecoding.progressPct}%` }}
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="text-xs font-semibold text-[#D7E0DF] break-words">
+                  Reverse-Engineering Bench Idle — Select a blueprint below to commit salvage and begin decoding.
+                </span>
+                <span className="text-[11px] font-bold text-[#9EB4B5] rf-nums shrink-0">0%</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-[#11191C] border border-white/10 overflow-hidden">
+                <div
+                  data-testid="wave47-active-decoding-bar"
+                  className="h-full rounded-full bg-[#A799D6]/40"
+                  style={{ width: '0%' }}
+                />
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* 4 Alien Domains */}
+        <div className="space-y-3 min-w-0">
+          {vm.domains.map((group) => (
+            <div
+              key={group.domain}
+              data-testid={`wave47-domain-${group.domain}`}
+              className="rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-2 min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <h4 className="rim-display text-xs sm:text-sm font-bold text-[#F1EDE2] break-words">
+                  {group.label}
+                </h4>
+                <span className="text-[11px] font-bold text-[#8EEFF2] rf-nums shrink-0">
+                  {group.unlockedCount}/{group.totalCount} Decoded
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                {group.blueprints.map((bp) => (
+                  <div
+                    key={bp.id}
+                    data-testid={`wave47-blueprint-${bp.id}`}
+                    className={`rounded-xl border p-2.5 flex flex-col justify-between gap-2 min-w-0 ${
+                      bp.status === 'unlocked'
+                        ? 'bg-[#172821] border-[#71BD88]/45'
+                        : bp.status === 'decoding'
+                          ? 'bg-[#221F30] border-[#A799D6]/60'
+                          : 'bg-[#151E22] border-white/10'
+                    }`}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-start justify-between gap-1.5 min-w-0">
+                        <span className="text-xs font-bold text-[#F1EDE2] break-words">
+                          {bp.name}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                            bp.status === 'unlocked'
+                              ? 'bg-[#71BD88]/20 text-[#9BE3B2]'
+                              : bp.status === 'decoding'
+                                ? 'bg-[#A799D6]/25 text-[#C9BEF0]'
+                                : 'bg-[#26363B] text-[#AEC0C1]'
+                          }`}
+                        >
+                          {bp.statusLabel}
+                        </span>
+                      </div>
+
+                      <p className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                        {bp.summary}
+                      </p>
+
+                      <div className="rounded-lg bg-[#11191C] border border-white/10 px-2 py-1 text-[11px] font-semibold text-[#8EEFF2] break-words">
+                        {bp.statsSummary}
+                      </div>
+
+                      <div className="text-[11px] text-[#D7E0DF] rf-nums break-words">
+                        {bp.status === 'unlocked' ? (
+                          <>
+                            <span className="text-[#E8AD55] font-semibold">
+                              {bp.actionKind === 'forge'
+                                ? 'Forge Cost:'
+                                : bp.actionKind === 'ascend'
+                                  ? 'Ascension Cost:'
+                                  : 'Build Cost:'}
+                            </span>{' '}
+                            {bp.buildCostLabel}
+                            {bp.builtOrCraftedCount > 0 && (
+                              <span className="ml-1.5 text-[#9BE3B2] font-bold">
+                                · Built: {bp.builtOrCraftedCount}
+                              </span>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-[#C9BEF0] font-semibold">
+                              Decode ({bp.decodeDays}d · Int {bp.requiredIntellectual}):
+                            </span>{' '}
+                            {bp.decodeCostLabel}
+                          </>
+                        )}
+                      </div>
+
+                      {bp.status !== 'unlocked' && bp.decodeDisabledReason && (
+                        <div className="text-[10px] text-[#F1A543] break-words">
+                          {bp.decodeDisabledReason}
+                        </div>
+                      )}
+                      {bp.status === 'unlocked' &&
+                        bp.actionKind !== 'ascend' &&
+                        bp.produceDisabledReason && (
+                          <div className="text-[10px] text-[#F1A543] break-words">
+                            {bp.produceDisabledReason}
+                          </div>
+                        )}
+                    </div>
+
+                    {bp.status !== 'unlocked' ? (
+                      <button
+                        type="button"
+                        data-testid={`wave47-decode-btn-${bp.id}`}
+                        disabled={!bp.canDecode}
+                        title={bp.decodeDisabledReason ?? `Decode ${bp.name}`}
+                        onClick={() => onStartDecoding(bp.id)}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold transition disabled:opacity-45 disabled:text-slate-400"
+                      >
+                        {bp.status === 'decoding'
+                          ? 'Decoding In Progress'
+                          : bp.canDecode
+                            ? `Decode ${bp.name} (${bp.decodeDays}d)`
+                            : 'Decode Locked'}
+                      </button>
+                    ) : bp.actionKind === 'forge' ? (
+                      <button
+                        type="button"
+                        data-testid={`wave47-forge-btn-${bp.id}`}
+                        disabled={!bp.canProduce}
+                        title={bp.produceDisabledReason ?? `Forge ${bp.name}`}
+                        onClick={() => onForgeGear(bp.id as AlienEquipmentId)}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold transition disabled:opacity-45 disabled:text-slate-400"
+                      >
+                        {bp.canProduce ? `Forge ${bp.name}` : 'Forge Locked'}
+                      </button>
+                    ) : bp.actionKind === 'build' ? (
+                      <button
+                        type="button"
+                        data-testid={`wave47-build-btn-${bp.id}`}
+                        disabled={!bp.canProduce}
+                        title={bp.produceDisabledReason ?? `Build ${bp.name}`}
+                        onClick={() =>
+                          onBuildStructure(bp.id as AlienTransportId | AlienCivicId)
+                        }
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold text-[#F1EDE2] transition disabled:opacity-45 disabled:text-slate-400"
+                      >
+                        {bp.canProduce ? `Build ${bp.name}` : 'Build Locked'}
+                      </button>
+                    ) : (
+                      <div className="rounded-xl bg-[#182923] border border-[#71BD88]/45 px-3 py-2 text-center text-xs font-bold text-[#9BE3B2]">
+                        Decoded · Ascend Colonists Below
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* ================================================================ */}
+      {/* CARD 3: XENO-ANDROID ASCENSION ROSTER & IDEOLIGION REACTION      */}
+      {/* ================================================================ */}
+      <section
+        data-testid="wave47-android-roster-card"
+        className="rim-panel rounded-2xl border border-[#71BD88]/35 p-3.5 space-y-3 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#182923] border border-[#71BD88]/45 flex items-center justify-center text-[#9BE3B2] shrink-0">
+              <Bot className="w-4 h-4" aria-hidden />
+            </div>
+            <div className="min-w-0">
+              <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] break-words">
+                Xeno-Android Ascension Roster
+              </h3>
+              <p className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+                Active Androids: {vm.ascendedAndroids.length}/{vm.maxAndroids} · Cost:{' '}
+                {vm.androidChassisCostLabel}
+              </p>
+            </div>
+          </div>
+
+          <span
+            data-testid="wave47-ideoligion-reaction-badge"
+            className={`inline-flex items-center self-start sm:self-auto px-2.5 py-1 rounded-lg text-[11px] font-bold border shrink-0 ${stanceBadgeClasses(vm.colonyIdeoligionStance)}`}
+          >
+            {vm.colonyIdeoligionBadgeLabel}
+          </span>
+        </div>
+
+        <p className="text-[11px] text-[#D7E0DF] leading-snug rounded-xl bg-[#151E22] border border-white/10 px-3 py-2 break-words">
+          {vm.colonyIdeoligionSummary}
+        </p>
+
+        {vm.ascendedAndroids.length > 0 && (
+          <div
+            data-testid="wave47-ascended-androids-list"
+            className="space-y-1.5 min-w-0"
+          >
+            <div className="text-[11px] font-bold uppercase tracking-wide text-[#9BE3B2]">
+              Ascended Xeno-Androids
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+              {vm.ascendedAndroids.map((android) => (
+                <div
+                  key={android.colonistId}
+                  className="rounded-xl bg-[#172821] border border-[#71BD88]/40 p-2.5 space-y-1 min-w-0"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="text-xs font-bold text-[#F1EDE2]">
+                      {android.colonistName}
+                    </span>
+                    <span className="text-[10px] font-bold text-[#9BE3B2] rf-nums">
+                      Ascended Day {android.ascendedDay}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#8EEFF2]">{android.perksLabel}</div>
+                  <span
+                    className={`inline-flex px-2 py-0.5 rounded text-[10px] font-bold border ${stanceBadgeClasses(android.ideoligionStance)}`}
+                  >
+                    {android.stanceBadgeLabel}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-2 min-w-0">
+          <div className="text-[11px] font-bold uppercase tracking-wide text-[#AEC0C1]">
+            Eligible Colonists
+          </div>
+          {vm.eligibleColonists.length === 0 ? (
+            <div className="rounded-xl bg-[#151E22] border border-white/10 px-3 py-2.5 text-xs text-[#AEC0C1]">
+              No eligible living colonists are currently at the settlement.
+            </div>
+          ) : (
+            vm.eligibleColonists.map((candidate) => (
+              <div
+                key={candidate.pawnId}
+                data-testid={`wave47-android-candidate-${candidate.pawnId}`}
+                className="rounded-xl bg-[#151E22] border border-white/10 p-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-xs font-bold text-[#F1EDE2]">{candidate.name}</span>
+                    <span className="text-[11px] text-[#AEC0C1] rf-nums">
+                      Int {candidate.intellectual} · Mood {candidate.mood}%
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`inline-flex px-2 py-0.5 rounded text-[10px] font-bold border ${stanceBadgeClasses(candidate.ideoligionReaction.stance)}`}
+                    >
+                      {candidate.stanceBadgeLabel}
+                    </span>
+                    {candidate.disabledReason && !candidate.alreadyAscended && (
+                      <span className="text-[10px] text-[#F1A543] break-words">
+                        {candidate.disabledReason}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid={`wave47-ascend-btn-${candidate.pawnId}`}
+                  disabled={!candidate.canAscend}
+                  title={candidate.disabledReason ?? `Ascend ${candidate.name} to Xeno-Android`}
+                  onClick={() => onAscendAndroid(candidate.pawnId)}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl rim-btn-brass text-xs font-bold shrink-0 transition disabled:opacity-45 disabled:text-slate-400"
+                >
+                  {candidate.alreadyAscended
+                    ? 'Ascended'
+                    : candidate.canAscend
+                      ? 'Ascend to Xeno-Android'
+                      : 'Ascend Locked'}
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+
+        {vm.recentChronicle.length > 0 && (
+          <div
+            data-testid="wave47-alien-chronicle"
+            className="rounded-xl bg-[#11191C] border border-white/10 p-2.5 space-y-1 min-w-0"
+          >
+            <div className="text-[11px] font-bold uppercase tracking-wide text-[#AEC0C1]">
+              Recent Xeno-Decoding &amp; Ascension Log
+            </div>
+            {vm.recentChronicle.map((entry, idx) => (
+              <div
+                key={`${entry.day}-${idx}`}
+                className="text-[11px] text-[#D7E0DF] leading-snug break-words"
+              >
+                <span className="text-[#5CE1E6] font-semibold rf-nums">Day {entry.day}</span> ·{' '}
+                <span className="text-[#E8AD55] font-semibold">{entry.kindLabel}:</span>{' '}
+                {entry.text}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
 
 function getTechName(id: TechId): string {
   return TECH_TREE.find((t) => t.id === id)?.name ?? id;

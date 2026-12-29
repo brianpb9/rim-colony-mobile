@@ -114,4 +114,5 @@ try {
   process.exitCode = 1;
 } finally {
   await rm(outFile, { force: true }).catch(() => {});
+  process.exit(process.exitCode ?? 0);
 }

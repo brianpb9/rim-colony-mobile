@@ -30,6 +30,21 @@ import type { MortalChoiceRecord } from '../game/combat/tacticalMedicine17';
 import { listTrackedItems, type TrackedItem } from '../game/production/itemLineage';
 import { peekPawnPsychology } from '../game/social/social';
 import type { SocietyLegacy16State } from '../game/social/societyLegacy16';
+import {
+  STORYTELLER_PERSONA_LABELS,
+  STORYTELLER_RESOURCE_KEYS,
+  STORYTELLER_RESOURCE_LABELS,
+  checkResourceShortfall,
+  deserializeDynamicStoryteller,
+  getActiveEventChoices,
+  getStorytellerActiveModifiers,
+  resolveStorytellerEvent,
+  serializeDynamicStoryteller,
+  type DynamicStorytellerState,
+  type StorytellerResolutionResult,
+  type StorytellerResourceMap,
+  type StorytellerResourcePool,
+} from '../game/systems/dynamicStoryteller';
 import type { EventHistoryEntry, GameState, Pawn, StructureType } from '../game/types';
 import { newsOf, newsTopics } from '../game/world/campNews';
 import type {
@@ -84,6 +99,48 @@ export interface LiveDramaSummary {
   autopilotActive: boolean;
 }
 
+export interface Wave47StorytellerChoiceChipView {
+  id: string;
+  label: string;
+  description: string;
+  costLabel: string;
+  affordable: boolean;
+  shortfallText: string | null;
+  moraleDelta: number;
+  tensionDelta: number;
+  diplomacyDelta: number;
+}
+
+export interface Wave47StorytellerRibbonViewModel {
+  available: boolean;
+  mode: 'none' | 'pending_banner' | 'resolved_headline';
+  autopilotActive: boolean;
+  personaLabel: string;
+  colonyTension: number;
+  eventsResolved: number;
+  activeRumorsCount: number;
+  activeRumorFactions: string[];
+  pendingEvent: {
+    eventId: string;
+    title: string;
+    summary: string;
+    severity: 'low' | 'medium' | 'high';
+    triggeredDay: number;
+    expiresOnDay: number;
+    subjectName: string;
+    factionName: string;
+    choices: Wave47StorytellerChoiceChipView[];
+  } | null;
+  latestResolved: {
+    day: number;
+    title: string;
+    summary: string;
+    headline: string;
+  } | null;
+  tickerHeadline: string | null;
+  tickerDetail: string | null;
+}
+
 interface OptionalRuntimeCouncilEntry {
   id?: string;
   at?: number;
@@ -106,6 +163,18 @@ type StateWithOptionalSubsystems = GameState & {
   phoneBrain?: {
     councilFeed?: OptionalRuntimeCouncilEntry[];
   };
+  livingExpansion?: {
+    version?: number;
+    lastExpansionDay?: number;
+    storyteller?: unknown;
+    ideoligion?: {
+      matriarch?: {
+        standing?: number;
+      };
+    };
+    [key: string]: unknown;
+  };
+  wave47Storyteller?: unknown;
 };
 
 const DISTRICT_FOCUS_LABELS: Record<DistrictFocus, string> = {
@@ -938,6 +1007,50 @@ function collectDramaEntries(
       source: 'event_history',
     });
   }
+
+  // 7. Wave 47 Dynamic Storyteller Surprise Events (pure passive read — zero mutation)
+  const storytellerState = decodeStorytellerPassive(state);
+  if (storytellerState) {
+    if (storytellerState.activeEvent) {
+      const ev = storytellerState.activeEvent;
+      const cleanTitle = sanitizeLiveDramaText(ev.title.replace(/_/g, ' '), 72);
+      const cleanSummary = sanitizeLiveDramaText(ev.summary.replace(/_/g, ' '), 130);
+      out.push({
+        id: `drama-storyteller-active-${ev.eventId}`,
+        category: 'drama',
+        badge: 'Surprise',
+        headline: sanitizeLiveDramaText(`Surprise Event · ${cleanTitle}`, 92),
+        detail: cleanSummary,
+        tone: ev.severity === 'high' ? 'danger' : 'warn',
+        day: clampDay(ev.triggeredDay, state.day),
+        simTime:
+          ev.triggeredDay === state.day
+            ? state.gameTime + 0.35
+            : dayToSimTime(state, ev.triggeredDay, 16.5),
+        followTarget: null,
+        source: 'dynamic_storyteller',
+      });
+    }
+    const recentChronicle = storytellerState.chronicle.slice(-3);
+    for (let i = 0; i < recentChronicle.length; i++) {
+      const item = recentChronicle[i];
+      const cleanTitle = sanitizeLiveDramaText(item.title.replace(/_/g, ' '), 72);
+      const cleanSummary = sanitizeLiveDramaText(item.summary.replace(/_/g, ' '), 130);
+      if (!cleanTitle) continue;
+      out.push({
+        id: `drama-storyteller-chronicle-${item.day}-${i}`,
+        category: 'drama',
+        badge: 'Surprise',
+        headline: sanitizeLiveDramaText(`Surprise Event · ${cleanTitle}`, 92),
+        detail: cleanSummary || 'Emergent frontier turn resolved.',
+        tone: 'info',
+        day: clampDay(item.day, state.day),
+        simTime: dayToSimTime(state, item.day, 15.8 + i * 0.05),
+        followTarget: null,
+        source: 'dynamic_storyteller',
+      });
+    }
+  }
 }
 
 function firstBuiltStructureCoords(
@@ -1241,6 +1354,291 @@ export function buildLiveDramaSummary(state: GameState): LiveDramaSummary {
   };
 }
 
+function decodeStorytellerPassive(state: GameState): DynamicStorytellerState | null {
+  const opt = state as StateWithOptionalSubsystems;
+  const raw = opt.livingExpansion?.storyteller ?? opt.wave47Storyteller;
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') {
+      return deserializeDynamicStoryteller(raw);
+    }
+    if (typeof raw === 'object' && !Array.isArray(raw)) {
+      const obj = raw as Record<string, unknown>;
+      // Compact wrapper { v: 1, d: number, p: Record<string, unknown> | string }
+      if ('p' in obj && obj.p) {
+        const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+        return deserializeDynamicStoryteller(inner);
+      }
+      // Already a full DynamicStorytellerState object
+      if (typeof obj.persona === 'string' && Array.isArray(obj.chronicle)) {
+        return obj as unknown as DynamicStorytellerState;
+      }
+      // Compact payload object directly
+      if (typeof obj.v === 'number' && typeof obj.d === 'number' && 'c' in obj) {
+        return deserializeDynamicStoryteller(JSON.stringify(obj));
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readColonyResourcesPassive(state: GameState): StorytellerResourcePool {
+  const meal = Math.max(0, Math.floor(state.resources?.meal ?? 0));
+  const rawFood = Math.max(0, Math.floor(state.resources?.raw_food ?? 0));
+  return {
+    silver: Math.max(0, Math.floor(state.resources?.silver ?? 0)),
+    food: meal + rawFood,
+    wood: Math.max(0, Math.floor(state.resources?.wood ?? 0)),
+    steel: Math.max(0, Math.floor(state.resources?.steel ?? 0)),
+    stone: Math.max(0, Math.floor(state.resources?.stone ?? 0)),
+    medicine: Math.max(0, Math.floor(state.resources?.medicine ?? 0)),
+    components: Math.max(0, Math.floor(state.resources?.component ?? 0)),
+  };
+}
+
+function formatStorytellerChoiceCostLabel(cost: StorytellerResourceMap): string {
+  const parts: string[] = [];
+  for (const key of STORYTELLER_RESOURCE_KEYS) {
+    const qty = Math.max(0, Math.trunc(cost[key] ?? 0));
+    if (qty > 0) {
+      parts.push(`${qty} ${STORYTELLER_RESOURCE_LABELS[key]}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'No Supply Cost';
+}
+
+/**
+ * Pure zero-mutation view model for Wave 47 Live Dynamic Storyteller Surprise Events
+ * inside LiveDramaRibbon. Reads passively from `state.livingExpansion?.storyteller`
+ * (or `wave47Storyteller`) using pure helpers directly from `dynamicStoryteller.ts`.
+ */
+export function buildWave47StorytellerRibbonViewModel(
+  state: GameState
+): Wave47StorytellerRibbonViewModel {
+  const autopilotActive = handsFreeActive(state) || Boolean(state.autopilot?.enabled);
+  const st = decodeStorytellerPassive(state);
+
+  if (!st) {
+    return {
+      available: false,
+      mode: 'none',
+      autopilotActive,
+      personaLabel: STORYTELLER_PERSONA_LABELS.cassandra,
+      colonyTension: 18,
+      eventsResolved: 0,
+      activeRumorsCount: 0,
+      activeRumorFactions: [],
+      pendingEvent: null,
+      latestResolved: null,
+      tickerHeadline: null,
+      tickerDetail: null,
+    };
+  }
+
+  const personaLabel = STORYTELLER_PERSONA_LABELS[st.persona] ?? STORYTELLER_PERSONA_LABELS.cassandra;
+  const mods = getStorytellerActiveModifiers(st);
+  const activeRumorFactions = mods.alienCrashRumorFactions
+    .map((f) => sanitizeLiveDramaText(f.replace(/_/g, ' '), 32))
+    .filter(Boolean);
+
+  const lastEntry = st.chronicle.length > 0 ? st.chronicle[st.chronicle.length - 1] : null;
+  const latestResolved = lastEntry
+    ? {
+        day: clampDay(lastEntry.day, state.day),
+        title: sanitizeLiveDramaText(lastEntry.title.replace(/_/g, ' '), 64),
+        summary: sanitizeLiveDramaText(lastEntry.summary.replace(/_/g, ' '), 130),
+        headline: sanitizeLiveDramaText(
+          `Surprise Event · ${lastEntry.title.replace(/_/g, ' ')}`,
+          92
+        ),
+      }
+    : null;
+
+  // In manual mode, surface an active pending Surprise Event with 1-tap choice chips.
+  // In Autopilot mode, never surface a nagging choice popup banner.
+  if (st.activeEvent && !autopilotActive) {
+    const ev = st.activeEvent;
+    const resources = readColonyResourcesPassive(state);
+    const choices: Wave47StorytellerChoiceChipView[] = getActiveEventChoices(st).map((choice) => {
+      const shortfalls = checkResourceShortfall(resources, choice.cost);
+      const shortfallText =
+        shortfalls.length > 0
+          ? `Need ${shortfalls.map((sf) => `${sf.required - sf.available} ${sf.label}`).join(', ')}`
+          : null;
+      return {
+        id: choice.id,
+        label: sanitizeLiveDramaText(choice.label.replace(/_/g, ' '), 56),
+        description: sanitizeLiveDramaText(choice.description.replace(/_/g, ' '), 112),
+        costLabel: formatStorytellerChoiceCostLabel(choice.cost),
+        affordable: shortfalls.length === 0,
+        shortfallText,
+        moraleDelta: choice.moraleDelta,
+        tensionDelta: choice.tensionDelta,
+        diplomacyDelta: choice.diplomacyDelta,
+      };
+    });
+
+    const cleanTitle = sanitizeLiveDramaText(ev.title.replace(/_/g, ' '), 64);
+    const cleanSummary = sanitizeLiveDramaText(ev.summary.replace(/_/g, ' '), 140);
+    return {
+      available: true,
+      mode: 'pending_banner',
+      autopilotActive,
+      personaLabel,
+      colonyTension: st.colonyTension,
+      eventsResolved: st.eventsResolved,
+      activeRumorsCount: activeRumorFactions.length,
+      activeRumorFactions,
+      pendingEvent: {
+        eventId: ev.eventId,
+        title: cleanTitle,
+        summary: cleanSummary,
+        severity: ev.severity,
+        triggeredDay: clampDay(ev.triggeredDay, state.day),
+        expiresOnDay: clampDay(ev.expiresOnDay, state.day + 2),
+        subjectName: sanitizeLiveDramaText(ev.subjectName.replace(/_/g, ' '), 32),
+        factionName: sanitizeLiveDramaText(ev.factionName.replace(/_/g, ' '), 32),
+        choices,
+      },
+      latestResolved,
+      tickerHeadline: sanitizeLiveDramaText(`Surprise Event · ${cleanTitle}`, 92),
+      tickerDetail: cleanSummary,
+    };
+  }
+
+  if (latestResolved) {
+    return {
+      available: true,
+      mode: 'resolved_headline',
+      autopilotActive,
+      personaLabel,
+      colonyTension: st.colonyTension,
+      eventsResolved: st.eventsResolved,
+      activeRumorsCount: activeRumorFactions.length,
+      activeRumorFactions,
+      pendingEvent: null,
+      latestResolved,
+      tickerHeadline: latestResolved.headline,
+      tickerDetail: latestResolved.summary,
+    };
+  }
+
+  return {
+    available: false,
+    mode: 'none',
+    autopilotActive,
+    personaLabel,
+    colonyTension: st.colonyTension,
+    eventsResolved: st.eventsResolved,
+    activeRumorsCount: activeRumorFactions.length,
+    activeRumorFactions,
+    pendingEvent: null,
+    latestResolved: null,
+    tickerHeadline: null,
+    tickerDetail: null,
+  };
+}
+
+/**
+ * Paid zero-freebie UI action helper for manual 1-tap Surprise Event resolution
+ * directly inside LiveDramaRibbon without importing runtime bridge modules.
+ */
+export function executeWave47StorytellerChoiceAction(
+  state: GameState,
+  choiceId: string
+): StorytellerResolutionResult {
+  const st = decodeStorytellerPassive(state);
+  if (!st || !st.activeEvent) {
+    return {
+      ok: false,
+      reason: 'There is no active surprise event awaiting a decision.',
+      shortfall: [],
+      moraleDelta: 0,
+      tensionDelta: 0,
+      diplomacyDelta: 0,
+      matriarchStandingDelta: 0,
+    };
+  }
+
+  const activeBefore = { ...st.activeEvent };
+  const poolBefore = readColonyResourcesPassive(state);
+  const poolAfter: StorytellerResourcePool = { ...poolBefore };
+  const res = resolveStorytellerEvent(st, choiceId, poolAfter);
+  if (!res.ok) {
+    return res;
+  }
+
+  // Apply exact real resource deltas (zero freebies)
+  const applyDelta = (key: keyof GameState['resources'], delta: number) => {
+    if (delta === 0) return;
+    const cur = Number(state.resources[key] ?? 0);
+    (state.resources as Record<string, number>)[key] = Math.max(0, Math.floor(cur + delta));
+  };
+  applyDelta('silver', Math.trunc(poolAfter.silver - poolBefore.silver));
+  applyDelta('wood', Math.trunc(poolAfter.wood - poolBefore.wood));
+  applyDelta('steel', Math.trunc(poolAfter.steel - poolBefore.steel));
+  applyDelta('stone', Math.trunc(poolAfter.stone - poolBefore.stone));
+  applyDelta('medicine', Math.trunc(poolAfter.medicine - poolBefore.medicine));
+  applyDelta('component', Math.trunc(poolAfter.components - poolBefore.components));
+
+  const foodDelta = Math.trunc(poolAfter.food - poolBefore.food);
+  if (foodDelta < 0) {
+    let rem = -foodDelta;
+    const mealAvail = Math.max(0, Math.floor(state.resources.meal ?? 0));
+    const mealSpend = Math.min(mealAvail, rem);
+    state.resources.meal = Math.max(0, (state.resources.meal ?? 0) - mealSpend);
+    rem -= mealSpend;
+    if (rem > 0) {
+      const rawAvail = Math.max(0, Math.floor(state.resources.raw_food ?? 0));
+      state.resources.raw_food = Math.max(0, (state.resources.raw_food ?? 0) - Math.min(rawAvail, rem));
+    }
+  } else if (foodDelta > 0) {
+    state.resources.meal = Math.max(0, Math.floor((state.resources.meal ?? 0) + foodDelta));
+  }
+
+  if (res.moraleDelta !== 0) {
+    const moodShift = Math.max(-12, Math.min(12, Math.round(res.moraleDelta)));
+    for (const pawn of state.pawns ?? []) {
+      if (pawn.faction === 'colony' && !pawn.dead) {
+        pawn.mood = Math.max(10, Math.min(100, Math.round((pawn.mood ?? 70) + moodShift)));
+      }
+    }
+  }
+  if (res.diplomacyDelta !== 0 && Array.isArray(state.factions) && state.factions.length > 0) {
+    const targetName = activeBefore.factionName.toLowerCase();
+    const matched =
+      state.factions.find((f) => f.name.toLowerCase() === targetName) ?? state.factions[0];
+    if (matched) {
+      const dipShift = Math.max(-18, Math.min(18, Math.round(res.diplomacyDelta)));
+      matched.goodwill = Math.max(-100, Math.min(100, Math.round((matched.goodwill ?? 0) + dipShift)));
+    }
+  }
+
+  const opt = state as StateWithOptionalSubsystems;
+  if (res.matriarchStandingDelta !== 0 && opt.livingExpansion?.ideoligion?.matriarch) {
+    const cur = opt.livingExpansion.ideoligion.matriarch.standing ?? 10;
+    opt.livingExpansion.ideoligion.matriarch.standing = Math.max(
+      -100,
+      Math.min(100, Math.round(cur + res.matriarchStandingDelta))
+    );
+  }
+
+  const compactPayload = {
+    v: 1,
+    d: Math.max(1, Math.floor(state.day ?? st.day ?? 4)),
+    p: JSON.parse(serializeDynamicStoryteller(st)) as Record<string, unknown>,
+  };
+  if (!opt.livingExpansion || typeof opt.livingExpansion !== 'object') {
+    opt.livingExpansion = { version: 1, lastExpansionDay: Math.max(1, Math.floor(state.day ?? 4)) };
+  }
+  opt.livingExpansion.storyteller = compactPayload;
+  opt.wave47Storyteller = compactPayload;
+
+  return res;
+}
+
 function categoryMeta(category: LiveDramaCategory): {
   shortLabel: 'AI' | 'Drama' | 'World';
   pillClass: string;
@@ -1284,6 +1682,7 @@ export interface LiveDramaRibbonProps {
   onFocusEntry?: (entry: LiveDramaEntry) => void;
   onOpenCouncil?: () => void;
   onOpenSociety?: () => void;
+  onResolveStorytellerChoice?: (choiceId: string) => void;
 }
 
 export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
@@ -1297,11 +1696,16 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
   onFocusEntry,
   onOpenCouncil,
   onOpenSociety,
+  onResolveStorytellerChoice,
 }) => {
   const [collapsed, setCollapsed] = useState(false);
   const [filter, setFilter] = useState<LiveDramaFilter>('all');
+  const [storytellerTick, setStorytellerTick] = useState(0);
 
+  const optState = state as StateWithOptionalSubsystems;
+  const storytellerRef = optState.livingExpansion?.storyteller ?? optState.wave47Storyteller;
   const refreshBucket = Math.floor(state.gameTime / 2);
+
   const summary = useMemo(
     () => buildLiveDramaSummary(state),
     [
@@ -1313,6 +1717,26 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
       state.eventHistory?.length,
       state.campNews?.serial,
       state.tacticalMedicine17?.mortalChoices?.length,
+      storytellerRef,
+      storytellerTick,
+    ]
+  );
+
+  const storytellerVm = useMemo(
+    () => buildWave47StorytellerRibbonViewModel(state),
+    [
+      state,
+      state.day,
+      state.resources?.silver,
+      state.resources?.meal,
+      state.resources?.raw_food,
+      state.resources?.wood,
+      state.resources?.steel,
+      state.resources?.stone,
+      state.resources?.medicine,
+      state.resources?.component,
+      storytellerRef,
+      storytellerTick,
     ]
   );
 
@@ -1322,15 +1746,28 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
   );
 
   const latest = summary.latest;
-  const shouldRenderPill = showPill && (Boolean(latest) || summary.autopilotActive);
+  const shouldRenderPill =
+    showPill && (Boolean(latest) || summary.autopilotActive || storytellerVm.available);
 
   if (!shouldRenderPill && !drawerOpen) return null;
 
-  const pillCategory: LiveDramaCategory = latest?.category ?? 'ai';
+  const pillCategory: LiveDramaCategory =
+    latest?.category ?? (storytellerVm.available ? 'drama' : 'ai');
   const meta = categoryMeta(pillCategory);
   const pillHeadline = sanitizeDramaDisplayText(
-    latest ? latest.headline : 'Autopilot Mind · Observing colony priorities'
+    latest
+      ? latest.headline
+      : storytellerVm.tickerHeadline || 'Autopilot Mind · Observing colony priorities'
   );
+
+  const handleStorytellerChoiceClick = (choiceId: string) => {
+    if (onResolveStorytellerChoice) {
+      onResolveStorytellerChoice(choiceId);
+    } else {
+      executeWave47StorytellerChoiceAction(state, choiceId);
+    }
+    setStorytellerTick((n) => n + 1);
+  };
 
   const portraitMinimapSafe = !isLandscape && avoidMinimap;
   const landscapeRibbonStyle: React.CSSProperties | undefined = isLandscape
@@ -1346,6 +1783,18 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
         maxHeight: '44px',
       }
     : undefined;
+  const landscapeStorytellerBannerStyle: React.CSSProperties | undefined = isLandscape
+    ? {
+        position: 'fixed',
+        right: 'max(8px, env(safe-area-inset-right, 0px))',
+        bottom: 'calc(max(6px, env(safe-area-inset-bottom, 0px)) + 118px)',
+        zIndex: 29,
+        marginRight: 'calc(max(2px, var(--rf-feedback, 0px)) + 54px)',
+        maxWidth: 'min(328px, calc(100vw - 320px))',
+        maxHeight:
+          'min(204px, calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 178px))',
+      }
+    : undefined;
   const landscapeDrawerStyle: React.CSSProperties | undefined = isLandscape
     ? {
         top: 'auto',
@@ -1355,8 +1804,82 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
       }
     : undefined;
 
+  const renderPendingStorytellerBanner = (inDrawer: boolean) => {
+    const ev = storytellerVm.pendingEvent;
+    if (storytellerVm.mode !== 'pending_banner' || !ev) return null;
+    const toneClass =
+      ev.severity === 'high'
+        ? 'border-[#E56358]/65 bg-[#2A1818]/95'
+        : 'border-[#E8AD55]/65 bg-[#261D14]/95';
+    return (
+      <section
+        aria-label={`Surprise Event: ${ev.title}`}
+        data-testid="wave47-storyteller-banner"
+        data-landscape-clearance={!inDrawer && isLandscape ? 'right-lane' : undefined}
+        data-portrait-clearance={!inDrawer && portraitMinimapSafe ? 'minimap-safe' : undefined}
+        style={!inDrawer ? landscapeStorytellerBannerStyle : undefined}
+        className={`pointer-events-auto rounded-2xl border p-2.5 shadow-xl ${toneClass} ${
+          inDrawer
+            ? 'w-full'
+            : isLandscape
+              ? 'w-[min(328px,calc(100vw-320px))] overflow-y-auto overscroll-contain'
+              : portraitMinimapSafe
+                ? 'self-start mb-1.5 w-[min(384px,calc(100vw-138px))] max-w-[calc(100vw-138px)]'
+                : 'mb-1.5 w-[min(100%,384px)]'
+        }`}
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="shrink-0 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border border-[#E8AD55]/55 bg-[#E8AD55]/20 text-[10px] font-extrabold uppercase tracking-wide text-[#FFD28A]">
+              <Flame size={10} aria-hidden />
+              <span>Surprise Event</span>
+            </span>
+            <h3 className="text-xs font-bold text-[#FCE8CA] leading-snug break-words">
+              {ev.title}
+            </h3>
+          </div>
+          <span className="text-[10px] text-[#D8C5A8] rf-nums shrink-0">
+            Day {ev.triggeredDay} · {storytellerVm.personaLabel}
+          </span>
+        </div>
+        <p className="text-[11px] text-[#E9DAC1] leading-snug mb-2 break-words">
+          {ev.summary}
+        </p>
+        <div className="flex flex-col gap-1.5">
+          {ev.choices.map((choice) => {
+            const slug = choice.id.replace(/_/g, '-');
+            return (
+              <button
+                key={choice.id}
+                type="button"
+                data-testid={`wave47-storyteller-choice-${slug}`}
+                disabled={!choice.affordable}
+                onClick={() => handleStorytellerChoiceClick(choice.id)}
+                className="min-h-[44px] w-full rounded-xl border px-2.5 py-1.5 text-left transition flex flex-col justify-center gap-0.5 bg-[#1B252B]/90 border-[#E8AD55]/45 text-[#F6EFE2] hover:border-[#FFD28A] disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+              >
+                <span className="flex items-center justify-between gap-2 w-full">
+                  <span className="text-xs font-bold leading-snug break-words">
+                    {choice.label}
+                  </span>
+                  <span className="text-[10px] font-semibold shrink-0 opacity-90 rf-nums">
+                    {choice.costLabel}
+                  </span>
+                </span>
+                <span className="text-[10px] opacity-85 leading-snug break-words">
+                  {choice.shortfallText ? choice.shortfallText : choice.description}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+    );
+  };
+
   return (
     <>
+      {shouldRenderPill && !drawerOpen && !collapsed && renderPendingStorytellerBanner(false)}
+
       {shouldRenderPill && !drawerOpen && (
         <div
           data-testid="live-drama-ribbon"
@@ -1516,6 +2039,29 @@ export const LiveDramaRibbon: React.FC<LiveDramaRibbonProps> = ({
 
             {/* Scrollable Live Feed */}
             <div className={isLandscape ? 'p-2 space-y-1.5' : 'flex-1 min-h-0 overflow-y-auto overscroll-contain p-2.5 space-y-1.5'}>
+              {renderPendingStorytellerBanner(true)}
+              {storytellerVm.mode === 'resolved_headline' && storytellerVm.latestResolved && (
+                <div
+                  data-testid="wave47-storyteller-resolved"
+                  className="rounded-xl border border-[#E8AD55]/40 bg-[#231C15]/85 px-2.5 py-2"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mb-0.5">
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-[#FFD28A]">
+                      <Sparkles size={10} aria-hidden />
+                      <span>Latest Surprise Event</span>
+                    </span>
+                    <span className="text-[10px] text-[#AEC0C1] rf-nums">
+                      Day {storytellerVm.latestResolved.day}
+                    </span>
+                  </div>
+                  <div className="text-xs font-bold text-[#FCE8CA] leading-snug break-words">
+                    {storytellerVm.latestResolved.title}
+                  </div>
+                  <div className="text-[11px] text-[#D7C7B2] leading-snug mt-0.5 break-words">
+                    {storytellerVm.latestResolved.summary}
+                  </div>
+                </div>
+              )}
               {filteredEntries.length === 0 ? (
                 <div
                   data-testid="live-drama-empty"

@@ -296,6 +296,39 @@ import {
   type XenoActionResult,
 } from './systems/alienTechAscension';
 import {
+  STORYTELLER_PERSONA_LABELS,
+  SURPRISE_EVENT_CATALOG,
+  autoResolveStorytellerEvent,
+  buildStorytellerAiMindDigest,
+  createDynamicStorytellerState,
+  deserializeDynamicStoryteller,
+  formatStorytellerChronicleDigest,
+  getActiveEventChoices,
+  getStorytellerActiveModifiers,
+  resolveStorytellerEvent,
+  serializeDynamicStoryteller,
+  stepDynamicStorytellerDaily,
+  triggerStorytellerEvent,
+  type ActiveStorytellerEvent,
+  type ActiveStorytellerModifier,
+  type AlienCrashRumorMark,
+  type AutopilotPosture,
+  type CivilizationEra,
+  type DynamicStorytellerState,
+  type FactionPactRecord,
+  type StorytellerAggregateModifiers,
+  type StorytellerAiMindDigest,
+  type StorytellerAutoResolveResult,
+  type StorytellerChoiceDef,
+  type StorytellerChronicleEntry,
+  type StorytellerDailyStepResult,
+  type StorytellerDynastySnapshot,
+  type StorytellerPersona,
+  type StorytellerResolutionResult,
+  type StorytellerResourcePool,
+  type SurpriseEventArchetypeId,
+} from './systems/dynamicStoryteller';
+import {
   assignColonyCleaner,
   computeColonyCivicPride,
   createArchitectCleanerNightlifeState,
@@ -787,6 +820,8 @@ export interface LivingExpansionStorage {
   maritimePolitics?: CompactLiveMaritimePoliticsSave;
   /** Compact Live Alien Salvage, Xeno-Decoding Lab & Ascension save (strictly Day 10+, < 1.2 KB). */
   alienAscension?: CompactLiveAlienAscensionSave;
+  /** Compact Live Dynamic Storyteller & Surprise Events save (strictly Day 4+, < 1.2 KB). */
+  storyteller?: CompactLiveDynamicStorytellerSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -1027,6 +1062,7 @@ type BridgeAugmentedState = GameState & {
   wave43DynastyInnov?: CompactLiveDynastyInnovSave;
   wave45MaritimePolitics?: CompactLiveMaritimePoliticsSave;
   wave46AlienAscension?: CompactLiveAlienAscensionSave;
+  wave47Storyteller?: CompactLiveDynamicStorytellerSave;
 };
 
 export interface AutopilotGuildContractResult {
@@ -4174,6 +4210,12 @@ export function compactLivingExpansionMetadata(
     const decoded = decodeCompactAlienAscensionFromSave(exp.alienAscension);
     if (decoded) {
       out.alienAscension = encodeCompactAlienAscensionForSave(decoded, aggressivePrune);
+    }
+  }
+  if (exp.storyteller) {
+    const decoded = decodeCompactStorytellerFromSave(exp.storyteller);
+    if (decoded) {
+      out.storyteller = encodeCompactStorytellerForSave(decoded, aggressivePrune);
     }
   }
 
@@ -15081,6 +15123,9 @@ export interface LiveRaidAlienSalvageOptions {
 
 export interface LiveRaidAlienDiscoveryResult extends RaidAlienDiscoveryResult {
   tooEarly?: boolean;
+  alienCrashRumorBoostApplied?: boolean;
+  rumorDiscoveryBonus?: number;
+  rumorMatchedFaction?: string | null;
 }
 
 export interface LiveAlienAscensionSnapshot {
@@ -15419,18 +15464,55 @@ export function triggerLiveRaidAlienSalvageDiscovery(
     decodeCompactAlienAscensionFromSave(persisted) ??
     createAlienTechAscensionState(deriveAlienAscensionSeed(s), day);
   const factionName = toPlainAlienEnglish(opts.sourceFactionName ?? 'Rival Stronghold', 30);
-  const tier: RivalVaultTier = opts.rivalTechTier ?? (day >= 20 ? 'spacer' : 'industrial');
-  const powerScore = opts.raidPowerScore ?? Math.max(120, (s.pawns?.length ?? 4) * 35);
+  const baseTier: RivalVaultTier = opts.rivalTechTier ?? (day >= 20 ? 'spacer' : 'industrial');
+  const basePowerScore = opts.raidPowerScore ?? Math.max(120, (s.pawns?.length ?? 4) * 35);
+
+  // Wave 47 Track 2 cross-hook: active alien_crash_rumor world flags boost Offensive Raid Alien Salvage discovery
+  const rumorIntel = peekActiveAlienCrashRumorIntel(s, day, factionName);
+  const rumorBonus = rumorIntel.bonus;
+  const effectiveTier: RivalVaultTier =
+    rumorBonus <= 0
+      ? baseTier
+      : baseTier === 'primitive'
+        ? rumorBonus >= 0.25
+          ? 'spacer'
+          : 'industrial'
+        : baseTier === 'industrial'
+          ? rumorBonus >= 0.25
+            ? 'ancient'
+            : 'spacer'
+          : 'ancient';
+  const effectivePowerScore = rumorBonus > 0 ? Math.max(basePowerScore, 200) : basePowerScore;
 
   let raidIdx = opts.raidIndex ?? st.totalRaidsDiscovered + st.dryRaidStreak;
+  const dryStreakBefore = st.dryRaidStreak;
   let result = rollRaidAlienSalvageDiscovery(st, {
     raidDay: day,
     raidSucceeded: true,
     sourceFactionName: factionName,
-    rivalTechTier: tier,
-    raidPowerScore: powerScore,
+    rivalTechTier: effectiveTier,
+    raidPowerScore: effectivePowerScore,
     raidIndex: raidIdx,
   });
+
+  // Scout-guided rumor leads grant deterministic follow-up vault sweeps if the outer cache missed
+  if (!result.discovered && rumorBonus > 0) {
+    const extraPasses = rumorBonus >= 0.25 || rumorIntel.directFactionMatch ? 4 : 2;
+    for (let pass = 1; pass <= extraPasses && !result.discovered; pass++) {
+      st.dryRaidStreak = dryStreakBefore;
+      result = rollRaidAlienSalvageDiscovery(st, {
+        raidDay: day,
+        raidSucceeded: true,
+        sourceFactionName: factionName,
+        rivalTechTier: effectiveTier,
+        raidPowerScore: effectivePowerScore,
+        raidIndex: raidIdx + pass * 17,
+      });
+    }
+    if (!result.discovered) {
+      st.dryRaidStreak = dryStreakBefore + 1;
+    }
+  }
 
   if (!result.discovered && opts.forceVaultBreach) {
     for (let attempt = 1; attempt <= 12 && !result.discovered; attempt++) {
@@ -15440,7 +15522,7 @@ export function triggerLiveRaidAlienSalvageDiscovery(
         raidSucceeded: true,
         sourceFactionName: factionName,
         rivalTechTier: 'ancient',
-        raidPowerScore: Math.max(220, powerScore),
+        raidPowerScore: Math.max(220, effectivePowerScore),
         raidIndex: raidIdx,
       });
     }
@@ -15450,19 +15532,28 @@ export function triggerLiveRaidAlienSalvageDiscovery(
 
   if (result.discovered && result.chronicleLine) {
     const names = result.artifactsAwarded.map((id) => ALIEN_SALVAGE_CATALOG[id].name).join(' and ');
+    const rumorNote =
+      rumorBonus > 0
+        ? ` Scout intelligence from an active Alien Crash Rumor${rumorIntel.matchedFaction ? ` tracking ${rumorIntel.matchedFaction}` : ''} guided raiders straight to the hidden vault.`
+        : '';
     recordAlienAscensionThoughtAndChronicle(s, {
       aiCategory: 'research',
       newsCategory: 'ring',
       title: `Alien Salvage Recovered: ${names}`,
-      headline: result.chronicleLine,
+      headline: `${result.chronicleLine}${rumorNote}`,
       plan: `w46_alien_salvage_${day}_${st.totalRaidsDiscovered}`,
-      situation: `Day ${day} victorious offensive raid against ${factionName} breached a sealed off-world crash vault.`,
+      situation: `Day ${day} victorious offensive raid against ${factionName} breached a sealed off-world crash vault${rumorBonus > 0 ? ' using active Alien Crash Rumor scout leads' : ''}.`,
       decision: `Secure ${names} for the Xeno-Decoding Lab vault`,
       outcome: buildAlienAscensionAiMindDigest(st),
     });
   }
 
-  return result;
+  return {
+    ...result,
+    alienCrashRumorBoostApplied: rumorBonus > 0,
+    rumorDiscoveryBonus: rumorBonus,
+    rumorMatchedFaction: rumorIntel.matchedFaction,
+  };
 }
 
 /**
@@ -15837,6 +15928,898 @@ export function stepLiveAlienTechDaily(s: GameState): StepXenoDecodingResult | n
 }
 
 // ============================================================================
+// Wave 47 Track 2 — Live Dynamic Storyteller & Surprise Events Bridge
+//
+// Strictly lazy-initialized on Day >= 4 (100% untouched on Day 1-3 so early
+// survival and legacy saves remain bit-for-bit identical).
+// Deterministic 30Hz === 60Hz parity, zero unseeded randomness, compact
+// < 1.2 KB save under livingExpansion.storyteller (+ wave47Storyteller mirror
+// deduplicated in storage.ts).
+// CRITICAL ESM RULE: All top-level constants use literal numbers (never
+// imported constants) to guarantee zero Rollup circular TDZ issues.
+// ============================================================================
+
+export const LIVE_STORYTELLER_START_DAY = 4;
+export const LIVE_STORYTELLER_SAVE_VERSION = 1;
+export const LIVE_STORYTELLER_MAX_SAVE_BYTES = 1180;
+
+export interface CompactLiveDynamicStorytellerSave {
+  v: 1;
+  /** Last integer day evaluated by the live dynamic storyteller bridge. */
+  d: number;
+  /** Compact serialized DynamicStorytellerState payload object (strictly < 1.2 KB). */
+  p: Record<string, unknown>;
+}
+
+export interface LiveDynamicStorytellerSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  lastEvaluatedDay: number;
+  persona: StorytellerPersona;
+  personaLabel: string;
+  era: CivilizationEra;
+  colonyTension: number;
+  recentDramaCooldown: number;
+  eventsTriggered: number;
+  eventsResolved: number;
+  activeEvent: ActiveStorytellerEvent | null;
+  activeChoices: readonly StorytellerChoiceDef[];
+  activeModifiers: ActiveStorytellerModifier[];
+  modifiers: StorytellerAggregateModifiers;
+  alienCrashRumorFactions: AlienCrashRumorMark[];
+  factionPacts: FactionPactRecord[];
+  chronicle: StorytellerChronicleEntry[];
+  chronicleDigest: string[];
+  aiMindDigest: StorytellerAiMindDigest;
+  autopilotActive: boolean;
+  saveBytes: number;
+}
+
+export interface LiveDynamicStorytellerStepResult {
+  day: number;
+  triggered: boolean;
+  autoResolved: boolean;
+  activeEvent: ActiveStorytellerEvent | null;
+  autoResolution: StorytellerAutoResolveResult | null;
+  step: StorytellerDailyStepResult | null;
+  colonyTension: number;
+  recentDramaCooldown: number;
+  reason: string;
+}
+
+function toPlainStorytellerEnglish(text: string, maxLen = 180): string {
+  return sanitizePlainLabel(text.replace(/_/g, ' '), maxLen);
+}
+
+function deriveStorytellerSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x47c5a913) >>> 0) || 4702;
+}
+
+function deriveStorytellerPersona(s: GameState): StorytellerPersona {
+  if (s.directorId === 'zero_signal') return 'randy';
+  if (s.directorId === 'kestrel') return 'norland_chronicle';
+  return 'cassandra';
+}
+
+function deriveStorytellerEra(s: GameState, day: number): CivilizationEra {
+  const aug = s as BridgeAugmentedState;
+  const alienPersisted = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+  const alienDecoded = decodeCompactAlienAscensionFromSave(alienPersisted);
+  if (alienDecoded && alienDecoded.unlockedTechs.length > 0) {
+    return 'alien';
+  }
+  if (s.research?.unlocked?.starship || s.research?.unlocked?.precision_turrets) {
+    return 'spacer';
+  }
+  if (s.research?.unlocked?.electricity || s.research?.unlocked?.armory || day >= 12) {
+    return 'industrial';
+  }
+  return 'primitive';
+}
+
+function readColonyStorytellerResources(s: GameState): StorytellerResourcePool {
+  const meal = Math.max(0, Math.floor(s.resources.meal ?? 0));
+  const rawFood = Math.max(0, Math.floor(s.resources.raw_food ?? 0));
+  return {
+    silver: Math.max(0, Math.floor(s.resources.silver ?? 0)),
+    food: meal + rawFood,
+    wood: Math.max(0, Math.floor(s.resources.wood ?? 0)),
+    steel: Math.max(0, Math.floor(s.resources.steel ?? 0)),
+    stone: Math.max(0, Math.floor(s.resources.stone ?? 0)),
+    medicine: Math.max(0, Math.floor(s.resources.medicine ?? 0)),
+    components: Math.max(0, Math.floor(s.resources.component ?? 0)),
+  };
+}
+
+function applyColonyStorytellerResourceDelta(
+  s: GameState,
+  before: StorytellerResourcePool,
+  after: StorytellerResourcePool
+): void {
+  const silverDelta = Math.trunc(after.silver - before.silver);
+  if (silverDelta !== 0) {
+    s.resources.silver = Math.max(0, Math.floor((s.resources.silver ?? 0) + silverDelta));
+  }
+  const woodDelta = Math.trunc(after.wood - before.wood);
+  if (woodDelta !== 0) {
+    s.resources.wood = Math.max(0, Math.floor((s.resources.wood ?? 0) + woodDelta));
+  }
+  const steelDelta = Math.trunc(after.steel - before.steel);
+  if (steelDelta !== 0) {
+    s.resources.steel = Math.max(0, Math.floor((s.resources.steel ?? 0) + steelDelta));
+  }
+  const stoneDelta = Math.trunc(after.stone - before.stone);
+  if (stoneDelta !== 0) {
+    s.resources.stone = Math.max(0, Math.floor((s.resources.stone ?? 0) + stoneDelta));
+  }
+  const medDelta = Math.trunc(after.medicine - before.medicine);
+  if (medDelta !== 0) {
+    s.resources.medicine = Math.max(0, Math.floor((s.resources.medicine ?? 0) + medDelta));
+  }
+  const compDelta = Math.trunc(after.components - before.components);
+  if (compDelta !== 0) {
+    s.resources.component = Math.max(0, Math.floor((s.resources.component ?? 0) + compDelta));
+  }
+  const foodDelta = Math.trunc(after.food - before.food);
+  if (foodDelta < 0) {
+    let remaining = -foodDelta;
+    const mealAvail = Math.max(0, Math.floor(s.resources.meal ?? 0));
+    const mealSpend = Math.min(mealAvail, remaining);
+    s.resources.meal = Math.max(0, (s.resources.meal ?? 0) - mealSpend);
+    remaining -= mealSpend;
+    if (remaining > 0) {
+      const rawAvail = Math.max(0, Math.floor(s.resources.raw_food ?? 0));
+      const rawSpend = Math.min(rawAvail, remaining);
+      s.resources.raw_food = Math.max(0, (s.resources.raw_food ?? 0) - rawSpend);
+    }
+  } else if (foodDelta > 0) {
+    s.resources.meal = Math.max(0, Math.floor((s.resources.meal ?? 0) + foodDelta));
+  }
+}
+
+function buildStorytellerContextForColony(s: GameState, day: number): {
+  era: CivilizationEra;
+  wealth: number;
+  dynasty: StorytellerDynastySnapshot;
+  autopilotPosture: AutopilotPosture;
+} {
+  const aug = s as BridgeAugmentedState;
+  const idx = getColonyIndex(s);
+  const livingColonists = (s.pawns ?? [])
+    .filter((p) => p.faction === 'colony' && !p.dead)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const averageMood =
+    livingColonists.length > 0
+      ? Math.round(
+          livingColonists.reduce((sum, p) => sum + (Number.isFinite(p.mood) ? p.mood : 65), 0) /
+            livingColonists.length
+        )
+      : 65;
+  const colonistNames = livingColonists
+    .slice(0, 8)
+    .map((p) => toPlainStorytellerEnglish(p.name, 24))
+    .filter(Boolean);
+  const rivalFactionNames = (s.factions ?? [])
+    .filter((f) => Boolean(f?.name))
+    .map((f) => toPlainStorytellerEnglish(f.name, 28))
+    .filter(Boolean);
+
+  const pool = readColonyStorytellerResources(s);
+  const wealth = Math.max(
+    200,
+    Math.round(
+      pool.silver +
+        pool.steel * 2 +
+        pool.wood * 2 +
+        pool.stone +
+        pool.food * 3 +
+        pool.medicine * 20 +
+        pool.components * 35 +
+        livingColonists.length * 120
+    )
+  );
+
+  const creed = aug.livingExpansion?.ideoligion?.colonyCreed;
+  const dynasty: StorytellerDynastySnapshot = {
+    hasNobles: Boolean(aug.livingExpansion?.norlandCourt) || livingColonists.length >= 4,
+    hasChildren:
+      livingColonists.some((p) => Boolean(p.isYouth)) ||
+      (aug.livingExpansion?.dynastyInnov?.c?.length ?? 0) > 0,
+    hasRivalFactions: rivalFactionNames.length > 0,
+    hasCoastalPort: Boolean(aug.livingExpansion?.maritimePolitics),
+    hasTavern:
+      (idx.structureCounts.tavern_bar ?? 0) > 0 || (idx.structureCounts.hearth_cafe ?? 0) > 0,
+    hasSingularityFollowers: creed === 'church_of_singularity' || creed === 'archon_logic_creed',
+    colonistCount: livingColonists.length,
+    averageMood,
+    matriarchStanding: Math.round(aug.livingExpansion?.ideoligion?.matriarch?.standing ?? 50),
+    colonistNames: colonistNames.length > 0 ? colonistNames : undefined,
+    rivalFactionNames: rivalFactionNames.length > 0 ? rivalFactionNames : undefined,
+  };
+
+  let autopilotPosture: AutopilotPosture = 'balanced';
+  if (s.directorId === 'zero_signal') autopilotPosture = 'ambitious';
+  else if (s.directorId === 'kestrel') autopilotPosture = 'diplomatic';
+  else if (averageMood < 45) autopilotPosture = 'cautious';
+
+  return {
+    era: deriveStorytellerEra(s, day),
+    wealth,
+    dynasty,
+    autopilotPosture,
+  };
+}
+
+function encodeCompactStorytellerForSave(
+  st: DynamicStorytellerState,
+  aggressivePrune = false
+): CompactLiveDynamicStorytellerSave {
+  const maxChronicle = aggressivePrune ? 1 : 2;
+  const maxSummary = aggressivePrune ? 72 : 96;
+  const trimmed: DynamicStorytellerState = {
+    ...st,
+    activeEvent: st.activeEvent
+      ? {
+          ...st.activeEvent,
+          title: toPlainStorytellerEnglish(st.activeEvent.title, 48),
+          summary: toPlainStorytellerEnglish(st.activeEvent.summary, 110),
+          subjectName: toPlainStorytellerEnglish(st.activeEvent.subjectName, 24),
+          factionName: toPlainStorytellerEnglish(st.activeEvent.factionName, 26),
+        }
+      : null,
+    activeModifiers: st.activeModifiers.slice(-(aggressivePrune ? 2 : 3)).map((m) => ({
+      ...m,
+      label: toPlainStorytellerEnglish(m.label, 32),
+    })),
+    alienCrashRumorFactions: st.alienCrashRumorFactions.slice(-3).map((r) => ({
+      ...r,
+      factionName: toPlainStorytellerEnglish(r.factionName, 26),
+    })),
+    factionPacts: st.factionPacts.slice(-3).map((p) => ({
+      ...p,
+      factionName: toPlainStorytellerEnglish(p.factionName, 26),
+    })),
+    chronicle: st.chronicle.slice(-maxChronicle).map((entry) => ({
+      day: entry.day,
+      title: toPlainStorytellerEnglish(entry.title, 40),
+      summary: toPlainStorytellerEnglish(entry.summary, maxSummary),
+    })),
+  };
+
+  const payloadObj = JSON.parse(serializeDynamicStoryteller(trimmed)) as Record<string, unknown>;
+  const wrapped: CompactLiveDynamicStorytellerSave = {
+    v: LIVE_STORYTELLER_SAVE_VERSION,
+    d: Math.max(1, Math.floor(st.day)),
+    p: payloadObj,
+  };
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  if (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch)) {
+    while (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && payloadObj.ch.length > 1) {
+      payloadObj.ch.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && Array.isArray(payloadObj.am)) {
+    while (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && payloadObj.am.length > 1) {
+      payloadObj.am.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && Array.isArray(payloadObj.fp)) {
+    while (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && payloadObj.fp.length > 1) {
+      payloadObj.fp.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && Array.isArray(payloadObj.ch)) {
+    while (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > LIVE_STORYTELLER_MAX_SAVE_BYTES && Array.isArray(payloadObj.ae) && typeof payloadObj.ae[3] === 'string') {
+    payloadObj.ae[3] = payloadObj.ae[3].slice(0, 64);
+  }
+  return wrapped;
+}
+
+function decodeCompactStorytellerFromSave(
+  saved: CompactLiveDynamicStorytellerSave | undefined
+): DynamicStorytellerState | null {
+  if (!saved || typeof saved !== 'object' || !saved.p) return null;
+  try {
+    const rawStr = typeof saved.p === 'string' ? saved.p : JSON.stringify(saved.p);
+    return deserializeDynamicStoryteller(rawStr);
+  } catch {
+    return null;
+  }
+}
+
+function setLiveDynamicStorytellerState(
+  s: GameState,
+  st: DynamicStorytellerState
+): CompactLiveDynamicStorytellerSave {
+  const compact = encodeCompactStorytellerForSave(st, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.storyteller = compact;
+  (s as BridgeAugmentedState).wave47Storyteller = compact;
+  return compact;
+}
+
+function peekActiveAlienCrashRumorIntel(
+  s: GameState,
+  day: number,
+  targetFactionName: string
+): { bonus: number; matchedFaction: string | null; directFactionMatch: boolean } {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.storyteller ?? aug.wave47Storyteller;
+  const st = decodeCompactStorytellerFromSave(persisted);
+  if (!st) {
+    return { bonus: 0, matchedFaction: null, directFactionMatch: false };
+  }
+  const activeRumors = st.alienCrashRumorFactions.filter(
+    (r) => r.expiresOnDay >= day && r.raidDiscoveryBonus > 0
+  );
+  if (activeRumors.length === 0) {
+    return { bonus: 0, matchedFaction: null, directFactionMatch: false };
+  }
+  const lowerTarget = targetFactionName.trim().toLowerCase();
+  const matched = activeRumors.find((r) => {
+    const lowerRumor = r.factionName.trim().toLowerCase();
+    return (
+      lowerRumor === lowerTarget ||
+      (lowerTarget.length >= 4 && lowerRumor.includes(lowerTarget)) ||
+      (lowerRumor.length >= 4 && lowerTarget.includes(lowerRumor))
+    );
+  });
+  if (matched) {
+    return {
+      bonus: Math.min(0.5, Math.round((matched.raidDiscoveryBonus + 0.1) * 100) / 100),
+      matchedFaction: matched.factionName,
+      directFactionMatch: true,
+    };
+  }
+  const aggregate = activeRumors.reduce((sum, r) => sum + r.raidDiscoveryBonus, 0);
+  return {
+    bonus: Math.min(0.5, Math.round(aggregate * 100) / 100),
+    matchedFaction: activeRumors[0].factionName,
+    directFactionMatch: false,
+  };
+}
+
+function applyStorytellerResolutionEffects(
+  s: GameState,
+  poolBefore: StorytellerResourcePool,
+  poolAfter: StorytellerResourcePool,
+  activeBefore: ActiveStorytellerEvent,
+  res: StorytellerResolutionResult
+): void {
+  applyColonyStorytellerResourceDelta(s, poolBefore, poolAfter);
+
+  // 1. Real colony morale shift across living colonists
+  if (res.moraleDelta !== 0) {
+    const boundedMood = Math.max(-12, Math.min(12, Math.round(res.moraleDelta)));
+    for (const p of s.pawns ?? []) {
+      if (p.faction === 'colony' && !p.dead) {
+        p.mood = Math.max(10, Math.min(100, Math.round((p.mood ?? 70) + boundedMood)));
+      }
+    }
+  }
+
+  // 2. Real faction diplomatic standing adjustment
+  if (res.diplomacyDelta !== 0 && Array.isArray(s.factions) && s.factions.length > 0) {
+    const lowerFaction = activeBefore.factionName.toLowerCase();
+    const matched =
+      s.factions.find((f) => f.name.toLowerCase() === lowerFaction) ??
+      s.factions.find(
+        (f) =>
+          f.name.toLowerCase().includes(lowerFaction) ||
+          lowerFaction.includes(f.name.toLowerCase())
+      ) ??
+      s.factions[0];
+    if (matched) {
+      const boundedDip = Math.max(-18, Math.min(18, Math.round(res.diplomacyDelta)));
+      matched.goodwill = Math.max(-100, Math.min(100, Math.round((matched.goodwill ?? 0) + boundedDip)));
+    }
+  }
+
+  // 3. Real Matriarch standing adjustment when Ideoligion state is active
+  const aug = s as BridgeAugmentedState;
+  if (res.matriarchStandingDelta !== 0 && aug.livingExpansion?.ideoligion?.matriarch) {
+    const curStanding = aug.livingExpansion.ideoligion.matriarch.standing ?? 10;
+    aug.livingExpansion.ideoligion.matriarch.standing = Math.max(
+      -100,
+      Math.min(100, Math.round(curStanding + res.matriarchStandingDelta))
+    );
+  }
+
+  // 4. Real non-lethal collateral hazard injury when rushing dangerous extraction
+  if (res.worldEffect === 'collateral_injury') {
+    const candidates = (s.pawns ?? [])
+      .filter((p) => p.faction === 'colony' && !p.dead && !p.downed)
+      .sort((a, b) => a.id.localeCompare(b.id));
+    if (candidates.length > 0) {
+      const victimIdx = Math.abs(Math.floor(s.day ?? 4)) % candidates.length;
+      const victim = candidates[victimIdx];
+      const minSafeHp = Math.max(20, Math.ceil((victim.maxHp || 100) * 0.5));
+      victim.hp = Math.max(minSafeHp, Math.round(victim.hp - 12));
+    }
+  }
+}
+
+function recordStorytellerThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    aiCategory: AiThoughtCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+    announceChronicle?: boolean;
+  }
+): void {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainStorytellerEnglish(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainStorytellerEnglish(opts.title, 96);
+  const cleanHeadline = toPlainStorytellerEnglish(opts.headline, 180);
+  const cleanSituation = toPlainStorytellerEnglish(opts.situation, 160);
+  const cleanDecision = toPlainStorytellerEnglish(opts.decision, 120);
+  const cleanOutcome = toPlainStorytellerEnglish(opts.outcome, 160);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'dynamic_storyteller_director',
+    actorName: 'Storyteller Chronicler AI',
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 92, chosen: true },
+      {
+        label: 'Hold colony posture steady without reacting to the turn',
+        score: 28,
+        rejectedReason: 'Emergent frontier events reward timely leadership and reserve discipline',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'dynamic_storyteller_director',
+    speakerName: 'Storyteller Chronicler AI',
+    speakerRole: 'Chronicle Director AI',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: mayor.id ?? 'colony_steward',
+    speakerName: leaderName,
+    speakerRole: 'Leader AI',
+    targetName: 'Storyteller Chronicler AI',
+    intent: 'approval',
+    message: cleanOutcome,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+
+  if (opts.announceChronicle !== false) {
+    announceWave32Chronicle(s, cleanTitle, cleanHeadline, 'ring', opts.plan);
+  }
+}
+
+function mapStorytellerArchetypeToAiCategory(
+  archetypeId: SurpriseEventArchetypeId
+): AiThoughtCategory {
+  const cat = SURPRISE_EVENT_CATALOG[archetypeId].category;
+  if (cat === 'xeno_world') return 'research';
+  if (cat === 'economy_trade' || cat === 'agronomy_weather') return 'economy';
+  if (cat === 'faith_culture') return 'faith';
+  if (cat === 'hazard_frontier') return 'defense';
+  return 'diplomacy';
+}
+
+/**
+ * Pure read-only snapshot of Wave 47 Live Dynamic Storyteller & Surprise Events state.
+ * Strictly never mutates `s` on Day 1-3 or any day.
+ */
+export function getLiveDynamicStorytellerSnapshot(s: GameState): LiveDynamicStorytellerSnapshot {
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.storyteller ?? aug.wave47Storyteller;
+  const decoded = decodeCompactStorytellerFromSave(persisted);
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const autopilotActive = handsFreeActive(s) || s.autopilot?.enabled === true;
+
+  if (!decoded) {
+    const persona = deriveStorytellerPersona(s);
+    const empty = createDynamicStorytellerState(4702, persona);
+    empty.day = day;
+    return {
+      initialized: false,
+      unlocked: day >= LIVE_STORYTELLER_START_DAY,
+      unlockDay: LIVE_STORYTELLER_START_DAY,
+      day,
+      lastEvaluatedDay: 0,
+      persona,
+      personaLabel: STORYTELLER_PERSONA_LABELS[persona],
+      era: deriveStorytellerEra(s, day),
+      colonyTension: empty.colonyTension,
+      recentDramaCooldown: empty.recentDramaCooldown,
+      eventsTriggered: 0,
+      eventsResolved: 0,
+      activeEvent: null,
+      activeChoices: [],
+      activeModifiers: [],
+      modifiers: getStorytellerActiveModifiers(empty),
+      alienCrashRumorFactions: [],
+      factionPacts: [],
+      chronicle: [],
+      chronicleDigest: [
+        `Dynamic Storyteller surprise events begin on Day ${LIVE_STORYTELLER_START_DAY} (currently Day ${day}).`,
+      ],
+      aiMindDigest: buildStorytellerAiMindDigest(empty),
+      autopilotActive,
+      saveBytes: 0,
+    };
+  }
+
+  const saveBytes = persisted
+    ? new TextEncoder().encode(JSON.stringify(encodeCompactStorytellerForSave(decoded, false))).length
+    : 0;
+
+  return {
+    initialized: true,
+    unlocked: true,
+    unlockDay: LIVE_STORYTELLER_START_DAY,
+    day,
+    lastEvaluatedDay: persisted ? persisted.d : decoded.day,
+    persona: decoded.persona,
+    personaLabel: STORYTELLER_PERSONA_LABELS[decoded.persona],
+    era: decoded.era,
+    colonyTension: decoded.colonyTension,
+    recentDramaCooldown: decoded.recentDramaCooldown,
+    eventsTriggered: decoded.eventsTriggered,
+    eventsResolved: decoded.eventsResolved,
+    activeEvent: decoded.activeEvent ? { ...decoded.activeEvent } : null,
+    activeChoices: getActiveEventChoices(decoded),
+    activeModifiers: decoded.activeModifiers.map((m) => ({ ...m })),
+    modifiers: getStorytellerActiveModifiers(decoded),
+    alienCrashRumorFactions: decoded.alienCrashRumorFactions.map((r) => ({ ...r })),
+    factionPacts: decoded.factionPacts.map((p) => ({ ...p })),
+    chronicle: decoded.chronicle.map((c) => ({ ...c })),
+    chronicleDigest: formatStorytellerChronicleDigest(decoded, 4),
+    aiMindDigest: buildStorytellerAiMindDigest(decoded),
+    autopilotActive,
+    saveBytes,
+  };
+}
+
+/**
+ * Triggers a specific Surprise Event archetype cleanly on Day >= 4.
+ * Strictly untouched on Day 1-3 (returns null without mutating state).
+ */
+export function triggerLiveStorytellerEvent(
+  s: GameState,
+  archetypeId: SurpriseEventArchetypeId
+): ActiveStorytellerEvent | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.storyteller ?? aug.wave47Storyteller;
+
+  if (day < LIVE_STORYTELLER_START_DAY && !persisted) {
+    return null;
+  }
+
+  const st =
+    decodeCompactStorytellerFromSave(persisted) ??
+    createDynamicStorytellerState(deriveStorytellerSeed(s), deriveStorytellerPersona(s));
+  const ctx = buildStorytellerContextForColony(s, day);
+  st.era = ctx.era;
+  st.wealth = ctx.wealth;
+  const active = triggerStorytellerEvent(st, archetypeId, day, ctx.dynasty);
+  setLiveDynamicStorytellerState(s, st);
+  return active;
+}
+
+/**
+ * Manual-play resolution for an active Surprise Event choice.
+ * Enforces strict zero-freebie atomic shortfall checks, deducts real resources,
+ * applies real morale/diplomacy/Matriarch/world outcomes, and logs plain-English
+ * Chronicle + AI Mind entries. Strictly untouched on Day 1-3.
+ */
+export function resolveLiveStorytellerChoice(
+  s: GameState,
+  choiceId: string
+): StorytellerResolutionResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.storyteller ?? aug.wave47Storyteller;
+
+  if (day < LIVE_STORYTELLER_START_DAY && !persisted) {
+    return {
+      ok: false,
+      reason: `Dynamic Storyteller surprise events unlock on Day ${LIVE_STORYTELLER_START_DAY}.`,
+      shortfall: [],
+      moraleDelta: 0,
+      tensionDelta: 0,
+      diplomacyDelta: 0,
+      matriarchStandingDelta: 0,
+    };
+  }
+
+  const st = decodeCompactStorytellerFromSave(persisted);
+  if (!st || !st.activeEvent) {
+    return {
+      ok: false,
+      reason: 'There is no active surprise event awaiting a colony choice.',
+      shortfall: [],
+      moraleDelta: 0,
+      tensionDelta: 0,
+      diplomacyDelta: 0,
+      matriarchStandingDelta: 0,
+    };
+  }
+
+  const activeBefore: ActiveStorytellerEvent = { ...st.activeEvent };
+  const poolBefore = readColonyStorytellerResources(s);
+  const poolAfter: StorytellerResourcePool = { ...poolBefore };
+  const res = resolveStorytellerEvent(st, choiceId, poolAfter);
+
+  if (res.ok) {
+    applyStorytellerResolutionEffects(s, poolBefore, poolAfter, activeBefore, res);
+    setLiveDynamicStorytellerState(s, st);
+    const aiCategory = mapStorytellerArchetypeToAiCategory(activeBefore.archetypeId);
+    recordStorytellerThoughtAndChronicle(s, {
+      aiCategory,
+      title: `Surprise Event: ${activeBefore.title}`,
+      headline: res.summary ?? `${activeBefore.title} resolved via ${res.choiceLabel ?? 'colony decree'}.`,
+      plan: `w47_story_${activeBefore.archetypeId}_${day}_${st.eventsResolved}`,
+      situation: activeBefore.summary,
+      decision: res.choiceLabel ?? 'Resolve surprise event',
+      outcome: buildStorytellerAiMindDigest(st).pacingNote,
+    });
+  }
+
+  return res;
+}
+
+/**
+ * Daily deterministic live stepper for Wave 47 Dynamic Storyteller & Surprise Events.
+ * Strictly untouched on Day 1-3; idempotent per integer day for 30Hz === 60Hz parity.
+ * When handsFreeActive(s) / Autopilot is active, automatically resolves pending
+ * surprise events cleanly with real resource/morale/standing outcomes and
+ * plain-English Chronicle + AI Mind entries (ZERO nagging popups in Autopilot!).
+ */
+export function stepLiveDynamicStorytellerDaily(
+  s: GameState
+): LiveDynamicStorytellerStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.storyteller ?? aug.wave47Storyteller;
+
+  if (day < LIVE_STORYTELLER_START_DAY && !persisted) {
+    return null;
+  }
+
+  // Respect Suite 61 trader-care silence and Suite 106 pending milestone resource fixtures
+  if (s.care?.active) {
+    return null;
+  }
+  const hasPendingCoreMilestone = Boolean(
+    (s.milestones?.irrigator && !s.milestones.irrigator.done) ||
+      (s.milestones?.ship_reactor && !s.milestones.ship_reactor.done)
+  );
+  if (hasPendingCoreMilestone && !persisted) {
+    return null;
+  }
+
+  const isAutoMode = handsFreeActive(s) || s.autopilot?.enabled === true;
+  const hasPendingPersisted = Boolean(
+    persisted &&
+      persisted.p &&
+      typeof persisted.p === 'object' &&
+      (persisted.p as { ae?: unknown }).ae
+  );
+
+  // O(1) idempotency guard for 30Hz === 60Hz parity on the same integer day
+  if (persisted && day <= persisted.d && !(isAutoMode && hasPendingPersisted)) {
+    return null;
+  }
+
+  const isFirstInit = !persisted;
+  const st =
+    decodeCompactStorytellerFromSave(persisted) ??
+    createDynamicStorytellerState(deriveStorytellerSeed(s), deriveStorytellerPersona(s));
+  if (isFirstInit) {
+    st.day = day;
+    st.recentDramaCooldown = 3;
+    st.daysSinceLastEvent = 0;
+    setLiveDynamicStorytellerState(s, st);
+    return {
+      day,
+      triggered: false,
+      autoResolved: false,
+      activeEvent: null,
+      autoResolution: null,
+      step: null,
+      colonyTension: st.colonyTension,
+      recentDramaCooldown: st.recentDramaCooldown,
+      reason: 'Dynamic Storyteller initialized cleanly for upcoming frontier days.',
+    };
+  }
+
+  const ctx = buildStorytellerContextForColony(s, day);
+  let lastStep: StorytellerDailyStepResult | null = null;
+  let anyTriggered = false;
+  let anyAutoResolved = false;
+  let lastAutoRes: StorytellerAutoResolveResult | null = null;
+
+  // Same-day Autopilot takeover cleanly auto-resolves a pending manual event immediately
+  if (persisted && day <= persisted.d && isAutoMode && st.activeEvent) {
+    const activeBefore: ActiveStorytellerEvent = { ...st.activeEvent };
+    const poolBefore = readColonyStorytellerResources(s);
+    const poolAfter: StorytellerResourcePool = { ...poolBefore };
+    const autoRes = autoResolveStorytellerEvent(st, poolAfter, {
+      posture: ctx.autopilotPosture,
+      dynasty: ctx.dynasty,
+    });
+    if (autoRes.ok) {
+      anyAutoResolved = true;
+      lastAutoRes = autoRes;
+      applyStorytellerResolutionEffects(s, poolBefore, poolAfter, activeBefore, autoRes);
+      recordStorytellerThoughtAndChronicle(s, {
+        aiCategory: mapStorytellerArchetypeToAiCategory(activeBefore.archetypeId),
+        title: `Surprise Event Resolved: ${activeBefore.title}`,
+        headline: autoRes.summary ?? autoRes.rationale,
+        plan: `w47_story_auto_${activeBefore.archetypeId}_${day}_${st.eventsResolved}`,
+        situation: activeBefore.summary,
+        decision: autoRes.choiceLabel ?? 'Autopilot resolution',
+        outcome: autoRes.rationale,
+      });
+    }
+    setLiveDynamicStorytellerState(s, st);
+    return {
+      day,
+      triggered: false,
+      autoResolved: anyAutoResolved,
+      activeEvent: st.activeEvent ? { ...st.activeEvent } : null,
+      autoResolution: lastAutoRes,
+      step: null,
+      colonyTension: st.colonyTension,
+      recentDramaCooldown: st.recentDramaCooldown,
+      reason: lastAutoRes?.rationale ?? 'Autopilot handled pending surprise event.',
+    };
+  }
+
+  // Advance deterministically across elapsed integer days (bounded to max 14 catch-up steps)
+  const rawStartDay = isFirstInit ? day : Math.max(st.day + 1, persisted ? persisted.d + 1 : day);
+  const startDay = Math.max(rawStartDay, day - 13);
+
+  for (let d = startDay; d <= day; d++) {
+    const pendingBeforeStep = st.activeEvent ? { ...st.activeEvent } : null;
+    let poolBefore = readColonyStorytellerResources(s);
+    let poolAfter: StorytellerResourcePool = { ...poolBefore };
+
+    const stepRes = stepDynamicStorytellerDaily(st, {
+      day: d,
+      era: ctx.era,
+      wealth: ctx.wealth,
+      dynasty: ctx.dynasty,
+      resources: poolAfter,
+      autopilotPosture: ctx.autopilotPosture,
+      autoResolveExpired: true,
+    });
+    lastStep = stepRes;
+
+    // Apply effects if an expired pending event was auto-resolved by the pacing director
+    if (stepRes.expiredAutoResolved && stepRes.autoResolution?.ok && pendingBeforeStep) {
+      anyAutoResolved = true;
+      lastAutoRes = stepRes.autoResolution;
+      applyStorytellerResolutionEffects(s, poolBefore, poolAfter, pendingBeforeStep, stepRes.autoResolution);
+      recordStorytellerThoughtAndChronicle(s, {
+        aiCategory: mapStorytellerArchetypeToAiCategory(pendingBeforeStep.archetypeId),
+        title: `Surprise Event Resolved: ${pendingBeforeStep.title}`,
+        headline: stepRes.autoResolution.summary ?? stepRes.autoResolution.rationale,
+        plan: `w47_story_exp_${pendingBeforeStep.archetypeId}_${d}_${st.eventsResolved}`,
+        situation: pendingBeforeStep.summary,
+        decision: stepRes.autoResolution.choiceLabel ?? 'Automatic colony response',
+        outcome: stepRes.autoResolution.rationale,
+      });
+      poolBefore = readColonyStorytellerResources(s);
+      poolAfter = { ...poolBefore };
+    }
+
+    if (stepRes.triggered && stepRes.activeEvent) {
+      anyTriggered = true;
+    }
+
+    // In Autopilot / hands-free mode, immediately resolve pending surprise events (ZERO nagging popups!)
+    if (isAutoMode && st.activeEvent) {
+      const activeBefore: ActiveStorytellerEvent = { ...st.activeEvent };
+      poolBefore = readColonyStorytellerResources(s);
+      poolAfter = { ...poolBefore };
+      const autoRes = autoResolveStorytellerEvent(st, poolAfter, {
+        posture: ctx.autopilotPosture,
+        dynasty: ctx.dynasty,
+      });
+      if (autoRes.ok) {
+        anyAutoResolved = true;
+        lastAutoRes = autoRes;
+        applyStorytellerResolutionEffects(s, poolBefore, poolAfter, activeBefore, autoRes);
+        recordStorytellerThoughtAndChronicle(s, {
+          aiCategory: mapStorytellerArchetypeToAiCategory(activeBefore.archetypeId),
+          title: `Surprise Event: ${activeBefore.title}`,
+          headline: autoRes.summary ?? autoRes.rationale,
+          plan: `w47_story_auto_${activeBefore.archetypeId}_${d}_${st.eventsResolved}`,
+          situation: activeBefore.summary,
+          decision: autoRes.choiceLabel ?? 'Autopilot response',
+          outcome: autoRes.rationale,
+        });
+      }
+    } else if (!isAutoMode && stepRes.triggered && stepRes.activeEvent) {
+      recordStorytellerThoughtAndChronicle(s, {
+        aiCategory: mapStorytellerArchetypeToAiCategory(stepRes.activeEvent.archetypeId),
+        title: `Surprise Event: ${stepRes.activeEvent.title}`,
+        headline: stepRes.activeEvent.summary,
+        plan: `w47_story_pending_${stepRes.activeEvent.archetypeId}_${d}`,
+        situation: stepRes.activeEvent.summary,
+        decision: `Surface ${stepRes.activeEvent.title} in the Live Drama Ribbon for player choice`,
+        outcome: buildStorytellerAiMindDigest(st).headline,
+        announceChronicle: false,
+      });
+    }
+  }
+
+  // Apply gentle capped daily morale aura from active storyteller modifiers
+  const activeMods = getStorytellerActiveModifiers(st);
+  if (activeMods.moraleAuraDelta !== 0) {
+    const dailyAura = Math.max(-2, Math.min(3, Math.round(activeMods.moraleAuraDelta / 2)));
+    if (dailyAura !== 0) {
+      for (const p of s.pawns ?? []) {
+        if (p.faction === 'colony' && !p.dead) {
+          const curMood = p.mood ?? 70;
+          if ((dailyAura > 0 && curMood < 95) || (dailyAura < 0 && curMood > 25)) {
+            p.mood = Math.max(25, Math.min(95, Math.round(curMood + dailyAura)));
+          }
+        }
+      }
+    }
+  }
+
+  setLiveDynamicStorytellerState(s, st);
+
+  return {
+    day,
+    triggered: anyTriggered,
+    autoResolved: anyAutoResolved,
+    activeEvent: st.activeEvent ? { ...st.activeEvent } : null,
+    autoResolution: lastAutoRes,
+    step: lastStep,
+    colonyTension: st.colonyTension,
+    recentDramaCooldown: st.recentDramaCooldown,
+    reason: lastAutoRes?.rationale ?? lastStep?.reason ?? 'Dynamic storyteller evaluated colony pacing.',
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -15987,6 +16970,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   // 5o. Wave 46 Track 4: Day-10+ Live Alien Salvage, Xeno-Decoding Lab & Ascension Bridge
   //     (strictly untouched on Day 1-9; advances decoding & applies capped daily modifiers)
   stepLiveAlienTechDaily(s);
+
+  // 5p. Wave 47 Track 2: Day-4+ Live Dynamic Storyteller & Surprise Events Bridge
+  //     (strictly untouched on Day 1-3; auto-resolves cleanly in Autopilot with 0 popups)
+  stepLiveDynamicStorytellerDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

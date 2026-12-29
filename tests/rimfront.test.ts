@@ -273,6 +273,10 @@ import { runWave46RendererVolumetric25dTests } from './wave46RendererVolumetric2
 import { runWave46TechCivMissionTests } from './wave46TechCivMission.test';
 import { runWave46DynamicStorytellerTests } from './wave46DynamicStoryteller.test';
 import { runWave46LiveAlienKidsBridgeTests } from './wave46LiveAlienKidsBridge.test';
+import { runWave47Day63GridCityAntiDeadlockTests } from './wave47Day63GridCityAntiDeadlock.test';
+import { runWave47LiveStorytellerBridgeUiTests } from './wave47LiveStorytellerBridgeUi.test';
+import { runWave47AlienLabUiTests } from './wave47AlienLabUi.test';
+import { runWave47RendererAlienInteriorsTests } from './wave47RendererAlienInteriors.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6134,6 +6138,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 321 (Wave 46 7-Stage Civilization Mission Director, Anti-Stuck Chopping/Mining Watchdog & Tech Completion Strategist in autoIndustry.ts)',fn:async()=>{const r=await runWave46TechCivMissionTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 322 (Wave 46 Dynamic Storyteller & Surprise Events Engine — 13 RimWorld/Norland Archetypes, Zero Freebies & <2.5KB Save)',fn:async()=>{const r=await runWave46DynamicStorytellerTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 323 (Wave 46 Live Alien Salvage, Xeno-Decoding Lab & Living Moving Children 8-Day Adult Graduation Bridge — <116KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave46LiveAlienKidsBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 324 (Wave 47 P0 Day-63 Stuck-Blueprint Anti-Deadlock, Growing Stockpiles, 3 Specialized Storage Rooms, Grid City & Diverse Defenses)',fn:async()=>{const r=await runWave47Day63GridCityAntiDeadlockTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 325 (Wave 47 Live Dynamic Storyteller Bridge, Alien Crash Rumor Boost & Surprise Event LiveDramaRibbon — >=44px, <116KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave47LiveStorytellerBridgeUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 326 (Wave 47 Mobile Xeno-Decoding Lab, Alien Arsenal & Xeno-Android Ascension UI in ResearchTradeModal — >=44px & Zero Mutation)',fn:async()=>{const r=await runWave47AlienLabUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 327 (Wave 47 2.5D Xeno-Androids, Alien Tech Structures & Rich Organized Room Interiors in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=runWave47RendererAlienInteriorsTests();if(r.failed>0)throw new Error(`Wave 47 2.5D Alien & Interiors failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 47 2.5D Alien Tech, Xeno-Androids & Organized Room Interiors verified (${r.passed} assertions, fully deterministic, 0 NaN, Suite 203 clean)`}},
 ];
 
 export async function runAllTests() {

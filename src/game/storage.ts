@@ -825,6 +825,9 @@ function compactRuntimeBridgeMetadata(
     if (le.alienAscension && typeof le.alienAscension === 'object') {
       compactedLe.alienAscension = le.alienAscension;
     }
+    if (le.storyteller && typeof le.storyteller === 'object') {
+      compactedLe.storyteller = le.storyteller;
+    }
     out.livingExpansion = compactedLe;
     // Deduplicate top-level save mirrors that are already stored inside livingExpansion
     if (compactedLe.acn) out.wave32Acn = undefined;
@@ -842,6 +845,7 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.dynastyInnov) out.wave43DynastyInnov = undefined;
     if (compactedLe.maritimePolitics) out.wave45MaritimePolitics = undefined;
     if (compactedLe.alienAscension) out.wave46AlienAscension = undefined;
+    if (compactedLe.storyteller) out.wave47Storyteller = undefined;
   }
 
   return out;
@@ -876,43 +880,43 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
           ],
         }
       : {}),
-    ...(Array.isArray(state.eventLog) && state.eventLog.length > (aggressivePrune ? 6 : 16)
-      ? { eventLog: state.eventLog.slice(-(aggressivePrune ? 6 : 16)) }
+    ...(Array.isArray(state.eventLog) && state.eventLog.length > (aggressivePrune ? 3 : 16)
+      ? { eventLog: state.eventLog.slice(-(aggressivePrune ? 3 : 16)) }
       : {}),
-    ...(Array.isArray(state.worldNews) && state.worldNews.length > (aggressivePrune ? 5 : 12)
-      ? { worldNews: state.worldNews.slice(-(aggressivePrune ? 5 : 12)) }
+    ...(Array.isArray(state.worldNews) && state.worldNews.length > (aggressivePrune ? 3 : 12)
+      ? { worldNews: state.worldNews.slice(-(aggressivePrune ? 3 : 12)) }
       : {}),
-    ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 4
-      ? { alerts: state.alerts.slice(-4) }
+    ...(aggressivePrune && Array.isArray(state.alerts) && state.alerts.length > 3
+      ? { alerts: state.alerts.slice(-3) }
       : {}),
-    ...(aggressivePrune && Array.isArray((state as unknown as { chronicle?: unknown[] }).chronicle) && ((state as unknown as { chronicle?: unknown[] }).chronicle?.length ?? 0) > 10
-      ? { chronicle: ((state as unknown as { chronicle?: unknown[] }).chronicle ?? []).slice(-10) }
+    ...(aggressivePrune && Array.isArray((state as unknown as { chronicle?: unknown[] }).chronicle) && ((state as unknown as { chronicle?: unknown[] }).chronicle?.length ?? 0) > 5
+      ? { chronicle: ((state as unknown as { chronicle?: unknown[] }).chronicle ?? []).slice(-5) }
       : {}),
-    ...(aggressivePrune && Array.isArray((state as unknown as { notifications?: unknown[] }).notifications) && ((state as unknown as { notifications?: unknown[] }).notifications?.length ?? 0) > 4
-      ? { notifications: ((state as unknown as { notifications?: unknown[] }).notifications ?? []).slice(-4) }
+    ...(aggressivePrune && Array.isArray((state as unknown as { notifications?: unknown[] }).notifications) && ((state as unknown as { notifications?: unknown[] }).notifications?.length ?? 0) > 3
+      ? { notifications: ((state as unknown as { notifications?: unknown[] }).notifications ?? []).slice(-3) }
       : {}),
-    ...(aggressivePrune && Array.isArray((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory) && ((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory?.length ?? 0) > 4
-      ? { aiAdvisorHistory: ((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory ?? []).slice(-4) }
+    ...(aggressivePrune && Array.isArray((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory) && ((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory?.length ?? 0) > 2
+      ? { aiAdvisorHistory: ((state as unknown as { aiAdvisorHistory?: unknown[] }).aiAdvisorHistory ?? []).slice(-2) }
       : {}),
     undoStack: [],
-    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 5 : 24)
-      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 5 : 24) }
+    ...(Array.isArray(state.eventHistory) && state.eventHistory.length > (aggressivePrune ? 3 : 24)
+      ? { eventHistory: state.eventHistory.slice(0, aggressivePrune ? 3 : 24) }
       : {}),
-    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 5 : 14)
+    ...(state.campNews && Array.isArray(state.campNews.entries) && state.campNews.entries.length > (aggressivePrune ? 3 : 14)
       ? {
           campNews: {
             ...state.campNews,
-            entries: state.campNews.entries.slice(0, aggressivePrune ? 5 : 14),
+            entries: state.campNews.entries.slice(0, aggressivePrune ? 3 : 14),
           },
         }
       : {}),
-    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 6 : 24)
+    ...(state.living && Array.isArray(state.living.events) && state.living.events.length > (aggressivePrune ? 4 : 24)
       ? {
           living: {
             ...state.living,
-            events: state.living.events.slice(-(aggressivePrune ? 6 : 24)),
+            events: state.living.events.slice(-(aggressivePrune ? 4 : 24)),
             ...(aggressivePrune && Array.isArray((state.living as unknown as { conversations?: unknown[] }).conversations)
-              ? { conversations: ((state.living as unknown as { conversations?: unknown[] }).conversations ?? []).slice(-4) }
+              ? { conversations: ((state.living as unknown as { conversations?: unknown[] }).conversations ?? []).slice(-3) }
               : {}),
           },
         }
@@ -931,7 +935,7 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
                   ],
                 }
               : {}),
-            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-4) : state.autonomy.log,
+            log: Array.isArray(state.autonomy.log) ? state.autonomy.log.slice(-3) : state.autonomy.log,
           },
         }
       : {}),
@@ -939,15 +943,15 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       ? {
           campLife: {
             ...state.campLife,
-            facts: state.campLife.facts.slice(0, aggressivePrune ? 6 : 24),
+            facts: state.campLife.facts.slice(0, aggressivePrune ? 4 : 24),
             meals: Array.isArray(state.campLife.meals)
-              ? state.campLife.meals.slice(-(aggressivePrune ? 4 : 16))
+              ? state.campLife.meals.slice(-(aggressivePrune ? 3 : 16))
               : state.campLife.meals,
             ...(state.campLife.socialFeed
               ? {
                   socialFeed: {
                     ...state.campLife.socialFeed,
-                    recentBeats: state.campLife.socialFeed.recentBeats.slice(0, aggressivePrune ? 3 : 6),
+                    recentBeats: state.campLife.socialFeed.recentBeats.slice(0, aggressivePrune ? 2 : 6),
                   },
                 }
               : {}),
@@ -962,8 +966,8 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
       thoughts: Array.isArray(p.thoughts)
         ? p.thoughts.filter((t) => !Number.isFinite(t.expiresAt) || t.expiresAt > state.gameTime)
         : p.thoughts,
-      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 6 : 16)
-        ? p.memories.slice(-(aggressivePrune ? 6 : 16))
+      memories: Array.isArray(p.memories) && p.memories.length > (aggressivePrune ? 4 : 16)
+        ? p.memories.slice(-(aggressivePrune ? 4 : 16))
         : p.memories,
       ...(() => {
         const psych = (p as { psychology?: { shortTermMemories?: unknown[]; coreMemories?: unknown[] } }).psychology;
