@@ -160,6 +160,15 @@ import {
   type StrategicSiegeState,
 } from '../systems/strategicSiegeAi';
 import {
+  EXPERIMENTAL_INNOVATION_CATALOG,
+  EXPERIMENTAL_INNOVATION_IDS,
+  FRONTIER_DOMAINS,
+  FRONTIER_DOMAIN_LABELS,
+  getExperimentalInnovationDef,
+  type FrontierDomain,
+  type InnovationId,
+} from '../systems/experimentalInnovation';
+import {
   DIPLOMATIC_ENVOY_MEAL_COST,
   DIPLOMATIC_ENVOY_SILVER_COST,
   FEDERATION_RESOURCE_IDS,
@@ -2102,6 +2111,28 @@ export interface OrderSiegeSortieDirective {
   squadSize?: number;
 }
 
+export const LEADER_FUND_INNOVATION_STEEL_COST = 30;
+export const LEADER_FUND_INNOVATION_SILVER_COST = 40;
+export const LEADER_FUND_INNOVATION_COMPONENT_COST = 1;
+export const LEADER_SPONSOR_SCHOOLING_SILVER_COST = 15;
+export const LEADER_SPONSOR_SCHOOLING_MEAL_COST = 2;
+export const LEADER_SPONSOR_SCHOOLING_BOOST_PCT = 18;
+export const LEADER_PROPOSE_DOCTRINE_SILVER_COST = 20;
+export const LEADER_PROPOSE_DOCTRINE_MAX_ACTIVE = 2;
+
+export interface FundInnovationDirective {
+  innovationId?: string;
+}
+
+export interface SponsorSchoolingDirective {
+  childId?: string;
+}
+
+export interface ProposeFrontierDoctrineDirective {
+  domain?: FrontierDomain;
+  innovationId?: InnovationId;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -2145,6 +2176,9 @@ export interface LeaderCivDirectives {
   gestate_helper_mech?: LeaderHelperMechKind | GestateHelperMechDirective;
   fire_counter_battery?: boolean | SiegeShellKind | FireCounterBatteryDirective;
   order_siege_sortie?: boolean | OrderSiegeSortieDirective;
+  fund_innovation?: boolean | string | FundInnovationDirective;
+  sponsor_schooling?: boolean | SponsorSchoolingDirective;
+  propose_frontier_doctrine?: boolean | FrontierDomain | InnovationId | ProposeFrontierDoctrineDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2358,6 +2392,10 @@ export interface CivilizationContext {
   siegeType?: StrategicRaidArchetypeId;
   siegeMortars?: number;
   blindSpots?: number;
+  innovActive?: string;
+  innovReady?: number;
+  marriages?: number;
+  schoolKids?: number;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2441,6 +2479,9 @@ export interface ActiveCivDirectivesView {
   lastHelperMechOutcome?: string;
   lastCounterBatteryOutcome?: string;
   lastSiegeSortieOutcome?: string;
+  lastInnovationFundedOutcome?: string;
+  lastSchoolingSponsoredOutcome?: string;
+  lastFrontierDoctrineOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2491,6 +2532,9 @@ type StoredCivDirector = {
   lastHelperMechOutcome?: string;
   lastCounterBatteryOutcome?: string;
   lastSiegeSortieOutcome?: string;
+  lastInnovationFundedOutcome?: string;
+  lastSchoolingSponsoredOutcome?: string;
+  lastFrontierDoctrineOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -3085,6 +3129,164 @@ function persistWave41StrategicSiegeState(s: GameState, next: StrategicSiegeStat
   }
 }
 
+interface CompactWave44MarriageEntry {
+  id: string;
+  a: string;
+  an: string;
+  b: string;
+  bn: string;
+  d: number;
+  h: string;
+  v: string;
+}
+
+interface CompactWave44ChildEntry {
+  id: string;
+  n: string;
+  pa: string;
+  pb: string;
+  bd: number;
+  st: 0 | 1 | 2 | 3;
+  sc: number;
+  tr: string;
+  m?: string;
+  mn?: string;
+  gd?: number;
+}
+
+interface CompactWave44InnovationEntry {
+  id: string;
+  pid: string;
+  pn: string;
+  d: number;
+  st: 0 | 1 | 2;
+  pr: number;
+  fc: number;
+  bd?: number;
+}
+
+interface CompactWave44DynastyInnovSave {
+  v: 1;
+  d: number;
+  lb: number;
+  tw: number;
+  tg: number;
+  tb: number;
+  m: CompactWave44MarriageEntry[];
+  c: CompactWave44ChildEntry[];
+  i: CompactWave44InnovationEntry[];
+}
+
+const WAVE44_INNOVATION_ID_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
+const WAVE44_CHILD_ID_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+
+function isValidFrontierDomain(v: unknown): v is FrontierDomain {
+  return typeof v === 'string' && (FRONTIER_DOMAINS as readonly string[]).includes(v);
+}
+
+function isValidExperimentalInnovationId(v: unknown): v is InnovationId {
+  return typeof v === 'string' && (EXPERIMENTAL_INNOVATION_IDS as readonly string[]).includes(v);
+}
+
+function isValidInnovationSlug(v: unknown, secretToBlock?: string): v is string {
+  return (
+    isSafeCouncilString(v, 2, 40, secretToBlock) &&
+    WAVE44_INNOVATION_ID_RE.test(v.trim())
+  );
+}
+
+function isValidChildSlug(v: unknown, secretToBlock?: string): v is string {
+  return (
+    isSafeCouncilString(v, 1, 24, secretToBlock) &&
+    WAVE44_CHILD_ID_RE.test(v.trim())
+  );
+}
+
+/** Pure read-only peek of persisted livingExpansion.dynastyInnov (zero mutation, safe for Suite 108). */
+function resolveWave44DynastyInnovReadOnly(s: GameState): CompactWave44DynastyInnovSave | undefined {
+  const aug = s as GameState & {
+    livingExpansion?: { dynastyInnov?: unknown };
+    wave43DynastyInnov?: unknown;
+  };
+  const raw = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  return raw as CompactWave44DynastyInnovSave;
+}
+
+function cloneWave44DynastyInnov(
+  raw: CompactWave44DynastyInnovSave | undefined,
+  day: number,
+): CompactWave44DynastyInnovSave {
+  const safeDay = Math.max(1, Math.floor(day));
+  return {
+    v: 1,
+    d: typeof raw?.d === 'number' && Number.isFinite(raw.d) ? Math.max(1, Math.floor(raw.d)) : safeDay,
+    lb: typeof raw?.lb === 'number' && Number.isFinite(raw.lb) ? Math.max(0, Math.floor(raw.lb)) : 0,
+    tw: typeof raw?.tw === 'number' && Number.isFinite(raw.tw) ? Math.max(0, Math.floor(raw.tw)) : 0,
+    tg: typeof raw?.tg === 'number' && Number.isFinite(raw.tg) ? Math.max(0, Math.floor(raw.tg)) : 0,
+    tb: typeof raw?.tb === 'number' && Number.isFinite(raw.tb) ? Math.max(0, Math.floor(raw.tb)) : 0,
+    m: Array.isArray(raw?.m) ? raw.m.map(entry => ({ ...entry })) : [],
+    c: Array.isArray(raw?.c) ? raw.c.map(entry => ({ ...entry })) : [],
+    i: Array.isArray(raw?.i) ? raw.i.map(entry => ({ ...entry })) : [],
+  };
+}
+
+function persistWave44DynastyInnov(s: GameState, next: CompactWave44DynastyInnovSave): void {
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave43DynastyInnov?: unknown;
+  };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.dynastyInnov = next;
+  if (aug.wave43DynastyInnov !== undefined) {
+    aug.wave43DynastyInnov = next;
+  }
+}
+
+function readWave44DynastyInnovTelemetryReadOnly(s: GameState): {
+  innovActive?: string;
+  innovReady: number;
+  marriages: number;
+  schoolKids: number;
+} {
+  const raw = resolveWave44DynastyInnovReadOnly(s);
+  if (!raw) {
+    return { innovReady: 0, marriages: 0, schoolKids: 0 };
+  }
+  const marriages = bounded(Array.isArray(raw.m) ? raw.m.length : 0, 99, 0);
+  let schoolKids = 0;
+  if (Array.isArray(raw.c)) {
+    for (const child of raw.c) {
+      if (!child || typeof child !== 'object') continue;
+      const stage = Math.floor(Number(child.st ?? -1));
+      if (stage === 1 || stage === 2) {
+        schoolKids += 1;
+      }
+    }
+  }
+  let innovActive: string | undefined;
+  let innovReady = 0;
+  if (Array.isArray(raw.i)) {
+    for (const item of raw.i) {
+      if (!item || typeof item !== 'object') continue;
+      const st = Math.floor(Number(item.st ?? -1));
+      if (st === 1 && !innovActive && isValidInnovationSlug(item.id)) {
+        innovActive = item.id.trim();
+      } else if (st === 0) {
+        innovReady += 1;
+      }
+    }
+  }
+  return {
+    ...(innovActive ? { innovActive } : {}),
+    innovReady: bounded(innovReady, 9, 0),
+    marriages,
+    schoolKids: bounded(schoolKids, 99, 0),
+  };
+}
+
 function buildWave41TacticalSnapshotReadOnly(s: GameState): ColonyTacticalSnapshot {
   const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
   const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
@@ -3446,6 +3648,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastHelperMechOutcome ? { lastHelperMechOutcome: d.lastHelperMechOutcome } : {}),
     ...(d.lastCounterBatteryOutcome ? { lastCounterBatteryOutcome: d.lastCounterBatteryOutcome } : {}),
     ...(d.lastSiegeSortieOutcome ? { lastSiegeSortieOutcome: d.lastSiegeSortieOutcome } : {}),
+    ...(d.lastInnovationFundedOutcome ? { lastInnovationFundedOutcome: d.lastInnovationFundedOutcome } : {}),
+    ...(d.lastSchoolingSponsoredOutcome ? { lastSchoolingSponsoredOutcome: d.lastSchoolingSponsoredOutcome } : {}),
+    ...(d.lastFrontierDoctrineOutcome ? { lastFrontierDoctrineOutcome: d.lastFrontierDoctrineOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -3532,6 +3737,9 @@ export interface CivDirectiveOutcome {
   helperMechGestated?: string;
   counterBatteryFired?: string;
   siegeSortieOrdered?: string;
+  innovationFunded?: string;
+  schoolingSponsored?: string;
+  frontierDoctrineProposed?: string;
 }
 
 function applyCallAlliesDirective(
@@ -7136,6 +7344,382 @@ export function applyCivDirectives(
     }
   }
 
+  let innovationFunded: string | undefined;
+  let schoolingSponsored: string | undefined;
+  let frontierDoctrineProposed: string | undefined;
+
+  // Wave 44A: Leader-only fund_innovation directive (real Steel/Silver/Component debit + atomic rollback).
+  if (directives.fund_innovation !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Funding a colony innovation requires living colonists.');
+    } else {
+      const rawFund = directives.fund_innovation;
+      let targetInnovationId: string | undefined;
+      let validFundPayload = false;
+      if (rawFund === true) {
+        validFundPayload = true;
+      } else if (typeof rawFund === 'string' && isValidInnovationSlug(rawFund)) {
+        validFundPayload = true;
+        targetInnovationId = rawFund.trim();
+      } else if (isPlainObject(rawFund)) {
+        const keysOk = Object.keys(rawFund).every(k => k === 'innovationId');
+        const idOk =
+          rawFund.innovationId === undefined || isValidInnovationSlug(rawFund.innovationId);
+        if (keysOk && idOk) {
+          validFundPayload = true;
+          targetInnovationId =
+            typeof rawFund.innovationId === 'string' ? rawFund.innovationId.trim() : undefined;
+        }
+      }
+
+      if (!validFundPayload) {
+        rejected.push('Invalid fund_innovation payload rejected.');
+      } else {
+        const dynRead = resolveWave44DynastyInnovReadOnly(s);
+        const rawItems = Array.isArray(dynRead?.i) ? dynRead.i : [];
+        const openItems = rawItems.filter(
+          item => item && typeof item === 'object' && Math.floor(Number(item.st ?? 2)) < 2 && Number(item.pr ?? 0) < 100,
+        );
+        const chosenSource = targetInnovationId
+          ? openItems.find(item => item.id === targetInnovationId)
+          : openItems.find(item => Math.floor(Number(item.st ?? 0)) === 1) ?? openItems[0];
+
+        if (!chosenSource) {
+          rejected.push(
+            targetInnovationId
+              ? `No open colony innovation "${targetInnovationId}" available to fund.`
+              : 'No active or proposed colony innovation available to fund.',
+          );
+        } else {
+          const steelBefore = Number(s.resources.steel ?? 0);
+          const silverBefore = Number(s.resources.silver ?? 0);
+          const compBefore = Number(s.resources.component ?? 0);
+          const haveSteel = Math.max(0, Math.floor(steelBefore));
+          const haveSilver = Math.max(0, Math.floor(silverBefore));
+          const haveComp = Math.max(0, Math.floor(compBefore));
+
+          if (
+            haveSteel < LEADER_FUND_INNOVATION_STEEL_COST ||
+            haveSilver < LEADER_FUND_INNOVATION_SILVER_COST ||
+            haveComp < LEADER_FUND_INNOVATION_COMPONENT_COST
+          ) {
+            // Strict zero-freebie atomic guard: zero resources touched on any shortfall.
+            rejected.push(
+              `Insufficient reserves to fund colony innovation: need ${LEADER_FUND_INNOVATION_STEEL_COST} Steel, ${LEADER_FUND_INNOVATION_SILVER_COST} Silver, and ${LEADER_FUND_INNOVATION_COMPONENT_COST} Component.`,
+            );
+          } else {
+            try {
+              const day = Math.max(1, Math.floor(s.day ?? 1));
+              const nextDyn = cloneWave44DynastyInnov(dynRead, day);
+              const target = nextDyn.i.find(
+                item => item.id === chosenSource.id && Math.floor(Number(item.st ?? 2)) < 2 && Number(item.pr ?? 0) < 100,
+              );
+              if (!target) {
+                rejected.push('Target colony innovation could not be resolved.');
+              } else {
+                s.resources.steel = Math.max(
+                  0,
+                  Math.round((steelBefore - LEADER_FUND_INNOVATION_STEEL_COST) * 100) / 100,
+                );
+                s.resources.silver = Math.max(
+                  0,
+                  Math.round((silverBefore - LEADER_FUND_INNOVATION_SILVER_COST) * 100) / 100,
+                );
+                s.resources.component = Math.max(
+                  0,
+                  Math.round((compBefore - LEADER_FUND_INNOVATION_COMPONENT_COST) * 100) / 100,
+                );
+
+                target.fc = Math.max(0, Math.floor(Number(target.fc ?? 0))) + 1;
+                target.pr = Math.min(100, Math.max(0, Math.round(Number(target.pr ?? 0))) + 50);
+                const breakthrough = target.pr >= 100;
+                target.st = breakthrough ? 2 : 1;
+                if (breakthrough) {
+                  target.bd = day;
+                  nextDyn.tb = Math.max(0, Math.floor(Number(nextDyn.tb ?? 0))) + 1;
+                }
+                nextDyn.d = Math.max(nextDyn.d, day);
+                persistWave44DynastyInnov(s, nextDyn);
+
+                const def = getExperimentalInnovationDef(target.id);
+                const title = def ? def.title : target.id;
+                const label = breakthrough
+                  ? `Funded ${title} to 100% breakthrough (-${LEADER_FUND_INNOVATION_STEEL_COST} Steel, -${LEADER_FUND_INNOVATION_SILVER_COST} Silver, -${LEADER_FUND_INNOVATION_COMPONENT_COST} Component)`
+                  : `Funded ${title} to ${target.pr}% progress (-${LEADER_FUND_INNOVATION_STEEL_COST} Steel, -${LEADER_FUND_INNOVATION_SILVER_COST} Silver, -${LEADER_FUND_INNOVATION_COMPONENT_COST} Component)`;
+                innovationFunded = label;
+                next.lastInnovationFundedOutcome = label;
+                applied.push(`Innovation Funded: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-fund-innov-${target.id}-${target.fc}`,
+                  'Leader Innovation Grant: Frontier R&D',
+                  `Allocated colony reserves to advance ${title} (${target.pr}%).`,
+                  label,
+                );
+              }
+            } catch {
+              s.resources.steel = steelBefore;
+              s.resources.silver = silverBefore;
+              s.resources.component = compBefore;
+              rejected.push('Innovation funding failed and was atomically rolled back.');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 44B: Leader-only sponsor_schooling directive (real 15 Silver + 2 Meals debit + atomic rollback -> +18% schooling).
+  if (directives.sponsor_schooling !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Sponsoring colony schooling requires living colonists.');
+    } else {
+      const rawSchool = directives.sponsor_schooling;
+      let targetChildId: string | undefined;
+      let validSchoolPayload = false;
+      if (rawSchool === true) {
+        validSchoolPayload = true;
+      } else if (isPlainObject(rawSchool)) {
+        const keysOk = Object.keys(rawSchool).every(k => k === 'childId');
+        const idOk = rawSchool.childId === undefined || isValidChildSlug(rawSchool.childId);
+        if (keysOk && idOk) {
+          validSchoolPayload = true;
+          targetChildId =
+            typeof rawSchool.childId === 'string' ? rawSchool.childId.trim() : undefined;
+        }
+      }
+
+      if (!validSchoolPayload) {
+        rejected.push('Invalid sponsor_schooling payload rejected.');
+      } else {
+        const dynRead = resolveWave44DynastyInnovReadOnly(s);
+        const rawKids = Array.isArray(dynRead?.c) ? dynRead.c : [];
+        const eligibleKids = rawKids.filter(child => {
+          if (!child || typeof child !== 'object') return false;
+          const stage = Math.floor(Number(child.st ?? -1));
+          const pct = Math.max(0, Math.min(100, Math.round(Number(child.sc ?? 0))));
+          return (stage === 1 || stage === 2) && pct < 100;
+        });
+        const matchedKids = targetChildId
+          ? eligibleKids.filter(k => k.id === targetChildId)
+          : eligibleKids;
+
+        if (matchedKids.length === 0) {
+          rejected.push(
+            targetChildId
+              ? `No eligible child or apprentice "${targetChildId}" needs schooling sponsorship.`
+              : 'No active child or apprentice students available for schooling sponsorship.',
+          );
+        } else {
+          const silverBefore = Number(s.resources.silver ?? 0);
+          const mealBefore = Number(s.resources.meal ?? 0);
+          const haveSilver = Math.max(0, Math.floor(silverBefore));
+          const haveMeal = Math.max(0, Math.floor(mealBefore));
+
+          if (
+            haveSilver < LEADER_SPONSOR_SCHOOLING_SILVER_COST ||
+            haveMeal < LEADER_SPONSOR_SCHOOLING_MEAL_COST
+          ) {
+            // Strict zero-freebie atomic guard: neither Silver nor Meals touched on shortfall.
+            rejected.push(
+              `Insufficient reserves to sponsor schooling: need ${LEADER_SPONSOR_SCHOOLING_SILVER_COST} Silver and ${LEADER_SPONSOR_SCHOOLING_MEAL_COST} Meals.`,
+            );
+          } else {
+            try {
+              const day = Math.max(1, Math.floor(s.day ?? 1));
+              const nextDyn = cloneWave44DynastyInnov(dynRead, day);
+              const matchedIds = new Set(matchedKids.map(k => k.id));
+              let boostedCount = 0;
+
+              s.resources.silver = Math.max(
+                0,
+                Math.round((silverBefore - LEADER_SPONSOR_SCHOOLING_SILVER_COST) * 100) / 100,
+              );
+              s.resources.meal = Math.max(
+                0,
+                Math.round((mealBefore - LEADER_SPONSOR_SCHOOLING_MEAL_COST) * 100) / 100,
+              );
+
+              for (const child of nextDyn.c) {
+                if (!matchedIds.has(child.id)) continue;
+                const stage = Math.floor(Number(child.st ?? -1));
+                if (stage !== 1 && stage !== 2) continue;
+                const prevPct = Math.max(0, Math.min(100, Math.round(Number(child.sc ?? 0))));
+                if (prevPct >= 100) continue;
+                child.sc = Math.min(100, prevPct + LEADER_SPONSOR_SCHOOLING_BOOST_PCT);
+                boostedCount += 1;
+              }
+
+              if (boostedCount === 0) {
+                s.resources.silver = silverBefore;
+                s.resources.meal = mealBefore;
+                rejected.push('Schooling sponsorship had no eligible students and was atomically rolled back.');
+              } else {
+                nextDyn.d = Math.max(nextDyn.d, day);
+                persistWave44DynastyInnov(s, nextDyn);
+                const label = `Sponsored frontier schooling (+${LEADER_SPONSOR_SCHOOLING_BOOST_PCT}% for ${boostedCount} student(s), -${LEADER_SPONSOR_SCHOOLING_SILVER_COST} Silver, -${LEADER_SPONSOR_SCHOOLING_MEAL_COST} Meals)`;
+                schoolingSponsored = label;
+                next.lastSchoolingSponsoredOutcome = label;
+                applied.push(`Schooling Sponsored: ${label}`);
+                changed = true;
+                emitLeaderOrder(
+                  `council-sponsor-schooling-d${day}-${boostedCount}`,
+                  'Leader Dynasty Decree: Frontier Schooling Stipend',
+                  `Funded primers and warm rations to accelerate youth apprenticeship by +${LEADER_SPONSOR_SCHOOLING_BOOST_PCT}%.`,
+                  label,
+                );
+              }
+            } catch {
+              s.resources.silver = silverBefore;
+              s.resources.meal = mealBefore;
+              rejected.push('Schooling sponsorship failed and was atomically rolled back.');
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 44C: Leader-only propose_frontier_doctrine directive (real 20 Silver debit -> proposes out-of-the-box colony innovation across the 6 Frontier Domains when < 2 active proposals).
+  if (directives.propose_frontier_doctrine !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Proposing a frontier doctrine requires living colonists.');
+    } else {
+      const rawDoctrine = directives.propose_frontier_doctrine;
+      let preferredDomain: FrontierDomain | undefined;
+      let requestedInnovationId: InnovationId | undefined;
+      let validDoctrinePayload = false;
+
+      if (rawDoctrine === true) {
+        validDoctrinePayload = true;
+      } else if (typeof rawDoctrine === 'string') {
+        if (isValidFrontierDomain(rawDoctrine)) {
+          validDoctrinePayload = true;
+          preferredDomain = rawDoctrine;
+        } else if (isValidExperimentalInnovationId(rawDoctrine)) {
+          validDoctrinePayload = true;
+          requestedInnovationId = rawDoctrine;
+        }
+      } else if (isPlainObject(rawDoctrine)) {
+        const keysOk = Object.keys(rawDoctrine).every(k => k === 'domain' || k === 'innovationId');
+        const domainOk = rawDoctrine.domain === undefined || isValidFrontierDomain(rawDoctrine.domain);
+        const innovOk =
+          rawDoctrine.innovationId === undefined ||
+          isValidExperimentalInnovationId(rawDoctrine.innovationId);
+        if (keysOk && domainOk && innovOk) {
+          validDoctrinePayload = true;
+          preferredDomain = rawDoctrine.domain as FrontierDomain | undefined;
+          requestedInnovationId = rawDoctrine.innovationId as InnovationId | undefined;
+        }
+      }
+
+      if (!validDoctrinePayload) {
+        rejected.push('Invalid propose_frontier_doctrine payload rejected.');
+      } else {
+        const dynRead = resolveWave44DynastyInnovReadOnly(s);
+        const existingItems = Array.isArray(dynRead?.i) ? dynRead.i : [];
+        const openCount = existingItems.filter(
+          item => item && typeof item === 'object' && Math.floor(Number(item.st ?? 2)) < 2,
+        ).length;
+
+        if (openCount >= LEADER_PROPOSE_DOCTRINE_MAX_ACTIVE) {
+          rejected.push(
+            `Frontier innovation docket full (${openCount}/${LEADER_PROPOSE_DOCTRINE_MAX_ACTIVE} active proposals). Fund or complete an open innovation first.`,
+          );
+        } else {
+          const existingIds = new Set(existingItems.map(item => item.id));
+          let chosenDef = requestedInnovationId
+            ? getExperimentalInnovationDef(requestedInnovationId)
+            : undefined;
+          if (chosenDef && existingIds.has(chosenDef.id)) {
+            chosenDef = undefined;
+          }
+          if (!chosenDef && !requestedInnovationId) {
+            const candidates = EXPERIMENTAL_INNOVATION_CATALOG.filter(def => {
+              if (existingIds.has(def.id)) return false;
+              if (preferredDomain && def.domain !== preferredDomain) return false;
+              return true;
+            });
+            if (candidates.length > 0) {
+              const existingDomains = new Set<FrontierDomain>();
+              for (const item of existingItems) {
+                const def = getExperimentalInnovationDef(item.id);
+                if (def) existingDomains.add(def.domain);
+              }
+              const novelCandidates = candidates.filter(c => !existingDomains.has(c.domain));
+              const pool = novelCandidates.length > 0 ? novelCandidates : candidates;
+              const day = Math.max(1, Math.floor(s.day ?? 1));
+              chosenDef = pool[(day + existingItems.length) % pool.length];
+            }
+          }
+
+          if (!chosenDef) {
+            rejected.push('No eligible new Frontier Domain innovation available to propose.');
+          } else {
+            const silverBefore = Number(s.resources.silver ?? 0);
+            const haveSilver = Math.max(0, Math.floor(silverBefore));
+            if (haveSilver < LEADER_PROPOSE_DOCTRINE_SILVER_COST) {
+              // Strict zero-freebie atomic guard: zero Silver deducted on shortfall.
+              rejected.push(
+                `Insufficient Silver to commission Frontier Doctrine proposal: need ${LEADER_PROPOSE_DOCTRINE_SILVER_COST} Silver.`,
+              );
+            } else {
+              try {
+                const day = Math.max(1, Math.floor(s.day ?? 1));
+                const nextDyn = cloneWave44DynastyInnov(dynRead, day);
+                const aliveAdults = s.pawns
+                  .filter(p => p.faction === 'colony' && !p.dead)
+                  .sort(
+                    (a, b) =>
+                      b.skills.intellectual +
+                        b.skills.construction -
+                        (a.skills.intellectual + a.skills.construction) ||
+                      a.id.localeCompare(b.id),
+                  );
+                const proposer = aliveAdults[0];
+                if (!proposer) {
+                  rejected.push('No living colonist available to champion the Frontier Doctrine.');
+                } else {
+                  s.resources.silver = Math.max(
+                    0,
+                    Math.round((silverBefore - LEADER_PROPOSE_DOCTRINE_SILVER_COST) * 100) / 100,
+                  );
+                  nextDyn.i.push({
+                    id: chosenDef.id,
+                    pid: proposer.id,
+                    pn: sanitizeCouncilText(proposer.name || 'Researcher', 18) || 'Researcher',
+                    d: day,
+                    st: 0,
+                    pr: 0,
+                    fc: 0,
+                  });
+                  nextDyn.d = Math.max(nextDyn.d, day);
+                  persistWave44DynastyInnov(s, nextDyn);
+
+                  const domainLabel = FRONTIER_DOMAIN_LABELS[chosenDef.domain];
+                  const label = `Proposed ${chosenDef.title} (${domainLabel}, -${LEADER_PROPOSE_DOCTRINE_SILVER_COST} Silver)`;
+                  frontierDoctrineProposed = label;
+                  next.lastFrontierDoctrineOutcome = label;
+                  applied.push(`Frontier Doctrine: ${label}`);
+                  changed = true;
+                  emitLeaderOrder(
+                    `council-propose-doctrine-${chosenDef.id}`,
+                    `Leader Frontier Doctrine: ${domainLabel}`,
+                    `${chosenDef.title} commissioned for colony R&D: ${chosenDef.summary}`,
+                    label,
+                  );
+                }
+              } catch {
+                s.resources.silver = silverBefore;
+                rejected.push('Frontier Doctrine proposal failed and was atomically rolled back.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -7184,6 +7768,9 @@ export function applyCivDirectives(
     ...(helperMechGestated ? { helperMechGestated } : {}),
     ...(counterBatteryFired ? { counterBatteryFired } : {}),
     ...(siegeSortieOrdered ? { siegeSortieOrdered } : {}),
+    ...(innovationFunded ? { innovationFunded } : {}),
+    ...(schoolingSponsored ? { schoolingSponsored } : {}),
+    ...(frontierDoctrineProposed ? { frontierDoctrineProposed } : {}),
   };
 }
 
@@ -8005,6 +8592,9 @@ export function adviserContext(s: GameState): CivilizationContext {
     }
   }
 
+  // 18. Wave 44 Innovation & Dynasty Telemetry (strictly read-only from livingExpansion.dynastyInnov, zero PII, zero mutations)
+  const w44DynInnov = readWave44DynastyInnovTelemetryReadOnly(s);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -8084,6 +8674,10 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(siegeType ? { siegeType } : {}),
     ...(siegeMortars > 0 ? { siegeMortars } : {}),
     ...(blindSpots > 0 ? { blindSpots } : {}),
+    ...(w44DynInnov.innovActive ? { innovActive: w44DynInnov.innovActive } : {}),
+    ...(w44DynInnov.innovReady > 0 ? { innovReady: w44DynInnov.innovReady } : {}),
+    ...(w44DynInnov.marriages > 0 ? { marriages: w44DynInnov.marriages } : {}),
+    ...(w44DynInnov.schoolKids > 0 ? { schoolKids: w44DynInnov.schoolKids } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -8145,7 +8739,10 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.soleBooks) ||
     Boolean(brief.civ.helperMechs) ||
     Boolean(brief.civ.siegeType) ||
-    Boolean(brief.civ.siegeMortars)
+    Boolean(brief.civ.siegeMortars) ||
+    Boolean(brief.civ.innovActive) ||
+    (brief.civ.marriages ?? 0) > 0 ||
+    (brief.civ.schoolKids ?? 0) > 0
       ? 1650
       : 1600;
 
@@ -8638,6 +9235,18 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     if (JSON.stringify(brief).length > budget && brief.civ.siegeType !== undefined) {
       delete brief.civ.siegeType;
     }
+    if (JSON.stringify(brief).length > budget && brief.civ.schoolKids !== undefined) {
+      delete brief.civ.schoolKids;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.marriages !== undefined) {
+      delete brief.civ.marriages;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.innovReady !== undefined) {
+      delete brief.civ.innovReady;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.innovActive !== undefined) {
+      delete brief.civ.innovActive;
+    }
   }
 
   return brief;
@@ -9006,6 +9615,21 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     typeof civ.blindSpots === 'number' && Number.isFinite(civ.blindSpots)
       ? bounded(civ.blindSpots, 99, 0)
       : 0;
+  const safeInnovActive = isValidInnovationSlug(civ.innovActive, secretToBlock)
+    ? civ.innovActive.trim()
+    : undefined;
+  const safeInnovReady =
+    typeof civ.innovReady === 'number' && Number.isFinite(civ.innovReady)
+      ? bounded(civ.innovReady, 9, 0)
+      : 0;
+  const safeMarriages =
+    typeof civ.marriages === 'number' && Number.isFinite(civ.marriages)
+      ? bounded(civ.marriages, 99, 0)
+      : 0;
+  const safeSchoolKids =
+    typeof civ.schoolKids === 'number' && Number.isFinite(civ.schoolKids)
+      ? bounded(civ.schoolKids, 99, 0)
+      : 0;
 
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
@@ -9140,6 +9764,10 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeSiegeType ? { siegeType: safeSiegeType } : {}),
     ...(safeSiegeMortars > 0 ? { siegeMortars: safeSiegeMortars } : {}),
     ...(safeBlindSpots > 0 ? { blindSpots: safeBlindSpots } : {}),
+    ...(safeInnovActive ? { innovActive: safeInnovActive } : {}),
+    ...(safeInnovReady > 0 ? { innovReady: safeInnovReady } : {}),
+    ...(safeMarriages > 0 ? { marriages: safeMarriages } : {}),
+    ...(safeSchoolKids > 0 ? { schoolKids: safeSchoolKids } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -9251,6 +9879,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'gestate_helper_mech',
   'fire_counter_battery',
   'order_siege_sortie',
+  'fund_innovation',
+  'sponsor_schooling',
+  'propose_frontier_doctrine',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -10264,6 +10895,75 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 44 strictly validated Leader-only Innovation & Dynasty directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.fund_innovation !== undefined && parsed.fund_innovation !== null) {
+    const fi = parsed.fund_innovation;
+    if (fi === true) {
+      directives.fund_innovation = true;
+      hasAny = true;
+    } else if (typeof fi === 'string' && isValidInnovationSlug(fi, secretToBlock)) {
+      directives.fund_innovation = fi.trim();
+      hasAny = true;
+    } else if (isPlainObject(fi)) {
+      const validKeysOnly = Object.keys(fi).every(k => k === 'innovationId');
+      const validId =
+        fi.innovationId === undefined || isValidInnovationSlug(fi.innovationId, secretToBlock);
+      if (validKeysOnly && validId) {
+        directives.fund_innovation = {
+          ...(typeof fi.innovationId === 'string' ? { innovationId: fi.innovationId.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.sponsor_schooling !== undefined && parsed.sponsor_schooling !== null) {
+    const ss = parsed.sponsor_schooling;
+    if (ss === true) {
+      directives.sponsor_schooling = true;
+      hasAny = true;
+    } else if (isPlainObject(ss)) {
+      const validKeysOnly = Object.keys(ss).every(k => k === 'childId');
+      const validChild = ss.childId === undefined || isValidChildSlug(ss.childId, secretToBlock);
+      if (validKeysOnly && validChild) {
+        directives.sponsor_schooling = {
+          ...(typeof ss.childId === 'string' ? { childId: ss.childId.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.propose_frontier_doctrine !== undefined && parsed.propose_frontier_doctrine !== null) {
+    const pfd = parsed.propose_frontier_doctrine;
+    if (pfd === true) {
+      directives.propose_frontier_doctrine = true;
+      hasAny = true;
+    } else if (typeof pfd === 'string') {
+      if (isValidFrontierDomain(pfd)) {
+        directives.propose_frontier_doctrine = pfd;
+        hasAny = true;
+      } else if (isValidExperimentalInnovationId(pfd)) {
+        directives.propose_frontier_doctrine = pfd;
+        hasAny = true;
+      }
+    } else if (isPlainObject(pfd)) {
+      const validKeysOnly = Object.keys(pfd).every(k => k === 'domain' || k === 'innovationId');
+      const validDomain = pfd.domain === undefined || isValidFrontierDomain(pfd.domain);
+      const validInnov =
+        pfd.innovationId === undefined || isValidExperimentalInnovationId(pfd.innovationId);
+      if (validKeysOnly && validDomain && validInnov) {
+        directives.propose_frontier_doctrine = {
+          ...(pfd.domain !== undefined ? { domain: pfd.domain as FrontierDomain } : {}),
+          ...(pfd.innovationId !== undefined
+            ? { innovationId: pfd.innovationId as InnovationId }
+            : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -10441,6 +11141,9 @@ export async function requestCouncilAdvice(
     '"gestate_helper_mech":"agrihand|lifter|constructoid" (requires biotech_gestation tech & cap 6; spends real 55 Steel & 4 Components), ' +
     '"fire_counter_battery":"he|incendiary|emp" (only during active mortar_siege when civ.siegeMortars>0; spends real 15 Steel & 6 Chemfuel per shell), ' +
     '"order_siege_sortie":true (only during active mortar_siege with >=2 ready combat crew; halts enemy shelling), ' +
+    '"fund_innovation":true (or innovationId when civ.innovActive or civ.innovReady>0; spends real 30 Steel, 40 Silver & 1 Component to advance colony R&D +50%), ' +
+    '"sponsor_schooling":true (only when civ.schoolKids>0; spends real 15 Silver & 2 Meals to boost child/apprentice schooling +18%), ' +
+    '"propose_frontier_doctrine":"civic|agronomy|cybernetics|culture|defense|logistics" (spends real 20 Silver to propose a new Frontier Domain innovation when <2 active proposals), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

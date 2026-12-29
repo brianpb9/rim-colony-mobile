@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Award,
+  BookOpen,
   Bot,
   Brain,
   CheckCircle2,
@@ -32,6 +34,7 @@ import {
   type InterAiDialogueIntent,
   type InterAiDialogueTurn,
 } from '../game/systems/aiThoughtStream';
+import type { GameState } from '../game/types';
 
 export type AiMindFeedTab = 'leader_mind' | 'ai_chat' | 'sim_actions';
 
@@ -142,7 +145,9 @@ export interface AiMindFeedViewModel {
 
 export interface AiMindFeedPanelProps {
   stream: AiMindStreamState | null | undefined;
+  state?: GameState | null;
   initialTab?: AiMindFeedTab;
+  initialInnovCategory?: Wave44AiMindInnovCategory;
   onClose?: () => void;
   onSelectActor?: (actorId: string) => void;
   className?: string;
@@ -503,14 +508,644 @@ function categoryBadgeClasses(category: AiThoughtCategory): string {
   }
 }
 
+export type Wave44AiMindInnovCategory = 'all' | 'council' | 'innovations' | 'dynasty';
+
+export interface Wave44CategoryChipView {
+  id: Wave44AiMindInnovCategory;
+  label: 'All' | 'Council' | 'Innovations' | 'Dynasty';
+  count: number;
+}
+
+export interface Wave44InnovationItemView {
+  id: string;
+  title: string;
+  domain: string;
+  status: 'proposed' | 'active' | 'completed';
+  statusLabel: 'Proposed' | 'In R&D' | 'Completed';
+  progressPct: number;
+  proposerName: string;
+  summary: string;
+  proposedDay: number;
+  breakthroughDay: number | null;
+}
+
+export interface Wave44StreamEntryView {
+  id: string;
+  category: Exclude<Wave44AiMindInnovCategory, 'all'>;
+  categoryLabel: 'Council' | 'Innovations' | 'Dynasty';
+  kind: 'innovation' | 'wedding' | 'graduation' | 'schooling' | 'debate' | 'decision';
+  kindLabel: string;
+  day: number;
+  timestamp: string;
+  actorName: string;
+  headline: string;
+  detail: string;
+  progressPct: number | null;
+  domainLabel: string | null;
+  sortOrder: number;
+}
+
+export interface Wave44AiMindInnovViewModel {
+  activeCategory: Wave44AiMindInnovCategory;
+  categoryChips: Wave44CategoryChipView[];
+  counts: {
+    all: number;
+    council: number;
+    innovations: number;
+    dynasty: number;
+  };
+  innovations: Wave44InnovationItemView[];
+  activeOrProposedInnovations: Wave44InnovationItemView[];
+  dynastyHighlights: Wave44StreamEntryView[];
+  councilDebates: Wave44StreamEntryView[];
+  allEntries: Wave44StreamEntryView[];
+  visibleEntries: Wave44StreamEntryView[];
+  summary: {
+    totalInnovations: number;
+    activeOrProposedCount: number;
+    completedInnovationsCount: number;
+    weddingCount: number;
+    graduationCount: number;
+    schoolingCount: number;
+    debateCount: number;
+    hasAnyData: boolean;
+  };
+  emptyStateMessage: string;
+}
+
+interface Wave44StateLike {
+  day?: number;
+  pawns?: Array<{ id?: string; name?: string }>;
+  livingExpansion?: {
+    dynastyInnov?: unknown;
+    aiMindStream?: AiMindStreamState | null;
+    aiThoughtStream?: AiMindStreamState | null;
+  };
+  wave43DynastyInnov?: unknown;
+  aiMindStream?: AiMindStreamState | null;
+  aiThoughtStream?: AiMindStreamState | null;
+}
+
+const WAVE44_INNOVATION_CATALOG_LOOKUP: Readonly<
+  Record<string, { title: string; domain: string; summary: string }>
+> = {
+  'thermal-reclaim': {
+    title: 'Thermal Reclaim Loop',
+    domain: 'Energy',
+    summary: 'Recaptures forge waste heat to stabilize winter workshops.',
+  },
+  'hydro-seed-vault': {
+    title: 'Hydroponic Seed Vault',
+    domain: 'Agriculture',
+    summary: 'Preserves high-yield frontier cultivars against cold snaps.',
+  },
+  'modular-triage-kit': {
+    title: 'Modular Field Triage Kit',
+    domain: 'Medicine',
+    summary: 'Standardizes sterile splint and salve kits for faster recovery.',
+  },
+  'bastion-optic-relay': {
+    title: 'Perimeter Optic Relay',
+    domain: 'Defense',
+    summary: 'Links watchtower mirrors for earlier flank raid warnings.',
+  },
+  'alloy-loom-press': {
+    title: 'Composite Alloy Press',
+    domain: 'Industry',
+    summary: 'Tempers lighter workshop tools from reclaimed frontier scrap.',
+  },
+  'civic-archive-press': {
+    title: 'Colony Chronicle Press',
+    domain: 'Civic',
+    summary: 'Prints apprenticeship primers and settlement histories for students.',
+  },
+};
+
+const WAVE44_DYNASTY_KEYWORD_RE =
+  /\b(wedding|weddings|marri(?:age|ed)|spouse|house\s+[A-Z]|schooling|school|graduat(?:ed|ion)|apprentice(?:ship)?|dynasty|heir|child(?:ren)?|mentor(?:ed|ship)?|family|household)\b/i;
+
+const WAVE44_INNOVATION_KEYWORD_RE =
+  /\b(innovation|innovations|breakthrough|proposal|r&d|research\s+doctrine|frontier\s+doctrine|prototype|blueprint\s+proposal)\b/i;
+
+function normalizeWave44Category(
+  category: Wave44AiMindInnovCategory | string | undefined
+): Wave44AiMindInnovCategory {
+  if (
+    category === 'council' ||
+    category === 'innovations' ||
+    category === 'dynasty' ||
+    category === 'all'
+  ) {
+    return category;
+  }
+  return 'all';
+}
+
+function titleCaseWave44Words(text: string): string {
+  return text
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => {
+      if (word.toUpperCase() === 'R&D' || word.toUpperCase() === 'AI') return word.toUpperCase();
+      return word.charAt(0).toUpperCase() + word.slice(1).toLowerCase();
+    })
+    .join(' ');
+}
+
+function cleanWave44Text(raw: unknown, fallback = ''): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const base = sanitizeHumanDisplayText(trimmed);
+  const deSnaked = base.replace(/\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/gi, (token) => {
+    const cleaned = token
+      .replace(/^w\d+_col_\d+$/i, 'Colonist')
+      .replace(/^pawn_\d+$/i, 'Colonist')
+      .replace(/^col_\d+$/i, 'Colonist')
+      .replace(/_/g, ' ');
+    return titleCaseWave44Words(cleaned);
+  });
+  const collapsed = deSnaked.replace(/\s+/g, ' ').trim();
+  return collapsed || fallback;
+}
+
+function humanizeWave44Identifier(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const catalogHit = WAVE44_INNOVATION_CATALOG_LOOKUP[trimmed.toLowerCase()];
+  if (catalogHit) return catalogHit.title;
+  const spaced = trimmed.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleanWave44Text(titleCaseWave44Words(spaced), fallback);
+}
+
+function formatWave44Domain(rawDomain: unknown, innovationId: string): string {
+  const catalogHit = WAVE44_INNOVATION_CATALOG_LOOKUP[innovationId.toLowerCase()];
+  if (typeof rawDomain === 'string' && rawDomain.trim()) {
+    return humanizeWave44Identifier(rawDomain, catalogHit?.domain ?? 'Frontier');
+  }
+  return catalogHit?.domain ?? 'Frontier';
+}
+
+function parseWave44DynastyInnovPayload(state: Wave44StateLike | null): Record<string, unknown> | null {
+  if (!state) return null;
+  const raw = state.livingExpansion?.dynastyInnov ?? state.wave43DynastyInnov;
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+}
+
+function readWave44Number(obj: Record<string, unknown>, keys: readonly string[], fallback: number): number {
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+  }
+  return fallback;
+}
+
+function resolveWave44PawnName(state: Wave44StateLike | null, rawNameOrId: unknown, fallback: string): string {
+  if (typeof rawNameOrId !== 'string' || !rawNameOrId.trim()) return fallback;
+  const trimmed = rawNameOrId.trim();
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  const match = pawns.find((p) => p?.id === trimmed);
+  if (match?.name) {
+    return cleanWave44Text(match.name, fallback);
+  }
+  if (/^(?:w\d+_col_\d+|pawn_\d+|col_\d+)$/i.test(trimmed)) {
+    return fallback;
+  }
+  return cleanWave44Text(trimmed, fallback);
+}
+
+function normalizeWave44InnovationStatus(
+  rawStatus: unknown,
+  progressPct: number
+): 'proposed' | 'active' | 'completed' {
+  if (rawStatus === 2 || rawStatus === 'completed' || rawStatus === 'done' || progressPct >= 100) {
+    return 'completed';
+  }
+  if (
+    rawStatus === 1 ||
+    rawStatus === 'in_progress' ||
+    rawStatus === 'active' ||
+    rawStatus === 'funded' ||
+    progressPct > 0
+  ) {
+    return 'active';
+  }
+  return 'proposed';
+}
+
+function normalizeWave44ChildStageLabel(rawStage: unknown, schoolingPct: number): string {
+  if (rawStage === 3 || rawStage === 'young_adult') return 'Young Adult';
+  if (rawStage === 2 || rawStage === 'apprentice') return 'Apprentice';
+  if (rawStage === 1 || rawStage === 'child') return 'Child';
+  if (rawStage === 0 || rawStage === 'infant') return 'Infant';
+  if (schoolingPct >= 100) return 'Young Adult';
+  if (schoolingPct >= 60) return 'Apprentice';
+  return 'Child';
+}
+
+/**
+ * Pure zero-mutation Wave 44 view-model builder passively reading
+ * `livingExpansion.dynastyInnov` and `aiThoughtStream`.
+ * Safe on null, undefined, deeply frozen, or legacy GameState snapshots.
+ */
+export function buildWave44AiMindInnovViewModel(
+  state: GameState | Wave44StateLike | null | undefined,
+  activeCategory: Wave44AiMindInnovCategory = 'all',
+  streamOverride?: AiMindStreamState | null
+): Wave44AiMindInnovViewModel {
+  const category = normalizeWave44Category(activeCategory);
+  const s = (state ?? null) as Wave44StateLike | null;
+  const safeDay = Math.max(1, Math.floor(typeof s?.day === 'number' && Number.isFinite(s.day) ? s.day : 1));
+  const rawDynasty = parseWave44DynastyInnovPayload(s);
+  const resolvedStream =
+    streamOverride ??
+    s?.livingExpansion?.aiMindStream ??
+    s?.livingExpansion?.aiThoughtStream ??
+    s?.aiMindStream ??
+    s?.aiThoughtStream ??
+    null;
+
+  const innovations: Wave44InnovationItemView[] = [];
+  const allEntries: Wave44StreamEntryView[] = [];
+  let sortSeq = 1;
+  let weddingCount = 0;
+  let graduationCount = 0;
+  let schoolingCount = 0;
+  let debateCount = 0;
+
+  // 1. Passively read Colony Innovations from livingExpansion.dynastyInnov (compact or rich format)
+  const rawInnovations = Array.isArray(rawDynasty?.innovations)
+    ? (rawDynasty.innovations as unknown[])
+    : Array.isArray(rawDynasty?.i)
+      ? (rawDynasty.i as unknown[])
+      : Array.isArray(rawDynasty?.proposals)
+        ? (rawDynasty.proposals as unknown[])
+        : [];
+
+  for (let idx = 0; idx < rawInnovations.length; idx++) {
+    const item = rawInnovations[idx];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `innovation-${idx + 1}`;
+    const catalogHit = WAVE44_INNOVATION_CATALOG_LOOKUP[rawId.toLowerCase()];
+    const progressPct = Math.max(
+      0,
+      Math.min(100, Math.round(readWave44Number(rec, ['progressPct', 'pr', 'progress'], 0)))
+    );
+    const status = normalizeWave44InnovationStatus(rec.status ?? rec.st, progressPct);
+    const statusLabel: Wave44InnovationItemView['statusLabel'] =
+      status === 'completed' ? 'Completed' : status === 'active' ? 'In R&D' : 'Proposed';
+    const title =
+      typeof rec.title === 'string' && rec.title.trim()
+        ? cleanWave44Text(rec.title, catalogHit?.title ?? 'Colony Innovation')
+        : typeof rec.name === 'string' && rec.name.trim()
+          ? cleanWave44Text(rec.name, catalogHit?.title ?? 'Colony Innovation')
+          : catalogHit?.title ?? humanizeWave44Identifier(rawId, 'Colony Innovation');
+    const domain = formatWave44Domain(rec.domain, rawId);
+    const proposerName = resolveWave44PawnName(
+      s,
+      rec.proposerName ?? rec.pn ?? rec.proposerId ?? rec.pid,
+      'Colony Scholar'
+    );
+    const summaryText = cleanWave44Text(
+      rec.summary ?? rec.expectedModifier ?? catalogHit?.summary ?? '',
+      `${domain} initiative proposed by ${proposerName}.`
+    );
+    const proposedDay = Math.max(
+      1,
+      Math.floor(readWave44Number(rec, ['proposedDay', 'd', 'day'], safeDay))
+    );
+    const rawBreakthroughDay = readWave44Number(rec, ['breakthroughDay', 'bd'], -1);
+    const breakthroughDay = rawBreakthroughDay > 0 ? Math.floor(rawBreakthroughDay) : null;
+
+    const innovView: Wave44InnovationItemView = {
+      id: rawId,
+      title,
+      domain,
+      status,
+      statusLabel,
+      progressPct: status === 'completed' ? 100 : progressPct,
+      proposerName,
+      summary: summaryText,
+      proposedDay,
+      breakthroughDay,
+    };
+    innovations.push(innovView);
+
+    const eventDay = breakthroughDay ?? proposedDay;
+    allEntries.push({
+      id: `w44-innov-${rawId}-${idx}`,
+      category: 'innovations',
+      categoryLabel: 'Innovations',
+      kind: 'innovation',
+      kindLabel: statusLabel,
+      day: eventDay,
+      timestamp: `Day ${eventDay}`,
+      actorName: proposerName,
+      headline: `${title} (${domain}) — ${innovView.progressPct}% R&D`,
+      detail: summaryText,
+      progressPct: innovView.progressPct,
+      domainLabel: domain,
+      sortOrder: eventDay * 1000 + sortSeq++,
+    });
+  }
+
+  // 2. Passively read Dynasty Weddings & Schooling Graduations from livingExpansion.dynastyInnov
+  const rawMarriages = Array.isArray(rawDynasty?.marriages)
+    ? (rawDynasty.marriages as unknown[])
+    : Array.isArray(rawDynasty?.m)
+      ? (rawDynasty.m as unknown[])
+      : Array.isArray(rawDynasty?.couples)
+        ? (rawDynasty.couples as unknown[])
+        : [];
+
+  for (let idx = 0; idx < rawMarriages.length; idx++) {
+    const item = rawMarriages[idx];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const partnerA = resolveWave44PawnName(
+      s,
+      rec.spouseAName ?? rec.partnerAName ?? rec.an ?? rec.spouseAId ?? rec.partnerAId ?? rec.a,
+      'Settler'
+    );
+    const partnerB = resolveWave44PawnName(
+      s,
+      rec.spouseBName ?? rec.partnerBName ?? rec.bn ?? rec.spouseBId ?? rec.partnerBId ?? rec.b,
+      'Partner'
+    );
+    const weddingDay = Math.max(
+      1,
+      Math.floor(readWave44Number(rec, ['weddingDay', 'marriedDay', 'd', 'day'], safeDay))
+    );
+    const houseName = cleanWave44Text(
+      rec.houseName ?? rec.h ?? '',
+      `House ${partnerA.split(' ').pop() ?? 'Frontier'}`
+    );
+    const venue = cleanWave44Text(rec.venue ?? rec.v ?? '', '');
+    weddingCount++;
+
+    allEntries.push({
+      id: `w44-wedding-${idx}`,
+      category: 'dynasty',
+      categoryLabel: 'Dynasty',
+      kind: 'wedding',
+      kindLabel: 'Wedding',
+      day: weddingDay,
+      timestamp: `Day ${weddingDay}`,
+      actorName: `${partnerA} & ${partnerB}`,
+      headline: `${partnerA} and ${partnerB} celebrated their wedding`,
+      detail: venue
+        ? `Founded ${houseName} at ${venue}.`
+        : `Founded ${houseName} as a colony household.`,
+      progressPct: null,
+      domainLabel: null,
+      sortOrder: weddingDay * 1000 + sortSeq++,
+    });
+  }
+
+  const rawChildren = Array.isArray(rawDynasty?.children)
+    ? (rawDynasty.children as unknown[])
+    : Array.isArray(rawDynasty?.c)
+      ? (rawDynasty.c as unknown[])
+      : Array.isArray(rawDynasty?.youth)
+        ? (rawDynasty.youth as unknown[])
+        : [];
+
+  for (let idx = 0; idx < rawChildren.length; idx++) {
+    const item = rawChildren[idx];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const childName = cleanWave44Text(rec.name ?? rec.n ?? '', `Youth ${idx + 1}`);
+    const schoolingPct = Math.max(
+      0,
+      Math.min(100, Math.round(readWave44Number(rec, ['schoolingPct', 'sc', 'schooling', 'progressPct'], 0)))
+    );
+    const stageLabel = normalizeWave44ChildStageLabel(rec.stage ?? rec.lifeStage ?? rec.st, schoolingPct);
+    const mentorName = resolveWave44PawnName(s, rec.mentorName ?? rec.mn ?? rec.mentorId ?? rec.m, '');
+    const rawGradDay = readWave44Number(rec, ['graduatedDay', 'gd'], -1);
+    const graduatedDay = rawGradDay > 0 ? Math.floor(rawGradDay) : null;
+    const isGraduated = graduatedDay !== null || schoolingPct >= 100 || stageLabel === 'Young Adult';
+    const rawTraits = Array.isArray(rec.inheritedTraits)
+      ? rec.inheritedTraits
+      : Array.isArray(rec.traits)
+        ? rec.traits
+        : typeof rec.inheritedTrait === 'string' && rec.inheritedTrait.trim()
+          ? [rec.inheritedTrait]
+          : typeof rec.tr === 'string' && rec.tr.trim()
+            ? [rec.tr]
+            : [];
+    const traitLabel = rawTraits
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .slice(0, 2)
+      .map((t) => cleanWave44Text(t, 'Resilient'))
+      .join(', ');
+
+    const eventDay = graduatedDay ?? safeDay;
+    if (isGraduated) {
+      graduationCount++;
+    } else {
+      schoolingCount++;
+    }
+
+    allEntries.push({
+      id: `w44-child-${idx}`,
+      category: 'dynasty',
+      categoryLabel: 'Dynasty',
+      kind: isGraduated ? 'graduation' : 'schooling',
+      kindLabel: isGraduated ? 'Graduation' : 'Schooling',
+      day: eventDay,
+      timestamp: `Day ${eventDay}`,
+      actorName: childName,
+      headline: isGraduated
+        ? `${childName} graduated colony schooling as a ${stageLabel}`
+        : `${childName} (${stageLabel}) reached ${schoolingPct}% schooling`,
+      detail: [
+        mentorName ? `Mentor: ${mentorName}.` : 'Guided by colony elders.',
+        traitLabel ? `Traits: ${traitLabel}.` : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      progressPct: schoolingPct,
+      domainLabel: null,
+      sortOrder: eventDay * 1000 + sortSeq++,
+    });
+  }
+
+  // 3. Passively read AI Thought Stream (Innovations, Dynasty thoughts, and Leader/Crew Council debates)
+  const filteredStream = filterAiMindStream(resolvedStream, {});
+  for (const thought of filteredStream.thoughts) {
+    const decisionText = cleanWave44Text(thought.decision, 'Evaluated colony priority');
+    const situationText = cleanWave44Text(thought.situation, '');
+    const actionText = cleanWave44Text(thought.actionTaken, '');
+    const combinedText = `${decisionText} ${situationText} ${actionText}`;
+    const actorName = cleanWave44Text(thought.actorName, formatActorRoleLabel(thought.actorRole));
+    const isDynasty = WAVE44_DYNASTY_KEYWORD_RE.test(combinedText);
+    const isInnovation =
+      thought.category === 'innovation' ||
+      thought.category === 'research' ||
+      WAVE44_INNOVATION_KEYWORD_RE.test(combinedText);
+
+    const entryCategory: Exclude<Wave44AiMindInnovCategory, 'all'> = isDynasty
+      ? 'dynasty'
+      : isInnovation
+        ? 'innovations'
+        : 'council';
+
+    if (entryCategory === 'council') debateCount++;
+
+    allEntries.push({
+      id: `w44-thought-${thought.id}`,
+      category: entryCategory,
+      categoryLabel:
+        entryCategory === 'dynasty'
+          ? 'Dynasty'
+          : entryCategory === 'innovations'
+            ? 'Innovations'
+            : 'Council',
+      kind: entryCategory === 'innovations' ? 'innovation' : 'decision',
+      kindLabel:
+        entryCategory === 'dynasty'
+          ? 'Dynasty Thought'
+          : entryCategory === 'innovations'
+            ? 'R&D Thought'
+            : 'Leader Decision',
+      day: thought.day,
+      timestamp: formatAiTimestamp(thought.day, thought.hour),
+      actorName,
+      headline: decisionText,
+      detail: actionText || situationText || 'Logged by the colony council.',
+      progressPct: null,
+      domainLabel: entryCategory === 'innovations' ? formatCategoryLabel(thought.category) : null,
+      sortOrder: thought.day * 1000 + Math.round(thought.hour * 10) + thought.id,
+    });
+  }
+
+  for (const turn of filteredStream.dialogues) {
+    const speakerName = cleanWave44Text(turn.speakerName, 'Colonist');
+    const targetName = cleanWave44Text(turn.targetName, 'Leader AI');
+    const messageText = cleanWave44Text(turn.message, '');
+    const intentLabel = formatDialogueIntentLabel(turn.intent);
+    const isDynasty = WAVE44_DYNASTY_KEYWORD_RE.test(messageText);
+    const isInnovation = WAVE44_INNOVATION_KEYWORD_RE.test(messageText);
+
+    const entryCategory: Exclude<Wave44AiMindInnovCategory, 'all'> = isDynasty
+      ? 'dynasty'
+      : isInnovation
+        ? 'innovations'
+        : 'council';
+
+    debateCount++;
+
+    allEntries.push({
+      id: `w44-dialogue-${turn.id}`,
+      category: entryCategory,
+      categoryLabel:
+        entryCategory === 'dynasty'
+          ? 'Dynasty'
+          : entryCategory === 'innovations'
+            ? 'Innovations'
+            : 'Council',
+      kind: 'debate',
+      kindLabel: `${intentLabel} Debate`,
+      day: turn.day,
+      timestamp: formatAiTimestamp(turn.day, turn.hour),
+      actorName: `${speakerName} -> ${targetName}`,
+      headline: `${speakerName} (${intentLabel}) to ${targetName}`,
+      detail: messageText || 'Exchanged colony council input.',
+      progressPct: null,
+      domainLabel: null,
+      sortOrder: turn.day * 1000 + Math.round(turn.hour * 10) + turn.id,
+    });
+  }
+
+  allEntries.sort((a, b) => b.sortOrder - a.sortOrder || a.id.localeCompare(b.id));
+
+  const councilEntries = allEntries.filter((entry) => entry.category === 'council');
+  const innovationEntries = allEntries.filter((entry) => entry.category === 'innovations');
+  const dynastyEntries = allEntries.filter((entry) => entry.category === 'dynasty');
+
+  const counts = {
+    all: allEntries.length,
+    council: councilEntries.length,
+    innovations: innovationEntries.length,
+    dynasty: dynastyEntries.length,
+  };
+
+  const categoryChips: Wave44CategoryChipView[] = [
+    { id: 'all', label: 'All', count: counts.all },
+    { id: 'council', label: 'Council', count: counts.council },
+    { id: 'innovations', label: 'Innovations', count: counts.innovations },
+    { id: 'dynasty', label: 'Dynasty', count: counts.dynasty },
+  ];
+
+  const activeOrProposedInnovations = innovations.filter(
+    (item) => item.status === 'active' || item.status === 'proposed'
+  );
+  const completedInnovationsCount = innovations.filter((item) => item.status === 'completed').length;
+
+  const visibleEntries =
+    category === 'all'
+      ? allEntries
+      : allEntries.filter((entry) => entry.category === category);
+
+  const emptyStateMessage =
+    category === 'innovations'
+      ? 'No active or proposed colony innovations yet. Frontier R&D proposals appear once colonists pitch new ideas.'
+      : category === 'dynasty'
+        ? 'No dynasty weddings or schooling milestones recorded yet. Family milestones will appear here as households grow.'
+        : category === 'council'
+          ? 'No Leader or Crew council debates logged yet. Specialists and leaders will coordinate here as colony needs evolve.'
+          : 'No innovation or dynasty debate entries logged yet. Live R&D progress, weddings, graduations, and council debates will appear here.';
+
+  return {
+    activeCategory: category,
+    categoryChips,
+    counts,
+    innovations,
+    activeOrProposedInnovations,
+    dynastyHighlights: dynastyEntries,
+    councilDebates: councilEntries,
+    allEntries,
+    visibleEntries,
+    summary: {
+      totalInnovations: innovations.length,
+      activeOrProposedCount: activeOrProposedInnovations.length,
+      completedInnovationsCount,
+      weddingCount,
+      graduationCount,
+      schoolingCount,
+      debateCount,
+      hasAnyData: counts.all > 0 || innovations.length > 0,
+    },
+    emptyStateMessage,
+  };
+}
+
 export function AiMindFeedPanel({
   stream,
+  state = null,
   initialTab = 'leader_mind',
+  initialInnovCategory = 'all',
   onClose,
   onSelectActor,
   className = '',
 }: AiMindFeedPanelProps): React.ReactElement {
   const [activeTab, setActiveTab] = useState<AiMindFeedTab>(() => normalizeTab(initialTab));
+  const [innovCategory, setInnovCategory] = useState<Wave44AiMindInnovCategory>(() =>
+    normalizeWave44Category(initialInnovCategory)
+  );
   const [actorFilter, setActorFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -554,6 +1189,11 @@ export function AiMindFeedPanel({
         searchQuery,
       }),
     [activeStream, activeTab, actorFilter, categoryFilter, searchQuery]
+  );
+
+  const innovVm = useMemo(
+    () => buildWave44AiMindInnovViewModel(state, innovCategory, activeStream),
+    [state, innovCategory, activeStream]
   );
 
   const hasActiveFilter =
@@ -786,6 +1426,139 @@ export function AiMindFeedPanel({
             >
               Reset Filters
             </button>
+          </div>
+        )}
+      </div>
+
+      {/* Wave 44: Live AI Mind Innovation & Dynasty Debate Stream */}
+      <div
+        data-testid="wave44-aimind-innov-strip"
+        className="px-2.5 py-2 bg-slate-900/80 border-b border-slate-800 space-y-2 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Sparkles size={13} className="text-indigo-300 shrink-0" aria-hidden />
+              <h3 className="text-xs font-bold text-slate-100 truncate">
+                Innovation &amp; Dynasty Stream
+              </h3>
+            </div>
+            <p className="text-[11px] text-slate-300 leading-snug break-words">
+              {innovVm.summary.activeOrProposedCount} Active R&amp;D ·{' '}
+              {innovVm.summary.weddingCount} Weddings · {innovVm.summary.graduationCount}{' '}
+              Graduations
+            </p>
+          </div>
+
+          <div
+            data-testid="wave44-innov-category-chips"
+            className="flex flex-wrap items-center gap-1.5 min-w-0"
+          >
+            {innovVm.categoryChips.map((chip) => {
+              const selected = innovVm.activeCategory === chip.id;
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  data-testid={`wave44-innov-filter-${chip.id}`}
+                  aria-pressed={selected}
+                  disabled={false}
+                  onClick={() => setInnovCategory(chip.id)}
+                  className={`min-h-[44px] shrink-0 px-2.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1 transition disabled:text-slate-400 ${
+                    selected
+                      ? 'bg-indigo-500/20 border-indigo-400/65 text-indigo-100'
+                      : 'bg-slate-950 border-slate-700 text-slate-300 hover:text-slate-100 hover:border-slate-500'
+                  }`}
+                >
+                  <span>{chip.label}</span>
+                  <span className="text-[10px] tabular-nums text-slate-300">{chip.count}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {(innovVm.activeCategory === 'all' || innovVm.activeCategory === 'innovations') &&
+          innovVm.activeOrProposedInnovations.length > 0 && (
+            <div
+              data-testid="wave44-innov-cards"
+              className="flex flex-col sm:flex-row gap-2 min-w-0"
+            >
+              {innovVm.activeOrProposedInnovations.slice(0, 3).map((item) => (
+                <div
+                  key={item.id}
+                  data-testid="wave44-innov-card"
+                  className="flex-1 min-w-0 rounded-xl bg-slate-950/85 border border-indigo-500/35 p-2.5 space-y-1.5 [overflow-wrap:anywhere]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1 min-w-0">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-400/45 text-[10px] font-bold text-indigo-200">
+                      <BookOpen size={10} aria-hidden />
+                      <span>{item.domain}</span>
+                    </span>
+                    <span className="text-[11px] font-bold tabular-nums text-emerald-200 shrink-0">
+                      {item.progressPct}% R&amp;D
+                    </span>
+                  </div>
+                  <div className="text-xs font-bold text-slate-100 leading-snug break-words">
+                    {item.title}
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-indigo-400"
+                      style={{ width: `${Math.max(6, item.progressPct)}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-snug break-words">
+                    {item.statusLabel} · {item.summary}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+
+        {innovVm.visibleEntries.length === 0 ? (
+          <div
+            data-testid="wave44-innov-empty"
+            className="rounded-xl bg-slate-950/70 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-300 leading-snug break-words"
+          >
+            {innovVm.emptyStateMessage}
+          </div>
+        ) : (
+          <div data-testid="wave44-innov-stream-list" className="space-y-1.5 min-w-0">
+            {innovVm.visibleEntries.slice(0, 4).map((entry) => (
+              <div
+                key={entry.id}
+                data-testid="wave44-innov-stream-entry"
+                className="rounded-xl bg-slate-950/80 border border-slate-800 px-2.5 py-2 space-y-0.5 min-w-0 [overflow-wrap:anywhere]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-bold text-slate-200">
+                      {entry.category === 'dynasty' ? (
+                        <Award size={10} className="text-amber-300" aria-hidden />
+                      ) : entry.category === 'innovations' ? (
+                        <Sparkles size={10} className="text-indigo-300" aria-hidden />
+                      ) : (
+                        <MessageSquare size={10} className="text-emerald-300" aria-hidden />
+                      )}
+                      <span>{entry.categoryLabel}</span>
+                    </span>
+                    <span className="text-[10px] font-semibold text-slate-300">
+                      {entry.kindLabel}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-slate-300 tabular-nums shrink-0">
+                    {entry.timestamp}
+                  </span>
+                </div>
+                <div className="text-xs font-semibold text-slate-100 leading-snug break-words">
+                  {entry.headline}
+                </div>
+                <p className="text-[11px] text-slate-300 leading-snug break-words">
+                  {entry.detail}
+                </p>
+              </div>
+            ))}
           </div>
         )}
       </div>

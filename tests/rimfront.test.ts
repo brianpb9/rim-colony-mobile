@@ -261,6 +261,10 @@ import { runWave43ExperimentalInnovationTests } from './wave43ExperimentalInnova
 import { runWave43LiveDynastyKidsBridgeTests } from './wave43LiveDynastyKidsBridge.test';
 import { runWave43WeddingKids25dTests } from './wave43WeddingKids25d.test';
 import { runWave43DynastyInnovUiTests } from './wave43DynastyInnovUi.test';
+import { runWave44LlmInnovDynTests } from './wave44LlmInnovDyn.test';
+import { runWave44AutoInnovDynTests } from './wave44AutoInnovDyn.test';
+import { runWave44AiMindInnovUiTests } from './wave44AiMindInnovUi.test';
+import { runWave44MaritimeTradePoliticsTests } from './wave44MaritimeTradePolitics.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6110,6 +6114,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 309 (Wave 43 Live Marriages, Child Schooling & Experimental Innovation Bridge — Day 12+/14+, 493B Payload, <116KB Save & 30Hz===60Hz)',fn:async()=>{const r=runWave43LiveDynastyKidsBridgeTests();currentSuiteAssertions+=r.assertions;return r.detail}},
   {name:'Suite 310 (Wave 43 2.5D Wedding Arch, Child Schooling & Innovation Lab Hologram in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=runWave43WeddingKids25dTests();if(r.failed>0)throw new Error(`Wave 43 2.5D failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 43 2.5D Wedding/Kids/Hologram visuals verified (${r.passed} assertions, 0 Math.random, 0 NaN, Suite 203 clean)`}},
   {name:'Suite 311 (Wave 43 Dynasty Marriages/Schooling & Experimental Innovation Lab UI in CivicDynastyTab — >=44px, Paid Funding & Zero Mutation)',fn:async()=>{const r=runWave43DynastyInnovUiTests();if(r.failed>0)throw new Error(r.summary);currentSuiteAssertions+=r.passed;return r.summary}},
+  {name:'Suite 312 (Wave 44 Leader LLM Free-Thinking Innovation & Dynasty Directives in adviser.ts — fund_innovation, sponsor_schooling & propose_frontier_doctrine)',fn:async()=>{const r=await runWave44LlmInnovDynTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 313 (Wave 44 Autopilot Experimental Innovation Funding & Child Mentorship in autoIndustry.ts — Day 14+ Shields & Zero Freebies)',fn:async()=>{const r=await runWave44AutoInnovDynTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 314 (Wave 44 Live AI Mind Innovation & Dynasty Debate Stream in AiMindFeedPanel — Filter Chips, >=44px & Zero Mutation)',fn:async()=>{const r=runWave44AiMindInnovUiTests();if(r.failed>0)throw new Error(r.summary);currentSuiteAssertions+=r.passed;return r.summary}},
+  {name:'Suite 315 (Wave 44 Maritime Viking/Merchant Ships, Norland Market Saturation & World Climate Shocks Core — Zero Arbitrage & <2.5KB Save)',fn:async()=>{const r=await runWave44MaritimeTradePoliticsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

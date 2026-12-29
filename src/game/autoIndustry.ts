@@ -80,6 +80,9 @@ import {
   type SiegeShellKind,
   type StrategicSiegeState,
 } from './systems/strategicSiegeAi';
+import {
+  getExperimentalInnovationDef,
+} from './systems/experimentalInnovation';
 import { canColonyReach } from './pathfinding';
 import { mealHeld } from './story/campLife';
 import {
@@ -182,6 +185,8 @@ const biotechMechCooldown=new WeakMap<GameState,number>();
 const siegeCounterBatteryCooldown=new WeakMap<GameState,number>();
 const siegeSortieCooldown=new WeakMap<GameState,number>();
 const siegeFortifyCooldown=new WeakMap<GameState,number>();
+const innovFundCooldown=new WeakMap<GameState,number>();
+const childSchoolingCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -229,6 +234,8 @@ export function releaseIndustry(s:GameState) {
   siegeCounterBatteryCooldown.delete(s);
   siegeSortieCooldown.delete(s);
   siegeFortifyCooldown.delete(s);
+  innovFundCooldown.delete(s);
+  childSchoolingCooldown.delete(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
   }
@@ -2881,6 +2888,519 @@ export function stepAutonomousSiegeResponse(s: GameState): AutoSiegeResponseResu
   };
 }
 
+// ── WAVE 44 TRACK 2: AUTOPILOT EXPERIMENTAL INNOVATION FUNDING & CHILD MENTORSHIP ──
+
+export const AUTO_INNOV_DYN_MIN_DAY = 14;
+export const AUTO_INNOV_DYN_STEEL_RESERVE = 70;
+export const AUTO_INNOV_DYN_SILVER_RESERVE = 60;
+export const AUTO_INNOV_DYN_WOOD_RESERVE = 80;
+export const AUTO_INNOV_DYN_COMPONENT_RESERVE = 2;
+
+export const AUTO_INNOV_FUND_COOLDOWN_SEC = 45;
+export const AUTO_SCHOOLING_COOLDOWN_SEC = 30;
+export const AUTO_SCHOOLING_SILVER_COST = 12;
+export const AUTO_SCHOOLING_MIN_SILVER = 65;
+export const AUTO_SCHOOLING_BOOST_PCT = 15;
+export const AUTO_SCHOOLING_TARGET_PCT = 80;
+
+const AUTO_INNOV_FALLBACK_STEEL_COST = 35;
+const AUTO_INNOV_FALLBACK_SILVER_COST = 40;
+const AUTO_INNOV_FALLBACK_COMPONENT_COST = 1;
+
+export interface AutoInnovationAndDynastyResult {
+  acted: boolean;
+  kind?: 'fund_innovation' | 'sponsor_schooling';
+  innovationId?: string;
+  innovationTitle?: string;
+  steelSpent?: number;
+  silverSpent?: number;
+  componentSpent?: number;
+  childId?: string;
+  childName?: string;
+  schoolingBeforePct?: number;
+  schoolingAfterPct?: number;
+  note?: string;
+  reason?: string;
+}
+
+type Wave44DynastyInnovAugmented = GameState & {
+  livingExpansion?: {
+    dynastyInnov?: unknown;
+    [key: string]: unknown;
+  };
+  wave43DynastyInnov?: unknown;
+};
+
+interface ParsedDynastyInnovPayload {
+  obj: Record<string, unknown>;
+  wasString: boolean;
+  isCompact: boolean;
+}
+
+function readAutoDynastyInnovPayload(s: GameState): ParsedDynastyInnovPayload | null {
+  const aug = s as Wave44DynastyInnovAugmented;
+  const raw = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+  if (!raw) return null;
+
+  let obj: Record<string, unknown> | null = null;
+  let wasString = false;
+
+  if (typeof raw === 'string') {
+    if (raw.length < 2 || raw.indexOf('{') < 0) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+        wasString = true;
+      }
+    } catch {
+      return null;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+
+  if (!obj) return null;
+  if (obj.unlocked === false) return null;
+
+  const isCompact =
+    typeof obj.v === 'number' && (Array.isArray(obj.i) || Array.isArray(obj.c));
+  return { obj, wasString, isCompact };
+}
+
+function persistAutoDynastyInnovPayload(
+  s: GameState,
+  nextObj: Record<string, unknown>,
+  asString: boolean
+): void {
+  const aug = s as Wave44DynastyInnovAugmented;
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  const encoded: unknown = asString ? JSON.stringify(nextObj) : nextObj;
+  aug.livingExpansion.dynastyInnov = encoded;
+  if (aug.wave43DynastyInnov !== undefined) {
+    aug.wave43DynastyInnov =
+      typeof aug.wave43DynastyInnov === 'string' ? JSON.stringify(nextObj) : nextObj;
+  }
+}
+
+interface NormalizedProposedInnovation {
+  index: number;
+  id: string;
+  title: string;
+  steelCost: number;
+  silverCost: number;
+  componentCost: number;
+  listKey: 'i' | 'innovations' | 'proposals';
+}
+
+function resolveInnovationCosts(
+  rec: Record<string, unknown>,
+  id: string
+): { steelCost: number; silverCost: number; componentCost: number; title: string } {
+  const def = getExperimentalInnovationDef(id);
+  const title =
+    typeof rec.title === 'string' && rec.title.trim().length > 0
+      ? rec.title.trim()
+      : def?.title ?? id;
+
+  const nestedCost =
+    rec.cost && typeof rec.cost === 'object' ? (rec.cost as Record<string, unknown>) : null;
+
+  const hasExplicitSteel =
+    typeof rec.steelCost === 'number' || typeof nestedCost?.steel === 'number';
+  const hasExplicitSilver =
+    typeof rec.silverCost === 'number' || typeof nestedCost?.silver === 'number';
+  const hasExplicitComp =
+    typeof rec.componentCost === 'number' || typeof nestedCost?.component === 'number';
+
+  if (hasExplicitSteel || hasExplicitSilver || hasExplicitComp) {
+    const steelCost = Math.max(
+      0,
+      Math.floor(
+        typeof rec.steelCost === 'number'
+          ? rec.steelCost
+          : typeof nestedCost?.steel === 'number'
+            ? nestedCost.steel
+            : 0
+      )
+    );
+    const silverCost = Math.max(
+      0,
+      Math.floor(
+        typeof rec.silverCost === 'number'
+          ? rec.silverCost
+          : typeof nestedCost?.silver === 'number'
+            ? nestedCost.silver
+            : 0
+      )
+    );
+    const componentCost = Math.max(
+      0,
+      Math.floor(
+        typeof rec.componentCost === 'number'
+          ? rec.componentCost
+          : typeof nestedCost?.component === 'number'
+            ? nestedCost.component
+            : 0
+      )
+    );
+    return { steelCost, silverCost, componentCost, title };
+  }
+
+  if (def) {
+    return {
+      steelCost: Math.max(0, Math.floor(def.cost.steel ?? 0)),
+      silverCost: Math.max(0, Math.floor(def.cost.silver ?? 0)),
+      componentCost: Math.max(0, Math.floor(def.cost.component ?? 0)),
+      title,
+    };
+  }
+
+  return {
+    steelCost: AUTO_INNOV_FALLBACK_STEEL_COST,
+    silverCost: AUTO_INNOV_FALLBACK_SILVER_COST,
+    componentCost: AUTO_INNOV_FALLBACK_COMPONENT_COST,
+    title,
+  };
+}
+
+function collectProposedInnovations(
+  parsed: ParsedDynastyInnovPayload
+): NormalizedProposedInnovation[] {
+  const out: NormalizedProposedInnovation[] = [];
+  const { obj, isCompact } = parsed;
+
+  if (isCompact && Array.isArray(obj.i)) {
+    for (let idx = 0; idx < obj.i.length; idx++) {
+      const item = obj.i[idx];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.st !== 0) continue;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+      if (!id) continue;
+      const resolved = resolveInnovationCosts(rec, id);
+      out.push({ index: idx, id, ...resolved, listKey: 'i' });
+    }
+    return out;
+  }
+
+  const listKey: 'innovations' | 'proposals' | null = Array.isArray(obj.innovations)
+    ? 'innovations'
+    : Array.isArray(obj.proposals)
+      ? 'proposals'
+      : null;
+  if (!listKey) return out;
+
+  const list = obj[listKey] as unknown[];
+  for (let idx = 0; idx < list.length; idx++) {
+    const item = list[idx];
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const st = typeof rec.status === 'string' ? rec.status.toLowerCase().trim() : '';
+    if (st !== 'proposed' && st !== 'pending' && st !== 'queued') continue;
+    const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+    if (!id) continue;
+    const resolved = resolveInnovationCosts(rec, id);
+    out.push({ index: idx, id, ...resolved, listKey });
+  }
+  return out;
+}
+
+interface NormalizedSchoolingChild {
+  index: number;
+  id: string;
+  name: string;
+  schoolingPct: number;
+  listKey: 'c' | 'children';
+}
+
+function collectEligibleSchoolingChildren(
+  parsed: ParsedDynastyInnovPayload
+): NormalizedSchoolingChild[] {
+  const out: NormalizedSchoolingChild[] = [];
+  const { obj, isCompact } = parsed;
+
+  if (isCompact && Array.isArray(obj.c)) {
+    for (let idx = 0; idx < obj.c.length; idx++) {
+      const item = obj.c[idx];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.st === 3) continue; // young_adult already graduated
+      const sc = typeof rec.sc === 'number' && Number.isFinite(rec.sc) ? rec.sc : 0;
+      if (sc >= AUTO_SCHOOLING_TARGET_PCT) continue;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `child_${idx}`;
+      const name = typeof rec.n === 'string' && rec.n.trim() ? rec.n.trim() : 'Colony Youth';
+      out.push({ index: idx, id, name, schoolingPct: Math.max(0, Math.min(100, sc)), listKey: 'c' });
+    }
+  } else if (Array.isArray(obj.children)) {
+    for (let idx = 0; idx < obj.children.length; idx++) {
+      const item = obj.children[idx];
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const stage = typeof rec.stage === 'string' ? rec.stage.toLowerCase().trim() : '';
+      if (stage === 'young_adult') continue;
+      const sc =
+        typeof rec.schoolingPct === 'number' && Number.isFinite(rec.schoolingPct)
+          ? rec.schoolingPct
+          : typeof rec.sc === 'number' && Number.isFinite(rec.sc)
+            ? rec.sc
+            : 0;
+      if (sc >= AUTO_SCHOOLING_TARGET_PCT) continue;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `child_${idx}`;
+      const name =
+        typeof rec.name === 'string' && rec.name.trim()
+          ? rec.name.trim()
+          : typeof rec.n === 'string' && rec.n.trim()
+            ? rec.n.trim()
+            : 'Colony Youth';
+      out.push({
+        index: idx,
+        id,
+        name,
+        schoolingPct: Math.max(0, Math.min(100, sc)),
+        listKey: 'children',
+      });
+    }
+  }
+
+  out.sort((a, b) => a.schoolingPct - b.schoolingPct || a.id.localeCompare(b.id));
+  return out;
+}
+
+/**
+ * Wave 44 Track 2 — Autopilot Experimental Innovation Funding & Child Mentorship.
+ * Strictly gated to Day 14+ (Day 1-13 untouched), safe camp, empty weaponQueue,
+ * zero active blueprints, >= 2 capable builders, conservative material reserves
+ * (`steel >= 70`, `silver >= 60`, `wood >= 80`), and no pending starship reactor.
+ *
+ * 1. Funds a proposed colony innovation in `livingExpansion.dynastyInnov` with real
+ *    Steel/Silver/Component debits and atomic rollback when reserves exceed shields.
+ * 2. Sponsors child/apprentice schooling (`-12 Silver`, `+15%` schooling) when any
+ *    child has `< 80%` schooling and Silver >= 65.
+ */
+export function stepAutonomousInnovationAndDynasty(
+  s: GameState
+): AutoInnovationAndDynastyResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  if (s.day < AUTO_INNOV_DYN_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (unsafe(s)) {
+    return { acted: false, reason: 'unsafe' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, reason: 'trader_care' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  const index = getColonyIndex(s);
+  if (index.blueprints.length > 0) {
+    return { acted: false, reason: 'blueprint_pending' };
+  }
+  if (s.research?.unlocked?.starship && (index.structureCounts.ship_reactor ?? 0) === 0) {
+    return { acted: false, reason: 'starship_priority' };
+  }
+
+  const capableBuilders = s.pawns.filter(
+    (p) => local(p) && p.roles.builder && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  ).length;
+  if (capableBuilders < 2) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const availSteel = Math.floor(s.resources.steel ?? 0);
+  const availSilver = Math.floor(s.resources.silver ?? 0);
+  const availWood = Math.floor(s.resources.wood ?? 0);
+  const availComp = Math.floor(s.resources.component ?? 0);
+
+  const steelShield = Math.max(
+    AUTO_INNOV_DYN_STEEL_RESERVE,
+    computeWeaponForgeSteelShield(s).baseReserve
+  );
+  const woodShield = Math.max(AUTO_INNOV_DYN_WOOD_RESERVE, s.autonomy!.policy.reserve);
+
+  if (
+    availSteel < steelShield ||
+    availSilver < AUTO_INNOV_DYN_SILVER_RESERVE ||
+    availWood < woodShield
+  ) {
+    return { acted: false, reason: 'reserve_shortfall' };
+  }
+
+  const parsed = readAutoDynastyInnovPayload(s);
+  if (!parsed) {
+    return { acted: false, reason: 'no_dynasty_innov_state' };
+  }
+
+  const dayInt = Math.max(1, Math.floor(s.day));
+
+  // 1. Fund a proposed colony innovation when reserves exceed shields
+  const proposed = collectProposedInnovations(parsed);
+  let innovBlockedByCooldown = false;
+  if (proposed.length > 0) {
+    if (s.gameTime < (innovFundCooldown.get(s) ?? -Infinity)) {
+      innovBlockedByCooldown = true;
+    } else {
+      const candidate = proposed.find(
+        (p) =>
+          p.steelCost + p.silverCost + p.componentCost > 0 &&
+          availSteel - p.steelCost >= steelShield &&
+          availSilver - p.silverCost >= AUTO_INNOV_DYN_SILVER_RESERVE &&
+          availComp - p.componentCost >= AUTO_INNOV_DYN_COMPONENT_RESERVE
+      );
+
+      if (candidate) {
+        const prevSteel = s.resources.steel;
+        const prevSilver = s.resources.silver;
+        const prevComp = s.resources.component ?? 0;
+
+        s.resources.steel = Math.max(0, prevSteel - candidate.steelCost);
+        s.resources.silver = Math.max(0, prevSilver - candidate.silverCost);
+        s.resources.component = Math.max(0, prevComp - candidate.componentCost);
+
+        try {
+          const origList = parsed.obj[candidate.listKey] as unknown[];
+          const nextList = origList.map((entry, idx) => {
+            if (idx !== candidate.index || !entry || typeof entry !== 'object') return entry;
+            const rec = entry as Record<string, unknown>;
+            if (candidate.listKey === 'i') {
+              const prevPr = typeof rec.pr === 'number' && Number.isFinite(rec.pr) ? rec.pr : 0;
+              const prevFc = typeof rec.fc === 'number' && Number.isFinite(rec.fc) ? rec.fc : 0;
+              return {
+                ...rec,
+                st: 1,
+                pr: Math.max(10, prevPr),
+                fc: prevFc + 1,
+              };
+            }
+            const prevPct =
+              typeof rec.progressPct === 'number' && Number.isFinite(rec.progressPct)
+                ? rec.progressPct
+                : 0;
+            return {
+              ...rec,
+              status: 'active',
+              fundedDay: dayInt,
+              progressPct: Math.max(10, prevPct),
+            };
+          });
+
+          const nextPayload: Record<string, unknown> = {
+            ...parsed.obj,
+            [candidate.listKey]: nextList,
+          };
+          if (candidate.listKey === 'i') {
+            nextPayload.d = Math.max(
+              dayInt,
+              typeof parsed.obj.d === 'number' && Number.isFinite(parsed.obj.d) ? parsed.obj.d : dayInt
+            );
+          } else if (candidate.listKey === 'proposals') {
+            nextPayload.day = dayInt;
+            nextPayload.activeId = candidate.id;
+          } else {
+            nextPayload.lastUpdatedDay = dayInt;
+          }
+
+          persistAutoDynastyInnovPayload(s, nextPayload, parsed.wasString);
+        } catch {
+          s.resources.steel = prevSteel;
+          s.resources.silver = prevSilver;
+          s.resources.component = prevComp;
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+
+        innovFundCooldown.set(s, s.gameTime + AUTO_INNOV_FUND_COOLDOWN_SEC);
+        const note = `Funded colony innovation ${candidate.title} (${candidate.steelCost} Steel, ${candidate.silverCost} Silver, ${candidate.componentCost} Components).`;
+        return {
+          acted: true,
+          kind: 'fund_innovation',
+          innovationId: candidate.id,
+          innovationTitle: candidate.title,
+          steelSpent: candidate.steelCost,
+          silverSpent: candidate.silverCost,
+          componentSpent: candidate.componentCost,
+          note,
+        };
+      }
+    }
+  }
+
+  // 2. Sponsor child/apprentice schooling (-12 Silver, +15% schooling) when any child < 80% and Silver >= 65
+  const eligibleChildren = collectEligibleSchoolingChildren(parsed);
+  let schoolingBlockedByCooldown = false;
+  if (eligibleChildren.length > 0 && availSilver >= AUTO_SCHOOLING_MIN_SILVER) {
+    if (s.gameTime < (childSchoolingCooldown.get(s) ?? -Infinity)) {
+      schoolingBlockedByCooldown = true;
+    } else {
+      const target = eligibleChildren[0];
+      const nextSchoolingPct = Math.min(
+        100,
+        Math.round(target.schoolingPct + AUTO_SCHOOLING_BOOST_PCT)
+      );
+
+      const prevSilver = s.resources.silver;
+      s.resources.silver = Math.max(0, prevSilver - AUTO_SCHOOLING_SILVER_COST);
+
+      try {
+        const origList = parsed.obj[target.listKey] as unknown[];
+        const nextList = origList.map((entry, idx) => {
+          if (idx !== target.index || !entry || typeof entry !== 'object') return entry;
+          const rec = entry as Record<string, unknown>;
+          if (target.listKey === 'c') {
+            return { ...rec, sc: nextSchoolingPct };
+          }
+          return { ...rec, schoolingPct: nextSchoolingPct };
+        });
+
+        const nextPayload: Record<string, unknown> = {
+          ...parsed.obj,
+          [target.listKey]: nextList,
+        };
+        if (target.listKey === 'c') {
+          nextPayload.d = Math.max(
+            dayInt,
+            typeof parsed.obj.d === 'number' && Number.isFinite(parsed.obj.d) ? parsed.obj.d : dayInt
+          );
+        } else {
+          nextPayload.lastUpdatedDay = dayInt;
+        }
+
+        persistAutoDynastyInnovPayload(s, nextPayload, parsed.wasString);
+      } catch {
+        s.resources.silver = prevSilver;
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+
+      childSchoolingCooldown.set(s, s.gameTime + AUTO_SCHOOLING_COOLDOWN_SEC);
+      const note = `Sponsored schooling for ${target.name} (-${AUTO_SCHOOLING_SILVER_COST} Silver, ${target.schoolingPct}% -> ${nextSchoolingPct}%).`;
+      return {
+        acted: true,
+        kind: 'sponsor_schooling',
+        childId: target.id,
+        childName: target.name,
+        silverSpent: AUTO_SCHOOLING_SILVER_COST,
+        schoolingBeforePct: target.schoolingPct,
+        schoolingAfterPct: nextSchoolingPct,
+        note,
+      };
+    }
+  }
+
+  if (innovBlockedByCooldown || schoolingBlockedByCooldown) {
+    return { acted: false, reason: 'cooldown' };
+  }
+  return { acted: false, reason: 'nothing_needed_or_buffered' };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafe);
@@ -2964,6 +3484,10 @@ export function stepAutoIndustry(s:GameState) {
   const biotechMech=stepAutonomousBiotechMechs(s);
   if(biotechMech.acted && biotechMech.mech){
     r.note=`Gestated ${biotechMech.mech.name} (${biotechMech.totalMechs}/${AUTO_BIOTECH_MECH_CAP}).`;
+  }
+  const innovDyn=stepAutonomousInnovationAndDynasty(s);
+  if(innovDyn.acted && innovDyn.note){
+    r.note=innovDyn.note;
   }
   // Run DF/Clanfolk standing work-order manager quotas once camp has a hearth and active blueprints finish
   // (or immediately if any quota was 1-tap `!` boosted, or weapons-only when an adult is still unarmed).
