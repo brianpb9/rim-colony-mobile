@@ -89,6 +89,30 @@ import { isAtCamp } from './character/journey';
 import { chooseUtilityJob, sampleColonyActivity, shouldPreemptJob } from './ai/utility';
 import { computeRoomTemperatures, stepLoadShedding, type RoomThermalState } from './ai/roomDynamics';
 import {
+  ALIEN_ASCENSION_SAVE_VERSION,
+  ALIEN_BLUEPRINT_CATALOG,
+  ALIEN_CIVIC_IDS,
+  ALIEN_EQUIPMENT_IDS,
+  ALIEN_SALVAGE_CATALOG,
+  ALIEN_SALVAGE_IDS,
+  ALIEN_TRANSPORT_IDS,
+  MAX_ANDROIDS,
+  ascendColonistToAndroid,
+  craftAlienEquipment,
+  createAlienTechAscensionState,
+  deserializeAlienTechAscension,
+  serializeAlienTechAscension,
+  type AlienBlueprintId,
+  type AlienEquipmentId,
+  type AlienSalvageId,
+  type AlienTechAscensionState,
+  type AndroidIdeoligionReaction,
+  type AscendedXenoAndroid,
+  type ColonyMaterialPool,
+  type MaterialCost,
+  type SalvageCost,
+} from './systems/alienTechAscension';
+import {
   addPawnMemory,
   adjustRelation,
   applyPawnStress,
@@ -2775,6 +2799,7 @@ export interface ColonyPowerBreakdown {
   watermillW: number;
   geothermalW: number;
   vanometricW: number;
+  zeroPointW: number;
   totalGeneratedW: number;
   demandW: number;
   netW: number;
@@ -2794,6 +2819,7 @@ const BREAKABLE_POWER_GENERATORS = new Set<StructureType>([
   'wind_turbine',
   'watermill_generator',
   'geothermal_generator',
+  'zero_point_gen',
 ]);
 
 function hasActiveHostileRaidForWind(state: GameState): boolean {
@@ -3307,6 +3333,7 @@ interface InternalPowerSnapshot {
   watermillW: number;
   geothermalW: number;
   vanometricW: number;
+  zeroPointW: number;
   rawTotalGenW: number;
   totalGeneratedW: number;
   demand: number;
@@ -3345,6 +3372,13 @@ function computeColonyPowerSnapshot(state: GameState, startingStove?: Tile): Int
   const electricSmelterCount = loadShedActive ? 0 : operationalCount('electric_smelter');
   const deepDrillCount = loadShedActive ? 0 : operationalCount('deep_drill');
   const activeSunLampCount = !loadShedActive && isSunLampActiveHour(state) ? operationalCount('sun_lamp') : 0;
+  const xenoLabCount = operationalCount('xeno_lab');
+  const xenoForgeCount = operationalCount('xeno_forge');
+  const androidCradleCount = operationalCount('android_cradle');
+  const synthKitchenCount = operationalCount('synth_kitchen');
+  const dreamDomeCount = operationalCount('dream_dome');
+  const gravPadCount = operationalCount('grav_pad');
+  const phaseGateCount = operationalCount('phase_gate');
 
   const demand =
     stoveDemand(state, idx?.structureTiles.stove, startingStove) +
@@ -3362,6 +3396,13 @@ function computeColonyPowerSnapshot(state: GameState, startingStove?: Tile): Int
     electricSmelterCount * 175 +
     deepDrillCount * 200 +
     activeSunLampCount * 350 +
+    xenoLabCount * 300 +
+    xenoForgeCount * 420 +
+    androidCradleCount * 480 +
+    synthKitchenCount * 260 +
+    dreamDomeCount * 320 +
+    gravPadCount * 250 +
+    phaseGateCount * 400 +
     reactorDemand;
 
   const batteries = c.battery ?? 0;
@@ -3458,6 +3499,17 @@ function computeColonyPowerSnapshot(state: GameState, startingStove?: Tile): Int
     }
   }
 
+  let zeroPointW = 0;
+  const zpList = idx?.structureTiles.zero_point_gen ?? [];
+  for (let i = 0; i < zpList.length; i++) {
+    const t = zpList[i];
+    const st = t.structure;
+    if (!st || st.hp <= 0 || st.brokenDown || (t.fire && t.fire > 0) || t.designation === 'deconstruct') continue;
+    if (!solarFlare) {
+      zeroPointW += 5000;
+    }
+  }
+
   if (solarFlare) {
     return {
       solarWRaw: 0,
@@ -3468,6 +3520,7 @@ function computeColonyPowerSnapshot(state: GameState, startingStove?: Tile): Int
       watermillW: 0,
       geothermalW: 0,
       vanometricW: 0,
+      zeroPointW: 0,
       rawTotalGenW: 0,
       totalGeneratedW: 0,
       demand,
@@ -3493,9 +3546,9 @@ function computeColonyPowerSnapshot(state: GameState, startingStove?: Tile): Int
   const solarWRaw = solars * (isDay ? 420 * relicMods.solarMult : 0);
   const solarW = Math.round(solarWRaw);
   const rawTotalGenW =
-    solarWRaw + woodGenW + chemfuelGenW + windW + watermillW + geothermalW + vanometricW;
+    solarWRaw + woodGenW + chemfuelGenW + windW + watermillW + geothermalW + vanometricW + zeroPointW;
   const totalGeneratedW =
-    solarW + woodGenW + chemfuelGenW + windW + watermillW + geothermalW + vanometricW;
+    solarW + woodGenW + chemfuelGenW + windW + watermillW + geothermalW + vanometricW + zeroPointW;
   const batterySupplyW = storedWhRaw > 2 ? batteries * 320 : 0;
   const generatedRaw =
     rawTotalGenW + (rawTotalGenW < demand ? Math.min(demand - rawTotalGenW, batterySupplyW) : 0);
@@ -3513,6 +3566,7 @@ function computeColonyPowerSnapshot(state: GameState, startingStove?: Tile): Int
     watermillW,
     geothermalW,
     vanometricW,
+    zeroPointW,
     rawTotalGenW,
     totalGeneratedW,
     demand,
@@ -3565,6 +3619,7 @@ export function getColonyPowerBreakdown(state: GameState): ColonyPowerBreakdown 
     watermillW: snap.watermillW,
     geothermalW: snap.geothermalW,
     vanometricW: snap.vanometricW,
+    zeroPointW: snap.zeroPointW,
     totalGeneratedW: snap.totalGeneratedW,
     demandW: snap.demand,
     netW: snap.totalGeneratedW - snap.demand,
@@ -3593,8 +3648,8 @@ const ELECTRIC_BREAKDOWN_COOLDOWN_SEC = SECONDS_PER_DAY * 3.5;
  * Pure read-only RimWorld workshop & research link bonus query at tile (tx, ty):
  * - Operational `tool_cabinet` within Euclidean distance <= 5 gives +12% work speed each,
  *   capped at 2 cabinets (+24% => 1.24x).
- * - Operational non-broken powered `multi_analyzer` within distance <= 5 of a `research_bench`
- *   (or empty preview tile) gives +20% research speed (1.20x).
+ * - Operational non-broken powered `multi_analyzer` within distance <= 5 of a `research_bench`,
+ *   `xeno_lab`, or empty preview tile gives +20% research speed (1.20x).
  * Zero state mutation, deterministic, zero free resources.
  */
 export function getWorkshopLinkBonus(
@@ -3632,7 +3687,9 @@ export function getWorkshopLinkBonus(
 
   let multiAnalyzerLinked = false;
   const eligibleForAnalyzer =
-    !tile?.structure || tile.structure.type === 'research_bench';
+    !tile?.structure ||
+    tile.structure.type === 'research_bench' ||
+    tile.structure.type === 'xeno_lab';
   if (eligibleForAnalyzer && state.weather.type !== 'solar_flare') {
     const analyzers = idx.structureTiles.multi_analyzer ?? [];
     if (analyzers.length > 0 && getColonyPower(state).powered) {
@@ -4836,6 +4893,640 @@ export function sellSculptureForSilver(
   };
 }
 
+// ── WAVE 48: PHYSICAL ALIEN PRODUCTION MACHINES, BIO-ALLOY HEAL & GRID SUMMARY ──
+
+export const BIO_ALLOY_SELF_HEAL_HP_PER_SEC = 3;
+export const ZERO_POINT_REACTOR_WATTS = 5000;
+const ALIEN_PHYSICAL_COMPACT_MAX_BYTES = 2048;
+
+interface AlienPhysicalCompactWrapper {
+  v: number;
+  d: number;
+  p: Record<string, unknown> | string;
+}
+
+type AlienEngineAugmentedState = GameState & {
+  livingExpansion?: {
+    alienAscension?: unknown;
+    [key: string]: unknown;
+  };
+  wave46AlienAscension?: unknown;
+};
+
+function sanitizeAlienPlainText(raw: string, fallback: string, maxLen = 40): string {
+  const cleaned = String(raw ?? '')
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned ? cleaned.slice(0, maxLen) : fallback;
+}
+
+function decodeAlienAscensionStateReadOnly(state: GameState): AlienTechAscensionState {
+  const fallbackDay = Math.max(1, Math.floor(state.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(state.mapSeed ?? 4801));
+  const aug = state as AlienEngineAugmentedState;
+  const raw = aug.livingExpansion?.alienAscension ?? aug.wave46AlienAscension;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return deserializeAlienTechAscension(raw);
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      if (typeof obj.p === 'string') {
+        return deserializeAlienTechAscension(obj.p);
+      }
+      if (obj.p && typeof obj.p === 'object') {
+        return deserializeAlienTechAscension(JSON.stringify(obj.p));
+      }
+    }
+    if (Array.isArray(obj.sv) && Array.isArray(obj.eq)) {
+      return deserializeAlienTechAscension(JSON.stringify(obj));
+    }
+    if (obj.salvage && typeof obj.salvage === 'object' && Array.isArray(obj.unlockedTechs)) {
+      const full = obj as Partial<AlienTechAscensionState>;
+      const seed =
+        typeof full.seed === 'number' && Number.isFinite(full.seed) ? full.seed >>> 0 : fallbackSeed;
+      const day =
+        typeof full.day === 'number' && Number.isFinite(full.day)
+          ? Math.max(1, Math.floor(full.day))
+          : fallbackDay;
+      const clone = createAlienTechAscensionState(seed, day);
+      for (const sid of ALIEN_SALVAGE_IDS) {
+        clone.salvage[sid] = Math.max(0, Math.floor(Number(full.salvage?.[sid]) || 0));
+      }
+      const seen = new Set<AlienBlueprintId>();
+      for (const id of full.unlockedTechs ?? []) {
+        if (id in ALIEN_BLUEPRINT_CATALOG && !seen.has(id)) {
+          seen.add(id);
+          clone.unlockedTechs.push(id);
+        }
+      }
+      if (full.activeDecoding && full.activeDecoding.blueprintId in ALIEN_BLUEPRINT_CATALOG) {
+        clone.activeDecoding = {
+          blueprintId: full.activeDecoding.blueprintId,
+          startedDay: Math.max(1, Math.floor(full.activeDecoding.startedDay || day)),
+          durationDays: Math.max(1, Math.floor(full.activeDecoding.durationDays || 2)),
+          progressDays: Math.max(0, Number(full.activeDecoding.progressDays) || 0),
+          scientistName: sanitizeAlienPlainText(full.activeDecoding.scientistName, 'Lead Scientist', 24),
+          eurekaCount: Math.max(0, Math.floor(full.activeDecoding.eurekaCount || 0)),
+          glitchCount: Math.max(0, Math.floor(full.activeDecoding.glitchCount || 0)),
+        };
+      }
+      for (const eqId of ALIEN_EQUIPMENT_IDS) {
+        clone.craftedEquipment[eqId] = Math.max(0, Math.floor(Number(full.craftedEquipment?.[eqId]) || 0));
+      }
+      if (Array.isArray(full.androids)) {
+        clone.androids = full.androids.slice(0, MAX_ANDROIDS).map((a) => ({
+          colonistId: String(a.colonistId ?? 'col'),
+          colonistName: sanitizeAlienPlainText(a.colonistName, 'Colonist', 24),
+          ascendedDay: Math.max(1, Math.floor(a.ascendedDay || day)),
+          bleedingImmunity: true,
+          minSafeTempC: -70,
+          maxSafeTempC: 80,
+          workEfficiencyBonusPct: 28,
+          combatEfficiencyBonusPct: 28,
+          immuneToInfection: true,
+          ideoligionStance: a.ideoligionStance ?? 'pragmatic',
+          moraleImpact: Math.floor(Number(a.moraleImpact) || 0),
+        }));
+      }
+      for (const trId of ALIEN_TRANSPORT_IDS) {
+        clone.builtTransports[trId] = Math.max(0, Math.floor(Number(full.builtTransports?.[trId]) || 0));
+      }
+      for (const cvId of ALIEN_CIVIC_IDS) {
+        clone.builtCivics[cvId] = Math.max(0, Math.floor(Number(full.builtCivics?.[cvId]) || 0));
+      }
+      if (Array.isArray(full.provenance)) {
+        clone.provenance = full.provenance.map((p) => ({
+          raidDay: Math.max(1, Math.floor(p.raidDay || day)),
+          sourceFaction: sanitizeAlienPlainText(p.sourceFaction, 'Rival Stronghold', 32),
+          artifacts: Array.isArray(p.artifacts)
+            ? p.artifacts.filter((sid): sid is AlienSalvageId => sid in ALIEN_SALVAGE_CATALOG)
+            : [],
+          chronicleLine: sanitizeAlienPlainText(p.chronicleLine, '', 120),
+        }));
+      }
+      if (Array.isArray(full.chronicle)) {
+        clone.chronicle = full.chronicle.map((c) => ({
+          day: Math.max(1, Math.floor(c.day || day)),
+          kind: c.kind ?? 'discovery',
+          text: sanitizeAlienPlainText(c.text, '', 120),
+        }));
+      }
+      clone.totalRaidsDiscovered = Math.max(0, Math.floor(Number(full.totalRaidsDiscovered) || 0));
+      clone.dryRaidStreak = Math.max(0, Math.floor(Number(full.dryRaidStreak) || 0));
+      clone.totalEurekas = Math.max(0, Math.floor(Number(full.totalEurekas) || 0));
+      clone.totalGlitches = Math.max(0, Math.floor(Number(full.totalGlitches) || 0));
+      return clone;
+    }
+  }
+  return createAlienTechAscensionState(fallbackSeed, fallbackDay);
+}
+
+function persistAlienAscensionStateCompact(
+  state: GameState,
+  nextSt: AlienTechAscensionState
+): void {
+  const trimmed: AlienTechAscensionState = {
+    ...nextSt,
+    provenance: nextSt.provenance.slice(-4).map((p) => ({
+      ...p,
+      sourceFaction: sanitizeAlienPlainText(p.sourceFaction, 'Rival Stronghold', 20),
+      chronicleLine: sanitizeAlienPlainText(p.chronicleLine, '', 80),
+    })),
+    chronicle: nextSt.chronicle.slice(-4).map((c) => ({
+      ...c,
+      text: sanitizeAlienPlainText(c.text, '', 80),
+    })),
+  };
+  const payloadObj = JSON.parse(serializeAlienTechAscension(trimmed)) as Record<string, unknown>;
+  const wrapped: AlienPhysicalCompactWrapper = {
+    v: ALIEN_ASCENSION_SAVE_VERSION,
+    d: Math.max(1, Math.floor(nextSt.day)),
+    p: payloadObj,
+  };
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(wrapped)).length;
+  if (bytes > ALIEN_PHYSICAL_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch)) {
+    while (bytes > ALIEN_PHYSICAL_COMPACT_MAX_BYTES && payloadObj.ch.length > 0) {
+      payloadObj.ch.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  if (bytes > ALIEN_PHYSICAL_COMPACT_MAX_BYTES && Array.isArray(payloadObj.pr)) {
+    while (bytes > ALIEN_PHYSICAL_COMPACT_MAX_BYTES && payloadObj.pr.length > 0) {
+      payloadObj.pr.shift();
+      bytes = encoder.encode(JSON.stringify(wrapped)).length;
+    }
+  }
+  const aug = state as AlienEngineAugmentedState;
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.alienAscension = wrapped;
+  aug.wave46AlienAscension = wrapped;
+}
+
+/**
+ * Deterministic Bio-Alloy Citadel Wall self-healing tick (+3 HP/sec when not on fire
+ * and hp < maxHp). Strictly 0-cost no-op when no bio_alloy_wall exists on the map.
+ */
+export function stepBioAlloyWallSelfHeal(state: GameState, dt: number): number {
+  if (!Number.isFinite(dt) || dt <= 0) return 0;
+  if (!Array.isArray(state.tiles) || state.tiles.length === 0) return 0;
+  const idx = getColonyIndex(state);
+  const walls = idx.structureTiles.bio_alloy_wall;
+  if (!walls || walls.length === 0) return 0;
+
+  let healedCount = 0;
+  let dirty = false;
+  const healAmount = BIO_ALLOY_SELF_HEAL_HP_PER_SEC * dt;
+  for (let i = 0; i < walls.length; i++) {
+    const t = walls[i];
+    const st = t.structure;
+    if (!st || st.type !== 'bio_alloy_wall' || st.hp <= 0 || st.hp >= st.maxHp) continue;
+    if ((t.fire ?? 0) > 0 || t.designation === 'deconstruct') continue;
+    const wasDamaged = st.hp < st.maxHp * 0.96;
+    const nextHp = Math.min(st.maxHp, Math.round((st.hp + healAmount) * 10000) / 10000);
+    if (nextHp > st.hp) {
+      st.hp = nextHp;
+      healedCount += 1;
+      if (wasDamaged && st.hp >= st.maxHp * 0.96) {
+        dirty = true;
+      }
+    }
+  }
+  if (dirty) markGridDirty(state);
+  return healedCount;
+}
+
+export interface SynthKitchenBatchResult {
+  ok: boolean;
+  mealsProduced: number;
+  rawFoodSpent: number;
+  reason: string;
+}
+
+/**
+ * Paid atomic Molecular Synth-Kitchen action:
+ * Requires an operational powered `synth_kitchen` and `raw_food >= 10`.
+ * Deducts 10 Raw Food -> produces +14 high-nutrition Meals (higher yield than
+ * standard stoves, strictly zero free food and zero trade arbitrage).
+ */
+export function runSynthKitchenBatch(state: GameState): SynthKitchenBatchResult {
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'synth_kitchen');
+  if (!hasAny) {
+    return { ok: false, mealsProduced: 0, rawFoodSpent: 0, reason: 'No Molecular Synth-Kitchen built.' };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      mealsProduced: 0,
+      rawFoodSpent: 0,
+      reason: 'Molecular Synth-Kitchen is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (state.weather?.type === 'solar_flare' || !getColonyPower(state).powered) {
+    return {
+      ok: false,
+      mealsProduced: 0,
+      rawFoodSpent: 0,
+      reason: 'Molecular Synth-Kitchen requires grid power (260W).',
+    };
+  }
+  const rawAvail = state.resources.raw_food ?? 0;
+  if (rawAvail < 10) {
+    return {
+      ok: false,
+      mealsProduced: 0,
+      rawFoodSpent: 0,
+      reason: 'Need at least 10 Raw Food to synthesize 14 Meals.',
+    };
+  }
+
+  state.resources.raw_food = Math.max(0, rawAvail - 10);
+  settleKitchen(state, 10, 0);
+  state.resources.meal = (state.resources.meal ?? 0) + 14;
+  state.stats.mealsCooked += 14;
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, '+14 Synth Meals (-10 Raw)', '#14b8a6');
+  sound.play('build');
+  return {
+    ok: true,
+    mealsProduced: 14,
+    rawFoodSpent: 10,
+    reason: 'Synthesized 14 high-nutrition Meals from 10 Raw Food.',
+  };
+}
+
+export interface XenoForgeCraftResult {
+  ok: boolean;
+  itemId: AlienEquipmentId;
+  itemName: string;
+  craftedCount: number;
+  reason: string;
+  missingMaterials?: MaterialCost;
+  missingSalvage?: SalvageCost;
+}
+
+/**
+ * Paid atomic Xeno-Forge Foundry crafting action:
+ * Requires an operational powered `xeno_forge`, decoded blueprint, and full real
+ * Alien Salvage + Steel/Silver/Component costs via `craftAlienEquipment`.
+ * Strictly zero freebies and zero craft-sell arbitrage.
+ */
+export function runXenoForgeCraft(
+  state: GameState,
+  itemId: AlienEquipmentId
+): XenoForgeCraftResult {
+  const def = ALIEN_BLUEPRINT_CATALOG[itemId];
+  const itemName = def?.name ?? 'Alien Equipment';
+  if (!def || def.domain !== 'weapons_armor') {
+    return {
+      ok: false,
+      itemId,
+      itemName,
+      craftedCount: 0,
+      reason: 'Unknown alien equipment blueprint requested.',
+    };
+  }
+
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'xeno_forge');
+  if (!hasAny) {
+    return { ok: false, itemId, itemName, craftedCount: 0, reason: 'No Xeno-Forge Foundry built.' };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      itemId,
+      itemName,
+      craftedCount: 0,
+      reason: 'Xeno-Forge Foundry is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (state.weather?.type === 'solar_flare' || !getColonyPower(state).powered) {
+    return {
+      ok: false,
+      itemId,
+      itemName,
+      craftedCount: 0,
+      reason: 'Xeno-Forge Foundry requires grid power (420W).',
+    };
+  }
+
+  const alien = decodeAlienAscensionStateReadOnly(state);
+  const materials: ColonyMaterialPool = {
+    steel: Math.max(0, Math.floor(state.resources.steel ?? 0)),
+    silver: Math.max(0, Math.floor(state.resources.silver ?? 0)),
+    component: Math.max(0, Math.floor(state.resources.component ?? 0)),
+  };
+
+  const living = (state.pawns ?? []).filter((p) => p.faction === 'colony' && !p.dead);
+  const crafter = [...living].sort(
+    (a, b) =>
+      (b.skills.construction ?? 0) - (a.skills.construction ?? 0) ||
+      (b.skills.intellectual ?? 0) - (a.skills.intellectual ?? 0) ||
+      a.id.localeCompare(b.id)
+  )[0];
+
+  const res = craftAlienEquipment(alien, itemId, {
+    day: Math.max(1, Math.floor(state.day ?? 1)),
+    materials,
+    builderName: crafter?.name ?? 'Master Armorer',
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      itemId,
+      itemName,
+      craftedCount: alien.craftedEquipment[itemId] ?? 0,
+      reason: res.reason,
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+    };
+  }
+
+  state.resources.steel = Math.max(0, Math.floor(materials.steel));
+  state.resources.silver = Math.max(0, Math.floor(materials.silver));
+  state.resources.component = Math.max(0, Math.floor(materials.component));
+  persistAlienAscensionStateCompact(state, alien);
+
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, `Forged ${itemName}!`, '#a855f7');
+  sound.play('build');
+  return {
+    ok: true,
+    itemId,
+    itemName,
+    craftedCount: alien.craftedEquipment[itemId],
+    reason: res.reason,
+  };
+}
+
+export interface AndroidCradleAscensionResult {
+  ok: boolean;
+  colonistId: string;
+  colonistName: string;
+  android: AscendedXenoAndroid | null;
+  ideoligionReaction: AndroidIdeoligionReaction | null;
+  reason: string;
+  missingMaterials?: MaterialCost;
+  missingSalvage?: SalvageCost;
+}
+
+/**
+ * Paid atomic Android Ascension Cradle action:
+ * Requires an operational powered `android_cradle`, decoded `xeno_android_chassis`,
+ * an eligible living adult colonist, and full real Alien Salvage + Steel/Silver/Component
+ * costs via `ascendColonistToAndroid`. Strictly zero freebies.
+ */
+export function runAndroidCradleAscension(
+  state: GameState,
+  colonistId: string
+): AndroidCradleAscensionResult {
+  const { tile, hasAny, allBroken } = findOperationalMachineTile(state, 'android_cradle');
+  if (!hasAny) {
+    return {
+      ok: false,
+      colonistId,
+      colonistName: 'Colonist',
+      android: null,
+      ideoligionReaction: null,
+      reason: 'No Android Ascension Cradle built.',
+    };
+  }
+  if (!tile || allBroken) {
+    return {
+      ok: false,
+      colonistId,
+      colonistName: 'Colonist',
+      android: null,
+      ideoligionReaction: null,
+      reason: 'Android Ascension Cradle is broken down (needs 1 Component to repair).',
+    };
+  }
+  if (state.weather?.type === 'solar_flare' || !getColonyPower(state).powered) {
+    return {
+      ok: false,
+      colonistId,
+      colonistName: 'Colonist',
+      android: null,
+      ideoligionReaction: null,
+      reason: 'Android Ascension Cradle requires grid power (480W).',
+    };
+  }
+
+  const pawn = (state.pawns ?? []).find(
+    (p) => p.id === colonistId && p.faction === 'colony' && !p.dead
+  );
+  if (!pawn) {
+    return {
+      ok: false,
+      colonistId,
+      colonistName: 'Colonist',
+      android: null,
+      ideoligionReaction: null,
+      reason: 'Select a living colony member for Xeno-Android ascension.',
+    };
+  }
+  if (pawn.isYouth) {
+    return {
+      ok: false,
+      colonistId: pawn.id,
+      colonistName: pawn.name,
+      android: null,
+      ideoligionReaction: null,
+      reason: 'Only adult colonists may undergo Xeno-Android Body Ascension.',
+    };
+  }
+
+  const alien = decodeAlienAscensionStateReadOnly(state);
+  const materials: ColonyMaterialPool = {
+    steel: Math.max(0, Math.floor(state.resources.steel ?? 0)),
+    silver: Math.max(0, Math.floor(state.resources.silver ?? 0)),
+    component: Math.max(0, Math.floor(state.resources.component ?? 0)),
+  };
+  const beliefObj = state.beliefs as
+    | { creed?: string; ethos?: string; name?: string; tradition?: string }
+    | undefined;
+  const colonyCreed =
+    beliefObj?.creed ?? beliefObj?.ethos ?? beliefObj?.tradition ?? beliefObj?.name ?? 'pragmatic';
+
+  const res = ascendColonistToAndroid(alien, {
+    colonistId: pawn.id,
+    colonistName: pawn.name,
+    day: Math.max(1, Math.floor(state.day ?? 1)),
+    hasMedicalOrCyberLab: true,
+    materials,
+    colonyCreed,
+  });
+  if (!res.ok) {
+    return {
+      ok: false,
+      colonistId: pawn.id,
+      colonistName: pawn.name,
+      android: null,
+      ideoligionReaction: null,
+      reason: res.reason,
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+    };
+  }
+
+  state.resources.steel = Math.max(0, Math.floor(materials.steel));
+  state.resources.silver = Math.max(0, Math.floor(materials.silver));
+  state.resources.component = Math.max(0, Math.floor(materials.component));
+  persistAlienAscensionStateCompact(state, alien);
+
+  pawn.bleeding = 0;
+  pawn.hasBionic = true;
+  if (pawn.illness) {
+    pawn.illness = null;
+  }
+  if (res.ideoligionReaction && res.ideoligionReaction.colonyMoraleDelta !== 0) {
+    addThought(
+      pawn,
+      'xeno_android_ascension',
+      'Xeno-Android Ascension',
+      Math.max(-8, Math.min(14, res.ideoligionReaction.colonyMoraleDelta)),
+      SECONDS_PER_DAY * 2,
+      state.gameTime
+    );
+  }
+
+  addFloatingText(state, tile.x + 0.5, tile.y + 0.3, `${pawn.name} Ascended!`, '#38bdf8');
+  sound.play('milestone');
+  return {
+    ok: true,
+    colonistId: pawn.id,
+    colonistName: pawn.name,
+    android: res.android,
+    ideoligionReaction: res.ideoligionReaction,
+    reason: res.reason,
+  };
+}
+
+export interface AlienPhysicalMachineCounts {
+  built: number;
+  operational: number;
+  broken: number;
+}
+
+export interface AlienPhysicalGridSummary {
+  xenoLab: AlienPhysicalMachineCounts;
+  xenoForge: AlienPhysicalMachineCounts;
+  androidCradle: AlienPhysicalMachineCounts;
+  synthKitchen: AlienPhysicalMachineCounts;
+  zeroPointGen: AlienPhysicalMachineCounts;
+  bioAlloyWall: AlienPhysicalMachineCounts;
+  dreamDome: AlienPhysicalMachineCounts;
+  gravPad: AlienPhysicalMachineCounts;
+  phaseGate: AlienPhysicalMachineCounts;
+  schoolDesk: AlienPhysicalMachineCounts;
+  totalAlienMachinesBuilt: number;
+  totalAlienMachinesOperational: number;
+  zeroPointPowerW: number;
+  alienElectricDemandW: number;
+  bioAlloyWallCount: number;
+  schoolDeskCount: number;
+  gridPowered: boolean;
+  solarFlare: boolean;
+}
+
+/**
+ * Pure read-only summary counting all built/operational physical Alien machines,
+ * Zero-Point Reactor clean output (+5,000W per operational unit), Bio-Alloy Citadel
+ * Walls, and Children's School & Play Desks. Strictly zero state mutation.
+ */
+export function getAlienPhysicalGridSummary(state: GameState): AlienPhysicalGridSummary {
+  const countStruct = (st: StructureType): AlienPhysicalMachineCounts => {
+    let built = 0;
+    let operational = 0;
+    let broken = 0;
+    const rows = state.tiles;
+    if (!Array.isArray(rows)) return { built, operational, broken };
+    for (let y = 0; y < rows.length; y++) {
+      const row = rows[y];
+      if (!row) continue;
+      for (let x = 0; x < row.length; x++) {
+        const t = row[x];
+        const s = t?.structure;
+        if (!s || s.type !== st || s.hp <= 0) continue;
+        built += 1;
+        if (s.brokenDown) {
+          broken += 1;
+        } else if (!(t.fire && t.fire > 0) && t.designation !== 'deconstruct') {
+          operational += 1;
+        }
+      }
+    }
+    return { built, operational, broken };
+  };
+
+  const xenoLab = countStruct('xeno_lab');
+  const xenoForge = countStruct('xeno_forge');
+  const androidCradle = countStruct('android_cradle');
+  const synthKitchen = countStruct('synth_kitchen');
+  const zeroPointGen = countStruct('zero_point_gen');
+  const bioAlloyWall = countStruct('bio_alloy_wall');
+  const dreamDome = countStruct('dream_dome');
+  const gravPad = countStruct('grav_pad');
+  const phaseGate = countStruct('phase_gate');
+  const schoolDesk = countStruct('school_desk');
+
+  const solarFlare = state.weather?.type === 'solar_flare';
+  const gridPowered = !solarFlare && getColonyPower(state).powered;
+  const zeroPointPowerW = solarFlare ? 0 : zeroPointGen.operational * ZERO_POINT_REACTOR_WATTS;
+  const alienElectricDemandW =
+    xenoLab.operational * 300 +
+    xenoForge.operational * 420 +
+    androidCradle.operational * 480 +
+    synthKitchen.operational * 260 +
+    dreamDome.operational * 320 +
+    gravPad.operational * 250 +
+    phaseGate.operational * 400;
+
+  const totalAlienMachinesBuilt =
+    xenoLab.built +
+    xenoForge.built +
+    androidCradle.built +
+    synthKitchen.built +
+    zeroPointGen.built +
+    dreamDome.built +
+    gravPad.built +
+    phaseGate.built;
+
+  const totalAlienMachinesOperational =
+    xenoLab.operational +
+    xenoForge.operational +
+    androidCradle.operational +
+    synthKitchen.operational +
+    zeroPointGen.operational +
+    dreamDome.operational +
+    gravPad.operational +
+    phaseGate.operational;
+
+  return {
+    xenoLab,
+    xenoForge,
+    androidCradle,
+    synthKitchen,
+    zeroPointGen,
+    bioAlloyWall,
+    dreamDome,
+    gravPad,
+    phaseGate,
+    schoolDesk,
+    totalAlienMachinesBuilt,
+    totalAlienMachinesOperational,
+    zeroPointPowerW,
+    alienElectricDemandW,
+    bioAlloyWallCount: bioAlloyWall.built,
+    schoolDeskCount: schoolDesk.built,
+    gridPowered,
+    solarFlare,
+  };
+}
+
 export function getAmbientTemperature(state: Pick<GameState, 'biome' | 'season' | 'hour' | 'weather'>): number {
   const base = state.biome === 'desert' ? 31 : state.biome === 'tundra' ? -5 : 19;
   const seasonDelta =
@@ -4908,6 +5599,14 @@ export function getCachedRoomThermalMap(state: GameState): Map<number, RoomTherm
   }
 
   const map = computeRoomTemperatures(state);
+  if ((idx.structureCounts.bio_alloy_wall ?? 0) > 0) {
+    for (const [rid, thermal] of map) {
+      const info = idx.rooms.get(rid);
+      if (info && typeof info.insulation === 'number' && info.insulation > thermal.insulation) {
+        thermal.insulation = info.insulation;
+      }
+    }
+  }
   roomThermalCache.set(state, {
     bucket,
     gridVersion,
@@ -4965,7 +5664,7 @@ export function getLiveRoomTemperatureAt(
     enclosed: true,
     ambientTemp,
     roomTemp: ambientTemp,
-    insulation: 0.7,
+    insulation: idx.rooms.get(roomId)?.insulation ?? 0.7,
     doorCount: 0,
     openDoorCount: 0,
     adjacentRoomIds: [],
@@ -5009,6 +5708,10 @@ const ROOM_SYNERGY_STATIONS = new Set<StructureType>([
   'deep_drill',
   'drug_lab',
   'art_bench',
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
   'stove',
   'research_bench',
 ]);
@@ -5741,7 +6444,7 @@ export function getDragTiles(
   const h = maxY - minY + 1;
   const isHollowWall =
     tool.category === 'build' &&
-    (tool.structure === 'wood_wall' || tool.structure === 'stone_wall') &&
+    (tool.structure === 'wood_wall' || tool.structure === 'stone_wall' || tool.structure === 'bio_alloy_wall') &&
     w >= 3 &&
     h >= 3;
 
@@ -6015,7 +6718,9 @@ export function applyToolAtTile(
     const replacingWallWithDoor =
       structType === 'door' &&
       tile.structure &&
-      (tile.structure.type === 'wood_wall' || tile.structure.type === 'stone_wall');
+      (tile.structure.type === 'wood_wall' ||
+        tile.structure.type === 'stone_wall' ||
+        tile.structure.type === 'bio_alloy_wall');
 
     if (isFloor) {
       if (tile.terrain === structType) return false;
@@ -6269,7 +6974,7 @@ export function commandDraftedAutoCover(state: GameState, protect?: Pawn): numbe
         [0, -1],
       ]) {
         const st = state.tiles[y + dy]?.[x + dx]?.structure?.type;
-        if (st === 'sandbag' || st === 'wood_wall' || st === 'stone_wall') {
+        if (st === 'sandbag' || st === 'wood_wall' || st === 'stone_wall' || st === 'bio_alloy_wall') {
           let base = st === 'sandbag' ? 2.5 : 1.3;
           // Directional bonus: cover stands BETWEEN this tile and the threat!
           if (threatX !== null && threatY !== null) {
@@ -6396,7 +7101,8 @@ export function isWallTile(tile: Tile | undefined): boolean {
     tile.natural === 'rock' ||
     tile.natural === 'steel_ore' ||
     tile.structure?.type === 'wood_wall' ||
-    tile.structure?.type === 'stone_wall'
+    tile.structure?.type === 'stone_wall' ||
+    tile.structure?.type === 'bio_alloy_wall'
   );
 }
 
@@ -7623,7 +8329,12 @@ export function triggerStorytellerEvent(
       const fx = Math.max(2, Math.min(state.width - 3, Math.floor(center.x + (simulationRandom() - 0.5) * 14)));
       const fy = Math.max(2, Math.min(state.height - 3, Math.floor(center.y + (simulationRandom() - 0.5) * 10)));
       const t = state.tiles[fy]?.[fx];
-      if (t && t.terrain !== 'water' && t.structure?.type !== 'stone_wall') {
+      if (
+        t &&
+        t.terrain !== 'water' &&
+        t.structure?.type !== 'stone_wall' &&
+        t.structure?.type !== 'bio_alloy_wall'
+      ) {
         t.fire = 0.85;
         litX = fx;
         litY = fy;
@@ -9047,7 +9758,7 @@ function updateColonistJob(state: GameState, pawn: Pawn, dt: number) {
               other.path = [];
             }
           }
-          if (st === 'wood_wall' || st === 'stone_wall') {
+          if (st === 'wood_wall' || st === 'stone_wall' || st === 'bio_alloy_wall') {
             markGridDirty(state);
             const colonyAnchor = getColonyCenter(state);
             const anchorWalk = findNearestWalkable(state, colonyAnchor.x, colonyAnchor.y, 'colony');
@@ -9960,6 +10671,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
   stepFuelGenerators(state, dt);
   stepHydroponicsBasins(state, dt);
   stepDeepDrills(state, dt);
+  stepBioAlloyWallSelfHeal(state, dt);
   sampleColonyActivity(state, dt);
 
   // Auto-clear stale colonist suggestions when the goal is already met or pawn left
@@ -10184,7 +10896,11 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
       if (Math.random() < dt * 2.5) {
         spawnParticles(state, tile.x + 0.5, tile.y + 0.4, '#f97316', 1, 1.2);
       }
-      if (tile.structure && tile.structure.type !== 'stone_wall') {
+      if (
+        tile.structure &&
+        tile.structure.type !== 'stone_wall' &&
+        tile.structure.type !== 'bio_alloy_wall'
+      ) {
         tile.structure.hp -= dt * 7;
         if (tile.structure.hp <= 0) {
           tile.structure = null;
@@ -10218,6 +10934,7 @@ function advanceSimulation(state: GameState, dt: number, rawDt: number) {
           nt.terrain !== 'water' &&
           nt.terrain !== 'stone_floor' &&
           nt.structure?.type !== 'stone_wall' &&
+          nt.structure?.type !== 'bio_alloy_wall' &&
           (nt.natural === 'tree' ||
             nt.structure?.type === 'wood_wall' ||
             nt.structure?.type === 'door' ||
@@ -11728,6 +12445,7 @@ function maybeCreatePostRaidProposal(state: GameState, lastHostile: Pawn): void 
   const perimeterTypes = new Set<Structure['type']>([
     'wood_wall',
     'stone_wall',
+    'bio_alloy_wall',
     'door',
     'sandbag',
     'turret',

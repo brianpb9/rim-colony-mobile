@@ -1311,7 +1311,7 @@ const SPIKE_OFFSETS: ReadonlyArray<readonly [number, number]> = [
 
 function isWallLike(tile: Tile | undefined): boolean {
   const t = tile?.structure?.type;
-  return t === 'wood_wall' || t === 'stone_wall' || t === 'door';
+  return t === 'wood_wall' || t === 'stone_wall' || t === 'bio_alloy_wall' || t === 'door';
 }
 
 function drawBuildingShadow(
@@ -2921,6 +2921,66 @@ function drawStructure(
         time: animTime,
         lowPerf,
         reducedMotion,
+      });
+      break;
+    }
+    case 'xeno_lab':
+    case 'xeno_forge':
+    case 'android_cradle':
+    case 'synth_kitchen':
+    case 'dream_dome':
+    case 'grav_pad':
+    case 'phase_gate': {
+      drawPhysicalAlienStructure25d(ctx, s.type, px, py, {
+        powered: powered && !isStructureBrokenDown(s),
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: tile.x,
+        tileY: tile.y,
+        darkness,
+      });
+      break;
+    }
+    case 'zero_point_gen': {
+      drawPhysicalAlienStructure25d(ctx, 'zero_point_gen', px, py, {
+        powered: !isStructureBrokenDown(s),
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: tile.x,
+        tileY: tile.y,
+        darkness,
+      });
+      break;
+    }
+    case 'bio_alloy_wall': {
+      drawPhysicalAlienStructure25d(ctx, 'bio_alloy_wall', px, py, {
+        powered: true,
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: tile.x,
+        tileY: tile.y,
+        darkness,
+        neighbors: {
+          n: isWallLike(state.tiles[tile.y - 1]?.[tile.x]),
+          s: isWallLike(state.tiles[tile.y + 1]?.[tile.x]),
+          w: isWallLike(state.tiles[tile.y]?.[tile.x - 1]),
+          e: isWallLike(state.tiles[tile.y]?.[tile.x + 1]),
+        },
+      });
+      break;
+    }
+    case 'school_desk': {
+      drawSchoolDeskPlayroom25d(ctx, px, py, {
+        powered: true,
+        time: animTime,
+        lowPerf,
+        reducedMotion,
+        tileX: tile.x,
+        tileY: tile.y,
+        darkness,
       });
       break;
     }
@@ -29688,6 +29748,48 @@ export interface Wave43ChildSchoolingVisualEntry {
   anchorX: number;
   anchorY: number;
   daysToAdult?: number;
+  phaseOffset?: number;
+}
+
+export const WAVE48_CHILD_FRONTIER_NAMES: readonly string[] = [
+  'Sora',
+  'Mina',
+  'Taro',
+  'Lina',
+  'Kael',
+  'Nora',
+  'Ewan',
+  'Yuna',
+  'Bram',
+  'Cleo',
+  'Oren',
+  'Tessa',
+] as const;
+
+const GENERIC_CHILD_NAME_RE_W48 =
+  /^(apprentice|child|kid|infant|youth|student|colonist|settler|unnamed|unknown|baby|child[-_\s]*\d*)(\s*#?\d+)?$/i;
+
+function hashChildIdW48(id: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+/**
+ * Guarantees every colony child has a real frontier name from birth,
+ * replacing empty or generic placeholders ("Apprentice 1", "Child 2")
+ * deterministically from WAVE48_CHILD_FRONTIER_NAMES using child.id.
+ */
+export function resolveRealChildNameW48(rawName: unknown, childId: string): string {
+  const cleaned = typeof rawName === 'string' ? rawName.trim() : '';
+  if (cleaned.length >= 2 && !GENERIC_CHILD_NAME_RE_W48.test(cleaned)) {
+    return cleaned.length > 18 ? `${cleaned.slice(0, 17)}…` : cleaned;
+  }
+  const h = hashChildIdW48(childId || 'frontier-child');
+  return WAVE48_CHILD_FRONTIER_NAMES[h % WAVE48_CHILD_FRONTIER_NAMES.length];
 }
 
 export interface Wave43InnovationHologramVisualEntry {
@@ -29724,6 +29826,8 @@ export interface Wave43ChildSchoolingSpriteOptions {
   activity?: Wave46ChildActivityKind;
   daysToAdult?: number;
   stridePhase?: number;
+  strideAmp?: number;
+  isMoving?: boolean;
   facing?: 1 | -1;
   name?: string;
 }
@@ -29904,7 +30008,7 @@ export function resolveLiveDynastyInnovVisual(
   const rawChildren = obj.children ?? obj.c ?? obj.ch ?? obj.kids ?? obj.apprentices;
   const schoolBase = findPassiveStructureAnchorW43(
     state,
-    ['table', 'hearth_cafe', 'research_bench', 'bed'],
+    ['school_desk', 'table', 'hearth_cafe', 'research_bench', 'bed'],
     2,
     -1
   );
@@ -29922,9 +30026,17 @@ export function resolveLiveDynastyInnovVisual(
         0,
         Math.min(100, finiteOr(rawSchool > 0 && rawSchool <= 1 ? rawSchool * 100 : rawSchool, 0))
       );
+      const childId = String(item.id ?? item.i ?? `child-${i}`);
+      const idHash = hashChildIdW48(childId);
+      const slotIdx = idHash % 6;
+      const slotCol = slotIdx % 3;
+      const slotRow = Math.floor(slotIdx / 3);
+      const jitterX = (((idHash >>> 4) % 5) - 2) * 0.08;
+      const jitterY = (((idHash >>> 8) % 5) - 2) * 0.06;
+      const phaseOffset = Number((((idHash % 360) / 360) * 8.37).toFixed(4));
       const anchor = extractAnchorW43(item) ?? {
-        x: schoolBase.x + (i % 3) * 1.4 - 0.7,
-        y: schoolBase.y + Math.floor(i / 3) * 1.4 + 0.6,
+        x: schoolBase.x + (slotCol - 1) * 0.85 + jitterX,
+        y: schoolBase.y + slotRow * 0.85 + 0.35 + jitterY,
       };
       const rawDaysToAdult = Number(
         item.daysToAdult ?? item.daysRemaining ?? item.dta ?? Number.NaN
@@ -29940,15 +30052,17 @@ export function resolveLiveDynastyInnovVisual(
       const daysToAdult = Number.isFinite(rawDaysToAdult)
         ? Math.max(0, Math.round(rawDaysToAdult))
         : computedDays;
+      const childName = resolveRealChildNameW48(item.name ?? item.n, childId);
       children.push({
-        id: String(item.id ?? item.i ?? `child-${i}`),
-        name: String(item.name ?? item.n ?? `Apprentice ${i + 1}`),
+        id: childId,
+        name: childName,
         stage,
         schooling,
         trait: String(item.trait ?? item.tr ?? item.inheritedTrait ?? 'Curious'),
         anchorX: anchor.x,
         anchorY: anchor.y,
         daysToAdult,
+        phaseOffset,
       });
     }
   }
@@ -30200,7 +30314,14 @@ export function drawChildSchoolingSprite25d(
   const activity: Wave46ChildActivityKind = opts.activity ?? 'study_desk';
   const facing: 1 | -1 = opts.facing === -1 ? -1 : 1;
 
-  const isRoaming = activity !== 'study_desk';
+  const isRoaming = opts.isMoving !== undefined ? Boolean(opts.isMoving) : activity !== 'study_desk';
+  const showStudyDesk = activity === 'study_desk' && opts.isMoving !== true;
+  const strideAmp =
+    opts.strideAmp !== undefined && Number.isFinite(opts.strideAmp)
+      ? Math.max(0, Math.min(1.25, opts.strideAmp))
+      : isRoaming
+        ? 1.0
+        : 0;
   const stridePhase = reducedMotion
     ? 0
     : opts.stridePhase !== undefined && Number.isFinite(opts.stridePhase)
@@ -30208,13 +30329,14 @@ export function drawChildSchoolingSprite25d(
       : isRoaming
         ? t * 6.8 + phase
         : 0;
-  const strideSwing = reducedMotion ? 0 : isRoaming ? Math.sin(stridePhase) * 3.1 : 0;
-  const strideLiftA = reducedMotion ? 0 : isRoaming ? Math.max(0, Math.sin(stridePhase)) * 1.4 : 0;
-  const strideLiftB = reducedMotion ? 0 : isRoaming ? Math.max(0, -Math.sin(stridePhase)) * 1.4 : 0;
+  const strideSwing = reducedMotion ? 0 : Math.sin(stridePhase) * 3.1 * strideAmp;
+  const armSwing = reducedMotion ? 0 : -Math.sin(stridePhase) * 2.4 * strideAmp;
+  const strideLiftA = reducedMotion ? 0 : Math.max(0, Math.sin(stridePhase)) * 1.4 * strideAmp;
+  const strideLiftB = reducedMotion ? 0 : Math.max(0, -Math.sin(stridePhase)) * 1.4 * strideAmp;
   const bob = reducedMotion
     ? 0
     : isRoaming
-      ? -Math.abs(Math.sin(stridePhase)) * (activity === 'courtyard_play' ? 2.0 : 1.25)
+      ? -Math.abs(Math.sin(stridePhase)) * strideAmp * (activity === 'courtyard_play' ? 2.0 : 1.25)
       : Math.sin(t * 3.4 + phase) * 0.85;
   const lanternPulse = reducedMotion ? 0.85 : 0.74 + 0.22 * Math.sin(t * 4.1 + phase);
   const scale =
@@ -30273,10 +30395,10 @@ export function drawChildSchoolingSprite25d(
   ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
   ctx.beginPath();
   ctx.ellipse(
-    activity === 'study_desk' ? 0.5 : 0,
+    showStudyDesk ? 0.5 : 0,
     5.4,
-    activity === 'study_desk' ? 13.0 : 8.2,
-    activity === 'study_desk' ? 4.8 : 3.4,
+    showStudyDesk ? 13.0 : 8.2,
+    showStudyDesk ? 4.8 : 3.4,
     0,
     0,
     Math.PI * 2
@@ -30284,7 +30406,7 @@ export function drawChildSchoolingSprite25d(
   ctx.fill();
 
   // 2. When studying at desk, render 3D extruded wooden mentor desk + brass lantern
-  if (activity === 'study_desk') {
+  if (showStudyDesk) {
     // Shaded desk legs & front apron
     ctx.fillStyle = '#451a03';
     ctx.fillRect(2.2, -1.8, 10.6, 5.8);
@@ -30330,8 +30452,18 @@ export function drawChildSchoolingSprite25d(
 
   // 3. Volumetric 2.5D Living Child / Apprentice Character
   ctx.save();
-  ctx.translate(activity === 'study_desk' ? -4.5 : 0, 2.2 + bob);
+  ctx.translate(showStudyDesk ? -4.5 : 0, 2.2 + bob);
   ctx.scale(facing * scale, scale);
+
+  // Articulated back swinging arm (behind torso)
+  ctx.fillStyle = tunicShadow;
+  ctx.beginPath();
+  ctx.roundRect(-5.7 - armSwing * 0.45, -8.3 + Math.abs(armSwing) * 0.15, 2.1, 4.8, 0.9);
+  ctx.fill();
+  ctx.fillStyle = '#fed7aa';
+  ctx.beginPath();
+  ctx.arc(-4.6 - armSwing * 0.45, -3.5 + Math.abs(armSwing) * 0.15, 1.05, 0, Math.PI * 2);
+  ctx.fill();
 
   // Articulated walking legs & boots (swing smoothly during roaming stride)
   ctx.fillStyle = '#1e293b';
@@ -30369,6 +30501,16 @@ export function drawChildSchoolingSprite25d(
   ctx.beginPath();
   ctx.roundRect(-4.5, -9.6, 9.0, 8.2, 2.8);
   ctx.stroke();
+
+  // Articulated front swinging arm (in front of torso)
+  ctx.fillStyle = tunicBase;
+  ctx.beginPath();
+  ctx.roundRect(3.4 + armSwing * 0.5, -8.2 + Math.abs(armSwing) * 0.12, 2.1, 4.7, 0.9);
+  ctx.fill();
+  ctx.fillStyle = '#fed7aa';
+  ctx.beginPath();
+  ctx.arc(4.5 + armSwing * 0.5, -3.4 + Math.abs(armSwing) * 0.12, 1.05, 0, Math.PI * 2);
+  ctx.fill();
 
   // Apprentice sash or scholar collar
   if (stage === 'apprentice' || stage === 'young_adult') {
@@ -30498,29 +30640,37 @@ export function drawChildSchoolingSprite25d(
 
   ctx.restore();
 
-  // 4. Crisp Age-Stage + Days-to-Adult Badge Pill & Schooling Progress Bar
-  const badgeText = `${stageLabel} · ${daysToAdult}d`;
-  const pillW = Math.max(28, badgeText.length * 4.2 + 6);
-  const pillH = 9.5;
+  // 4. Crisp Named Age-Stage + Days-to-Adult Badge Pill & Schooling Progress Bar
+  const nameFallbackSeed = `${stage}:${Math.round(phase * 100)}:${Math.round(schooling)}`;
+  const displayName = resolveRealChildNameW48(opts.name, nameFallbackSeed);
+  const badgeText = `${displayName} · ${stageLabel} (${daysToAdult}d)`;
+  ctx.font = 'bold 7.2px sans-serif';
+  const measuredW =
+    typeof ctx.measureText === 'function' ? ctx.measureText(badgeText).width : badgeText.length * 4.5;
+  const estW = Math.max(
+    badgeText.length * 4.2 + 10,
+    (Number.isFinite(measuredW) ? measuredW : 0) * 0.72 + 10
+  );
+  const pillW = Math.max(44, Math.min(122, estW));
+  const pillH = 10.2;
   const pillX = -pillW * 0.5;
-  const pillY = -30.5;
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+  const pillY = -31.2;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
   ctx.strokeStyle = tunicRim;
-  ctx.lineWidth = 0.75;
+  ctx.lineWidth = 0.85;
   ctx.beginPath();
-  ctx.roundRect(pillX, pillY, pillW, pillH, 3.2);
+  ctx.roundRect(pillX, pillY, pillW, pillH, 3.6);
   ctx.fill();
   ctx.stroke();
 
   ctx.fillStyle = '#f8fafc';
-  ctx.font = 'bold 7.2px sans-serif';
   ctx.textAlign = 'center';
-  ctx.fillText(badgeText, 0, pillY + 7.1);
+  ctx.fillText(badgeText, 0, pillY + 7.6);
 
   // Compact Schooling Progress Bar beneath age badge (0..100%)
-  const barW = 18;
+  const barW = 20;
   const barH = 2.6;
-  const barX = -9;
+  const barX = -10;
   const barY = -19.8;
   ctx.fillStyle = 'rgba(15, 23, 42, 0.74)';
   ctx.fillRect(barX, barY, barW, barH);
@@ -30530,7 +30680,7 @@ export function drawChildSchoolingSprite25d(
   // 5. Subtle floating activity/study spark (culled in lowPerf)
   if (!lowPerf) {
     const sparkCycle = reducedMotion ? 0.4 : (((t * 0.6 + phase * 0.3) % 1) + 1) % 1;
-    const sx = (activity === 'study_desk' ? 4.5 : 0) + Math.sin(sparkCycle * Math.PI * 2) * 3.0;
+    const sx = (showStudyDesk ? 4.5 : 0) + Math.sin(sparkCycle * Math.PI * 2) * 3.0;
     const sy = -11.5 - sparkCycle * 7.5;
     ctx.globalAlpha = (1 - sparkCycle) * 0.85;
     ctx.fillStyle = activity === 'courtyard_play' ? '#fde047' : '#67e8f9';
@@ -30744,10 +30894,20 @@ export function drawLiveDynastyInnovFx(
     );
   }
 
+  const weatherType = String(state.weather?.type ?? 'clear');
+  const currentHour = finiteOr(Number(state.hour), 12);
+  const childMotionEnv: Wave48LivingChildMotionEnv = {
+    weather: weatherType,
+    hour: currentHour,
+  };
+
   for (let i = 0; i < visual.children.length; i++) {
     const c = visual.children[i];
     if (!inView(c.anchorX, c.anchorY)) continue;
-    const phase = i * 1.15;
+    const phase =
+      c.phaseOffset !== undefined && Number.isFinite(c.phaseOffset)
+        ? c.phaseOffset
+        : ((hashChildIdW48(c.id) % 360) / 360) * 8.37;
     const motion = computeLivingChildMotion25d(
       c.anchorX,
       c.anchorY,
@@ -30755,7 +30915,8 @@ export function drawLiveDynastyInnovFx(
       phase,
       c.stage,
       c.schooling,
-      reducedMotion
+      reducedMotion,
+      childMotionEnv
     );
     drawChildSchoolingSprite25d(ctx, motion.worldX, motion.worldY, {
       stage: c.stage,
@@ -30767,6 +30928,8 @@ export function drawLiveDynastyInnovFx(
       activity: motion.activity,
       daysToAdult: c.daysToAdult,
       stridePhase: motion.stridePhase,
+      strideAmp: motion.strideAmp,
+      isMoving: motion.isMoving,
       facing: motion.facing,
       name: c.name,
     });
@@ -31938,10 +32101,78 @@ export interface Wave46DefenseMortarOptions {
   reducedMotion?: boolean;
 }
 
+export interface Wave48LivingChildMotionEnv {
+  indoorOnly?: boolean;
+  weather?: string;
+  hour?: number;
+}
+
+const WAVE48_CHILD_PATROL_ACTIVITIES: readonly Wave46ChildActivityKind[] = [
+  'study_desk',
+  'light_errands',
+  'courtyard_play',
+  'mentor_shadow',
+] as const;
+
+const WAVE48_CHILD_WAYPOINTS_OUTDOOR: ReadonlyArray<readonly [number, number]> = [
+  [-0.18, 0.12], // 0: school_desk study
+  [0.78, 0.38],  // 1: indoor playroom rug
+  [1.36, 1.46],  // 2: outdoor courtyard play
+  [-0.52, 1.16], // 3: mentor walk -> loops smoothly back to school_desk
+];
+
+const WAVE48_CHILD_WAYPOINTS_INDOOR: ReadonlyArray<readonly [number, number]> = [
+  [-0.16, 0.10], // 0: school_desk study
+  [0.46, 0.18],  // 1: indoor playroom rug (east)
+  [0.40, 0.56],  // 2: indoor playroom blocks corner
+  [-0.22, 0.44], // 3: indoor reading nook -> loops smoothly back to school_desk
+];
+
+const WAVE48_INFANT_WAYPOINTS_OUTDOOR: ReadonlyArray<readonly [number, number]> = [
+  [-0.14, 0.12],
+  [0.42, 0.24],
+  [0.48, 0.62],
+  [-0.20, 0.50],
+];
+
+const WAVE48_INFANT_WAYPOINTS_INDOOR: ReadonlyArray<readonly [number, number]> = [
+  [-0.12, 0.10],
+  [0.28, 0.16],
+  [0.30, 0.42],
+  [-0.16, 0.34],
+];
+
+function resolveIndoorOnlyChildEnvW48(env?: boolean | Wave48LivingChildMotionEnv): boolean {
+  if (env === true) return true;
+  if (!env || typeof env !== 'object') return false;
+  if (env.indoorOnly) return true;
+  if (typeof env.weather === 'string') {
+    const w = env.weather.trim().toLowerCase();
+    if (
+      w.includes('rain') ||
+      w.includes('storm') ||
+      w.includes('snow') ||
+      w.includes('blizzard') ||
+      w.includes('fallout') ||
+      w.includes('ash') ||
+      w.includes('cold')
+    ) {
+      return true;
+    }
+  }
+  if (typeof env.hour === 'number' && Number.isFinite(env.hour)) {
+    const h = ((env.hour % 24) + 24) % 24;
+    if (h < 6 || h >= 20) return true;
+  }
+  return false;
+}
+
 /**
- * Pure deterministic living-motion planner for colony children & apprentices.
- * Roams smoothly between courtyard play, mentor shadowing, light errands
- * (carrying a wooden bundle), and study desk without ever freezing as a flat icon.
+ * Pure deterministic C1-smooth living-motion planner for colony children & apprentices.
+ * Uses a closed 36-second 4-waypoint smoothstep patrol loop with gentle dwells:
+ * school_desk study -> indoor playroom rug -> outdoor courtyard play -> mentor walk -> school_desk.
+ * During rain/storm/night (indoorOnly), children smoothly patrol indoors around the school_desk playroom.
+ * Mathematically C1-continuous across every instant and wrap boundary (0 teleporting).
  */
 export function computeLivingChildMotion25d(
   anchorX: number,
@@ -31950,7 +32181,8 @@ export function computeLivingChildMotion25d(
   phaseOffset = 0,
   stage: Wave43ChildGrowthStage = 'child',
   schooling = 45,
-  reducedMotion = false
+  reducedMotion = false,
+  indoorOnlyOrEnv: boolean | Wave48LivingChildMotionEnv = false
 ): Wave46LivingChildMotion {
   const safeAx = finiteOr(anchorX, 0);
   const safeAy = finiteOr(anchorY, 0);
@@ -31976,55 +32208,80 @@ export function computeLivingChildMotion25d(
     };
   }
 
+  const indoorOnly = resolveIndoorOnlyChildEnvW48(indoorOnlyOrEnv);
+  const waypoints =
+    stage === 'infant'
+      ? indoorOnly
+        ? WAVE48_INFANT_WAYPOINTS_INDOOR
+        : WAVE48_INFANT_WAYPOINTS_OUTDOOR
+      : indoorOnly
+        ? WAVE48_CHILD_WAYPOINTS_INDOOR
+        : WAVE48_CHILD_WAYPOINTS_OUTDOOR;
+  const stageRadiusScale =
+    stage === 'infant'
+      ? 1.0
+      : stage === 'child'
+        ? 1.0
+        : stage === 'apprentice'
+          ? 1.06
+          : 1.12;
+
   const t = finiteOr(animTime, 0);
-  // Deterministic 4-phase activity cycle (~7.5s per activity, staggered by phaseOffset)
-  const cycleSec = 30.0;
+  // Closed 36s C1-smooth loop (4 segments x 9.0s each)
+  const cycleSec = 36.0;
+  const segSec = 9.0;
   const cyclePos = (((t + safePhase * 4.3) % cycleSec) + cycleSec) % cycleSec;
-  const slot = Math.floor((cyclePos / cycleSec) * 4) % 4;
+  const seg = Math.floor(cyclePos / segSec) % 4;
+  const nextSeg = (seg + 1) % 4;
+  const localFrac = (cyclePos - seg * segSec) / segSec;
+
+  // Gentle dwell at waypoint start & end (0 velocity at every segment boundary -> C1 smooth!)
+  const dwellStart = 0.20;
+  const dwellEnd = 0.08;
+  const walkSpan = 1 - dwellStart - dwellEnd; // 0.72 -> 6.48s smooth walk
+  const rawU = (localFrac - dwellStart) / walkSpan;
+  const u = rawU <= 0 ? 0 : rawU >= 1 ? 1 : rawU;
+
+  // Cubic smoothstep s(u) = 3u^2 - 2u^3; s'(0) = s'(1) = 0, max s'(0.5) = 1.5
+  const s = u * u * (3 - 2 * u);
+  const dsDu = 6 * u * (1 - u);
+
+  const fromX = waypoints[seg][0] * stageRadiusScale;
+  const fromY = waypoints[seg][1] * stageRadiusScale;
+  const toX = waypoints[nextSeg][0] * stageRadiusScale;
+  const toY = waypoints[nextSeg][1] * stageRadiusScale;
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  const segDist = Math.hypot(dx, dy) || 1;
+  const perpX = -dy / segDist;
+  const perpY = dx / segDist;
+  const arcAmp = (indoorOnly ? 0.05 : 0.12) * (seg % 2 === 0 ? 1 : -1);
+  const arcWave = Math.sin(Math.PI * s);
+  const dArcDs = Math.PI * Math.cos(Math.PI * s);
+
+  const offX = fromX + dx * s + perpX * arcAmp * arcWave;
+  const offY = fromY + dy * s + perpY * arcAmp * arcWave;
+  const velX = ((dx + perpX * arcAmp * dArcDs) * dsDu) / (walkSpan * segSec);
+
   const activity: Wave46ChildActivityKind =
     stage === 'infant'
-      ? slot % 2 === 0
-        ? 'courtyard_play'
-        : 'mentor_shadow'
-      : WAVE46_CHILD_ACTIVITY_KINDS[slot];
+      ? seg === 0
+        ? 'study_desk'
+        : seg === 3
+          ? 'mentor_shadow'
+          : 'courtyard_play'
+      : WAVE48_CHILD_PATROL_ACTIVITIES[seg];
 
-  const speed =
-    activity === 'courtyard_play'
-      ? 1.15
-      : activity === 'light_errands'
-        ? 0.82
-        : activity === 'mentor_shadow'
-          ? 0.68
-          : 0.25;
-  const radiusX =
-    activity === 'courtyard_play'
-      ? 0.72
-      : activity === 'light_errands'
-        ? 0.88
-        : activity === 'mentor_shadow'
-          ? 0.54
-          : 0.08;
-  const radiusY =
-    activity === 'courtyard_play'
-      ? 0.46
-      : activity === 'light_errands'
-        ? 0.34
-        : activity === 'mentor_shadow'
-          ? 0.42
-          : 0.05;
-
-  const angle = t * speed + safePhase * 1.9;
-  const offX = Math.sin(angle) * radiusX;
-  const offY = Math.sin(angle * 2) * 0.5 * radiusY + Math.cos(angle * 0.85) * radiusY * 0.5;
-  const velX = Math.cos(angle) * radiusX * speed;
-  const facing: 1 | -1 = velX >= -0.02 ? 1 : -1;
-  const isMoving = activity !== 'study_desk';
-  const strideFreq = activity === 'courtyard_play' ? 8.4 : activity === 'light_errands' ? 6.4 : 5.2;
-  const stridePhase = isMoving ? t * strideFreq + safePhase * 2.3 : 0;
-  const strideAmp = isMoving ? (activity === 'courtyard_play' ? 1.0 : 0.85) : 0;
+  const isMoving = u > 0.001 && u < 0.999;
+  const facing: 1 | -1 = Math.abs(velX) > 0.005 ? (velX >= 0 ? 1 : -1) : dx >= -0.02 ? 1 : -1;
+  const strideFreq = activity === 'courtyard_play' ? 7.6 : activity === 'light_errands' ? 6.4 : 5.8;
+  const stridePhase = t * strideFreq + safePhase * 2.3;
+  const strideAmp = isMoving
+    ? Math.sin(Math.PI * u) * (activity === 'courtyard_play' ? 1.0 : 0.88)
+    : 0;
   const bob = isMoving
-    ? -Math.abs(Math.sin(stridePhase)) * (activity === 'courtyard_play' ? 2.1 : 1.35)
-    : Math.sin(t * 3.2 + safePhase) * 0.65;
+    ? -Math.abs(Math.sin(stridePhase)) * strideAmp * (activity === 'courtyard_play' ? 1.9 : 1.3)
+    : Math.sin(t * 2.8 + safePhase) * 0.45;
 
   return {
     worldX: (safeAx + 0.5 + offX) * TILE_SIZE,
@@ -35685,3 +35942,1174 @@ export function drawOrganizedRoomProps25d(
     }
   }
 }
+
+// ============================================================================
+// Wave 48 Track 3: Full 2.5D Volumetric Art for All 10 Physical Alien &
+// Schoolhouse Structures (xeno_lab, xeno_forge, android_cradle, synth_kitchen,
+// zero_point_gen, bio_alloy_wall, dream_dome, grav_pad, phase_gate, school_desk)
+// Strictly deterministic, 0 NaN, balanced save/restore, lowPerf & reducedMotion aware.
+// ============================================================================
+
+export type Wave48PhysicalAlienStructureId =
+  | 'xeno_lab'
+  | 'xeno_forge'
+  | 'android_cradle'
+  | 'synth_kitchen'
+  | 'zero_point_gen'
+  | 'bio_alloy_wall'
+  | 'dream_dome'
+  | 'grav_pad'
+  | 'phase_gate';
+
+export type Wave48PhysicalStructureId = Wave48PhysicalAlienStructureId | 'school_desk';
+
+export const WAVE48_PHYSICAL_ALIEN_STRUCTURE_IDS: readonly Wave48PhysicalAlienStructureId[] = [
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
+  'zero_point_gen',
+  'bio_alloy_wall',
+  'dream_dome',
+  'grav_pad',
+  'phase_gate',
+] as const;
+
+export const WAVE48_ALL_PHYSICAL_STRUCTURE_IDS: readonly Wave48PhysicalStructureId[] = [
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
+  'zero_point_gen',
+  'bio_alloy_wall',
+  'dream_dome',
+  'grav_pad',
+  'phase_gate',
+  'school_desk',
+] as const;
+
+export interface Wave48PhysicalStructureDrawOptions {
+  powered?: boolean;
+  time?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+  tileX?: number;
+  tileY?: number;
+  darkness?: number;
+  neighbors?: {
+    n?: boolean;
+    s?: boolean;
+    e?: boolean;
+    w?: boolean;
+  };
+}
+
+const WAVE48_PHYSICAL_STRUCTURE_SET: ReadonlySet<string> = new Set(
+  WAVE48_ALL_PHYSICAL_STRUCTURE_IDS
+);
+
+export function isWave48PhysicalStructureType(type: string): type is Wave48PhysicalStructureId {
+  return WAVE48_PHYSICAL_STRUCTURE_SET.has(type);
+}
+
+/**
+ * 2.5D Indoor Schoolhouse Study Desk & Playroom (`school_desk`):
+ * Warm 2.5D wooden children's study desk with miniature chalkboard, alphabet books,
+ * colorful stacked play blocks & cozy woven indoor playroom rug.
+ */
+export function drawSchoolDeskPlayroom25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave48PhysicalStructureDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const tx = finiteOr(opts.tileX ?? 0, 0);
+  const ty = finiteOr(opts.tileY ?? 0, 0);
+  const phase = tx * 0.7 + ty * 1.1;
+  const lampPulse = reducedMotion ? 0.85 : 0.76 + Math.sin(safeTime * 2.6 + phase) * 0.16;
+
+  ctx.save();
+
+  // 1. Cozy woven indoor playroom rug beneath desk & play blocks
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
+  ctx.beginPath();
+  ctx.roundRect(px + 2.6, py + 4.4, TILE_SIZE - 4.4, TILE_SIZE - 6.0, 4.5);
+  ctx.fill();
+
+  ctx.fillStyle = '#d97706';
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.roundRect(px + 2.0, py + 3.0, TILE_SIZE - 4.0, TILE_SIZE - 6.0, 4.2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner teal-cream woven carpet field
+  ctx.fillStyle = '#fef3c7';
+  ctx.beginPath();
+  ctx.roundRect(px + 4.8, py + 5.6, TILE_SIZE - 9.6, TILE_SIZE - 11.2, 2.8);
+  ctx.fill();
+
+  ctx.strokeStyle = '#0d9488';
+  ctx.lineWidth = 1.15;
+  ctx.strokeRect(px + 6.4, py + 7.2, TILE_SIZE - 12.8, TILE_SIZE - 14.4);
+
+  // Rug fringe tassels & subtle weave stripes (culled in lowPerf)
+  if (!lowPerf) {
+    ctx.strokeStyle = '#fde68a';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    for (let i = 0; i < 4; i++) {
+      const fy = py + 7.5 + i * 7.5;
+      ctx.moveTo(px + 1.1, fy);
+      ctx.lineTo(px + 2.4, fy);
+      ctx.moveTo(px + TILE_SIZE - 2.4, fy);
+      ctx.lineTo(px + TILE_SIZE - 1.1, fy);
+    }
+    ctx.stroke();
+  }
+
+  // 2. Miniature standing wooden-framed chalkboard (upper-right)
+  const cbX = px + 24.0;
+  const cbY = py + 5.6;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+  ctx.beginPath();
+  ctx.ellipse(cbX + 6.2, cbY + 13.8, 6.8, 2.3, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Easel legs
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(cbX + 2.2, cbY + 9.2);
+  ctx.lineTo(cbX + 1.2, cbY + 13.6);
+  ctx.moveTo(cbX + 10.2, cbY + 9.2);
+  ctx.lineTo(cbX + 11.2, cbY + 13.6);
+  ctx.stroke();
+
+  // Slate chalkboard body + warm oak frame
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#92400e';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.roundRect(cbX, cbY, 12.6, 9.6, 1.4);
+  ctx.fill();
+  ctx.stroke();
+
+  // Crisp chalk writing strokes & tiny star on chalkboard
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(cbX + 2.2, cbY + 3.4);
+  ctx.lineTo(cbX + 7.6, cbY + 3.4);
+  ctx.moveTo(cbX + 2.2, cbY + 5.8);
+  ctx.lineTo(cbX + 10.0, cbY + 5.8);
+  ctx.stroke();
+  ctx.fillStyle = '#38bdf8';
+  ctx.fillRect(cbX + 8.6, cbY + 2.4, 1.8, 1.8);
+
+  // 3. Warm 2.5D Wooden Children's Study Desk (left-center)
+  const dx = px + 5.2;
+  const dy = py + 11.0;
+
+  // Ground contact shadow under desk & little bench
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+  ctx.beginPath();
+  ctx.ellipse(dx + 9.4, dy + 13.4, 10.8, 4.0, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Extruded dark walnut legs & under-desk cubby
+  ctx.fillStyle = '#451a03';
+  ctx.fillRect(dx + 1.4, dy + 5.4, 2.4, 7.6);
+  ctx.fillRect(dx + 14.2, dy + 5.4, 2.4, 7.6);
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(dx + 2.2, dy + 5.2, 13.6, 4.2);
+
+  // Beveled 3D honey-oak desktop
+  ctx.fillStyle = '#b45309';
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.roundRect(dx, dy, 18.0, 6.4, 1.8);
+  ctx.fill();
+  ctx.stroke();
+
+  // Sunlit top-left beveled grain highlight
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(dx + 1.4, dy + 0.9, 15.2, 1.6);
+
+  // Open miniature alphabet book + stacked green reader on desktop
+  ctx.fillStyle = '#0284c7';
+  ctx.fillRect(dx + 2.4, dy + 1.7, 7.4, 4.0);
+  ctx.fillStyle = '#fffbeb';
+  ctx.fillRect(dx + 3.0, dy + 2.1, 2.8, 3.2);
+  ctx.fillRect(dx + 6.4, dy + 2.1, 2.8, 3.2);
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 0.6;
+  ctx.beginPath();
+  ctx.moveTo(dx + 3.5, dy + 3.1);
+  ctx.lineTo(dx + 5.3, dy + 3.1);
+  ctx.moveTo(dx + 6.9, dy + 3.9);
+  ctx.lineTo(dx + 8.7, dy + 3.9);
+  ctx.stroke();
+
+  // Stacked green alphabet primer + warm golden ink cup
+  ctx.fillStyle = '#10b981';
+  ctx.strokeStyle = '#065f46';
+  ctx.lineWidth = 0.7;
+  ctx.fillRect(dx + 11.4, dy + 1.9, 4.8, 3.5);
+  ctx.strokeRect(dx + 11.4, dy + 1.9, 4.8, 3.5);
+
+  // Small wooden study stool tucked neatly below desk
+  ctx.fillStyle = '#78350f';
+  ctx.fillRect(dx + 5.2, dy + 10.8, 7.6, 2.8);
+  ctx.fillStyle = '#d97706';
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.roundRect(dx + 4.4, dy + 9.2, 9.2, 2.6, 1.0);
+  ctx.fill();
+  ctx.stroke();
+
+  // 4. Colorful 3D Wooden Play Blocks on Playroom Rug (lower-right)
+  const drawPlayBlock = (bx: number, by: number, baseCol: string, topCol: string, sideCol: string) => {
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
+    ctx.fillRect(bx + 0.8, by + 4.2, 5.2, 1.6);
+    ctx.fillStyle = sideCol;
+    ctx.fillRect(bx, by + 1.6, 5.2, 3.6);
+    ctx.fillStyle = baseCol;
+    ctx.fillRect(bx, by, 5.2, 2.6);
+    ctx.fillStyle = topCol;
+    ctx.fillRect(bx + 0.7, by + 0.4, 3.8, 1.0);
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.65;
+    ctx.strokeRect(bx, by, 5.2, 5.2);
+  };
+  drawPlayBlock(px + 24.4, py + 27.6, '#14b8a6', '#5eead4', '#0f766e');
+  drawPlayBlock(px + 30.2, py + 27.6, '#fb923c', '#fed7aa', '#c2410c');
+  drawPlayBlock(px + 27.3, py + 22.8, '#8b5cf6', '#c4b5fd', '#6d28d9');
+
+  // 5. Warm subtle study glow & floating chalk-star glint (culled in lowPerf)
+  if (!lowPerf) {
+    const glow = ctx.createRadialGradient(dx + 14.0, dy + 2.5, 1.0, dx + 14.0, dy + 2.5, 11.5);
+    glow.addColorStop(0, `rgba(254, 240, 138, ${(0.34 * lampPulse).toFixed(3)})`);
+    glow.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(dx + 14.0, dy + 2.5, 11.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    const glintY = py + 17.5 + (reducedMotion ? 0 : Math.sin(safeTime * 2.1 + phase) * 1.1);
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.arc(px + 29.8, glintY, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Xeno-Biology Specimen Lab (`xeno_lab`):
+ * 3D alien holographic specimen chamber + twin cyan pulse emitters.
+ */
+function drawXenoLab25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  powered: boolean,
+  safeTime: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.56;
+  const pulse = reducedMotion ? 0.85 : 0.72 + Math.sin(safeTime * 3.1 + phase) * 0.24;
+  const hover = reducedMotion ? 0 : Math.sin(safeTime * 2.3 + phase) * 1.6;
+
+  ctx.save();
+
+  // 1. Grounded 2.5D shadow & stepped obsidian-slate pedestal
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.2, cy + 12.0, 19.6, 7.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(px + 4.0, py + 23.0, TILE_SIZE - 8.0, 12.0, 4.0);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.roundRect(px + 5.5, py + 21.0, TILE_SIZE - 11.0, 6.2, 2.5);
+  ctx.fill();
+
+  // 2. Twin Cyan Pulse Emitters flanking the chamber
+  const drawEmitter = (ex: number) => {
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.roundRect(ex - 2.6, py + 11.0, 5.2, 16.0, 1.5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(ex - 1.4, py + 12.4, 1.4, 12.6);
+
+    // Pulsing cyan emitter lens node
+    ctx.fillStyle = powered ? '#22d3ee' : '#64748b';
+    ctx.beginPath();
+    ctx.arc(ex, py + 11.2, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+    if (powered) {
+      ctx.fillStyle = '#ecfeff';
+      ctx.beginPath();
+      ctx.arc(ex - 0.5, py + 10.7, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  };
+  drawEmitter(px + 7.2);
+  drawEmitter(px + TILE_SIZE - 7.2);
+
+  // 3. Central 3D Cylindrical Holographic Specimen Chamber
+  const chX = cx - 8.4;
+  const chY = py + 5.4;
+  const chW = 16.8;
+  const chH = 19.8;
+
+  // Back fluid chamber glow
+  const fluidGrad = ctx.createLinearGradient(chX, chY, chX + chW, chY + chH);
+  if (powered) {
+    fluidGrad.addColorStop(0, `rgba(14, 116, 144, ${(0.72 * pulse).toFixed(3)})`);
+    fluidGrad.addColorStop(0.5, `rgba(34, 211, 238, ${(0.56 * pulse).toFixed(3)})`);
+    fluidGrad.addColorStop(1, `rgba(20, 184, 166, ${(0.68 * pulse).toFixed(3)})`);
+  } else {
+    fluidGrad.addColorStop(0, 'rgba(51, 65, 85, 0.65)');
+    fluidGrad.addColorStop(1, 'rgba(30, 41, 59, 0.72)');
+  }
+  ctx.fillStyle = fluidGrad;
+  ctx.strokeStyle = powered ? '#67e8f9' : '#94a3b8';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.roundRect(chX, chY, chW, chH, 3.2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Suspended alien crystalline bio-specimen inside chamber
+  const specY = chY + chH * 0.5 + hover;
+  ctx.fillStyle = powered ? '#a78bfa' : '#64748b';
+  ctx.beginPath();
+  ctx.moveTo(cx, specY - 5.4);
+  ctx.lineTo(cx + 3.8, specY);
+  ctx.lineTo(cx, specY + 5.4);
+  ctx.lineTo(cx - 3.8, specY);
+  ctx.closePath();
+  ctx.fill();
+  if (powered) {
+    ctx.strokeStyle = '#ecfeff';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.ellipse(cx, specY, 5.8, 2.2, -0.35, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Brushed chrome chamber crown & glass specular streak
+  ctx.fillStyle = '#334155';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.ellipse(cx, chY + 0.6, 9.2, 3.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(248, 250, 252, 0.58)';
+  ctx.fillRect(chX + 2.2, chY + 3.2, 1.8, chH - 6.4);
+
+  // 4. Radial Hologram Pulse Bloom & Data Motes (culled in lowPerf)
+  if (powered && !lowPerf) {
+    const aura = ctx.createRadialGradient(cx, chY + 10.0, 2.0, cx, chY + 10.0, 17.5);
+    aura.addColorStop(0, `rgba(103, 232, 249, ${(0.34 * pulse).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(34, 211, 238, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(cx, chY + 10.0, 17.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sweeping horizontal scan line inside specimen tank
+    const scanFrac = reducedMotion ? 0.45 : ((safeTime * 0.75 + phase) % 1 + 1) % 1;
+    const scanY = chY + 3.0 + scanFrac * (chH - 6.0);
+    ctx.strokeStyle = '#ecfeff';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(chX + 1.4, scanY);
+    ctx.lineTo(chX + chW - 1.4, scanY);
+    ctx.stroke();
+
+    // Orbiting telemetry motes
+    for (let i = 0; i < 3; i++) {
+      const a = safeTime * 1.9 + phase + (i * Math.PI * 2) / 3;
+      ctx.fillStyle = i % 2 === 0 ? '#67e8f9' : '#c4b5fd';
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * 11.2, chY + 9.5 + Math.sin(a) * 3.4, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Xeno-Alloy Plasma Forge (`xeno_forge`):
+ * Volumetric violet-cyan plasma anvil, glowing crucible & alloy forge arcs.
+ */
+function drawXenoForge25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  powered: boolean,
+  safeTime: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.58;
+  const pulse = reducedMotion ? 0.88 : 0.74 + Math.sin(safeTime * 4.0 + phase) * 0.24;
+
+  ctx.save();
+
+  // 1. Ground contact shadow & reinforced stepped forge plinth
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.4, cy + 11.8, 20.4, 7.6, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(px + 3.4, py + 24.0, TILE_SIZE - 6.8, 11.2, 3.6);
+  ctx.fill();
+  ctx.stroke();
+
+  // 2. Rear Glowing Violet-Cyan Plasma Crucible Bowl
+  ctx.fillStyle = '#312e81';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.ellipse(cx, py + 14.2, 12.6, 5.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = powered ? '#7c3aed' : '#475569';
+  ctx.beginPath();
+  ctx.ellipse(cx, py + 13.6, 9.6, 3.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (powered) {
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.ellipse(cx, py + 13.4, 5.4 * pulse, 2.0 * pulse, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 3. Twin Magnetic Forge Coil Prongs
+  const drawCoil = (kx: number, dir: number) => {
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(kx - dir * 3.0, py + 26.2);
+    ctx.lineTo(kx - dir * 1.6, py + 7.2);
+    ctx.lineTo(kx + dir * 2.2, py + 7.2);
+    ctx.lineTo(kx + dir * 3.0, py + 26.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Violet energy coil bands
+    ctx.fillStyle = powered ? '#a78bfa' : '#64748b';
+    ctx.fillRect(kx - 2.0, py + 11.2, 4.0, 2.0);
+    ctx.fillRect(kx - 2.0, py + 16.0, 4.0, 2.0);
+  };
+  drawCoil(px + 7.8, 1);
+  drawCoil(px + TILE_SIZE - 7.8, -1);
+
+  // 4. Volumetric 3D Cantilevered Plasma Anvil (foreground)
+  ctx.fillStyle = '#334155';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.moveTo(cx - 11.2, py + 22.8);
+  ctx.lineTo(cx + 8.6, py + 22.8);
+  ctx.lineTo(cx + 13.2, py + 19.6);
+  ctx.lineTo(cx + 7.4, py + 18.6);
+  ctx.lineTo(cx - 9.8, py + 18.6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Anvil waist + glowing cyan-violet plasma vein
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(cx - 6.2, py + 22.8, 12.4, 6.2);
+  ctx.fillStyle = powered ? '#8b5cf6' : '#64748b';
+  ctx.fillRect(cx - 4.8, py + 24.4, 9.6, 2.0);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.fillRect(cx - 8.4, py + 19.3, 15.2, 1.4);
+
+  // 5. Animated Alloy Forge Plasma Arcs & Embers
+  if (powered) {
+    const jitter = reducedMotion ? 0 : Math.sin(safeTime * 11.5 + phase) * 2.2;
+    ctx.strokeStyle = '#67e8f9';
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.moveTo(px + 9.2, py + 10.6);
+    ctx.lineTo(cx - 4.0, py + 14.0 + jitter * 0.5);
+    ctx.lineTo(cx + 3.5, py + 11.5 - jitter * 0.5);
+    ctx.lineTo(px + TILE_SIZE - 9.2, py + 10.6);
+    ctx.stroke();
+
+    if (!lowPerf) {
+      const bloom = ctx.createRadialGradient(cx, py + 15.0, 2.0, cx, py + 15.0, 17.5);
+      bloom.addColorStop(0, `rgba(167, 139, 250, ${(0.38 * pulse).toFixed(3)})`);
+      bloom.addColorStop(0.55, `rgba(34, 211, 238, ${(0.24 * pulse).toFixed(3)})`);
+      bloom.addColorStop(1, 'rgba(139, 92, 246, 0)');
+      ctx.fillStyle = bloom;
+      ctx.beginPath();
+      ctx.arc(cx, py + 15.0, 17.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let i = 0; i < 4; i++) {
+        const cyc = reducedMotion ? 0.35 + i * 0.15 : ((safeTime * 0.9 + phase + i * 0.25) % 1 + 1) % 1;
+        const ex = cx + Math.sin(cyc * Math.PI * 2 + i * 2.1) * 8.0;
+        const ey = py + 19.0 - cyc * 14.0;
+        ctx.fillStyle = i % 2 === 0 ? '#67e8f9' : '#c4b5fd';
+        ctx.beginPath();
+        ctx.arc(ex, ey, 1.25, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Android Ascension Cradle (`android_cradle`):
+ * 3D glass ascension cradle + glowing neural alignment rings.
+ */
+function drawAndroidCradle25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  powered: boolean,
+  safeTime: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.54;
+  const scan = reducedMotion ? 0 : Math.sin(safeTime * 2.4 + phase) * 5.2;
+  const pulse = reducedMotion ? 0.86 : 0.74 + Math.sin(safeTime * 3.4 + phase) * 0.2;
+
+  ctx.save();
+
+  // 1. Grounded 2.5D shadow & sleek elliptical chrome cradle plinth
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(cx + 1.2, cy + 12.6, 17.5, 6.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 9.4, 15.8, 5.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.strokeStyle = powered ? '#38bdf8' : '#64748b';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 8.6, 12.4, 4.2, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 2. Sculpted Chrome Cradle Side Rails & Headrest Arch
+  ctx.fillStyle = '#475569';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.roundRect(cx - 10.6, py + 4.8, 21.2, 26.2, 8.8);
+  ctx.fill();
+  ctx.stroke();
+
+  // 3. Inner Luminous Android Neural Silhouette
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.roundRect(cx - 7.8, py + 7.2, 15.6, 21.6, 6.6);
+  ctx.fill();
+
+  ctx.fillStyle = powered ? '#38bdf8' : '#64748b';
+  // Head & neural crown
+  ctx.beginPath();
+  ctx.arc(cx, py + 12.2, 3.0, 0, Math.PI * 2);
+  ctx.fill();
+  // Torso chassis & illuminated spine
+  ctx.beginPath();
+  ctx.roundRect(cx - 3.6, py + 16.0, 7.2, 9.6, 2.2);
+  ctx.fill();
+  if (powered) {
+    ctx.fillStyle = '#e0f2fe';
+    ctx.fillRect(cx - 0.8, py + 16.8, 1.6, 7.8);
+  }
+
+  // 4. Translucent 3D Stasis Glass Capsule Canopy + Specular Crescent
+  const glassGrad = ctx.createLinearGradient(cx - 8.5, py + 6.0, cx + 8.5, py + 28.0);
+  if (powered) {
+    glassGrad.addColorStop(0, `rgba(224, 242, 254, ${(0.48 * pulse).toFixed(3)})`);
+    glassGrad.addColorStop(0.5, `rgba(56, 189, 248, ${(0.28 * pulse).toFixed(3)})`);
+    glassGrad.addColorStop(1, `rgba(139, 92, 246, ${(0.24 * pulse).toFixed(3)})`);
+  } else {
+    glassGrad.addColorStop(0, 'rgba(203, 213, 225, 0.32)');
+    glassGrad.addColorStop(1, 'rgba(51, 65, 85, 0.25)');
+  }
+  ctx.fillStyle = glassGrad;
+  ctx.strokeStyle = powered ? '#67e8f9' : '#94a3b8';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.roundRect(cx - 8.4, py + 6.6, 16.8, 22.8, 7.2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Pearl curved glass highlight
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.moveTo(cx - 5.6, py + 9.4);
+  ctx.lineTo(cx - 5.6, py + 24.4);
+  ctx.stroke();
+
+  // 5. Glowing Neural Alignment Rings scanning along the cradle
+  if (powered) {
+    const ringY1 = py + 18.0 + scan;
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 1.45;
+    ctx.beginPath();
+    ctx.ellipse(cx, ringY1, 12.6, 3.6, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#a78bfa';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.ellipse(cx, py + 18.0 - scan * 0.65, 11.4, 3.0, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (!lowPerf) {
+      const aura = ctx.createRadialGradient(cx, ringY1, 1.5, cx, ringY1, 16.0);
+      aura.addColorStop(0, `rgba(103, 232, 249, ${(0.34 * pulse).toFixed(3)})`);
+      aura.addColorStop(0.6, `rgba(167, 139, 250, ${(0.18 * pulse).toFixed(3)})`);
+      aura.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(cx, ringY1, 16.0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Side neural status nodes
+      ctx.fillStyle = '#67e8f9';
+      ctx.beginPath();
+      ctx.arc(cx - 12.6, ringY1, 1.35, 0, Math.PI * 2);
+      ctx.arc(cx + 12.6, ringY1, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Molecular Synth-Kitchen (`synth_kitchen`):
+ * Sleek molecular synthesizer bench with luminous emerald-cyan nutrient flasks.
+ */
+function drawSynthKitchen25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  powered: boolean,
+  safeTime: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const cx = px + TILE_SIZE * 0.5;
+  const pulse = reducedMotion ? 0.85 : 0.74 + Math.sin(safeTime * 2.9 + phase) * 0.22;
+
+  ctx.save();
+
+  // 1. Grounded 2.5D shadow & sleek extruded stainless counter carcass
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.32)';
+  ctx.beginPath();
+  ctx.roundRect(px + 3.8, py + 14.2, TILE_SIZE - 6.6, 22.4, 3.8);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.roundRect(px + 3.2, py + 15.6, TILE_SIZE - 6.4, 19.2, 3.2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Ceramic-pearl beveled tabletop surface
+  ctx.fillStyle = '#cbd5e1';
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.roundRect(px + 2.6, py + 11.2, TILE_SIZE - 5.2, 9.8, 2.6);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.fillRect(px + 4.2, py + 12.1, TILE_SIZE - 8.4, 2.0);
+
+  // Front molecular status strip & synthesis drawer seams
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(px + 5.8, py + 23.0, TILE_SIZE - 11.6, 8.8);
+  ctx.fillStyle = powered ? '#10b981' : '#64748b';
+  ctx.fillRect(px + 7.2, py + 24.4, TILE_SIZE - 14.4, 2.2);
+
+  // 2. Glowing Molecular Synthesis Pad on Counter
+  ctx.fillStyle = powered ? '#065f46' : '#334155';
+  ctx.beginPath();
+  ctx.roundRect(px + 6.4, py + 14.6, 13.4, 5.2, 1.5);
+  ctx.fill();
+  ctx.strokeStyle = powered ? '#34d399' : '#64748b';
+  ctx.lineWidth = 0.9;
+  ctx.strokeRect(px + 7.4, py + 15.4, 11.4, 3.6);
+
+  // 3. Luminous Emerald-Cyan Nutrient Flasks (3 volumetric flasks)
+  const drawFlask = (fx: number, fy: number, liquidCol: string, brightCol: string) => {
+    // Round-bottom glass bulb
+    ctx.fillStyle = liquidCol;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(fx, fy + 2.6, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Narrow glass neck + metallic cap
+    ctx.fillStyle = '#e2e8f0';
+    ctx.fillRect(fx - 1.3, fy - 2.6, 2.6, 3.4);
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(fx - 1.7, fy - 3.4, 3.4, 1.3);
+
+    // Bright luminous meniscus & glass specular dot
+    ctx.fillStyle = brightCol;
+    ctx.beginPath();
+    ctx.ellipse(fx, fy + 1.8, 2.1, 1.0, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(fx - 1.1, fy + 1.2, 0.85, 0, Math.PI * 2);
+    ctx.fill();
+  };
+  drawFlask(px + 10.6, py + 11.6, powered ? '#10b981' : '#64748b', powered ? '#6ee7b7' : '#94a3b8');
+  drawFlask(px + 17.6, py + 10.2, powered ? '#06b6d4' : '#64748b', powered ? '#67e8f9' : '#94a3b8');
+  drawFlask(px + 29.8, py + 12.2, powered ? '#14b8a6' : '#64748b', powered ? '#99f6e4' : '#94a3b8');
+
+  // 4. Overhead Curved Molecular Dispenser Arm
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 2.4;
+  ctx.beginPath();
+  ctx.moveTo(px + 33.4, py + 15.2);
+  ctx.lineTo(px + 33.4, py + 5.8);
+  ctx.lineTo(cx + 3.0, py + 5.8);
+  ctx.stroke();
+
+  ctx.fillStyle = powered ? '#34d399' : '#64748b';
+  ctx.beginPath();
+  ctx.arc(cx + 3.0, py + 6.4, 2.0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 5. Emerald Synthesis Glow & Rising Molecular Shimmer Motes (culled in lowPerf)
+  if (powered && !lowPerf) {
+    const glow = ctx.createRadialGradient(px + 16.0, py + 14.0, 1.5, px + 16.0, py + 14.0, 15.0);
+    glow.addColorStop(0, `rgba(52, 211, 153, ${(0.34 * pulse).toFixed(3)})`);
+    glow.addColorStop(0.6, `rgba(34, 211, 238, ${(0.18 * pulse).toFixed(3)})`);
+    glow.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(px + 16.0, py + 14.0, 15.0, 0, Math.PI * 2);
+    ctx.fill();
+
+    for (let i = 0; i < 3; i++) {
+      const cyc = reducedMotion ? 0.3 + i * 0.2 : ((safeTime * 0.8 + phase + i * 0.33) % 1 + 1) % 1;
+      const mx = px + 11.0 + i * 7.2 + Math.sin(cyc * Math.PI * 2) * 1.4;
+      const my = py + 11.5 - cyc * 8.5;
+      ctx.fillStyle = i % 2 === 0 ? '#6ee7b7' : '#67e8f9';
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Physical Bio-Alloy Citadel Wall (`bio_alloy_wall`):
+ * Full beveled iridescent dark-teal organic-alloy citadel wall with
+ * neighbor-aware seamless masonry & faint self-healing energy seams.
+ */
+function drawBioAlloyCitadelWall25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  safeTime: number,
+  tx: number,
+  ty: number,
+  lowPerf: boolean,
+  reducedMotion: boolean,
+  neighbors?: { n?: boolean; s?: boolean; e?: boolean; w?: boolean }
+): void {
+  const wave = reducedMotion ? 0.72 : 0.52 + Math.sin(safeTime * 2.1 + tx * 0.7 + ty * 0.55) * 0.35;
+  const connN = Boolean(neighbors?.n);
+  const connS = Boolean(neighbors?.s);
+  const connE = Boolean(neighbors?.e);
+  const connW = Boolean(neighbors?.w);
+
+  const left = connW ? px : px + 2.2;
+  const right = connE ? px + TILE_SIZE : px + TILE_SIZE - 2.2;
+  const top = connN ? py : py + 2.2;
+  const bottom = connS ? py + TILE_SIZE : py + TILE_SIZE - 2.2;
+  const bw = right - left;
+  const bh = bottom - top;
+
+  ctx.save();
+
+  // 1. Grounded 2.5D south-face drop shadow
+  if (!connS) {
+    ctx.fillStyle = 'rgba(11, 17, 24, 0.36)';
+    ctx.beginPath();
+    ctx.roundRect(left + 1.2, bottom - 2.5, bw, 5.4, 2.2);
+    ctx.fill();
+  }
+
+  // 2. Extruded Dark-Teal Organic-Alloy Lower Wall Face
+  ctx.fillStyle = '#0f2933';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.roundRect(left, top, bw, bh, connN || connS || connE || connW ? 1.6 : 3.6);
+  ctx.fill();
+  ctx.stroke();
+
+  // 3. Beveled Iridescent Dark-Teal Armored Crown Block
+  ctx.fillStyle = '#134e4a';
+  ctx.beginPath();
+  ctx.roundRect(left + 1.2, top + 1.0, bw - 2.4, Math.max(8, bh - 7.5), 2.4);
+  ctx.fill();
+
+  // Sunlit top-left chamfered alloy plate
+  ctx.fillStyle = '#115e59';
+  ctx.fillRect(left + 2.4, top + 2.0, bw - 4.8, Math.max(5, bh * 0.42));
+  ctx.fillStyle = '#0d9488';
+  ctx.fillRect(left + 2.8, top + 2.2, bw - 5.6, 2.4);
+  ctx.fillStyle = '#5eead4';
+  ctx.fillRect(left + 4.0, top + 2.6, bw - 8.0, 0.9);
+
+  // 4. Faint Self-Healing Energy Seams & Organic Hex Lattice
+  const seamA = (0.34 + wave * 0.32).toFixed(3);
+  ctx.strokeStyle = `rgba(45, 212, 191, ${seamA})`;
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.moveTo(left + 4.0, top + bh * 0.48);
+  ctx.lineTo(left + bw * 0.34, top + bh * 0.48);
+  ctx.lineTo(left + bw * 0.5, top + bh * 0.62);
+  ctx.lineTo(left + bw * 0.66, top + bh * 0.48);
+  ctx.lineTo(right - 4.0, top + bh * 0.48);
+  ctx.stroke();
+
+  // Organic bio-alloy vertical buttress seams
+  ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.moveTo(left + bw * 0.32, top + 5.0);
+  ctx.lineTo(left + bw * 0.32, bottom - 4.0);
+  ctx.moveTo(left + bw * 0.68, top + 5.0);
+  ctx.lineTo(left + bw * 0.68, bottom - 4.0);
+  ctx.stroke();
+
+  // 5. Iridescent Hex Micro-Lattice & Self-Healing Nodes (culled in lowPerf)
+  if (!lowPerf) {
+    const drawMiniHex = (hx: number, hy: number, r: number) => {
+      ctx.beginPath();
+      for (let k = 0; k < 6; k++) {
+        const a = (k * Math.PI) / 3 + Math.PI / 6;
+        const vx = hx + Math.cos(a) * r;
+        const vy = hy + Math.sin(a) * r;
+        if (k === 0) ctx.moveTo(vx, vy);
+        else ctx.lineTo(vx, vy);
+      }
+      ctx.closePath();
+      ctx.stroke();
+    };
+    ctx.strokeStyle = `rgba(167, 139, 250, ${(0.22 + wave * 0.24).toFixed(3)})`;
+    ctx.lineWidth = 0.85;
+    drawMiniHex(px + 13.0, py + 15.5, 4.4);
+    drawMiniHex(px + 27.0, py + 15.5, 4.4);
+
+    ctx.fillStyle = `rgba(94, 234, 212, ${(0.48 + wave * 0.36).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(left + bw * 0.5, top + bh * 0.62, 1.45, 0, Math.PI * 2);
+    ctx.arc(left + 5.4, top + 6.4, 1.1, 0, Math.PI * 2);
+    ctx.arc(right - 5.4, top + 6.4, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Physical Elevated Octagonal Anti-Grav Landing Pad (`grav_pad`):
+ * Elevated octagonal anti-grav landing pad with levitating chevron markers.
+ */
+function drawPhysicalGravPad25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  powered: boolean,
+  safeTime: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const cx = px + TILE_SIZE * 0.5;
+  const cy = py + TILE_SIZE * 0.54;
+  const pulse = reducedMotion ? 0.86 : 0.72 + Math.sin(safeTime * 3.2 + phase) * 0.22;
+
+  const traceOctagon = (ox: number, oy: number, rx: number, ry: number) => {
+    const c = 0.42;
+    ctx.beginPath();
+    ctx.moveTo(ox - rx * c, oy - ry);
+    ctx.lineTo(ox + rx * c, oy - ry);
+    ctx.lineTo(ox + rx, oy - ry * c);
+    ctx.lineTo(ox + rx, oy + ry * c);
+    ctx.lineTo(ox + rx * c, oy + ry);
+    ctx.lineTo(ox - rx * c, oy + ry);
+    ctx.lineTo(ox - rx, oy + ry * c);
+    ctx.lineTo(ox - rx, oy - ry * c);
+    ctx.closePath();
+  };
+
+  ctx.save();
+
+  // 1. Grounded drop shadow + elevated octagonal titanium skirt
+  ctx.fillStyle = 'rgba(11, 17, 32, 0.34)';
+  traceOctagon(cx + 1.0, cy + 4.4, 18.2, 14.2);
+  ctx.fill();
+
+  ctx.fillStyle = '#1e293b';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.25;
+  traceOctagon(cx, cy + 2.2, 17.6, 13.8);
+  ctx.fill();
+  ctx.stroke();
+
+  // Elevated chamfered upper landing deck
+  ctx.fillStyle = '#334155';
+  ctx.strokeStyle = '#94a3b8';
+  ctx.lineWidth = 0.95;
+  traceOctagon(cx, cy - 1.2, 16.4, 12.2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#475569';
+  traceOctagon(cx, cy - 1.4, 11.4, 8.2);
+  ctx.fill();
+
+  // 2. Central Azure Anti-Grav Repulsion Core Ring
+  ctx.strokeStyle = powered ? '#38bdf8' : '#64748b';
+  ctx.lineWidth = 1.65;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - 1.4, 8.2, 5.4, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.fillStyle = powered ? '#22d3ee' : '#64748b';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - 1.4, 3.8, 2.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 3. Four Corner Levitating Chevron Markers hovering gently above pad
+  const corners: ReadonlyArray<readonly [number, number, number]> = [
+    [-11.2, -7.8, 0],
+    [11.2, -7.8, 1.57],
+    [-11.2, 5.2, 3.14],
+    [11.2, 5.2, 4.71],
+  ];
+  for (let i = 0; i < corners.length; i++) {
+    const [ox, oy, offset] = corners[i];
+    const lift = powered
+      ? reducedMotion
+        ? 2.8
+        : 2.8 + Math.sin(safeTime * 3.1 + phase + offset) * 1.4
+      : 0.4;
+    const mx = cx + ox;
+    const my = cy + oy - lift;
+
+    // Ground shadow dot under each levitating chevron
+    ctx.fillStyle = 'rgba(11, 17, 32, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(mx, cy + oy + 1.2, 2.8, 1.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp upward cyan levitating chevron
+    ctx.strokeStyle = powered ? '#67e8f9' : '#94a3b8';
+    ctx.lineWidth = 1.55;
+    ctx.beginPath();
+    ctx.moveTo(mx - 2.6, my + 1.2);
+    ctx.lineTo(mx, my - 2.0);
+    ctx.lineTo(mx + 2.6, my + 1.2);
+    ctx.stroke();
+  }
+
+  // 4. Radial Repulsion Bloom & Concentric Lift Wave (culled in lowPerf)
+  if (powered && !lowPerf) {
+    const glow = ctx.createRadialGradient(cx, cy - 1.4, 1.5, cx, cy - 1.4, 15.6);
+    glow.addColorStop(0, `rgba(103, 232, 249, ${(0.42 * pulse).toFixed(3)})`);
+    glow.addColorStop(0.58, `rgba(56, 189, 248, ${(0.22 * pulse).toFixed(3)})`);
+    glow.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 1.4, 15.6, 10.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const waveFrac = reducedMotion ? 0.4 : ((safeTime * 0.95 + phase) % 1 + 1) % 1;
+    const wr = 5.2 + waveFrac * 9.6;
+    ctx.strokeStyle = `rgba(103, 232, 249, ${((1 - waveFrac) * 0.55).toFixed(3)})`;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 1.8 - waveFrac * 3.2, wr, wr * 0.62, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Unified standalone 2.5D Volumetric Renderer for all 10 Wave 48 physical structures:
+ * `xeno_lab`, `xeno_forge`, `android_cradle`, `synth_kitchen`, `zero_point_gen`,
+ * `bio_alloy_wall`, `dream_dome`, `grav_pad`, `phase_gate`, and `school_desk`.
+ * Balanced save/restore; 0 NaN; lowPerf & reducedMotion aware; 100% deterministic.
+ */
+export function drawPhysicalAlienStructure25d(
+  ctx: CanvasRenderingContext2D,
+  kind: Wave48PhysicalStructureId,
+  px: number,
+  py: number,
+  opts: Wave48PhysicalStructureDrawOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const powered = opts.powered !== false;
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.time ?? 0, 0);
+  const tx = finiteOr(opts.tileX ?? 0, 0);
+  const ty = finiteOr(opts.tileY ?? 0, 0);
+  const phase = tx * 0.65 + ty * 0.95;
+
+  switch (kind) {
+    case 'school_desk':
+      drawSchoolDeskPlayroom25d(ctx, px, py, opts);
+      return;
+    case 'xeno_lab':
+      drawXenoLab25d(ctx, px, py, powered, safeTime, phase, lowPerf, reducedMotion);
+      return;
+    case 'xeno_forge':
+      drawXenoForge25d(ctx, px, py, powered, safeTime, phase, lowPerf, reducedMotion);
+      return;
+    case 'android_cradle':
+      drawAndroidCradle25d(ctx, px, py, powered, safeTime, phase, lowPerf, reducedMotion);
+      return;
+    case 'synth_kitchen':
+      drawSynthKitchen25d(ctx, px, py, powered, safeTime, phase, lowPerf, reducedMotion);
+      return;
+    case 'bio_alloy_wall':
+      drawBioAlloyCitadelWall25d(
+        ctx,
+        px,
+        py,
+        safeTime,
+        tx,
+        ty,
+        lowPerf,
+        reducedMotion,
+        opts.neighbors
+      );
+      return;
+    case 'grav_pad':
+      drawPhysicalGravPad25d(ctx, px, py, powered, safeTime, phase, lowPerf, reducedMotion);
+      return;
+    case 'zero_point_gen': {
+      // Subtle grounded energy halo + towering 2.5D zero-point core & orbiting harmonic rings
+      ctx.save();
+      if (powered && !lowPerf) {
+        const cx = px + TILE_SIZE * 0.5;
+        const cy = py + TILE_SIZE * 0.56;
+        const glow = ctx.createRadialGradient(cx, cy + 6.5, 2.0, cx, cy + 6.5, 19.5);
+        glow.addColorStop(0, 'rgba(34, 211, 238, 0.28)');
+        glow.addColorStop(0.6, 'rgba(251, 191, 36, 0.14)');
+        glow.addColorStop(1, 'rgba(34, 211, 238, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 6.5, 19.5, 9.0, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+      drawZeroPointGenerator25d(ctx, px, py, {
+        time: safeTime,
+        powered,
+        lowPerf,
+        reducedMotion,
+        phaseOffset: phase,
+        tileX: tx,
+        tileY: ty,
+      });
+      return;
+    }
+    case 'dream_dome':
+      drawHolographicDreamDome25d(ctx, px, py, {
+        time: safeTime,
+        powered,
+        lowPerf,
+        reducedMotion,
+        phaseOffset: phase,
+        tileX: tx,
+        tileY: ty,
+      });
+      return;
+    case 'phase_gate':
+      drawPhaseGateTeleporter25d(ctx, px, py, {
+        time: safeTime,
+        powered,
+        lowPerf,
+        reducedMotion,
+        phaseOffset: phase,
+        tileX: tx,
+        tileY: ty,
+      });
+      return;
+  }
+}
+

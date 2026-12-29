@@ -277,6 +277,10 @@ import { runWave47Day63GridCityAntiDeadlockTests } from './wave47Day63GridCityAn
 import { runWave47LiveStorytellerBridgeUiTests } from './wave47LiveStorytellerBridgeUi.test';
 import { runWave47AlienLabUiTests } from './wave47AlienLabUi.test';
 import { runWave47RendererAlienInteriorsTests } from './wave47RendererAlienInteriors.test';
+import { runWave48AlienBuildMachinesTests } from './wave48AlienBuildMachines.test';
+import { runWave48MasterCitySchoolTests } from './wave48MasterCitySchool.test';
+import { runWave48RendererSmoothKidsAlienTests } from './wave48RendererSmoothKidsAlien.test';
+import { runWave48AlienBuildTileUiTests } from './wave48AlienBuildTileUi.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6142,6 +6146,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 325 (Wave 47 Live Dynamic Storyteller Bridge, Alien Crash Rumor Boost & Surprise Event LiveDramaRibbon — >=44px, <116KB Save & 30Hz===60Hz)',fn:async()=>{const r=await runWave47LiveStorytellerBridgeUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 326 (Wave 47 Mobile Xeno-Decoding Lab, Alien Arsenal & Xeno-Android Ascension UI in ResearchTradeModal — >=44px & Zero Mutation)',fn:async()=>{const r=await runWave47AlienLabUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 327 (Wave 47 2.5D Xeno-Androids, Alien Tech Structures & Rich Organized Room Interiors in renderer.ts — 0 Math.random, 0 NaN & Suite 203 Clean)',fn:async()=>{const r=runWave47RendererAlienInteriorsTests();if(r.failed>0)throw new Error(`Wave 47 2.5D Alien & Interiors failed ${r.failed} checks`);currentSuiteAssertions+=r.passed;return `Wave 47 2.5D Alien Tech, Xeno-Androids & Organized Room Interiors verified (${r.passed} assertions, fully deterministic, 0 NaN, Suite 203 clean)`}},
+  {name:'Suite 328 (Wave 48 Physical Buildable Alien Production, +5000W Zero-Point Power, Self-Healing Bio-Alloy Walls & Children School Desk in engine.ts)',fn:async()=>{const r=runWave48AlienBuildMachinesTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 329 (Wave 48 Master City Grid 2-Tile Avenues, Automated Indoor Children Schoolhouse/Playroom & Physical Alien Facility Auto-Builder)',fn:async()=>{const r=runWave48MasterCitySchoolTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 330 (Wave 48 P0 Zero-Teleport Smooth-Walking Named Children & Full 2.5D Art for All 10 Physical Alien & Schoolhouse Structures in renderer.ts)',fn:async()=>{const r=runWave48RendererSmoothKidsAlienTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 331 (Wave 48 Mobile Build Menu SVG Icons & 1-Tap Alien Machine / Schoolhouse Tile Inspector UI in BuildIcon & TileContextCard — >=44px & Zero Mutation)',fn:async()=>{const r=runWave48AlienBuildTileUiTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

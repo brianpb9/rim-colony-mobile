@@ -37,6 +37,7 @@ import {
   isElectricMachineStructure,
   refuelPowerGenerator,
   repairBrokenMachine,
+  runSynthKitchenBatch,
   sculptArtAtBench,
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
@@ -204,6 +205,7 @@ const siegeFortifyCooldown=new WeakMap<GameState,number>();
 const innovFundCooldown=new WeakMap<GameState,number>();
 const childSchoolingCooldown=new WeakMap<GameState,number>();
 const civMissionTechCooldown=new WeakMap<GameState,number>();
+const synthKitchenCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -254,6 +256,7 @@ export function releaseIndustry(s:GameState) {
   innovFundCooldown.delete(s);
   childSchoolingCooldown.delete(s);
   civMissionTechCooldown.delete(s);
+  synthKitchenCooldown.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -2978,6 +2981,9 @@ export const AUTO_SCHOOLING_SILVER_COST = 12;
 export const AUTO_SCHOOLING_MIN_SILVER = 65;
 export const AUTO_SCHOOLING_BOOST_PCT = 15;
 export const AUTO_SCHOOLING_TARGET_PCT = 80;
+export const AUTO_SCHOOLING_SCHOOLHOUSE_SILVER_COST = 10;
+export const AUTO_SCHOOLING_SCHOOLHOUSE_BOOST_PCT = 25;
+export const AUTO_SCHOOLING_SCHOOLHOUSE_TARGET_PCT = 95;
 
 const AUTO_INNOV_FALLBACK_STEEL_COST = 35;
 const AUTO_INNOV_FALLBACK_SILVER_COST = 40;
@@ -2995,6 +3001,7 @@ export interface AutoInnovationAndDynastyResult {
   childName?: string;
   schoolingBeforePct?: number;
   schoolingAfterPct?: number;
+  schoolhouseBonusApplied?: boolean;
   note?: string;
   reason?: string;
 }
@@ -3192,8 +3199,30 @@ interface NormalizedSchoolingChild {
   listKey: 'c' | 'children';
 }
 
+/**
+ * Pure read-only check for an operational enclosed `school_desk` (Indoor Children's
+ * Schoolhouse & Playroom) boosting autonomous child schooling readiness.
+ */
+export function hasOperationalEnclosedSchoolDesk(s: GameState): boolean {
+  const idx = getColonyIndex(s);
+  for (const t of idx.structureTiles.school_desk ?? []) {
+    if (
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct' &&
+      isTileEnclosed(s, t.x, t.y)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function collectEligibleSchoolingChildren(
-  parsed: ParsedDynastyInnovPayload
+  parsed: ParsedDynastyInnovPayload,
+  targetPct = AUTO_SCHOOLING_TARGET_PCT
 ): NormalizedSchoolingChild[] {
   const out: NormalizedSchoolingChild[] = [];
   const { obj, isCompact } = parsed;
@@ -3205,7 +3234,7 @@ function collectEligibleSchoolingChildren(
       const rec = item as Record<string, unknown>;
       if (rec.st === 3) continue; // young_adult already graduated
       const sc = typeof rec.sc === 'number' && Number.isFinite(rec.sc) ? rec.sc : 0;
-      if (sc >= AUTO_SCHOOLING_TARGET_PCT) continue;
+      if (sc >= targetPct) continue;
       const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `child_${idx}`;
       const name = typeof rec.n === 'string' && rec.n.trim() ? rec.n.trim() : 'Colony Youth';
       out.push({ index: idx, id, name, schoolingPct: Math.max(0, Math.min(100, sc)), listKey: 'c' });
@@ -3223,7 +3252,7 @@ function collectEligibleSchoolingChildren(
           : typeof rec.sc === 'number' && Number.isFinite(rec.sc)
             ? rec.sc
             : 0;
-      if (sc >= AUTO_SCHOOLING_TARGET_PCT) continue;
+      if (sc >= targetPct) continue;
       const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : `child_${idx}`;
       const name =
         typeof rec.name === 'string' && rec.name.trim()
@@ -3410,8 +3439,20 @@ export function stepAutonomousInnovationAndDynasty(
     }
   }
 
-  // 2. Sponsor child/apprentice schooling (-12 Silver, +15% schooling) when any child < 80% and Silver >= 65
-  const eligibleChildren = collectEligibleSchoolingChildren(parsed);
+  // 2. Sponsor child/apprentice schooling (-12 Silver, +15% schooling when < 80%;
+  //    or with an operational enclosed Indoor Schoolhouse & Playroom `school_desk`:
+  //    -10 Silver, +25% schooling up to 95% readiness) when Silver >= 65.
+  const hasSchoolhouse = hasOperationalEnclosedSchoolDesk(s);
+  const schoolingTargetPct = hasSchoolhouse
+    ? AUTO_SCHOOLING_SCHOOLHOUSE_TARGET_PCT
+    : AUTO_SCHOOLING_TARGET_PCT;
+  const schoolingBoostPct = hasSchoolhouse
+    ? AUTO_SCHOOLING_SCHOOLHOUSE_BOOST_PCT
+    : AUTO_SCHOOLING_BOOST_PCT;
+  const schoolingSilverCost = hasSchoolhouse
+    ? AUTO_SCHOOLING_SCHOOLHOUSE_SILVER_COST
+    : AUTO_SCHOOLING_SILVER_COST;
+  const eligibleChildren = collectEligibleSchoolingChildren(parsed, schoolingTargetPct);
   let schoolingBlockedByCooldown = false;
   if (eligibleChildren.length > 0 && availSilver >= AUTO_SCHOOLING_MIN_SILVER) {
     if (s.gameTime < (childSchoolingCooldown.get(s) ?? -Infinity)) {
@@ -3420,11 +3461,11 @@ export function stepAutonomousInnovationAndDynasty(
       const target = eligibleChildren[0];
       const nextSchoolingPct = Math.min(
         100,
-        Math.round(target.schoolingPct + AUTO_SCHOOLING_BOOST_PCT)
+        Math.round(target.schoolingPct + schoolingBoostPct)
       );
 
       const prevSilver = s.resources.silver;
-      s.resources.silver = Math.max(0, prevSilver - AUTO_SCHOOLING_SILVER_COST);
+      s.resources.silver = Math.max(0, prevSilver - schoolingSilverCost);
 
       try {
         const origList = parsed.obj[target.listKey] as unknown[];
@@ -3457,15 +3498,18 @@ export function stepAutonomousInnovationAndDynasty(
       }
 
       childSchoolingCooldown.set(s, s.gameTime + AUTO_SCHOOLING_COOLDOWN_SEC);
-      const note = `Sponsored schooling for ${target.name} (-${AUTO_SCHOOLING_SILVER_COST} Silver, ${target.schoolingPct}% -> ${nextSchoolingPct}%).`;
+      const note = hasSchoolhouse
+        ? `Indoor Schoolhouse session for ${target.name} (-${schoolingSilverCost} Silver, ${target.schoolingPct}% -> ${nextSchoolingPct}%).`
+        : `Sponsored schooling for ${target.name} (-${schoolingSilverCost} Silver, ${target.schoolingPct}% -> ${nextSchoolingPct}%).`;
       return {
         acted: true,
         kind: 'sponsor_schooling',
         childId: target.id,
         childName: target.name,
-        silverSpent: AUTO_SCHOOLING_SILVER_COST,
+        silverSpent: schoolingSilverCost,
         schoolingBeforePct: target.schoolingPct,
         schoolingAfterPct: nextSchoolingPct,
+        schoolhouseBonusApplied: hasSchoolhouse,
         note,
       };
     }
@@ -3475,6 +3519,89 @@ export function stepAutonomousInnovationAndDynasty(
     return { acted: false, reason: 'cooldown' };
   }
   return { acted: false, reason: 'nothing_needed_or_buffered' };
+}
+
+// ── WAVE 48 TRACK 2: RESERVE-SHIELDED AUTONOMOUS MOLECULAR SYNTH-KITCHEN MEAL BOOST ──
+
+export const AUTO_SYNTH_KITCHEN_MIN_DAY = 14;
+export const AUTO_SYNTH_KITCHEN_COOLDOWN_SEC = 20;
+export const AUTO_SYNTH_KITCHEN_MIN_RAW_FOOD = 22;
+
+export interface AutoSynthKitchenResult {
+  acted: boolean;
+  rawFoodSpent: number;
+  mealsProduced: number;
+  note?: string;
+  reason?: string;
+}
+
+/**
+ * Day 14+ reserve-shielded autonomous Molecular Synth-Kitchen meal booster.
+ * Runs only when Autopilot is permitted, camp is safe, an operational powered
+ * `synth_kitchen` exists, `raw_food >= 22` (abundant raw food reserve preserved),
+ * and colony meals are below target (`max(10, residents * 3)`).
+ * Delegates atomically to `runSynthKitchenBatch(s)` (-10 raw_food -> +14 meal, zero freebies!).
+ */
+export function stepAutonomousSynthKitchen(s: GameState): AutoSynthKitchenResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'game_ended' };
+  }
+  if (s.day < AUTO_SYNTH_KITCHEN_MIN_DAY) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'not_permitted' };
+  }
+  if (unsafe(s)) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'unsafe' };
+  }
+  if (s.care?.active?.kind === 'trader') {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'trader_care' };
+  }
+  if (s.gameTime < (synthKitchenCooldown.get(s) ?? -Infinity)) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'cooldown' };
+  }
+
+  const idx = getColonyIndex(s);
+  const hasOperationalSynth = (idx.structureTiles.synth_kitchen ?? []).some(
+    (t) =>
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct'
+  );
+  if (!hasOperationalSynth) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'no_operational_synth_kitchen' };
+  }
+  if (s.weather?.type === 'solar_flare' || !getColonyPower(s).powered) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'unpowered' };
+  }
+
+  const residents = s.pawns.filter(local).length;
+  const mealTarget = Math.max(10, residents * 3);
+  const currentMeals = Math.floor(s.resources.meal ?? 0);
+  if (currentMeals >= mealTarget) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'meals_sufficient' };
+  }
+
+  const currentRaw = Math.floor(s.resources.raw_food ?? 0);
+  if (currentRaw < AUTO_SYNTH_KITCHEN_MIN_RAW_FOOD) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: 'raw_food_reserve_shield' };
+  }
+
+  const batch = runSynthKitchenBatch(s);
+  if (!batch.ok) {
+    return { acted: false, rawFoodSpent: 0, mealsProduced: 0, reason: batch.reason };
+  }
+
+  synthKitchenCooldown.set(s, s.gameTime + AUTO_SYNTH_KITCHEN_COOLDOWN_SEC);
+  return {
+    acted: true,
+    rawFoodSpent: batch.rawFoodSpent,
+    mealsProduced: batch.mealsProduced,
+    note: `Molecular Synth-Kitchen synthesized ${batch.mealsProduced} meals (-${batch.rawFoodSpent} raw food).`,
+  };
 }
 
 export const AUTO_CIV_MISSION_MIN_DAY = 10;
@@ -3670,6 +3797,10 @@ export function stepAutoIndustry(s:GameState) {
                 : machineMaint.kind==='smelt_slag'
                   ? 'Smelted slag into Steel at the Electric Smelter.'
                   : 'Carved a Frontier Sculpture at the Art Bench.';
+  }
+  const synthKitchen=stepAutonomousSynthKitchen(s);
+  if(synthKitchen.acted && synthKitchen.note){
+    r.note=synthKitchen.note;
   }
   const gearMaint=stepAutonomousGearMaintenance(s);
   if(gearMaint.acted){

@@ -31,6 +31,7 @@ export interface RoomInfo {
   hasHeat: boolean;
   hasHeater: boolean;
   hasCooler: boolean;
+  insulation?: number;
 }
 
 export interface HeatTile {
@@ -105,7 +106,7 @@ function isWallOrDoor(tile: Tile): boolean {
   if (tile.natural === 'rock' || tile.natural === 'steel_ore') return true;
   if (!tile.structure) return false;
   const t = tile.structure.type;
-  return t === 'wood_wall' || t === 'stone_wall' || t === 'door';
+  return t === 'wood_wall' || t === 'stone_wall' || t === 'bio_alloy_wall' || t === 'door';
 }
 
 function getHeatRadius(st: StructureType): number {
@@ -203,14 +204,25 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           st === 'deep_drill' ||
           st === 'drug_lab' ||
           st === 'art_bench' ||
-          st === 'sun_lamp'
+          st === 'sun_lamp' ||
+          st === 'xeno_lab' ||
+          st === 'xeno_forge' ||
+          st === 'android_cradle' ||
+          st === 'synth_kitchen'
         ) {
           productionStationCount++;
           workshopTiles.push(t);
         } else if (st === 'research_bench' || st === 'multi_analyzer') {
           workshopTiles.push(t);
         }
-        if (st === 'tavern_bar' || st === 'hearth_cafe' || st === 'game_hall' || st === 'horseshoe_pin') {
+        if (
+          st === 'tavern_bar' ||
+          st === 'hearth_cafe' ||
+          st === 'game_hall' ||
+          st === 'horseshoe_pin' ||
+          st === 'dream_dome' ||
+          st === 'school_desk'
+        ) {
           entertainmentTiles.push(t);
           socialVenueTiles.push(t);
         } else if (st === 'table') {
@@ -239,7 +251,9 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           st === 'research_bench' ||
           st === 'tavern_bar' ||
           st === 'hearth_cafe' ||
-          st === 'game_hall'
+          st === 'game_hall' ||
+          st === 'dream_dome' ||
+          st === 'school_desk'
         ) {
           sumX += x + 0.5;
           sumY += y + 0.5;
@@ -276,9 +290,11 @@ export function getColonyIndex(state: GameState): ColonyIndex {
 
   // Lightweight flood-fill Room Detection (enclosed spaces 1 <= size <= 400 tiles)
   const roomGrid = new Int16Array(w * h); // 0 = unassigned, -1 = outdoors, >0 = roomId
+  const boundaryStamp = new Int32Array(w * h);
   const rooms = new Map<number, RoomInfo>();
   const queue = new Int32Array(w * h);
   let nextRoomId = 1;
+  let stampCounter = 0;
 
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
@@ -290,6 +306,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
       let tail = 0;
       queue[tail++] = idx;
       roomGrid[idx] = -2; // temp visited
+      const curStamp = ++stampCounter;
       let touchesEdge = false;
       let beds = 0;
       let medBeds = 0;
@@ -299,6 +316,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
       let tavernBars = 0;
       let hearthCafes = 0;
       let gameHalls = 0;
+      let schoolDesks = 0;
       let productionStations = 0;
       let stoves = 0;
       let campfires = 0;
@@ -313,6 +331,30 @@ export function getColonyIndex(state: GameState): ColonyIndex {
       let hasLight = false;
       let hasHeat = false;
       let hasCooler = false;
+      let wallScoreSum = 0;
+      let wallCount = 0;
+      let bioAlloyWallCount = 0;
+      let doorBoundaryCount = 0;
+
+      const recordBoundaryTile = (ni: number, bt: Tile) => {
+        if (boundaryStamp[ni] === curStamp) return;
+        boundaryStamp[ni] = curStamp;
+        const bst = bt.structure?.type;
+        if (bst === 'bio_alloy_wall') {
+          wallScoreSum += 0.98;
+          bioAlloyWallCount++;
+        } else if (bst === 'stone_wall' || bt.natural === 'rock' || bt.natural === 'steel_ore') {
+          wallScoreSum += 0.9;
+        } else if (bst === 'wood_wall') {
+          wallScoreSum += 0.7;
+        } else if (bst === 'door') {
+          wallScoreSum += 0.65;
+          doorBoundaryCount++;
+        } else {
+          wallScoreSum += 0.45;
+        }
+        wallCount++;
+      };
 
       while (head < tail) {
         const cur = queue[head++];
@@ -342,8 +384,11 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             hearthCafes++;
             hasLight = true;
             hasHeat = true;
-          } else if (st === 'game_hall') {
+          } else if (st === 'game_hall' || st === 'dream_dome') {
             gameHalls++;
+            hasLight = true;
+          } else if (st === 'school_desk') {
+            schoolDesks++;
             hasLight = true;
           } else if (
             st === 'forge' ||
@@ -363,7 +408,11 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             st === 'deep_drill' ||
             st === 'drug_lab' ||
             st === 'art_bench' ||
-            st === 'sun_lamp'
+            st === 'sun_lamp' ||
+            st === 'xeno_lab' ||
+            st === 'xeno_forge' ||
+            st === 'android_cradle' ||
+            st === 'synth_kitchen'
           ) {
             productionStations++;
             if (
@@ -376,7 +425,11 @@ export function getColonyIndex(state: GameState): ColonyIndex {
               st === 'electric_smelter' ||
               st === 'deep_drill' ||
               st === 'drug_lab' ||
-              st === 'sun_lamp'
+              st === 'sun_lamp' ||
+              st === 'xeno_lab' ||
+              st === 'xeno_forge' ||
+              st === 'android_cradle' ||
+              st === 'synth_kitchen'
             ) {
               hasLight = true;
             }
@@ -412,6 +465,9 @@ export function getColonyIndex(state: GameState): ColonyIndex {
             st === 'watermill_generator' ||
             st === 'geothermal_generator' ||
             st === 'vanometric_cell' ||
+            st === 'zero_point_gen' ||
+            st === 'grav_pad' ||
+            st === 'phase_gate' ||
             st === 'power_switch' ||
             st === 'ship_reactor' ||
             st === 'ship_beam' ||
@@ -428,7 +484,10 @@ export function getColonyIndex(state: GameState): ColonyIndex {
               st === 'wood_generator' ||
               st === 'chemfuel_generator' ||
               st === 'geothermal_generator' ||
-              st === 'vanometric_cell'
+              st === 'vanometric_cell' ||
+              st === 'zero_point_gen' ||
+              st === 'grav_pad' ||
+              st === 'phase_gate'
             ) {
               hasLight = true;
             }
@@ -439,28 +498,40 @@ export function getColonyIndex(state: GameState): ColonyIndex {
         // 4-neighbor expansion
         if (cx + 1 < w) {
           const ni = cur + 1;
-          if (roomGrid[ni] === 0 && !isWallOrDoor(state.tiles[cy][cx + 1])) {
+          const nt = state.tiles[cy][cx + 1];
+          if (isWallOrDoor(nt)) {
+            recordBoundaryTile(ni, nt);
+          } else if (roomGrid[ni] === 0) {
             roomGrid[ni] = -2;
             queue[tail++] = ni;
           }
         }
         if (cx - 1 >= 0) {
           const ni = cur - 1;
-          if (roomGrid[ni] === 0 && !isWallOrDoor(state.tiles[cy][cx - 1])) {
+          const nt = state.tiles[cy][cx - 1];
+          if (isWallOrDoor(nt)) {
+            recordBoundaryTile(ni, nt);
+          } else if (roomGrid[ni] === 0) {
             roomGrid[ni] = -2;
             queue[tail++] = ni;
           }
         }
         if (cy + 1 < h) {
           const ni = cur + w;
-          if (roomGrid[ni] === 0 && !isWallOrDoor(state.tiles[cy + 1][cx])) {
+          const nt = state.tiles[cy + 1][cx];
+          if (isWallOrDoor(nt)) {
+            recordBoundaryTile(ni, nt);
+          } else if (roomGrid[ni] === 0) {
             roomGrid[ni] = -2;
             queue[tail++] = ni;
           }
         }
         if (cy - 1 >= 0) {
           const ni = cur - w;
-          if (roomGrid[ni] === 0 && !isWallOrDoor(state.tiles[cy - 1][cx])) {
+          const nt = state.tiles[cy - 1][cx];
+          if (isWallOrDoor(nt)) {
+            recordBoundaryTile(ni, nt);
+          } else if (roomGrid[ni] === 0) {
             roomGrid[ni] = -2;
             queue[tail++] = ni;
           }
@@ -480,7 +551,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
         else if (beds >= 2) kind = 'barracks';
         else if (tavernBars > 0) kind = 'tavern';
         else if (hearthCafes > 0) kind = 'cafe';
-        else if (gameHalls > 0) kind = 'entertainment';
+        else if (gameHalls > 0 || schoolDesks > 0) kind = 'entertainment';
         else if (productionStations > 0) kind = 'workshop';
         else if (stoves > 0 || (campfires > 0 && tables === 0)) kind = 'kitchen';
         else if (tables > 0 || horseshoePins > 0) kind = 'dining';
@@ -492,6 +563,12 @@ export function getColonyIndex(state: GameState): ColonyIndex {
         const floorRatio = floors / Math.max(1, tail);
         const cleanliness = Number((cleanlinessSum / Math.max(1, tail)).toFixed(2));
         const bedCount = beds + medBeds + prisonBeds;
+        const solidWalls = Math.max(0, wallCount - doorBoundaryCount);
+        let insulation = wallCount > 0 ? wallScoreSum / wallCount : 0.7;
+        if (bioAlloyWallCount > 0 && solidWalls > 0 && bioAlloyWallCount >= solidWalls) {
+          // Sealed Bio-Alloy Citadel envelope retains >= 0.95 thermal insulation
+          insulation = Math.max(0.96, (bioAlloyWallCount * 0.98 + doorBoundaryCount * 0.85) / Math.max(1, wallCount));
+        }
         const impressiveness = Math.max(
           5,
           Math.min(
@@ -505,6 +582,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
                 tavernBars * 10 +
                 hearthCafes * 9 +
                 gameHalls * 9 +
+                schoolDesks * 8 +
                 productionStations * 3 +
                 masterworks * 14 -
                 filthCount * 8 -
@@ -527,6 +605,7 @@ export function getColonyIndex(state: GameState): ColonyIndex {
           hasHeat,
           hasHeater: hasHeat,
           hasCooler,
+          insulation: Number(insulation.toFixed(3)),
         });
       }
     }

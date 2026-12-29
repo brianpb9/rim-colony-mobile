@@ -69,6 +69,16 @@ import {
   type CivicLandmarkId,
   type EngagedCoupleSnapshot,
 } from '../systems/mayorPetsAndCivDrive';
+import {
+  computeCityMasterplan,
+  findMasterplanAvenuePavingTiles,
+  isMasterplanAvenueTile,
+  isPrimaryAvenueTile,
+  isTileInMasterplanDistrict,
+  overlapsMasterplanAvenue,
+  scoreMasterplanPlot,
+  type MasterplanDistrictId,
+} from '../systems/cityMasterplan';
 
 // The receipt survives a reload or a changed layout. A player's cancellation
 // cannot be mistaken for permission to buy another house.
@@ -2006,6 +2016,7 @@ export function scoreGridCityPlot(
   const isBuildingWall = (t?: Tile) =>
     t?.structure?.type === 'wood_wall' ||
     t?.structure?.type === 'stone_wall' ||
+    t?.structure?.type === 'bio_alloy_wall' ||
     t?.structure?.type === 'door';
   for (let gx = x - 2; gx <= x + width + 1; gx++) {
     if (isBuildingWall(s.tiles[y - 2]?.[gx])) ring2WallHits++;
@@ -2030,14 +2041,16 @@ function findSpaciousHallPlot(
   builder: { x: number; y: number },
   width = 5,
   height = 5,
-  maxSearchRadius = 18
+  maxSearchRadius = 18,
+  districtRole?: MasterplanDistrictId
 ): Point | null {
   const idx = getColonyIndex(s);
   const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
   const maxR = Math.min(radius, maxSearchRadius);
   const doorDx = Math.floor((width - 1) / 2);
   const doorDy = height - 1;
-  const candidates: Array<{ x: number; y: number; score: number }> = [];
+  const masterplan = s.day >= 3 ? computeCityMasterplan(s) : null;
+  const candidates: Array<{ x: number; y: number; score: number; aveOverlap: number }> = [];
 
   for (let y = Math.max(2, home.y - maxR); y <= Math.min(s.height - height - 2, home.y + maxR - height); y++) {
     for (let x = Math.max(2, home.x - maxR); x <= Math.min(s.width - width - 2, home.x + maxR - width); x++) {
@@ -2074,6 +2087,7 @@ function findSpaciousHallPlot(
               return (
                 n?.structure?.type === 'wood_wall' ||
                 n?.structure?.type === 'stone_wall' ||
+                n?.structure?.type === 'bio_alloy_wall' ||
                 n?.structure?.type === 'door' ||
                 n?.structure?.type === 'table'
               );
@@ -2085,11 +2099,42 @@ function findSpaciousHallPlot(
         }
       }
       if (!clear) continue;
-      candidates.push({ x, y, score: s.day < 3 ? dist : scoreGridCityPlot(s, x, y, width, height, home) });
+      let primaryAveOverlap = 0;
+      if (masterplan) {
+        for (let dy = 0; dy < height && primaryAveOverlap === 0; dy++) {
+          for (let dx = 0; dx < width; dx++) {
+            if (isPrimaryAvenueTile(masterplan, x + dx, y + dy)) {
+              primaryAveOverlap++;
+              break;
+            }
+          }
+        }
+        if (primaryAveOverlap > 0) continue;
+      }
+      const aveOverlap = masterplan ? overlapsMasterplanAvenue(masterplan, x, y, width, height) : 0;
+      let score = s.day < 3 ? dist : scoreGridCityPlot(s, x, y, width, height, home);
+      if (masterplan) {
+        if (districtRole) {
+          const mpScore = scoreMasterplanPlot(masterplan, districtRole, x, y, width, height);
+          score -= mpScore * 0.75;
+        }
+        if (aveOverlap > 0) {
+          score += 400 + aveOverlap * 60;
+        }
+      }
+      candidates.push({ x, y, score, aveOverlap });
     }
   }
-  candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
-  for (const c of candidates.slice(0, 18)) {
+  candidates.sort(
+    (a, b) =>
+      (a.aveOverlap === 0 ? 0 : 1) - (b.aveOverlap === 0 ? 0 : 1) ||
+      a.score - b.score ||
+      a.y - b.y ||
+      a.x - b.x
+  );
+  const nonAvenue = candidates.filter((c) => c.aveOverlap === 0);
+  const searchPool = nonAvenue.length > 0 ? nonAvenue.slice(0, 24) : candidates.slice(0, 18);
+  for (const c of searchPool) {
     const entryX = c.x + doorDx;
     const entryY = c.y + height;
     if (
@@ -2237,6 +2282,10 @@ const TOOL_CABINET_LINK_WORKSTATIONS: ReadonlyArray<StructureType> = [
   'electric_smelter',
   'drug_lab',
   'art_bench',
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
 ];
 
 /**
@@ -3138,6 +3187,365 @@ export function hasMaterialsWarehouse(s: GameState): boolean {
   return false;
 }
 
+// ============================================================================
+// Wave 48 Track 2 — Indoor Children's Schoolhouse & Playroom + Alien Facility Auto-Builder
+// ============================================================================
+
+export const CHILDREN_SCHOOLHOUSE_MIN_DAY = 6;
+export const MASTERPLAN_AVENUE_PAVING_MIN_DAY = 12;
+export const ALIEN_FACILITY_AUTO_MIN_DAY = 14;
+
+function roleForExpansionKind(kind: ExpansionRoomKind): MasterplanDistrictId {
+  if (kind === 'production_hall') return 'industrial_xeno';
+  if (
+    kind === 'tavern_hall' ||
+    kind === 'hearth_cafe_hall' ||
+    kind === 'entertainment_hall' ||
+    kind === 'town_hall' ||
+    kind === 'clinic'
+  ) {
+    return 'civic_square';
+  }
+  return 'residential_row';
+}
+
+/**
+ * Enclosed 5x4 Indoor Children's Nursery, Schoolhouse & Playroom:
+ * - South door at (2, 3) opening directly onto the 2-tile Masterplan Avenue
+ * - Interior back row: shelf (books & toys), school_desk (study desk), table (crafts & play)
+ * - Interior front row: lamp or torch + 2 open floor tiles (unobstructed playroom rug & doorway)
+ */
+export function buildChildrenSchoolhouseCells(
+  site: Point,
+  useStone: boolean,
+  useLamp: boolean
+): Cell[] {
+  const wall: StructureType = useStone ? 'stone_wall' : 'wood_wall';
+  const floor: StructureType = useStone ? 'stone_floor' : 'wood_floor';
+  const light: StructureType = useLamp ? 'lamp' : 'torch';
+  const result: Cell[] = [];
+  for (let dy = 0; dy < 4; dy++) {
+    for (let dx = 0; dx < 5; dx++) {
+      const frame = dx === 0 || dy === 0 || dx === 4 || dy === 3;
+      const isDoor = dy === 3 && dx === 2;
+      let structure: StructureType;
+      if (isDoor) structure = 'door';
+      else if (frame) structure = wall;
+      else if (dy === 1 && dx === 1) structure = 'shelf';
+      else if (dy === 1 && dx === 2) structure = 'school_desk';
+      else if (dy === 1 && dx === 3) structure = 'table';
+      else if (dy === 2 && dx === 1) structure = light;
+      else structure = floor;
+      result.push({ x: site.x + dx, y: site.y + dy, structure });
+    }
+  }
+  return result;
+}
+
+export function hasChildrenSchoolhouse(s: GameState): boolean {
+  const ledger = civLedgers.get(s);
+  if (ledger?.completedKeys.has('children_schoolhouse')) return true;
+  const idx = getColonyIndex(s);
+  for (const t of idx.structureTiles.school_desk ?? []) {
+    if (
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.fire &&
+      t.designation !== 'deconstruct' &&
+      isTileEnclosed(s, t.x, t.y)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface AlienAscensionReadinessSnapshot {
+  hasAccess: boolean;
+  totalSalvage: number;
+  unlockedCount: number;
+  activeDecoding: boolean;
+}
+
+/**
+ * Pure read-only passive reader for Alien Salvage & decoded blueprints stored under
+ * `state.livingExpansion?.alienAscension` (or `wave46AlienAscension` / `wave45AlienAscension`).
+ */
+export function hasAlienSalvageOrTechUnlocked(s: GameState): AlienAscensionReadinessSnapshot {
+  const rec = s as unknown as {
+    livingExpansion?: { alienAscension?: unknown };
+    wave46AlienAscension?: unknown;
+    wave45AlienAscension?: unknown;
+    alienAscension?: unknown;
+  };
+  let raw: unknown =
+    rec.livingExpansion?.alienAscension ??
+    rec.wave46AlienAscension ??
+    rec.wave45AlienAscension ??
+    rec.alienAscension;
+
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      raw = null;
+    }
+  }
+  if (!raw || typeof raw !== 'object') {
+    return { hasAccess: false, totalSalvage: 0, unlockedCount: 0, activeDecoding: false };
+  }
+
+  let obj = raw as Record<string, unknown>;
+  if (obj.unlocked === false || obj.active === false) {
+    return { hasAccess: false, totalSalvage: 0, unlockedCount: 0, activeDecoding: false };
+  }
+  if (obj.p !== undefined && obj.p !== null) {
+    let inner: unknown = obj.p;
+    if (typeof inner === 'string') {
+      try {
+        inner = JSON.parse(inner);
+      } catch {
+        inner = null;
+      }
+    }
+    if (inner && typeof inner === 'object') {
+      obj = inner as Record<string, unknown>;
+    }
+  }
+
+  let totalSalvage = 0;
+  if (Array.isArray(obj.sv)) {
+    for (const v of obj.sv) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) totalSalvage += Math.floor(v);
+    }
+  } else if (obj.salvage && typeof obj.salvage === 'object') {
+    for (const v of Object.values(obj.salvage as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) totalSalvage += Math.floor(v);
+    }
+  }
+
+  let unlockedCount = 0;
+  if (Array.isArray(obj.unlockedTechs)) unlockedCount += obj.unlockedTechs.length;
+  else if (Array.isArray(obj.unlockedBlueprints)) unlockedCount += obj.unlockedBlueprints.length;
+  else if (Array.isArray(obj.u)) unlockedCount += obj.u.length;
+
+  const activeDecoding = Boolean(obj.activeDecoding || obj.ad);
+  const raidsDiscovered =
+    typeof obj.totalRaidsDiscovered === 'number'
+      ? obj.totalRaidsDiscovered
+      : Array.isArray(obj.st) && typeof obj.st[0] === 'number'
+        ? obj.st[0]
+        : 0;
+
+  return {
+    hasAccess: totalSalvage > 0 || unlockedCount > 0 || activeDecoding || raidsDiscovered > 0,
+    totalSalvage,
+    unlockedCount,
+    activeDecoding,
+  };
+}
+
+/**
+ * Finds an accessible, non-avenue tile inside the designated Masterplan district
+ * (`industrial_xeno` or `civic_square`) for a physical Alien Production/Power/Civic facility.
+ * Prefers indoor enclosed workshop/civic tiles inside the matching district first, then clean
+ * non-avenue pads inside the district block with >= 2 reachable walkable cardinal neighbors.
+ */
+function findMasterplanFacilitySite(
+  s: GameState,
+  structure: StructureType,
+  role: MasterplanDistrictId,
+  radius: number,
+  builder: { x: number; y: number },
+  preferIndoors: boolean
+): Point | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const masterplan = computeCityMasterplan(s);
+  const solid = !STRUCTURES[structure].walkable;
+
+  // 1. Prefer spacious indoor tiles in rooms located inside the target Masterplan district
+  if (preferIndoors) {
+    const indoorCandidates: Array<{ x: number; y: number; score: number }> = [];
+    for (let y = 1; y < s.height - 1; y++) {
+      for (let x = 1; x < s.width - 1; x++) {
+        const rid = idx.roomGrid[y * s.width + x];
+        if (rid <= 0) continue;
+        const room = idx.rooms.get(rid);
+        if (!room || room.tileCount < 6) continue;
+        if (room.kind === 'bedroom' || room.kind === 'barracks' || room.kind === 'prison' || room.kind === 'hospital') {
+          continue;
+        }
+        if (isMasterplanAvenueTile(masterplan, x, y)) continue;
+        const t = s.tiles[y]?.[x];
+        if (
+          !t ||
+          t.structure ||
+          t.blueprint ||
+          t.fire ||
+          t.natural !== 'none' ||
+          t.designation !== 'none' ||
+          t.zone !== 'none' ||
+          isBlueprintTileAvoided(s, x, y) ||
+          !withinArea(s, t, radius)
+        ) {
+          continue;
+        }
+        if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+        if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+        const nearDoor = offsets.some(([dx, dy]) => {
+          const n = s.tiles[y + dy]?.[x + dx];
+          return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+        });
+        if (nearDoor) continue;
+
+        let openNeighbors = 0;
+        for (const [dx, dy] of offsets) {
+          const n = s.tiles[y + dy]?.[x + dx];
+          if (n && idx.roomGrid[(y + dy) * s.width + (x + dx)] === rid && !n.structure && !n.blueprint) {
+            openNeighbors++;
+          }
+        }
+        if (solid && openNeighbors < 2) continue;
+
+        if (!isTileInMasterplanDistrict(masterplan, role, x, y)) continue;
+        const preferredKind =
+          role === 'industrial_xeno'
+            ? room.kind === 'workshop' || room.kind === 'lab'
+            : room.kind === 'tavern' || room.kind === 'cafe' || room.kind === 'entertainment' || room.kind === 'dining';
+        const dist = Math.hypot(x - home.x, y - home.y);
+        const score = (preferredKind ? -15 : 10) + dist * 0.5;
+        indoorCandidates.push({ x, y, score });
+      }
+    }
+    indoorCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+    for (const c of indoorCandidates.slice(0, 12)) {
+      if (
+        canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+        hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, { minOpen: 2, rejectSolidBlueprintNeighbors: true })
+      ) {
+        return { x: c.x, y: c.y };
+      }
+    }
+  }
+
+  // 2. Clean exterior pad strictly inside the target Masterplan district block (never overlapping 2-tile avenues!)
+  const district = masterplan.districts[role];
+  const exteriorCandidates: Array<{ x: number; y: number; score: number }> = [];
+  for (const rect of district.rects) {
+    for (let y = rect.y; y < rect.y + rect.height; y++) {
+      for (let x = rect.x; x < rect.x + rect.width; x++) {
+        if (isMasterplanAvenueTile(masterplan, x, y)) continue;
+        const t = s.tiles[y]?.[x];
+        if (
+          !t ||
+          !free(t) ||
+          t.terrain === 'rich_soil' ||
+          paved(t) ||
+          isTileEnclosed(s, x, y) ||
+          isBlueprintTileAvoided(s, x, y) ||
+          !withinArea(s, t, radius)
+        ) {
+          continue;
+        }
+        if (s.groundItems.some((g) => Math.floor(g.x) === x && Math.floor(g.y) === y)) continue;
+        if (s.pawns.some((p) => !p.dead && isAtCamp(p) && Math.floor(p.x) === x && Math.floor(p.y) === y)) continue;
+        const nearBlocker = offsets.some(([dx, dy]) => {
+          const n = s.tiles[y + dy]?.[x + dx];
+          const st = n?.structure?.type ?? n?.blueprint?.structure;
+          return st === 'door' || st === 'table' || st === 'sewing_table';
+        });
+        if (nearBlocker) continue;
+        const mpScore = scoreMasterplanPlot(masterplan, role, x, y, 1, 1);
+        const dist = Math.hypot(x - home.x, y - home.y);
+        exteriorCandidates.push({ x, y, score: dist - mpScore * 0.6 });
+      }
+    }
+  }
+  exteriorCandidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const c of exteriorCandidates.slice(0, 20)) {
+    if (
+      canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+      hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, {
+        minOpen: solid ? 2 : 1,
+        rejectSolidBlueprintNeighbors: true,
+      })
+    ) {
+      return { x: c.x, y: c.y };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Finds a safe, open outdoor courtyard tile inside the `children_schoolhouse` district
+ * for an adjacent outdoor play area (horseshoe_pin) without blocking doors or avenues.
+ */
+function findSchoolhousePlayYardSite(
+  s: GameState,
+  radius: number,
+  builder: { x: number; y: number }
+): Point | null {
+  const idx = getColonyIndex(s);
+  const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
+  const masterplan = computeCityMasterplan(s);
+  const rect = masterplan.districts.children_schoolhouse.bounds;
+  const candidates: Array<{ x: number; y: number; score: number }> = [];
+
+  const seen = new Set<string>();
+  const tryCollect = (x: number, y: number, bonus: number) => {
+    const key = `${x},${y}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (x < 2 || y < 2 || x >= s.width - 2 || y >= s.height - 2) return;
+    if (isMasterplanAvenueTile(masterplan, x, y)) return;
+    const t = s.tiles[y]?.[x];
+    if (
+      !t ||
+      !free(t) ||
+      t.terrain === 'rich_soil' ||
+      paved(t) ||
+      isTileEnclosed(s, x, y) ||
+      isBlueprintTileAvoided(s, x, y) ||
+      !withinArea(s, t, radius)
+    ) {
+      return;
+    }
+    const nearDoor = offsets.some(([dx, dy]) => {
+      const n = s.tiles[y + dy]?.[x + dx];
+      return n?.structure?.type === 'door' || n?.blueprint?.structure === 'door';
+    });
+    if (nearDoor) return;
+    const dist = Math.hypot(x - home.x, y - home.y);
+    candidates.push({ x, y, score: dist - bonus });
+  };
+
+  for (let y = rect.y; y < rect.y + rect.height; y++) {
+    for (let x = rect.x; x < rect.x + rect.width; x++) {
+      tryCollect(x, y, 25);
+    }
+  }
+  const desk = idx.structureTiles.school_desk?.[0];
+  if (desk) {
+    for (let dy = -5; dy <= 5; dy++) {
+      for (let dx = -5; dx <= 5; dx++) {
+        tryCollect(desk.x + dx, desk.y + dy, 10 - Math.hypot(dx, dy));
+      }
+    }
+  }
+  candidates.sort((a, b) => a.score - b.score || a.y - b.y || a.x - b.x);
+  for (const c of candidates.slice(0, 18)) {
+    if (
+      canColonyReach(s, builder.x, builder.y, c.x, c.y, true) &&
+      hasReachableWalkableCardinalNeighbor(s, c.x, c.y, home, { minOpen: 2, rejectSolidBlueprintNeighbors: true })
+    ) {
+      return { x: c.x, y: c.y };
+    }
+  }
+  return null;
+}
+
 export interface BedroomFurnishingPlan {
   key: string;
   structure: StructureType;
@@ -3765,6 +4173,7 @@ function findStoneFortificationSegment(
   const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
   const edge = reportedSide(s) ?? s.postRaidProposal?.edge;
   const existingStone = idx.structureTiles.stone_wall ?? [];
+  const masterplan = s.day >= 3 ? computeCityMasterplan(s) : null;
   const candidates: Array<{ cells: Cell[]; score: number }> = [];
   const maxR = Math.min(radius, 10);
 
@@ -3797,6 +4206,7 @@ function findStoneFortificationSegment(
           t.terrain === 'rich_soil' ||
           paved(t) ||
           isTileEnclosed(s, pt.x, pt.y) ||
+          (masterplan && isMasterplanAvenueTile(masterplan, pt.x, pt.y)) ||
           isBlueprintTileAvoided(s, pt.x, pt.y) ||
           !withinArea(s, t, radius) ||
           s.groundItems.some((g) => Math.floor(g.x) === pt.x && Math.floor(g.y) === pt.y) ||
@@ -3860,6 +4270,7 @@ function findPerimeterSite(
   const home = campAnchor(s, idx.structureTiles.campfire, idx.stockpileTiles);
   const edge = reportedSide(s) ?? s.postRaidProposal?.edge;
   const existing = idx.structureTiles[kind] ?? [];
+  const masterplan = s.day >= 3 ? computeCityMasterplan(s) : null;
   const candidates: Array<{ x: number; y: number; score: number }> = [];
   const minR = kind === 'mortar' ? 3.5 : 4;
   const maxR = Math.min(radius, kind === 'mortar' ? 14 : kind === 'turret' ? 12 : 11);
@@ -3877,6 +4288,7 @@ function findPerimeterSite(
         t.terrain === 'rich_soil' ||
         paved(t) ||
         isTileEnclosed(s, x, y) ||
+        (masterplan && isMasterplanAvenueTile(masterplan, x, y)) ||
         isBlueprintTileAvoided(s, x, y) ||
         !withinArea(s, t, radius)
       )
@@ -4443,7 +4855,7 @@ export function civilizationWoodDemand(s: GameState): number {
   const checkHallDemand = (kind: ExpansionRoomKind, vetoKey: string): number => {
     if (ledger.vetoedKeys.has(vetoKey)) return 0;
     const shape = EXPANSION_SHAPES[kind];
-    if (!findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height)) return 0;
+    if (!findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, roleForExpansionKind(kind))) return 0;
     const need = Math.min(200, expansionRoomCost(kind).wood + woodReserve);
     return s.resources.wood < need ? need : 0;
   };
@@ -5433,16 +5845,22 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     let wCost = 0;
     let sCost = 0;
     let stCost = 0;
+    let compCost = 0;
+    let silverCost = 0;
     for (const o of orders) {
       const def = STRUCTURES[o.structure].cost;
       wCost += def.wood ?? 0;
       sCost += def.steel ?? 0;
       stCost += def.stone ?? 0;
+      compCost += def.component ?? 0;
+      silverCost += def.silver ?? 0;
     }
     if (
-      s.resources.wood < wCost + woodReserve ||
+      (wCost > 0 && s.resources.wood < wCost + woodReserve) ||
       (sCost > 0 && s.resources.steel < sCost + baseSteelReserve + extraSteelShield) ||
-      (stCost > 0 && s.resources.stone < stCost + stoneReserve)
+      (stCost > 0 && s.resources.stone < stCost + stoneReserve) ||
+      (compCost > 0 && (s.resources.component ?? 0) < compCost) ||
+      (silverCost > 0 && (s.resources.silver ?? 0) < silverCost)
     ) {
       return false;
     }
@@ -5523,7 +5941,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   const canHoldForEnclosedHall = (kind: ExpansionRoomKind, vetoKey: string): boolean => {
     if (!hasSafeHallTimber || ledger.vetoedKeys.has(vetoKey)) return false;
     const shape = EXPANSION_SHAPES[kind];
-    return Boolean(findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height));
+    return Boolean(findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, roleForExpansionKind(kind)));
   };
 
   const steelTight = s.resources.steel < 60 + coreReadinessSteelShield;
@@ -5596,7 +6014,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const useStone = s.resources.stone >= 85;
     const depotWoodNeed = (useStone ? 36 : 109) + woodReserve;
     if (s.resources.wood < depotWoodNeed) return false;
-    const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4);
+    const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 18, 'storage_quarter');
     if (!plot) return false;
     const cells = buildIndoorSupplyDepotCells(plot, useStone);
     return placeMulti(
@@ -5624,7 +6042,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       return false;
     }
     const prodShape = EXPANSION_SHAPES.production_hall;
-    const plot = findSpaciousHallPlot(s, pol.radius, builder, prodShape.width, prodShape.height);
+    const plot = findSpaciousHallPlot(s, pol.radius, builder, prodShape.width, prodShape.height, 18, 'industrial_xeno');
     if (!plot) return false;
     const useStone = s.resources.stone >= 95;
     const cells = buildDistrictHallCells(plot, 'production_hall', useStone ? 'stone_wall' : 'wood_wall');
@@ -5663,7 +6081,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const stoneTavernReady = s.resources.stone >= 115 && s.resources.wood >= 60 + woodReserve;
     if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('tavern_hall')) {
       const shape = EXPANSION_SHAPES.tavern_hall;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, 'civic_square');
       if (plot) {
         if (s.resources.wood >= tavernHallWoodNeed || stoneTavernReady) {
           const useStone = stoneTavernReady;
@@ -5707,7 +6125,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const stoneCafeReady = s.resources.stone >= 115 && s.resources.wood >= 49 + woodReserve;
     if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('hearth_cafe_hall')) {
       const shape = EXPANSION_SHAPES.hearth_cafe_hall;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, 'civic_square');
       if (plot) {
         if (s.resources.wood >= cafeHallWoodNeed || stoneCafeReady) {
           const useStone = stoneCafeReady;
@@ -5751,7 +6169,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const stoneGameReady = s.resources.stone >= 115 && s.resources.wood >= 48 + woodReserve;
     if (goalDelegated(s, 'dorm') && !ledger.vetoedKeys.has('entertainment_hall')) {
       const shape = EXPANSION_SHAPES.entertainment_hall;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, 'civic_square');
       if (plot) {
         if (s.resources.wood >= gameHallWoodNeed || stoneGameReady) {
           const useStone = stoneGameReady;
@@ -5847,7 +6265,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     }
     // Step 2: Construct a dedicated 4×4 Stone Cold Cellar (stone walls + door + shelf + cooler + floor).
     if (!ledger.vetoedKeys.has('cold_cellar_room') && s.resources.stone >= 60) {
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, 4, 4);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, 4, 4, 18, 'storage_quarter');
       if (plot) {
         const useStoneFloor = s.resources.stone >= 69;
         const cells = buildColdCellarCells(plot, useStoneFloor);
@@ -5881,7 +6299,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     const sp = venueSteelPolicy();
     const clinicWoodNeed = expansionRoomCost('clinic').wood + woodReserve;
     if (!ledger.vetoedKeys.has('clinic_room') && (s.resources.wood >= clinicWoodNeed || s.resources.stone >= 69)) {
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, 4, 4);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, 4, 4, 18, 'civic_square');
       if (plot) {
         const useStone = s.resources.stone >= 69;
         const cells = buildClinicRoomCells(plot, useStone);
@@ -6660,7 +7078,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         !ledger.vetoedKeys.has('autonomous_prison_cell') &&
         !ledger.completedKeys.has('autonomous_prison_cell')
       ) {
-        const prisonPlot = findSpaciousHallPlot(s, pol.radius, builder, 4, 4, 22);
+        const prisonPlot = findSpaciousHallPlot(s, pol.radius, builder, 4, 4, 22, 'civic_square');
         if (prisonPlot) {
           const prisonPlan = planAutonomousPrisonAndCaptives({
             autopilotEnabled: Boolean(s.autopilot?.enabled) || handsFreeActive(s),
@@ -6740,13 +7158,16 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         if (ledger.vetoedKeys.has(order.landmarkId) || ledger.completedKeys.has(order.landmarkId)) {
           continue;
         }
+        const landmarkRole: MasterplanDistrictId =
+          order.landmarkId === 'mayor_manor' ? 'residential_row' : 'civic_square';
         const plot = findSpaciousHallPlot(
           s,
           pol.radius,
           builder,
           order.blueprint.width,
           order.blueprint.height,
-          22
+          22,
+          landmarkRole
         );
         if (!plot) continue;
         const cells = mapCivicLandmarkCellsToReal(plot, order.blueprint.cells);
@@ -6928,13 +7349,16 @@ export function stepCivilizationArchitect(s: GameState): boolean {
               ? `grand_estate_${estatesBuilt + 1}`
               : 'grand_market_hall';
           if (!ledger.vetoedKeys.has(key) && !ledger.completedKeys.has(key)) {
+            const grandRole: MasterplanDistrictId =
+              candidateBpId === 'grand_family_estate' ? 'residential_row' : 'civic_square';
             const plot = findSpaciousHallPlot(
               s,
               pol.radius,
               builder,
               spec.width,
               spec.height,
-              22
+              22,
+              grandRole
             );
             if (plot) {
               const cells = mapGrandBlueprintCellsToReal(plot, spec.cells, true);
@@ -7043,6 +7467,62 @@ export function stepCivilizationArchitect(s: GameState): boolean {
   }
 
   // =========================================================================
+  // WAVE 48 TRACK 2 (48A) — Automated Indoor Children's Nursery, Schoolhouse & Playroom (Day 6+)
+  // Enclosed 5x4 room aligned onto the children_schoolhouse Masterplan block with door facing
+  // the 2-tile avenue, school_desk, play/crafts table, book/toy shelf, and lamp/torch.
+  // 100% real Wood/Stone/Steel costs via placeMulti, strictly Day 6+, Autopilot-gated,
+  // respects all Day 1-5 & Suite 159/61/105/106/110/197/324 shields!
+  // =========================================================================
+  if (
+    s.day >= CHILDREN_SCHOOLHOUSE_MIN_DAY &&
+    s.autopilot?.enabled === true &&
+    !hostilesPresent &&
+    goalDelegated(s, 'dorm') &&
+    goalDelegated(s, 'table') &&
+    !hasChildrenSchoolhouse(s) &&
+    !ledger.vetoedKeys.has('children_schoolhouse') &&
+    !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+  ) {
+    const wqSchoolShield = (s.weaponOrders?.items ?? []).reduce(
+      (sum, item) => sum + (WEAPONS[item.weapon]?.craftCost?.steel ?? 30),
+      0
+    );
+    const schoolSteelShield = coreReadinessSteelShield + wqSchoolShield;
+    const useStone = s.resources.stone >= 90;
+    const pwrSchool = getColonyPowerBreakdown(s);
+    const useLamp =
+      Boolean(s.research.unlocked.electricity) &&
+      (c.solar_panel ?? 0) >= 1 &&
+      (c.battery ?? 0) >= 1 &&
+      wqSchoolShield === 0 &&
+      pwrSchool.totalGeneratedW >= pwrSchool.demandW + (STRUCTURES.lamp.powerUse ?? 25) &&
+      s.resources.steel >=
+        (STRUCTURES.school_desk.cost.steel ?? 4) +
+          (STRUCTURES.lamp.cost.steel ?? 8) +
+          steelReserve +
+          schoolSteelShield;
+    const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22, 'children_schoolhouse');
+    if (plot) {
+      const cells = buildChildrenSchoolhouseCells(plot, useStone, useLamp);
+      if (
+        placeMulti(
+          'children_schoolhouse',
+          cells,
+          useStone
+            ? "Stone Children's Schoolhouse & Playroom"
+            : "Children's Schoolhouse & Playroom",
+          'Dedicated enclosed indoor nursery, schoolhouse, and playroom with a school desk, craft table, book shelf, and warm lighting facing the avenue.',
+          schoolSteelShield,
+          useLamp ? steelReserve : Math.min(steelReserve, 12),
+          useStone ? 10 : 0
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // =========================================================================
   // WAVE 47 TRACK 1 — 3 Dedicated Enclosed Storage Rooms (Day 10-18+),
   // Rich Living Bedroom Furniture (Day 10+), & Diverse Layered Perimeter Defenses (Day 12+).
   // 100% real Wood/Stone/Steel costs via placeMulti/placeSingle, strict weaponQueue &
@@ -7064,7 +7544,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     // 47A. Three Specialized Enclosed Storage Rooms (Granary & Cold Storage, Armory & Wardrobe Vault, Materials Warehouse)
     if (!hasArmoryWardrobeVault(s) && !ledger.vetoedKeys.has('armory_wardrobe_vault')) {
       const useStone = s.resources.stone >= 85;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22, 'storage_quarter');
       if (plot) {
         const cells = buildArmoryWardrobeVaultCells(plot, useStone);
         if (
@@ -7091,7 +7571,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
         (c.battery ?? 0) >= 1 &&
         power.demand + (STRUCTURES.cooler.powerUse ?? 110) <= 420 * (c.solar_panel ?? 0) &&
         s.resources.steel >= (STRUCTURES.cooler.cost.steel ?? 18) + steelReserve + totalDefenseSteelShield;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, 5, 4, 22, 'storage_quarter');
       if (plot) {
         const cells = buildGranaryColdStorageCells(plot, useStone, canCool);
         if (
@@ -7114,7 +7594,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
 
     if (s.day >= 12 && !hasMaterialsWarehouse(s) && !ledger.vetoedKeys.has('materials_warehouse')) {
       const useStone = s.resources.stone >= 105;
-      const plot = findSpaciousHallPlot(s, pol.radius, builder, 6, 5, 22);
+      const plot = findSpaciousHallPlot(s, pol.radius, builder, 6, 5, 22, 'storage_quarter');
       if (plot) {
         const cells = buildMaterialsWarehouseCells(plot, useStone);
         if (
@@ -7251,6 +7731,235 @@ export function stepCivilizationArchitect(s: GameState): boolean {
       }
     }
 
+    // -----------------------------------------------------------------------
+    // WAVE 48 TRACK 2 (48C) — Day 14+ Physical Alien Production & Power Facilities
+    // Automatically plans & builds real-cost xeno_lab, zero_point_gen, xeno_forge,
+    // synth_kitchen, android_cradle, and dream_dome inside the Industrial/Xeno
+    // & Civic Masterplan blocks once electricity/armory & Alien salvage/blueprints
+    // are unlocked and Component/Steel/Silver reserves allow — strictly NEVER
+    // blocking Modular Starship completion or defense readiness!
+    // -----------------------------------------------------------------------
+    if (
+      s.day >= ALIEN_FACILITY_AUTO_MIN_DAY &&
+      s.autopilot?.enabled === true &&
+      s.weather.type !== 'solar_flare' &&
+      wqSteelShield === 0 &&
+      !unarmed &&
+      !unarmored &&
+      !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+    ) {
+      const alienStatus = hasAlienSalvageOrTechUnlocked(s);
+      if (alienStatus.hasAccess) {
+        const pwrAlien = getColonyPowerBreakdown(s);
+        const headroomW = pwrAlien.totalGeneratedW - pwrAlien.demandW;
+        const needZeroPointFirst = (c.zero_point_gen ?? 0) === 0 && headroomW < 500;
+
+        type AlienFacilitySpec = {
+          key: string;
+          structure: StructureType;
+          requiresTech: 'electricity' | 'armory';
+          role: MasterplanDistrictId;
+          preferIndoors: boolean;
+          label: string;
+          why: string;
+        };
+
+        const baseAlienSpecs: AlienFacilitySpec[] = [
+          {
+            key: 'alien_xeno_lab',
+            structure: 'xeno_lab',
+            requiresTech: 'electricity',
+            role: 'industrial_xeno',
+            preferIndoors: true,
+            label: 'Xeno-Decoding Lab',
+            why: 'Recovered Alien salvage unlocked reverse-engineering; build a physical Xeno-Decoding Lab in the Industrial & Xeno Quarter.',
+          },
+          {
+            key: 'alien_zero_point_gen',
+            structure: 'zero_point_gen',
+            requiresTech: 'electricity',
+            role: 'industrial_xeno',
+            preferIndoors: false,
+            label: 'Zero-Point Reactor',
+            why: 'Install a clean +5,000W Zero-Point Reactor in the Industrial & Xeno Quarter to power all Alien facilities without fuel.',
+          },
+          {
+            key: 'alien_xeno_forge',
+            structure: 'xeno_forge',
+            requiresTech: 'armory',
+            role: 'industrial_xeno',
+            preferIndoors: true,
+            label: 'Xeno-Forge Foundry',
+            why: 'Construct a physical Xeno-Forge Foundry in the Industrial & Xeno Quarter to forge Alien weapons and exo-armor.',
+          },
+          {
+            key: 'alien_synth_kitchen',
+            structure: 'synth_kitchen',
+            requiresTech: 'electricity',
+            role: 'industrial_xeno',
+            preferIndoors: true,
+            label: 'Molecular Synth-Kitchen',
+            why: 'Construct a Molecular Synth-Kitchen to synthesize 14 high-nutrition meals from every 10 raw food.',
+          },
+          {
+            key: 'alien_android_cradle',
+            structure: 'android_cradle',
+            requiresTech: 'armory',
+            role: 'industrial_xeno',
+            preferIndoors: true,
+            label: 'Android Ascension Cradle',
+            why: 'Construct an Android Ascension Cradle in the Industrial & Xeno Quarter for Xeno-Android body ascension.',
+          },
+          {
+            key: 'alien_dream_dome',
+            structure: 'dream_dome',
+            requiresTech: 'electricity',
+            role: 'civic_square',
+            preferIndoors: false,
+            label: 'Holographic Dream-Dome',
+            why: 'Erect a Holographic Dream-Dome in Civic Square to elevate colony morale and cultural inspiration.',
+          },
+        ];
+
+        const orderedAlienSpecs = needZeroPointFirst
+          ? [
+              ...baseAlienSpecs.filter((sp) => sp.structure === 'zero_point_gen'),
+              ...baseAlienSpecs.filter((sp) => sp.structure !== 'zero_point_gen'),
+            ]
+          : baseAlienSpecs;
+
+        for (const spec of orderedAlienSpecs) {
+          if ((c[spec.structure] ?? 0) > 0 || ledger.vetoedKeys.has(spec.key)) continue;
+          if (!s.research.unlocked[spec.requiresTech]) continue;
+
+          const def = STRUCTURES[spec.structure];
+          const powerUse = def.powerUse ?? 0;
+          if (powerUse > 0 && pwrAlien.totalGeneratedW < pwrAlien.demandW + powerUse) {
+            continue;
+          }
+
+          const costSteel = def.cost.steel ?? 0;
+          const costSilver = def.cost.silver ?? 0;
+          const costComp = def.cost.component ?? 0;
+          if (
+            s.resources.steel < costSteel + steelReserve + totalDefenseSteelShield + 20 ||
+            (s.resources.silver ?? 0) < costSilver + 35 ||
+            (s.resources.component ?? 0) < costComp + 2
+          ) {
+            continue;
+          }
+
+          const site = findMasterplanFacilitySite(
+            s,
+            spec.structure,
+            spec.role,
+            pol.radius,
+            builder,
+            spec.preferIndoors
+          );
+          if (
+            site &&
+            placeSingle(
+              spec.key,
+              spec.structure,
+              site,
+              spec.label,
+              spec.why,
+              totalDefenseSteelShield + 20,
+              steelReserve,
+              false
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // WAVE 48 TRACK 2 (48D) — Outdoor Play Area Courtyard beside Schoolhouse (Day 10+)
+    // -----------------------------------------------------------------------
+    if (
+      s.autopilot?.enabled === true &&
+      hasChildrenSchoolhouse(s) &&
+      !(c.horseshoe_pin ?? 0) &&
+      !s.lanternLane &&
+      !ledger.vetoedKeys.has('schoolhouse_play_yard') &&
+      s.resources.wood >= woodReserve + 35
+    ) {
+      const playSite = findSchoolhousePlayYardSite(s, pol.radius, builder);
+      if (
+        playSite &&
+        placeSingle(
+          'schoolhouse_play_yard',
+          'horseshoe_pin',
+          playSite,
+          'Schoolhouse Outdoor Play Yard',
+          'Add an outdoor play courtyard beside the Children’s Schoolhouse & Playroom.'
+        )
+      ) {
+        return true;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // WAVE 48 TRACK 2 (48B) — Day 12+ Autonomous 2-Tile Masterplan Avenue Paving
+    // Bounded batches strictly shielded behind food, defense, & Starship reserves;
+    // real wood/stone costs via placeMulti, never overwriting crops/walls/structures!
+    // -----------------------------------------------------------------------
+    if (
+      s.day >= MASTERPLAN_AVENUE_PAVING_MIN_DAY &&
+      s.autopilot?.enabled === true &&
+      s.resources.meal >= Math.max(8, residents.length * 3) &&
+      (s.difficulty === 'chill' || (c.sandbag ?? 0) >= 2) &&
+      !(s.research.unlocked.starship && !getModularShipChecklist(s).hullComplete)
+    ) {
+      const masterplan = computeCityMasterplan(s);
+      const plannedAvenueTiles = findMasterplanAvenuePavingTiles(s, masterplan, 6).filter((pt) => {
+        const tile = s.tiles[pt.y]?.[pt.x];
+        return Boolean(
+          tile &&
+            !isBlueprintTileAvoided(s, pt.x, pt.y) &&
+            withinArea(s, tile, pol.radius)
+        );
+      });
+      if (plannedAvenueTiles.length > 0) {
+        const batchCells: Cell[] = plannedAvenueTiles.map((pt) => ({
+          x: pt.x,
+          y: pt.y,
+          structure: pt.structure,
+        }));
+        const isStoneBatch = batchCells.some((bc) => bc.structure === 'stone_floor');
+        const batchStoneCost = batchCells.reduce(
+          (sum, bc) => sum + (STRUCTURES[bc.structure].cost.stone ?? 0),
+          0
+        );
+        const batchWoodCost = batchCells.reduce(
+          (sum, bc) => sum + (STRUCTURES[bc.structure].cost.wood ?? 0),
+          0
+        );
+        const reservesOk =
+          (batchStoneCost === 0 || s.resources.stone >= batchStoneCost + 25) &&
+          (batchWoodCost === 0 || s.resources.wood >= batchWoodCost + woodReserve + 40);
+        if (reservesOk) {
+          const aveKey = `masterplan_ave_${batchCells[0].x}_${batchCells[0].y}_${batchCells[0].structure}`;
+          if (
+            placeMulti(
+              aveKey,
+              batchCells,
+              isStoneBatch ? 'Masterplan 2-Tile Stone Avenue' : 'Masterplan 2-Tile Timber Avenue',
+              `Paving ${batchCells.length} tile${batchCells.length > 1 ? 's' : ''} along the 2-tile Master City Grid boulevards.`,
+              0,
+              0,
+              isStoneBatch ? 25 : 0
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+
     // Resume Master Architect Road Paving on Day 12+ once storage rooms, furniture & layered defenses are in place!
     if (s.day >= 12) {
       const archAfter = assignMasterArchitect(s, ledger.acnState);
@@ -7372,7 +8081,7 @@ export function stepCivilizationArchitect(s: GameState): boolean {
     !rooms.some((r) => r.area >= 14)
   ) {
     const shape = EXPANSION_SHAPES.town_hall;
-    const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height);
+    const plot = findSpaciousHallPlot(s, pol.radius, builder, shape.width, shape.height, 18, 'civic_square');
     if (plot) {
       const useStone = s.resources.stone >= 110;
       const cells = buildDistrictHallCells(plot, 'town_hall', useStone ? 'stone_wall' : 'wood_wall');
@@ -8407,7 +9116,7 @@ function findQuarterAnchoredSite(
 ): Cell[] | null {
   if (action.kind === 'multi' && action.key === 'district_residential_estate_wing') {
     const wallType: 'stone_wall' | 'wood_wall' = s.research.unlocked.stonecutting ? 'stone_wall' : 'wood_wall';
-    const plot = findSpaciousHallPlot(s, radius, builder, 5, 5, 22);
+    const plot = findSpaciousHallPlot(s, radius, builder, 5, 5, 22, 'residential_row');
     if (!plot) return null;
     const wingCells = buildEstateWingCells(plot, wallType);
     return hasDistrictPathClearance(s, wingCells, radius, builder, true) ? wingCells : null;

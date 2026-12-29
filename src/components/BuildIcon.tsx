@@ -280,6 +280,112 @@ export const BuildIcon: React.FC<BuildIconProps> = ({ type, className = 'w-4 h-4
           <rect x="3.5" y="15.5" width="13" height="2.2" rx="0.8" fill="#475569" />
         </svg>
       );
+    case 'xeno_lab':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="13.5" width="15" height="3.8" rx="1.4" fill="#1e293b" stroke="#0891b2" strokeWidth="1.2" />
+          <rect x="4.5" y="3" width="11" height="10.5" rx="2.4" fill="#0f172a" stroke="#22d3ee" strokeWidth="1.3" />
+          <path d="M10 4.8L13 8.3L10 11.8L7 8.3L10 4.8Z" fill="#22d3ee" stroke="#a5f3fc" strokeWidth="0.9" />
+          <circle cx="10" cy="8.3" r="1.2" fill="#ecfeff" />
+          <line x1="5.5" y1="15.4" x2="9.2" y2="15.4" stroke="#38bdf8" strokeWidth="1.1" strokeLinecap="round" />
+          <circle cx="14.2" cy="15.4" r="1" fill="#2dd4bf" />
+        </svg>
+      );
+    case 'xeno_forge':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <path d="M3 12.2H17L15.4 16.5H4.6L3 12.2Z" fill="#3b0764" stroke="#a855f7" strokeWidth="1.3" strokeLinejoin="round" />
+          <rect x="5" y="7.8" width="10" height="4.4" rx="1.2" fill="#1e1b4b" stroke="#c084fc" strokeWidth="1.2" />
+          <path d="M10 3L12.6 7.5H7.4L10 3Z" fill="#e879f9" />
+          <path d="M4.2 5.2L6.8 7.5M15.8 5.2L13.2 7.5" stroke="#22d3ee" strokeWidth="1.3" strokeLinecap="round" />
+          <circle cx="10" cy="10" r="1.5" fill="#22d3ee" />
+        </svg>
+      );
+    case 'android_cradle':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="4" y="2.4" width="12" height="15.2" rx="4.2" fill="#0c4a6e" stroke="#38bdf8" strokeWidth="1.3" />
+          <ellipse cx="10" cy="6.2" rx="4.2" ry="1.2" stroke="#7dd3fc" strokeWidth="1" />
+          <ellipse cx="10" cy="13.8" rx="4.2" ry="1.2" stroke="#7dd3fc" strokeWidth="1" />
+          <circle cx="10" cy="6.8" r="2" fill="#e0f2fe" />
+          <path d="M7.2 13.4C7.2 11.1 8.4 9.8 10 9.8C11.6 9.8 12.8 11.1 12.8 13.4" stroke="#bae6fd" strokeWidth="1.6" strokeLinecap="round" />
+          <line x1="8.7" y1="6.8" x2="11.3" y2="6.8" stroke="#0284c7" strokeWidth="1.1" strokeLinecap="round" />
+        </svg>
+      );
+    case 'synth_kitchen':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.5" y="12.5" width="15" height="4.8" rx="1.4" fill="#134e4a" stroke="#14b8a6" strokeWidth="1.2" />
+          <path d="M5.2 4.2H8.4V7.2L9.6 11.4H4L5.2 7.2V4.2Z" fill="#0f766e" stroke="#5eead4" strokeWidth="1.1" strokeLinejoin="round" />
+          <path d="M11.6 4.2H14.8V7.2L16 11.4H10.4L11.6 7.2V4.2Z" fill="#0f766e" stroke="#2dd4bf" strokeWidth="1.1" strokeLinejoin="round" />
+          <circle cx="6.8" cy="9.4" r="1.1" fill="#ccfbf1" />
+          <circle cx="13.2" cy="9.4" r="1.1" fill="#fde047" />
+          <line x1="5" y1="14.9" x2="15" y2="14.9" stroke="#5eead4" strokeWidth="1.2" strokeLinecap="round" />
+        </svg>
+      );
+    case 'zero_point_gen':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.6" y="2.6" width="14.8" height="14.8" rx="3.2" fill="#0f172a" stroke="#06b6d4" strokeWidth="1.3" />
+          <ellipse cx="10" cy="10" rx="6.2" ry="2.7" transform="rotate(-32 10 10)" stroke="#38bdf8" strokeWidth="1.1" />
+          <ellipse cx="10" cy="10" rx="6.2" ry="2.7" transform="rotate(32 10 10)" stroke="#22d3ee" strokeWidth="1.1" />
+          <circle cx="10" cy="10" r="3" fill="#06b6d4" stroke="#a5f3fc" strokeWidth="0.9" />
+          <circle cx="10" cy="10" r="1.5" fill="#fde047" />
+        </svg>
+      );
+    case 'bio_alloy_wall':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="2.2" y="2.6" width="15.6" height="14.8" rx="2.2" fill="#0f766e" stroke="#134e4a" strokeWidth="1.4" />
+          <path d="M6.8 5.2L10 3.6L13.2 5.2V8.8L10 10.4L6.8 8.8V5.2Z" stroke="#5eead4" strokeWidth="1.1" />
+          <path d="M3.6 10.4L6.8 8.8L10 10.4V14L6.8 15.6L3.6 14V10.4Z" stroke="#2dd4bf" strokeWidth="1" />
+          <path d="M10 10.4L13.2 8.8L16.4 10.4V14L13.2 15.6L10 14V10.4Z" stroke="#2dd4bf" strokeWidth="1" />
+          <circle cx="10" cy="7" r="1.2" fill="#ccfbf1" />
+        </svg>
+      );
+    case 'dream_dome':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <path d="M3 13.5A7 7 0 0 1 17 13.5Z" fill="#4c1d95" stroke="#c084fc" strokeWidth="1.3" />
+          <path d="M5.5 11.4C7.2 9.4 9.2 10.6 11 8.8C12.4 7.4 13.8 8.6 14.8 10.8" stroke="#f5d0fe" strokeWidth="1.2" strokeLinecap="round" />
+          <circle cx="8" cy="8.2" r="1" fill="#fde047" />
+          <circle cx="12.6" cy="7.2" r="0.9" fill="#38bdf8" />
+          <rect x="2.4" y="13.5" width="15.2" height="3.2" rx="1.4" fill="#334155" stroke="#a855f7" strokeWidth="1.1" />
+        </svg>
+      );
+    case 'grav_pad':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <polygon points="6.2,2.8 13.8,2.8 17.2,6.2 17.2,13.8 13.8,17.2 6.2,17.2 2.8,13.8 2.8,6.2" fill="#0c4a6e" stroke="#38bdf8" strokeWidth="1.3" />
+          <circle cx="10" cy="10" r="4.2" stroke="#22d3ee" strokeWidth="1.1" strokeDasharray="2.2 1.6" />
+          <path d="M7.5 11.5L10 8.8L12.5 11.5" stroke="#bae6fd" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+          <path d="M8.2 8.2L10 6.3L11.8 8.2" stroke="#7dd3fc" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      );
+    case 'phase_gate':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3" y="3.2" width="3.2" height="13.6" rx="1" fill="#312e81" stroke="#818cf8" strokeWidth="1.2" />
+          <rect x="13.8" y="3.2" width="3.2" height="13.6" rx="1" fill="#312e81" stroke="#818cf8" strokeWidth="1.2" />
+          <path d="M4.6 3.5H15.4" stroke="#a5b4fc" strokeWidth="1.8" strokeLinecap="round" />
+          <ellipse cx="10" cy="10.2" rx="3.2" ry="4.6" fill="#0ea5e9" fillOpacity="0.35" stroke="#38bdf8" strokeWidth="1.2" />
+          <ellipse cx="10" cy="10.2" rx="1.5" ry="2.5" stroke="#e879f9" strokeWidth="1.1" />
+          <rect x="2.5" y="15.8" width="15" height="2" rx="0.9" fill="#475569" />
+        </svg>
+      );
+    case 'school_desk':
+      return (
+        <svg viewBox="0 0 20 20" className={className} fill="none">
+          <rect x="3.5" y="2.4" width="13" height="6.2" rx="1.2" fill="#1e293b" stroke="#f59e0b" strokeWidth="1.2" />
+          <line x1="5.5" y1="4.8" x2="11" y2="4.8" stroke="#fef3c7" strokeWidth="1.1" strokeLinecap="round" />
+          <line x1="5.5" y1="6.8" x2="9.2" y2="6.8" stroke="#93c5fd" strokeWidth="1.1" strokeLinecap="round" />
+          <rect x="2.5" y="9.8" width="15" height="4.2" rx="1.3" fill="#b47133" stroke="#451a03" strokeWidth="1.2" />
+          <rect x="4.5" y="14" width="2" height="3.6" rx="0.7" fill="#78350f" />
+          <rect x="13.5" y="14" width="2" height="3.6" rx="0.7" fill="#78350f" />
+          <rect x="11.6" y="10.6" width="2.4" height="2.4" rx="0.5" fill="#38bdf8" />
+          <rect x="8.4" y="10.6" width="2.4" height="2.4" rx="0.5" fill="#f43f5e" />
+        </svg>
+      );
     default:
       return (
         <svg viewBox="0 0 20 20" className={className} fill="none">

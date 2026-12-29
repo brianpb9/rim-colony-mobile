@@ -47,6 +47,7 @@ import {
   getModularShipChecklist,
   getWatermillOutput,
   getWindTurbineOutput,
+  getAlienPhysicalGridSummary,
   getWorkshopLinkBonus,
   hasNearbyVitalsMonitor,
   hasSunLampNear,
@@ -56,11 +57,34 @@ import {
   launchStatus,
   refuelPowerGenerator,
   repairBrokenMachine,
+  runAndroidCradleAscension,
+  runSynthKitchenBatch,
+  runXenoForgeCraft,
   sculptArtAtBench,
   smeltSlagAtSmelter,
   synthesizeMedicineAtDrugLab,
   togglePowerSwitch,
 } from '../game/engine';
+import {
+  ALIEN_BLUEPRINT_CATALOG,
+  ALIEN_BLUEPRINT_IDS,
+  ALIEN_EQUIPMENT_IDS,
+  ALIEN_EQUIPMENT_STATS,
+  ALIEN_SALVAGE_CATALOG,
+  ALIEN_SALVAGE_IDS,
+  MAX_ANDROIDS,
+  createAlienTechAscensionState,
+  deserializeAlienTechAscension,
+  evaluateAndroidIdeoligionReaction,
+  getAlienAscensionModifiers,
+  type AlienBlueprintId,
+  type AlienEquipmentId,
+  type AlienSalvageId,
+  type AlienTechAscensionState,
+  type IdeoligionReactionStance,
+  type MaterialCost as AlienMaterialCost,
+  type SalvageCost,
+} from '../game/systems/alienTechAscension';
 import {
   ARCHITECTURE_EPOCHS,
   UPGRADE_COSTS,
@@ -170,6 +194,7 @@ export type PowerContextStructureType =
   | 'watermill_generator'
   | 'geothermal_generator'
   | 'vanometric_cell'
+  | 'zero_point_gen'
   | 'power_switch'
   | 'solar_panel'
   | 'battery';
@@ -181,6 +206,7 @@ const POWER_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set<PowerContextStruct
   'watermill_generator',
   'geothermal_generator',
   'vanometric_cell',
+  'zero_point_gen',
   'power_switch',
   'solar_panel',
   'battery',
@@ -192,6 +218,7 @@ const BREAKABLE_POWER_GENERATORS: ReadonlySet<string> = new Set<PowerContextStru
   'wind_turbine',
   'watermill_generator',
   'geothermal_generator',
+  'zero_point_gen',
 ]);
 
 const POWER_FALLBACK_TITLES: Record<PowerContextStructureType, string> = {
@@ -201,6 +228,7 @@ const POWER_FALLBACK_TITLES: Record<PowerContextStructureType, string> = {
   watermill_generator: 'Watermill Generator',
   geothermal_generator: 'Geothermal Generator',
   vanometric_cell: 'Vanometric Power Cell',
+  zero_point_gen: 'Zero-Point Reactor',
   power_switch: 'Power Switch',
   solar_panel: 'Solar Panel',
   battery: 'Power Battery',
@@ -222,6 +250,15 @@ const MACHINE_CONTEXT_STRUCTURES: ReadonlySet<string> = new Set<StructureType>([
   'drug_lab',
   'art_bench',
   'sun_lamp',
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
+  'bio_alloy_wall',
+  'dream_dome',
+  'grav_pad',
+  'phase_gate',
+  'school_desk',
 ]);
 
 const WORKSHOP_LINK_RECEIVERS: ReadonlySet<string> = new Set<StructureType>([
@@ -240,6 +277,10 @@ const WORKSHOP_LINK_RECEIVERS: ReadonlySet<string> = new Set<StructureType>([
   'drug_lab',
   'art_bench',
   'stove',
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
 ]);
 
 const WORKSHOP_LINK_RADIUS = 5;
@@ -1674,6 +1715,7 @@ function resolveWave36GridPowered(state: GameState): { gridPowered: boolean; sol
       'watermill_generator',
       'geothermal_generator',
       'vanometric_cell',
+      'zero_point_gen',
     ]);
     for (let y = 0; y < (state?.height ?? 0); y++) {
       const row = state.tiles[y];
@@ -2745,6 +2787,21 @@ export function buildTileContextViewModel(
             ? 'Solar Flare'
             : 'Generating';
       specialtyBadge = '1,000W Archotech Relic · Never Breaks';
+    } else if (structureType === 'zero_point_gen') {
+      maxWatts = 5000;
+      liveWatts = operational && !solarFlare ? 5000 : 0;
+      wattageLabel = formatSignedWatts(liveWatts);
+      operational = operational && !solarFlare;
+      statusBadge = brokenDown
+        ? 'Broken Down'
+        : markedForDeconstruct
+          ? 'Deconstructing'
+          : burning
+            ? 'Offline'
+            : solarFlare
+              ? 'Solar Flare'
+              : 'Generating';
+      specialtyBadge = '+5,000W Clean Alien Power · 0 Fuel Required';
     } else if (structureType === 'power_switch') {
       const switchOff = st.switchOff === true;
       const loadShedActive = isColonyLoadShedActive(state);
@@ -2894,7 +2951,10 @@ export function buildTileContextViewModel(
     const powerTag =
       structureType === 'sun_lamp'
         ? 'Electric (350W Daytime)'
-        : structureType === 'drug_lab' || structureType === 'art_bench'
+        : structureType === 'drug_lab' ||
+            structureType === 'art_bench' ||
+            structureType === 'bio_alloy_wall' ||
+            structureType === 'school_desk'
           ? '0W Non-Electric'
           : electric
             ? `Electric (${powerDrawW}W)`
@@ -2966,7 +3026,7 @@ export function buildTileContextViewModel(
     let researchSpeedMultiplier = rawBonus.researchSpeedMultiplier;
 
     if (structureType === 'multi_analyzer' && operational && !solarFlare && canQueryEngine) {
-      // Check if an operational Research Desk within link radius benefits from this Multi-Analyzer
+      // Check if an operational Research Desk or Xeno-Decoding Lab within link radius benefits from this Multi-Analyzer
       outer: for (let ry = Math.max(0, ty - WORKSHOP_LINK_RADIUS); ry <= Math.min(state.height - 1, ty + WORKSHOP_LINK_RADIUS); ry++) {
         const row = state.tiles[ry];
         if (!row) continue;
@@ -2975,7 +3035,7 @@ export function buildTileContextViewModel(
           if (Math.hypot(rx - tx, ry - ty) > WORKSHOP_LINK_RADIUS + 1e-6) continue;
           const rt = row[rx];
           if (
-            rt?.structure?.type === 'research_bench' &&
+            (rt?.structure?.type === 'research_bench' || rt?.structure?.type === 'xeno_lab') &&
             rt.structure.hp > 0 &&
             !rt.fire &&
             rt.designation !== 'deconstruct' &&
@@ -2990,14 +3050,22 @@ export function buildTileContextViewModel(
     }
 
     let linkBonusLabel: string | null = null;
-    if (multiAnalyzerLinked) {
+    if (structureType === 'xeno_lab') {
+      if (multiAnalyzerLinked && toolCabinetCount > 0) {
+        linkBonusLabel = `Multi-Analyzer Linked (+20% Research) · Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
+      } else if (multiAnalyzerLinked) {
+        linkBonusLabel = 'Multi-Analyzer Linked (+20% Research)';
+      } else {
+        linkBonusLabel = `Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
+      }
+    } else if (multiAnalyzerLinked) {
       linkBonusLabel = 'Multi-Analyzer Linked (+20% Research)';
     } else if (structureType === 'multi_analyzer') {
       linkBonusLabel = brokenDown
         ? 'Research Link Offline (Broken Down)'
         : !gridPowered
           ? 'Research Link Offline (Unpowered)'
-          : 'Place within 5 tiles of Research Desk (+20% Research)';
+          : 'Place within 5 tiles of Research Desk or Xeno-Decoding Lab (+20% Research)';
     } else if (structureType === 'tool_cabinet') {
       let linkedWorkshops = 0;
       if (operational) {
@@ -3025,7 +3093,15 @@ export function buildTileContextViewModel(
         linkedWorkshops > 0
           ? `Tool Cabinets: ${Math.min(2, toolCabinetCount + 1)}/2 (+${Math.min(24, (toolCabinetCount + 1) * 12)}% Work · ${linkedWorkshops} ${linkedWorkshops === 1 ? 'Workshop' : 'Workshops'})`
           : `Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
-    } else if (structureType === 'sun_lamp' || structureType === 'deep_drill') {
+    } else if (
+      structureType === 'sun_lamp' ||
+      structureType === 'deep_drill' ||
+      structureType === 'bio_alloy_wall' ||
+      structureType === 'dream_dome' ||
+      structureType === 'grav_pad' ||
+      structureType === 'phase_gate' ||
+      structureType === 'school_desk'
+    ) {
       linkBonusLabel = null;
     } else {
       linkBonusLabel = `Tool Cabinets: ${toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`;
@@ -3507,6 +3583,8 @@ const WAVE42_RESIDENTIAL_STRUCTURES: ReadonlySet<string> = new Set([
   'cooler',
   'passive_cooler',
   'vent',
+  'dream_dome',
+  'school_desk',
 ]);
 
 const WAVE42_INDUSTRIAL_STRUCTURES: ReadonlySet<string> = new Set([
@@ -3535,6 +3613,9 @@ const WAVE42_INDUSTRIAL_STRUCTURES: ReadonlySet<string> = new Set([
   'battery',
   'power_switch',
   'vanometric_cell',
+  'zero_point_gen',
+  'xeno_forge',
+  'synth_kitchen',
 ]);
 
 const WAVE42_BIOTECH_STRUCTURES: ReadonlySet<string> = new Set([
@@ -3554,6 +3635,10 @@ const WAVE42_BIOTECH_STRUCTURES: ReadonlySet<string> = new Set([
   'ship_engine',
   'ship_ai_core',
   'ship_casket',
+  'xeno_lab',
+  'android_cradle',
+  'grav_pad',
+  'phase_gate',
 ]);
 
 const WAVE42_BASTION_STRUCTURES: ReadonlySet<string> = new Set([
@@ -3561,6 +3646,7 @@ const WAVE42_BASTION_STRUCTURES: ReadonlySet<string> = new Set([
   'stone_wall',
   'steel_wall',
   'plasteel_wall',
+  'bio_alloy_wall',
   'door',
   'autodoor',
   'sandbag',
@@ -3796,10 +3882,11 @@ function buildWave42TacticalSnapshot(state: GameState): {
         stType === 'wood_wall' ||
         stType === 'stone_wall' ||
         stType === 'steel_wall' ||
-        stType === 'plasteel_wall'
+        stType === 'plasteel_wall' ||
+        stType === 'bio_alloy_wall'
       ) {
         const material: WallMaterialKind =
-          stType === 'plasteel_wall'
+          stType === 'plasteel_wall' || stType === 'bio_alloy_wall'
             ? 'plasteel'
             : stType === 'steel_wall' || isReinforcedSteelCitadelWall(st)
               ? 'steel'
@@ -4331,6 +4418,1378 @@ export function buildWave42TileFortificationAction(
   };
 }
 
+// ============================================================================
+// Wave 48 Track 4 — 1-Tap Alien Production, Power, Citadel & Schoolhouse UI
+// ============================================================================
+
+export type Wave48AlienTileStructureType =
+  | 'xeno_lab'
+  | 'xeno_forge'
+  | 'android_cradle'
+  | 'synth_kitchen'
+  | 'zero_point_gen'
+  | 'bio_alloy_wall'
+  | 'dream_dome'
+  | 'grav_pad'
+  | 'phase_gate'
+  | 'school_desk';
+
+export const WAVE48_ALIEN_TILE_STRUCTURE_TYPES: readonly Wave48AlienTileStructureType[] = [
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
+  'zero_point_gen',
+  'bio_alloy_wall',
+  'dream_dome',
+  'grav_pad',
+  'phase_gate',
+  'school_desk',
+] as const;
+
+const WAVE48_ALIEN_TILE_TYPE_SET: ReadonlySet<string> = new Set<Wave48AlienTileStructureType>(
+  WAVE48_ALIEN_TILE_STRUCTURE_TYPES
+);
+
+export const WAVE48_STUDY_SLATES_SILVER_COST = 10;
+export const WAVE48_STUDY_SLATES_SCHOOLING_GAIN = 12;
+export const WAVE48_SYNTH_KITCHEN_RAW_FOOD_COST = 10;
+export const WAVE48_SYNTH_KITCHEN_MEAL_OUTPUT = 14;
+export const WAVE48_ZERO_POINT_WATTS = 5000;
+export const WAVE48_BIO_ALLOY_REGEN_HP_PER_SEC = 3;
+export const WAVE48_BIO_ALLOY_COVER_PCT = 75;
+
+const WAVE48_FORGE_DISPLAY_ORDER: readonly AlienEquipmentId[] = [
+  'phase_lance_rifle',
+  'plasma_edge_glaive',
+  'singularity_arc_cannon',
+  'adaptive_phase_exo_armor',
+] as const;
+
+const WAVE48_CHILD_FALLBACK_NAMES: readonly string[] = [
+  'Sora',
+  'Mina',
+  'Taro',
+  'Lina',
+  'Kael',
+  'Nora',
+  'Ewan',
+  'Yuna',
+  'Bram',
+  'Cleo',
+  'Oren',
+  'Tessa',
+] as const;
+
+export type Wave48TileTarget = Tile | { x: number; y: number } | null | undefined;
+
+export interface Wave48SalvageVaultItemView {
+  id: AlienSalvageId;
+  name: string;
+  count: number;
+}
+
+export interface Wave48XenoLabView {
+  powerDrawW: number;
+  salvageVault: Wave48SalvageVaultItemView[];
+  totalSalvageCount: number;
+  unlockedBlueprintCount: number;
+  totalBlueprintCount: number;
+  activeDecoding: {
+    blueprintName: string;
+    scientistName: string;
+    progressDays: number;
+    durationDays: number;
+    progressPct: number;
+    eurekaCount: number;
+    glitchCount: number;
+    statusLabel: string;
+  } | null;
+  decodingStatusLabel: string;
+  toolCabinetCount: number;
+  workSpeedBonusPct: number;
+  multiAnalyzerLinked: boolean;
+  researchSpeedBonusPct: number;
+  linkSummaryLabel: string;
+}
+
+export interface Wave48ForgeItemView {
+  itemId: AlienEquipmentId;
+  name: string;
+  categoryLabel: 'Alien Weapon' | 'Alien Exo-Armor';
+  statsLabel: string;
+  craftedCount: number;
+  unlocked: boolean;
+  costLabel: string;
+  canCraft: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave48XenoForgeView {
+  powerDrawW: number;
+  totalForgedCount: number;
+  items: Wave48ForgeItemView[];
+}
+
+export interface Wave48AndroidCandidateView {
+  colonistId: string;
+  colonistName: string;
+  creedLabel: string;
+  creedReactionLabel: string;
+  stance: IdeoligionReactionStance;
+  moraleDelta: number;
+  canAscend: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave48AndroidCradleView {
+  powerDrawW: number;
+  chassisUnlocked: boolean;
+  costLabel: string;
+  ascendedCount: number;
+  maxAndroids: number;
+  ascendedNames: string[];
+  candidates: Wave48AndroidCandidateView[];
+}
+
+export interface Wave48SynthKitchenView {
+  powerDrawW: number;
+  rawFoodAvailable: number;
+  rawFoodCost: number;
+  mealsStock: number;
+  mealsProduced: number;
+  actionLabel: string;
+  canRun: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave48ZeroPointGenView {
+  liveWatts: number;
+  ratedWatts: number;
+  wattageHeadline: string;
+  fuelRequirementLabel: string;
+  operationalReactors: number;
+  builtReactors: number;
+  totalZeroPointPowerW: number;
+  colonyGeneratedW: number;
+  colonyDemandW: number;
+  colonyNetSurplusW: number;
+  gridSummaryLabel: string;
+}
+
+export interface Wave48BioAlloyWallView {
+  hp: number;
+  maxHp: number;
+  hpPct: number;
+  regenRateHpPerSec: number;
+  regenActive: boolean;
+  regenPausedByFire: boolean;
+  regenStatusLabel: string;
+  combatCoverPct: number;
+  coverLabel: string;
+  insulationNote: string;
+  colonyBioAlloyWallCount: number;
+}
+
+export interface Wave48AlienCivPerkView {
+  structureType: 'dream_dome' | 'grav_pad' | 'phase_gate';
+  powerDrawW: number;
+  perkTitle: string;
+  perkStatusBadge: string;
+  perkSummary: string;
+  perkMetrics: string[];
+  activeUnits: number;
+  builtUnits: number;
+}
+
+export interface Wave48SchoolChildView {
+  id: string;
+  name: string;
+  stageLabel: 'Infant' | 'Child' | 'Apprentice' | 'Young Adult';
+  daysToAdult: number;
+  schoolingPct: number;
+  summaryLabel: string;
+  activityLabel: string;
+  traitLabel: string;
+}
+
+export interface Wave48SchoolhouseView {
+  indoors: boolean;
+  shelterBadge: 'Indoor Sheltered' | 'Outdoors (Build Walls & Door)';
+  shelterNote: string;
+  schoolDeskCount: number;
+  children: Wave48SchoolChildView[];
+  silverAvailable: number;
+  supplySlatesCostSilver: number;
+  supplySlatesGainPct: number;
+  supplySlatesLabel: string;
+  canSupplySlates: boolean;
+  supplySlatesDisabledReason: string | null;
+}
+
+export interface Wave48AlienTileViewModel {
+  tx: number;
+  ty: number;
+  structureType: Wave48AlienTileStructureType;
+  title: string;
+  electric: boolean;
+  powerDrawW: number;
+  powerGenW: number;
+  gridPowered: boolean;
+  solarFlare: boolean;
+  brokenDown: boolean;
+  operational: boolean;
+  statusLabel: string;
+  xenoLab: Wave48XenoLabView | null;
+  xenoForge: Wave48XenoForgeView | null;
+  androidCradle: Wave48AndroidCradleView | null;
+  synthKitchen: Wave48SynthKitchenView | null;
+  zeroPointGen: Wave48ZeroPointGenView | null;
+  bioAlloyWall: Wave48BioAlloyWallView | null;
+  civilizationPerk: Wave48AlienCivPerkView | null;
+  schoolhouse: Wave48SchoolhouseView | null;
+}
+
+export type Wave48AlienTileAction =
+  | { kind: 'craft_alien_equipment'; itemId: AlienEquipmentId }
+  | { kind: 'ascend_android'; colonistId: string }
+  | { kind: 'synth_kitchen_batch' }
+  | { kind: 'supply_study_slates' };
+
+export interface Wave48AlienTileActionResult {
+  ok: boolean;
+  actionKind: Wave48AlienTileAction['kind'];
+  structureType: Wave48AlienTileStructureType | null;
+  message: string;
+  mealsProduced?: number;
+  rawFoodSpent?: number;
+  itemId?: AlienEquipmentId;
+  craftedCount?: number;
+  colonistId?: string;
+  colonistName?: string;
+  silverSpent?: number;
+  schoolingGainPct?: number;
+  affectedChildrenCount?: number;
+  missingMaterials?: AlienMaterialCost;
+  missingSalvage?: SalvageCost;
+}
+
+type Wave48AugmentedState = GameState & {
+  livingExpansion?: {
+    alienAscension?: unknown;
+    dynastyInnov?: unknown;
+    ideoligion?: {
+      colonyCreed?: string;
+    };
+    [key: string]: unknown;
+  };
+  wave46AlienAscension?: unknown;
+  wave43DynastyInnov?: unknown;
+  dynastyInnov?: unknown;
+  ideoligion?: {
+    colonyCreed?: string;
+  };
+};
+
+function sanitizeWave48PlainText(raw: unknown, fallback: string, maxLen = 40): string {
+  const str = typeof raw === 'string' ? raw : '';
+  const cleaned = str.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned ? cleaned.slice(0, maxLen) : fallback;
+}
+
+function hashWave48String(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function resolveWave48Tile(state: GameState, target: Wave48TileTarget): Tile | null {
+  if (!isValidGrid(state) || !target || typeof target !== 'object') return null;
+  const tx = target.x;
+  const ty = target.y;
+  if (!Number.isInteger(tx) || !Number.isInteger(ty)) return null;
+  if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) return null;
+  return state.tiles[ty]?.[tx] ?? null;
+}
+
+function decodeWave48AlienStateReadOnly(state: GameState): AlienTechAscensionState {
+  const fallbackDay = Math.max(1, Math.floor(state?.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(state?.mapSeed ?? 4804));
+  const aug = state as Wave48AugmentedState;
+  const raw = aug?.livingExpansion?.alienAscension ?? aug?.wave46AlienAscension;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && 'p' in parsed && parsed.p !== undefined) {
+        const inner = typeof parsed.p === 'string' ? parsed.p : JSON.stringify(parsed.p);
+        return deserializeAlienTechAscension(inner);
+      }
+      return deserializeAlienTechAscension(raw);
+    } catch {
+      return createAlienTechAscensionState(fallbackSeed, fallbackDay);
+    }
+  }
+
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      try {
+        const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+        const decoded = deserializeAlienTechAscension(inner);
+        if (typeof obj.d === 'number' && Number.isFinite(obj.d)) {
+          decoded.day = Math.max(decoded.day, Math.floor(obj.d));
+        }
+        return decoded;
+      } catch {
+        return createAlienTechAscensionState(fallbackSeed, fallbackDay);
+      }
+    }
+    if (Array.isArray(obj.sv)) {
+      try {
+        return deserializeAlienTechAscension(JSON.stringify(obj));
+      } catch {
+        return createAlienTechAscensionState(fallbackSeed, fallbackDay);
+      }
+    }
+    if (obj.salvage && typeof obj.salvage === 'object' && Array.isArray(obj.unlockedTechs)) {
+      const full = obj as Partial<AlienTechAscensionState>;
+      const seed =
+        typeof full.seed === 'number' && Number.isFinite(full.seed) ? full.seed >>> 0 : fallbackSeed;
+      const day =
+        typeof full.day === 'number' && Number.isFinite(full.day)
+          ? Math.max(1, Math.floor(full.day))
+          : fallbackDay;
+      const clone = createAlienTechAscensionState(seed, day);
+      for (const sid of ALIEN_SALVAGE_IDS) {
+        clone.salvage[sid] = Math.max(0, Math.floor(Number(full.salvage?.[sid]) || 0));
+      }
+      const seen = new Set<AlienBlueprintId>();
+      for (const id of full.unlockedTechs ?? []) {
+        if (id in ALIEN_BLUEPRINT_CATALOG && !seen.has(id)) {
+          seen.add(id);
+          clone.unlockedTechs.push(id);
+        }
+      }
+      if (full.activeDecoding && full.activeDecoding.blueprintId in ALIEN_BLUEPRINT_CATALOG) {
+        clone.activeDecoding = {
+          blueprintId: full.activeDecoding.blueprintId,
+          startedDay: Math.max(1, Math.floor(full.activeDecoding.startedDay || day)),
+          durationDays: Math.max(1, Math.floor(full.activeDecoding.durationDays || 2)),
+          progressDays: Math.max(0, Number(full.activeDecoding.progressDays) || 0),
+          scientistName: sanitizeWave48PlainText(full.activeDecoding.scientistName, 'Lead Scientist', 24),
+          eurekaCount: Math.max(0, Math.floor(full.activeDecoding.eurekaCount || 0)),
+          glitchCount: Math.max(0, Math.floor(full.activeDecoding.glitchCount || 0)),
+        };
+      }
+      for (const eqId of ALIEN_EQUIPMENT_IDS) {
+        clone.craftedEquipment[eqId] = Math.max(0, Math.floor(Number(full.craftedEquipment?.[eqId]) || 0));
+      }
+      if (Array.isArray(full.androids)) {
+        clone.androids = full.androids.slice(0, MAX_ANDROIDS).map((a) => ({
+          colonistId: String(a.colonistId ?? 'col'),
+          colonistName: sanitizeWave48PlainText(a.colonistName, 'Colonist', 24),
+          ascendedDay: Math.max(1, Math.floor(a.ascendedDay || day)),
+          bleedingImmunity: true,
+          minSafeTempC: -70,
+          maxSafeTempC: 80,
+          workEfficiencyBonusPct: 28,
+          combatEfficiencyBonusPct: 28,
+          immuneToInfection: true,
+          ideoligionStance: a.ideoligionStance ?? 'pragmatic',
+          moraleImpact: Math.floor(Number(a.moraleImpact) || 0),
+        }));
+      }
+      return clone;
+    }
+  }
+
+  return createAlienTechAscensionState(fallbackSeed, fallbackDay);
+}
+
+function formatWave48AlienCost(
+  materials: Readonly<AlienMaterialCost>,
+  salvage: Readonly<SalvageCost>
+): string {
+  const parts: string[] = [];
+  if ((materials.steel ?? 0) > 0) parts.push(`${materials.steel} Steel`);
+  if ((materials.silver ?? 0) > 0) parts.push(`${materials.silver} Silver`);
+  if ((materials.component ?? 0) > 0) {
+    parts.push(`${materials.component} ${materials.component === 1 ? 'Component' : 'Components'}`);
+  }
+  for (const sid of ALIEN_SALVAGE_IDS) {
+    const qty = salvage[sid] ?? 0;
+    if (qty > 0) {
+      parts.push(`${qty} ${ALIEN_SALVAGE_CATALOG[sid].name}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(', ') : 'None';
+}
+
+function computeWave48AlienShortfallLabel(
+  state: GameState,
+  alien: Readonly<AlienTechAscensionState>,
+  materials: Readonly<AlienMaterialCost>,
+  salvage: Readonly<SalvageCost>
+): string | null {
+  const missing: string[] = [];
+  const haveSteel = Math.max(0, Math.floor(state.resources?.steel ?? 0));
+  const haveSilver = Math.max(0, Math.floor(state.resources?.silver ?? 0));
+  const haveComp = Math.max(0, Math.floor(state.resources?.component ?? 0));
+
+  const needSteel = Math.max(0, Math.floor(materials.steel ?? 0));
+  const needSilver = Math.max(0, Math.floor(materials.silver ?? 0));
+  const needComp = Math.max(0, Math.floor(materials.component ?? 0));
+
+  if (haveSteel < needSteel) missing.push(`${needSteel - haveSteel} Steel`);
+  if (haveSilver < needSilver) missing.push(`${needSilver - haveSilver} Silver`);
+  if (haveComp < needComp) {
+    const diff = needComp - haveComp;
+    missing.push(`${diff} ${diff === 1 ? 'Component' : 'Components'}`);
+  }
+  for (const sid of ALIEN_SALVAGE_IDS) {
+    const need = Math.max(0, Math.floor(salvage[sid] ?? 0));
+    const have = Math.max(0, Math.floor(alien.salvage[sid] ?? 0));
+    if (have < need) {
+      missing.push(`${need - have} ${ALIEN_SALVAGE_CATALOG[sid].name}`);
+    }
+  }
+
+  return missing.length > 0 ? `Need ${missing.join(', ')}` : null;
+}
+
+function formatWave48EquipmentStats(itemId: AlienEquipmentId): string {
+  const stats = ALIEN_EQUIPMENT_STATS[itemId];
+  if (stats.kind === 'armor') {
+    return `${Math.round(stats.sharpArmor * 100)}% Sharp · 0% Slow · +${stats.shieldRegenPerSec} Shield/s`;
+  }
+  const apPct = Math.round(stats.armorPenetration * 100);
+  const burstText = stats.burstCount > 1 ? ` ×${stats.burstCount}` : '';
+  const empText = stats.empDisruption >= 0.5 ? ' · EMP' : '';
+  return `${stats.damage} dmg${burstText} · ${apPct}% AP · Range ${stats.range}${empText}`;
+}
+
+function readWave48ColonyCreed(state: GameState): string {
+  const aug = state as Wave48AugmentedState;
+  const beliefObj = state.beliefs as
+    | { creed?: string; ethos?: string; name?: string; tradition?: string }
+    | undefined;
+  return (
+    aug.livingExpansion?.ideoligion?.colonyCreed ??
+    aug.ideoligion?.colonyCreed ??
+    beliefObj?.creed ??
+    beliefObj?.ethos ??
+    beliefObj?.tradition ??
+    beliefObj?.name ??
+    'pragmatic'
+  );
+}
+
+function resolveWave48ChildStageLabel(
+  rawStage: unknown,
+  schoolingPct: number
+): 'Infant' | 'Child' | 'Apprentice' | 'Young Adult' {
+  if (rawStage === 3 || rawStage === 'young_adult' || rawStage === 'Young Adult') {
+    return 'Young Adult';
+  }
+  if (rawStage === 2 || rawStage === 'apprentice' || rawStage === 'Apprentice') {
+    return 'Apprentice';
+  }
+  if (rawStage === 1 || rawStage === 'child' || rawStage === 'Child') {
+    return 'Child';
+  }
+  if (rawStage === 0 || rawStage === 'infant' || rawStage === 'Infant') {
+    return 'Infant';
+  }
+  if (schoolingPct >= 100) return 'Young Adult';
+  if (schoolingPct >= 55) return 'Apprentice';
+  if (schoolingPct >= 20) return 'Child';
+  return 'Infant';
+}
+
+function resolveWave48ChildActivityLabel(rawActivity: unknown, indoors: boolean): string {
+  if (rawActivity === 3 || rawActivity === 'schooling_desk') {
+    return indoors ? 'Studying at indoor desk' : 'Studying at school desk';
+  }
+  if (rawActivity === 1 || rawActivity === 'shadowing_mentor') {
+    return indoors ? 'Mentor study indoors' : 'Shadowing mentor';
+  }
+  if (rawActivity === 2 || rawActivity === 'light_errands') {
+    return indoors ? 'Sorting classroom slates' : 'Helping with light errands';
+  }
+  return indoors ? 'Playing & studying indoors' : 'Playing in courtyard';
+}
+
+function resolveWave48ChildDisplayName(rawName: unknown, childId: string): string {
+  const cleaned = sanitizeWave48PlainText(rawName, '', 24);
+  if (cleaned && !/^apprentice\s*\d*$/i.test(cleaned) && !/^child\s*\d*$/i.test(cleaned)) {
+    return cleaned;
+  }
+  const idx = hashWave48String(childId) % WAVE48_CHILD_FALLBACK_NAMES.length;
+  return WAVE48_CHILD_FALLBACK_NAMES[idx];
+}
+
+function readWave48DynastyObjectReadOnly(state: GameState): Record<string, unknown> | null {
+  const aug = state as Wave48AugmentedState;
+  let raw = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov ?? aug.dynastyInnov;
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    if (!raw.trim().startsWith('{')) return null;
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  return raw as Record<string, unknown>;
+}
+
+function readWave48SchoolChildrenReadOnly(
+  state: GameState,
+  indoors: boolean
+): Wave48SchoolChildView[] {
+  const out: Wave48SchoolChildView[] = [];
+  const seenIds = new Set<string>();
+  const currentDay = Math.max(1, Math.floor(state.day ?? 1));
+  const dynObj = readWave48DynastyObjectReadOnly(state);
+
+  const rawList = Array.isArray(dynObj?.c)
+    ? (dynObj.c as unknown[])
+    : Array.isArray(dynObj?.children)
+      ? (dynObj.children as unknown[])
+      : [];
+
+  for (let i = 0; i < rawList.length; i += 1) {
+    const entry = rawList[i];
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    const stageRaw = rec.st ?? rec.stage ?? rec.growthStage;
+    const graduated =
+      rec.graduatedToAdult === true ||
+      rec.graduated === true ||
+      Boolean(rec.ad) ||
+      Boolean(rec.ap) ||
+      String(stageRaw ?? '').toLowerCase() === 'adult';
+    if (graduated) continue;
+
+    const id = String(rec.id ?? rec.i ?? `child-${i}`);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const rawSchool = Number(rec.sc ?? rec.schoolingPct ?? rec.schooling ?? rec.progressPct ?? 0);
+    const schoolingPct = Math.max(
+      0,
+      Math.min(
+        100,
+        Math.round(Number.isFinite(rawSchool) ? (rawSchool > 0 && rawSchool <= 1 ? rawSchool * 100 : rawSchool) : 0)
+      )
+    );
+    const stageLabel = resolveWave48ChildStageLabel(stageRaw, schoolingPct);
+    const explicitDays = Number(rec.daysToAdult ?? rec.growthDaysRemaining ?? rec.daysRemaining ?? rec.dta ?? Number.NaN);
+    const birthDay = Number(rec.bd ?? rec.birthDay ?? Number.NaN);
+    let daysToAdult: number;
+    if (Number.isFinite(explicitDays)) {
+      daysToAdult = Math.max(0, Math.round(explicitDays));
+    } else if (Number.isFinite(birthDay)) {
+      const ageDays = Math.max(0, currentDay - Math.floor(birthDay));
+      daysToAdult = Math.max(0, 8 - ageDays);
+    } else {
+      daysToAdult =
+        stageLabel === 'Infant'
+          ? 6
+          : stageLabel === 'Child'
+            ? Math.max(1, Math.round(6 - (schoolingPct / 100) * 3))
+            : stageLabel === 'Apprentice'
+              ? Math.max(1, Math.round(3 - (schoolingPct / 100) * 2))
+              : 1;
+    }
+
+    const name = resolveWave48ChildDisplayName(rec.n ?? rec.name, id);
+    const traitLabel = sanitizeWave48PlainText(rec.tr ?? rec.inheritedTrait ?? rec.trait, 'Curious', 24);
+    const activityLabel = resolveWave48ChildActivityLabel(rec.ac ?? rec.activity, indoors);
+
+    out.push({
+      id,
+      name,
+      stageLabel,
+      daysToAdult,
+      schoolingPct,
+      summaryLabel: `${name} · ${stageLabel} · ${daysToAdult}d to adult`,
+      activityLabel,
+      traitLabel,
+    });
+  }
+
+  for (const pawn of state.pawns ?? []) {
+    if (!pawn || pawn.faction !== 'colony' || pawn.dead || !pawn.isYouth) continue;
+    if (seenIds.has(pawn.id)) continue;
+    seenIds.add(pawn.id);
+    const name = resolveWave48ChildDisplayName(pawn.name, pawn.id);
+    const schoolingPct = Math.max(
+      0,
+      Math.min(100, Math.round(((pawn.skills?.intellectual ?? 0) / 10) * 100))
+    );
+    const stageLabel = resolveWave48ChildStageLabel(undefined, schoolingPct);
+    const daysToAdult = Math.max(1, Math.round(4 - (schoolingPct / 100) * 3));
+    out.push({
+      id: pawn.id,
+      name,
+      stageLabel,
+      daysToAdult,
+      schoolingPct,
+      summaryLabel: `${name} · ${stageLabel} · ${daysToAdult}d to adult`,
+      activityLabel: indoors ? 'Studying & playing indoors' : 'Studying at school desk',
+      traitLabel: 'Youth Apprentice',
+    });
+  }
+
+  return out;
+}
+
+/**
+ * Pure zero-mutation Wave 48 Alien Production, Power, Citadel Wall & Children's
+ * Schoolhouse Tile Inspector view-model builder.
+ * Supports all 10 Wave 48 physical structures and never mutates `state`.
+ */
+export function buildWave48AlienTileViewModel(
+  state: GameState,
+  tileTarget: Wave48TileTarget
+): Wave48AlienTileViewModel | null {
+  const tile = resolveWave48Tile(state, tileTarget);
+  if (!tile || !tile.structure) return null;
+  const st = tile.structure;
+  const rawType = st.type as string;
+  if (!WAVE48_ALIEN_TILE_TYPE_SET.has(rawType)) return null;
+
+  const structureType = rawType as Wave48AlienTileStructureType;
+  const def = STRUCTURES[structureType];
+  const title = def?.name ?? 'Alien Facility';
+  const electric = isElectricMachineStructure(structureType);
+  const powerDrawW = Math.max(0, Math.round(def?.powerDraw ?? 0));
+  const powerGenW = Math.max(0, Math.round(def?.powerGen ?? 0));
+  const brokenDown = st.brokenDown === true;
+  const burning = (tile.fire ?? 0) > 0;
+  const markedForDeconstruct = tile.designation === 'deconstruct';
+  const hp = Math.max(0, Math.ceil(st.hp ?? def?.maxHp ?? 100));
+  const maxHp = Math.max(1, Math.round(st.maxHp ?? def?.maxHp ?? 100));
+  const campaignLocked = Boolean(state.gameOver || state.victory);
+  const solarFlare = state.weather?.type === 'solar_flare';
+
+  const canQueryEngine = Boolean(state.weather && state.shipLaunch);
+  const gridSummary = canQueryEngine ? getAlienPhysicalGridSummary(state) : null;
+  const gridPowered = gridSummary ? gridSummary.gridPowered : false;
+  const operational =
+    hp > 0 &&
+    !brokenDown &&
+    !burning &&
+    !markedForDeconstruct &&
+    (powerGenW > 0 ? !solarFlare : !electric || (gridPowered && !solarFlare));
+
+  const statusLabel = brokenDown
+    ? 'Broken Down'
+    : markedForDeconstruct
+      ? 'Deconstructing'
+      : burning
+        ? 'On Fire'
+        : solarFlare && (electric || powerGenW > 0)
+          ? 'Solar Flare Offline'
+          : powerGenW > 0
+            ? 'Generating +5,000W'
+            : electric
+              ? gridPowered
+                ? 'Powered'
+                : 'Unpowered'
+              : 'Operational';
+
+  const alien = decodeWave48AlienStateReadOnly(state);
+  const alienMods = getAlienAscensionModifiers(alien, 'spacer');
+
+  let xenoLab: Wave48XenoLabView | null = null;
+  let xenoForge: Wave48XenoForgeView | null = null;
+  let androidCradle: Wave48AndroidCradleView | null = null;
+  let synthKitchen: Wave48SynthKitchenView | null = null;
+  let zeroPointGen: Wave48ZeroPointGenView | null = null;
+  let bioAlloyWall: Wave48BioAlloyWallView | null = null;
+  let civilizationPerk: Wave48AlienCivPerkView | null = null;
+  let schoolhouse: Wave48SchoolhouseView | null = null;
+
+  if (structureType === 'xeno_lab') {
+    const salvageVault: Wave48SalvageVaultItemView[] = ALIEN_SALVAGE_IDS.map((id) => ({
+      id,
+      name: ALIEN_SALVAGE_CATALOG[id].name,
+      count: Math.max(0, Math.floor(alien.salvage[id] ?? 0)),
+    }));
+    const totalSalvageCount = salvageVault.reduce((sum, item) => sum + item.count, 0);
+    const linkBonus = canQueryEngine
+      ? getWorkshopLinkBonus(state, tile.x, tile.y)
+      : {
+          toolCabinetCount: 0,
+          workSpeedMultiplier: 1.0,
+          multiAnalyzerLinked: false,
+          researchSpeedMultiplier: 1.0,
+        };
+    const workSpeedBonusPct = Math.max(0, Math.round((linkBonus.workSpeedMultiplier - 1) * 100));
+    const researchSpeedBonusPct = linkBonus.multiAnalyzerLinked ? 20 : 0;
+
+    let activeDecoding: Wave48XenoLabView['activeDecoding'] = null;
+    if (alien.activeDecoding) {
+      const activeDef = ALIEN_BLUEPRINT_CATALOG[alien.activeDecoding.blueprintId];
+      const dur = Math.max(1, alien.activeDecoding.durationDays);
+      const prog = Math.max(0, Math.min(dur, alien.activeDecoding.progressDays));
+      const pct = Math.min(100, Math.round((prog / dur) * 100));
+      activeDecoding = {
+        blueprintName: activeDef?.name ?? 'Alien Blueprint',
+        scientistName: alien.activeDecoding.scientistName,
+        progressDays: Number(prog.toFixed(1)),
+        durationDays: dur,
+        progressPct: pct,
+        eurekaCount: alien.activeDecoding.eurekaCount,
+        glitchCount: alien.activeDecoding.glitchCount,
+        statusLabel: `Decoding ${activeDef?.name ?? 'Alien Blueprint'} (${prog.toFixed(1)}/${dur}d · ${pct}%)`,
+      };
+    }
+
+    const linkParts: string[] = [
+      `Tool Cabinets: ${linkBonus.toolCabinetCount}/2 (+${workSpeedBonusPct}% Work)`,
+      linkBonus.multiAnalyzerLinked
+        ? 'Multi-Analyzer Linked (+20% Research)'
+        : 'Multi-Analyzer: Not Linked',
+    ];
+
+    xenoLab = {
+      powerDrawW: powerDrawW || 300,
+      salvageVault,
+      totalSalvageCount,
+      unlockedBlueprintCount: alien.unlockedTechs.length,
+      totalBlueprintCount: ALIEN_BLUEPRINT_IDS.length,
+      activeDecoding,
+      decodingStatusLabel: activeDecoding
+        ? activeDecoding.statusLabel
+        : totalSalvageCount > 0
+          ? `Idle — ${totalSalvageCount} Alien Salvage ready for decoding (${alien.unlockedTechs.length}/${ALIEN_BLUEPRINT_IDS.length} decoded)`
+          : `Idle — Raid rival vaults on Day 10+ to recover Alien Salvage (${alien.unlockedTechs.length}/${ALIEN_BLUEPRINT_IDS.length} decoded)`,
+      toolCabinetCount: linkBonus.toolCabinetCount,
+      workSpeedBonusPct,
+      multiAnalyzerLinked: linkBonus.multiAnalyzerLinked,
+      researchSpeedBonusPct,
+      linkSummaryLabel: linkParts.join(' · '),
+    };
+  } else if (structureType === 'xeno_forge') {
+    const baseBlockReason = campaignLocked
+      ? 'Campaign ended'
+      : brokenDown
+        ? 'Broken down (needs 1 Component)'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : solarFlare
+              ? 'Offline during Solar Flare'
+              : !gridPowered
+                ? `Requires grid power (${powerDrawW || 420}W)`
+                : null;
+
+    const items: Wave48ForgeItemView[] = WAVE48_FORGE_DISPLAY_ORDER.map((itemId) => {
+      const bp = ALIEN_BLUEPRINT_CATALOG[itemId];
+      const unlocked = alien.unlockedTechs.includes(itemId);
+      const shortfallLabel = computeWave48AlienShortfallLabel(
+        state,
+        alien,
+        bp.buildMaterials,
+        bp.buildSalvage
+      );
+      const disabledReason =
+        baseBlockReason ??
+        (!unlocked ? `Decode ${bp.name} in Xeno-Decoding Lab first` : shortfallLabel);
+      return {
+        itemId,
+        name: bp.name,
+        categoryLabel: itemId === 'adaptive_phase_exo_armor' ? 'Alien Exo-Armor' : 'Alien Weapon',
+        statsLabel: formatWave48EquipmentStats(itemId),
+        craftedCount: Math.max(0, Math.floor(alien.craftedEquipment[itemId] ?? 0)),
+        unlocked,
+        costLabel: formatWave48AlienCost(bp.buildMaterials, bp.buildSalvage),
+        canCraft: disabledReason === null,
+        disabledReason,
+      };
+    });
+
+    xenoForge = {
+      powerDrawW: powerDrawW || 420,
+      totalForgedCount: items.reduce((sum, item) => sum + item.craftedCount, 0),
+      items,
+    };
+  } else if (structureType === 'android_cradle') {
+    const chassisBp = ALIEN_BLUEPRINT_CATALOG.xeno_android_chassis;
+    const chassisUnlocked = alien.unlockedTechs.includes('xeno_android_chassis');
+    const ascendedIds = new Set(alien.androids.map((a) => a.colonistId));
+    const atCapacity = alien.androids.length >= MAX_ANDROIDS;
+    const shortfallLabel = computeWave48AlienShortfallLabel(
+      state,
+      alien,
+      chassisBp.buildMaterials,
+      chassisBp.buildSalvage
+    );
+    const baseBlockReason = campaignLocked
+      ? 'Campaign ended'
+      : brokenDown
+        ? 'Broken down (needs 1 Component)'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : solarFlare
+              ? 'Offline during Solar Flare'
+              : !gridPowered
+                ? `Requires grid power (${powerDrawW || 480}W)`
+                : !chassisUnlocked
+                  ? 'Decode Xeno-Android Chassis in Xeno-Decoding Lab first'
+                  : atCapacity
+                    ? `Android roster full (${MAX_ANDROIDS}/${MAX_ANDROIDS})`
+                    : shortfallLabel;
+
+    const colonyCreed = readWave48ColonyCreed(state);
+    const eligiblePawns = (state.pawns ?? [])
+      .filter((p) => p && p.faction === 'colony' && !p.dead && !p.isYouth && !ascendedIds.has(p.id))
+      .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+
+    const candidates: Wave48AndroidCandidateView[] = eligiblePawns.map((pawn) => {
+      const cleanName = sanitizeWave48PlainText(pawn.name, 'Colonist', 24);
+      const reaction = evaluateAndroidIdeoligionReaction(colonyCreed, cleanName);
+      const moraleSign = reaction.colonyMoraleDelta >= 0 ? '+' : '';
+      return {
+        colonistId: pawn.id,
+        colonistName: cleanName,
+        creedLabel: reaction.creedLabel,
+        creedReactionLabel: `${reaction.creedLabel} (${moraleSign}${reaction.colonyMoraleDelta} morale)`,
+        stance: reaction.stance,
+        moraleDelta: reaction.colonyMoraleDelta,
+        canAscend: baseBlockReason === null,
+        disabledReason: baseBlockReason,
+      };
+    });
+
+    androidCradle = {
+      powerDrawW: powerDrawW || 480,
+      chassisUnlocked,
+      costLabel: formatWave48AlienCost(chassisBp.buildMaterials, chassisBp.buildSalvage),
+      ascendedCount: alien.androids.length,
+      maxAndroids: MAX_ANDROIDS,
+      ascendedNames: alien.androids.map((a) => sanitizeWave48PlainText(a.colonistName, 'Colonist', 24)),
+      candidates,
+    };
+  } else if (structureType === 'synth_kitchen') {
+    const rawFoodAvailable = Math.max(0, Math.floor(state.resources?.raw_food ?? 0));
+    const mealsStock = Math.max(0, Math.floor(state.resources?.meal ?? 0));
+    const disabledReason = campaignLocked
+      ? 'Campaign ended'
+      : brokenDown
+        ? 'Broken down (needs 1 Component)'
+        : markedForDeconstruct
+          ? 'Marked for deconstruction'
+          : burning
+            ? 'Extinguish fire first'
+            : solarFlare
+              ? 'Offline during Solar Flare'
+              : !gridPowered
+                ? `Requires grid power (${powerDrawW || 260}W)`
+                : rawFoodAvailable < WAVE48_SYNTH_KITCHEN_RAW_FOOD_COST
+                  ? `Need ${WAVE48_SYNTH_KITCHEN_RAW_FOOD_COST} Raw Food (have ${rawFoodAvailable})`
+                  : null;
+
+    synthKitchen = {
+      powerDrawW: powerDrawW || 260,
+      rawFoodAvailable,
+      rawFoodCost: WAVE48_SYNTH_KITCHEN_RAW_FOOD_COST,
+      mealsStock,
+      mealsProduced: WAVE48_SYNTH_KITCHEN_MEAL_OUTPUT,
+      actionLabel: `Synthesize ${WAVE48_SYNTH_KITCHEN_MEAL_OUTPUT} Meals (-${WAVE48_SYNTH_KITCHEN_RAW_FOOD_COST} Raw Food)`,
+      canRun: disabledReason === null,
+      disabledReason,
+    };
+  } else if (structureType === 'zero_point_gen') {
+    const liveWatts = operational && !solarFlare ? WAVE48_ZERO_POINT_WATTS : 0;
+    const bd = canQueryEngine ? getColonyPowerBreakdown(state) : null;
+    const colonyGeneratedW = bd ? Math.round(bd.totalGeneratedW) : liveWatts;
+    const colonyDemandW = bd ? Math.round(bd.demandW) : 0;
+    const colonyNetSurplusW = colonyGeneratedW - colonyDemandW;
+    const operationalReactors = gridSummary ? gridSummary.zeroPointGen.operational : operational ? 1 : 0;
+    const builtReactors = gridSummary ? gridSummary.zeroPointGen.built : 1;
+    const totalZeroPointPowerW = gridSummary ? gridSummary.zeroPointPowerW : liveWatts;
+    const surplusText =
+      colonyNetSurplusW >= 0
+        ? `Surplus +${formatWattsInt(colonyNetSurplusW)}W`
+        : `Deficit -${formatWattsInt(colonyNetSurplusW)}W`;
+
+    zeroPointGen = {
+      liveWatts,
+      ratedWatts: WAVE48_ZERO_POINT_WATTS,
+      wattageHeadline: `+${formatWattsInt(WAVE48_ZERO_POINT_WATTS)}W Clean Alien Power`,
+      fuelRequirementLabel: '0 Fuel required · Continuous Day & Night',
+      operationalReactors,
+      builtReactors,
+      totalZeroPointPowerW,
+      colonyGeneratedW,
+      colonyDemandW,
+      colonyNetSurplusW,
+      gridSummaryLabel: solarFlare
+        ? 'Grid offline during Solar Flare'
+        : `${surplusText} · Load ${formatWattsInt(colonyDemandW)}W / Output ${formatWattsInt(colonyGeneratedW)}W`,
+    };
+  } else if (structureType === 'bio_alloy_wall') {
+    const hpPct = Math.max(0, Math.min(100, Math.round((hp / maxHp) * 100)));
+    const regenActive = hp > 0 && hp < maxHp && !burning;
+    const regenStatusLabel = burning
+      ? 'Regeneration paused while burning (extinguish fire to resume)'
+      : hp < maxHp
+        ? `Self-Healing Active (+${WAVE48_BIO_ALLOY_REGEN_HP_PER_SEC} HP/s)`
+        : `Full Integrity (+${WAVE48_BIO_ALLOY_REGEN_HP_PER_SEC} HP/s ready when damaged)`;
+
+    bioAlloyWall = {
+      hp,
+      maxHp,
+      hpPct,
+      regenRateHpPerSec: WAVE48_BIO_ALLOY_REGEN_HP_PER_SEC,
+      regenActive,
+      regenPausedByFire: burning,
+      regenStatusLabel,
+      combatCoverPct: WAVE48_BIO_ALLOY_COVER_PCT,
+      coverLabel: `${WAVE48_BIO_ALLOY_COVER_PCT}% Combat Cover`,
+      insulationNote: 'Encloses fireproof insulated rooms (95%+ insulation, 0W non-electric, never breaks down).',
+      colonyBioAlloyWallCount: gridSummary ? gridSummary.bioAlloyWallCount : 1,
+    };
+  } else if (
+    structureType === 'dream_dome' ||
+    structureType === 'grav_pad' ||
+    structureType === 'phase_gate'
+  ) {
+    const isOnline = operational && gridPowered && !solarFlare;
+    if (structureType === 'dream_dome') {
+      const moraleBonus = Math.max(8, alienMods.colonyMoodBonus);
+      const joyBonus = Math.max(25, alienMods.recreationBonusPct);
+      civilizationPerk = {
+        structureType,
+        powerDrawW: powerDrawW || 320,
+        perkTitle: 'Morale Aurora Pavilion',
+        perkStatusBadge: isOnline ? 'Morale Aurora Active' : 'Aurora Offline',
+        perkSummary:
+          'Projects soothing holographic starscapes across the colony, elevating recreation joy and daily morale.',
+        perkMetrics: [`+${moraleBonus} Colony Morale`, `+${joyBonus}% Recreation Joy`, '320W Power Draw'],
+        activeUnits: gridSummary ? gridSummary.dreamDome.operational : isOnline ? 1 : 0,
+        builtUnits: gridSummary ? gridSummary.dreamDome.built : 1,
+      };
+    } else if (structureType === 'grav_pad') {
+      const raidSpd = Math.max(22, alienMods.raidSpeedBonusPct);
+      const caravanSpd = Math.max(25, alienMods.caravanSpeedBonusPct);
+      civilizationPerk = {
+        structureType,
+        powerDrawW: powerDrawW || 250,
+        perkTitle: 'Rapid Skimmer Launchpad',
+        perkStatusBadge: isOnline ? 'Rapid Skimmer Launch Ready' : 'Launchpad Offline',
+        perkSummary:
+          'Stages hovering anti-grav skimmers for faster frontier caravans, expeditions, and strike launches.',
+        perkMetrics: [`+${raidSpd}% Strike Launch Speed`, `+${caravanSpd}% Caravan Speed`, '250W Power Draw'],
+        activeUnits: gridSummary ? gridSummary.gravPad.operational : isOnline ? 1 : 0,
+        builtUnits: gridSummary ? gridSummary.gravPad.built : 1,
+      };
+    } else {
+      const logCap = Math.max(30, alienMods.logisticsCapacityBonusPct);
+      const raidSpd = Math.max(32, alienMods.raidSpeedBonusPct);
+      civilizationPerk = {
+        structureType,
+        powerDrawW: powerDrawW || 400,
+        perkTitle: 'Instant Logistics Phase-Relay',
+        perkStatusBadge: isOnline ? 'Instant Logistics Online' : 'Relay Offline',
+        perkSummary:
+          'Opens a short-hop spatial aperture for instant colony logistics and rapid expedition deployment.',
+        perkMetrics: [`+${logCap}% Instant Logistics`, `+${raidSpd}% Expedition Reach`, '400W Power Draw'],
+        activeUnits: gridSummary ? gridSummary.phaseGate.operational : isOnline ? 1 : 0,
+        builtUnits: gridSummary ? gridSummary.phaseGate.built : 1,
+      };
+    }
+  } else if (structureType === 'school_desk') {
+    let indoors = false;
+    try {
+      indoors = isTileIndoors(state, tile.x, tile.y);
+    } catch {
+      indoors = false;
+    }
+    const children = readWave48SchoolChildrenReadOnly(state, indoors);
+    const eligibleToStudyCount = children.filter((c) => c.schoolingPct < 100).length;
+    const silverAvailable = Math.max(0, Math.floor(state.resources?.silver ?? 0));
+    const silverShortfall = Math.max(0, WAVE48_STUDY_SLATES_SILVER_COST - silverAvailable);
+    const supplySlatesDisabledReason = campaignLocked
+      ? 'Campaign ended'
+      : markedForDeconstruct
+        ? 'Marked for deconstruction'
+        : burning
+          ? 'Extinguish fire first'
+          : children.length === 0
+            ? 'No colony children enrolled yet'
+            : eligibleToStudyCount === 0
+              ? 'All enrolled children reached 100% schooling'
+              : silverShortfall > 0
+                ? `Need ${WAVE48_STUDY_SLATES_SILVER_COST} Silver (short ${silverShortfall} Silver)`
+                : null;
+
+    schoolhouse = {
+      indoors,
+      shelterBadge: indoors ? 'Indoor Sheltered' : 'Outdoors (Build Walls & Door)',
+      shelterNote: indoors
+        ? "Enclosed Indoor Children's Schoolhouse & Playroom — children study and play safely indoors in any weather."
+        : "Currently outdoors — enclose with walls and a door to shelter children in an Indoor Schoolhouse & Playroom.",
+      schoolDeskCount: gridSummary ? gridSummary.schoolDeskCount : 1,
+      children,
+      silverAvailable,
+      supplySlatesCostSilver: WAVE48_STUDY_SLATES_SILVER_COST,
+      supplySlatesGainPct: WAVE48_STUDY_SLATES_SCHOOLING_GAIN,
+      supplySlatesLabel: `Supply Study Slates (-${WAVE48_STUDY_SLATES_SILVER_COST} Silver → +${WAVE48_STUDY_SLATES_SCHOOLING_GAIN}% Schooling)`,
+      canSupplySlates: supplySlatesDisabledReason === null,
+      supplySlatesDisabledReason,
+    };
+  }
+
+  return {
+    tx: tile.x,
+    ty: tile.y,
+    structureType,
+    title,
+    electric,
+    powerDrawW,
+    powerGenW,
+    gridPowered,
+    solarFlare,
+    brokenDown,
+    operational,
+    statusLabel,
+    xenoLab,
+    xenoForge,
+    androidCradle,
+    synthKitchen,
+    zeroPointGen,
+    bioAlloyWall,
+    civilizationPerk,
+    schoolhouse,
+  };
+}
+
+/**
+ * Atomic, strictly paid zero-freebie executor for Wave 48 Alien Production &
+ * Children's Schoolhouse 1-tap tile actions:
+ * - `craft_alien_equipment`: validates operational `xeno_forge` -> delegates to `runXenoForgeCraft`
+ * - `ascend_android`: validates operational `android_cradle` -> delegates to `runAndroidCradleAscension`
+ * - `synth_kitchen_batch`: validates operational `synth_kitchen` -> delegates to `runSynthKitchenBatch`
+ * - `supply_study_slates`: validates operational `school_desk` + >=10 Silver + enrolled child -> deducts 10 Silver & boosts schooling +12%
+ * Strictly zero state mutation on shortfall or invalid state.
+ */
+export function executeWave48AlienTileAction(
+  state: GameState,
+  tileTarget: Wave48TileTarget,
+  action: Wave48AlienTileAction
+): Wave48AlienTileActionResult {
+  const tile = resolveWave48Tile(state, tileTarget);
+  if (!tile || !tile.structure) {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType: null,
+      message: 'Selected structure tile is unavailable.',
+    };
+  }
+
+  const rawType = tile.structure.type as string;
+  const structureType = WAVE48_ALIEN_TILE_TYPE_SET.has(rawType)
+    ? (rawType as Wave48AlienTileStructureType)
+    : null;
+
+  if (state.gameOver || state.victory) {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      message: 'Campaign has ended.',
+    };
+  }
+
+  if (tile.designation === 'deconstruct') {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      message: 'Cancel deconstruction before operating this structure.',
+    };
+  }
+
+  if ((tile.fire ?? 0) > 0) {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      message: 'Extinguish fire before operating this structure.',
+    };
+  }
+
+  if ((tile.structure.hp ?? 0) <= 0) {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      message: 'Structure is destroyed.',
+    };
+  }
+
+  if (action.kind === 'synth_kitchen_batch') {
+    if (structureType !== 'synth_kitchen') {
+      return {
+        ok: false,
+        actionKind: action.kind,
+        structureType,
+        message: 'Select a Molecular Synth-Kitchen to synthesize meals.',
+      };
+    }
+    if (tile.structure.brokenDown) {
+      return {
+        ok: false,
+        actionKind: action.kind,
+        structureType,
+        message: 'Molecular Synth-Kitchen is broken down (needs 1 Component to repair).',
+      };
+    }
+    const res = runSynthKitchenBatch(state);
+    return {
+      ok: res.ok,
+      actionKind: action.kind,
+      structureType,
+      mealsProduced: res.mealsProduced,
+      rawFoodSpent: res.rawFoodSpent,
+      message: res.reason,
+    };
+  }
+
+  if (action.kind === 'craft_alien_equipment') {
+    if (structureType !== 'xeno_forge') {
+      return {
+        ok: false,
+        actionKind: action.kind,
+        structureType,
+        itemId: action.itemId,
+        message: 'Select a Xeno-Forge Foundry to craft Alien Arsenal gear.',
+      };
+    }
+    if (tile.structure.brokenDown) {
+      return {
+        ok: false,
+        actionKind: action.kind,
+        structureType,
+        itemId: action.itemId,
+        message: 'Xeno-Forge Foundry is broken down (needs 1 Component to repair).',
+      };
+    }
+    const res = runXenoForgeCraft(state, action.itemId);
+    return {
+      ok: res.ok,
+      actionKind: action.kind,
+      structureType,
+      itemId: res.itemId,
+      craftedCount: res.craftedCount,
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+      message: res.reason,
+    };
+  }
+
+  if (action.kind === 'ascend_android') {
+    if (structureType !== 'android_cradle') {
+      return {
+        ok: false,
+        actionKind: action.kind,
+        structureType,
+        colonistId: action.colonistId,
+        message: 'Select an Android Ascension Cradle to perform Xeno-Android Ascension.',
+      };
+    }
+    if (tile.structure.brokenDown) {
+      return {
+        ok: false,
+        actionKind: action.kind,
+        structureType,
+        colonistId: action.colonistId,
+        message: 'Android Ascension Cradle is broken down (needs 1 Component to repair).',
+      };
+    }
+    const res = runAndroidCradleAscension(state, action.colonistId);
+    return {
+      ok: res.ok,
+      actionKind: action.kind,
+      structureType,
+      colonistId: res.colonistId,
+      colonistName: res.colonistName,
+      missingMaterials: res.missingMaterials,
+      missingSalvage: res.missingSalvage,
+      message: res.reason,
+    };
+  }
+
+  // action.kind === 'supply_study_slates'
+  if (structureType !== 'school_desk') {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      silverSpent: 0,
+      schoolingGainPct: 0,
+      affectedChildrenCount: 0,
+      message: "Select a Children's School & Play Desk to supply Study Slates.",
+    };
+  }
+
+  let indoors = false;
+  try {
+    indoors = isTileIndoors(state, tile.x, tile.y);
+  } catch {
+    indoors = false;
+  }
+  const enrolled = readWave48SchoolChildrenReadOnly(state, indoors);
+  const eligible = enrolled.filter((c) => c.schoolingPct < 100);
+  if (enrolled.length === 0) {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      silverSpent: 0,
+      schoolingGainPct: 0,
+      affectedChildrenCount: 0,
+      message: 'No colony children are currently enrolled in schooling.',
+    };
+  }
+  if (eligible.length === 0) {
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      silverSpent: 0,
+      schoolingGainPct: 0,
+      affectedChildrenCount: 0,
+      message: 'All enrolled colony children have already reached 100% schooling.',
+    };
+  }
+
+  const silverAvail = Math.max(0, Math.floor(state.resources?.silver ?? 0));
+  if (silverAvail < WAVE48_STUDY_SLATES_SILVER_COST) {
+    const shortSilver = WAVE48_STUDY_SLATES_SILVER_COST - silverAvail;
+    return {
+      ok: false,
+      actionKind: action.kind,
+      structureType,
+      silverSpent: 0,
+      schoolingGainPct: 0,
+      affectedChildrenCount: 0,
+      message: `Insufficient Silver for Study Slates (need ${WAVE48_STUDY_SLATES_SILVER_COST} Silver, short ${shortSilver} Silver).`,
+    };
+  }
+
+  // Atomic deduction after all guards succeed
+  state.resources.silver = Math.max(0, silverAvail - WAVE48_STUDY_SLATES_SILVER_COST);
+
+  const aug = state as Wave48AugmentedState;
+  let affected = 0;
+  const boostedNames: string[] = [];
+
+  const applyGainToDynastyObj = (obj: Record<string, unknown>): number => {
+    let count = 0;
+    const list = Array.isArray(obj.c)
+      ? (obj.c as Array<Record<string, unknown>>)
+      : Array.isArray(obj.children)
+        ? (obj.children as Array<Record<string, unknown>>)
+        : [];
+    for (let i = 0; i < list.length; i += 1) {
+      const rec = list[i];
+      if (!rec || typeof rec !== 'object') continue;
+      const stageRaw = rec.st ?? rec.stage ?? rec.growthStage;
+      const graduated =
+        rec.graduatedToAdult === true ||
+        rec.graduated === true ||
+        Boolean(rec.ad) ||
+        Boolean(rec.ap) ||
+        String(stageRaw ?? '').toLowerCase() === 'adult';
+      if (graduated) continue;
+      const curRaw = Number(rec.sc ?? rec.schoolingPct ?? rec.schooling ?? 0);
+      const curPct = Math.max(0, Math.min(100, Math.round(Number.isFinite(curRaw) ? curRaw : 0)));
+      if (curPct >= 100) continue;
+      const nextPct = Math.min(100, curPct + WAVE48_STUDY_SLATES_SCHOOLING_GAIN);
+      if ('sc' in rec || Array.isArray(obj.c)) {
+        rec.sc = nextPct;
+        rec.st = nextPct >= 100 ? 3 : nextPct >= 55 ? 2 : nextPct >= 20 ? 1 : 0;
+      }
+      if ('schoolingPct' in rec) {
+        rec.schoolingPct = nextPct;
+      } else if ('schooling' in rec) {
+        rec.schooling = nextPct;
+      }
+      const id = String(rec.id ?? rec.i ?? `child-${i}`);
+      boostedNames.push(resolveWave48ChildDisplayName(rec.n ?? rec.name, id));
+      count += 1;
+    }
+    return count;
+  };
+
+  const rawPrimary = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov ?? aug.dynastyInnov;
+  if (typeof rawPrimary === 'string' && rawPrimary.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(rawPrimary) as Record<string, unknown>;
+      affected = applyGainToDynastyObj(parsed);
+      const serialized = JSON.stringify(parsed);
+      if (aug.livingExpansion && 'dynastyInnov' in aug.livingExpansion) {
+        aug.livingExpansion.dynastyInnov = serialized;
+      }
+      if (aug.wave43DynastyInnov !== undefined) {
+        aug.wave43DynastyInnov = serialized;
+      }
+    } catch {
+      affected = 0;
+    }
+  } else if (rawPrimary && typeof rawPrimary === 'object') {
+    affected = applyGainToDynastyObj(rawPrimary as Record<string, unknown>);
+    if (
+      aug.wave43DynastyInnov &&
+      typeof aug.wave43DynastyInnov === 'object' &&
+      aug.wave43DynastyInnov !== rawPrimary
+    ) {
+      applyGainToDynastyObj(aug.wave43DynastyInnov as Record<string, unknown>);
+    }
+  }
+
+  if (affected === 0) {
+    for (const pawn of state.pawns ?? []) {
+      if (!pawn || pawn.faction !== 'colony' || pawn.dead || !pawn.isYouth) continue;
+      const curSkill = Math.max(0, Math.floor(pawn.skills?.intellectual ?? 0));
+      if (curSkill >= 10) continue;
+      pawn.skills.intellectual = Math.min(20, curSkill + 1);
+      boostedNames.push(resolveWave48ChildDisplayName(pawn.name, pawn.id));
+      affected += 1;
+    }
+  }
+
+  const namesSummary =
+    boostedNames.length > 0 ? boostedNames.slice(0, 3).join(', ') : 'colony children';
+  const detail = `Supplied Study Slates at the Schoolhouse (-${WAVE48_STUDY_SLATES_SILVER_COST} Silver, +${WAVE48_STUDY_SLATES_SCHOOLING_GAIN}% schooling for ${namesSummary}).`;
+  appendWave42Chronicle(state, 'Schoolhouse Study Slates', detail, tile.x, tile.y);
+
+  return {
+    ok: true,
+    actionKind: action.kind,
+    structureType,
+    silverSpent: WAVE48_STUDY_SLATES_SILVER_COST,
+    schoolingGainPct: WAVE48_STUDY_SLATES_SCHOOLING_GAIN,
+    affectedChildrenCount: affected,
+    message: `Supplied Study Slates (-${WAVE48_STUDY_SLATES_SILVER_COST} Silver → +${WAVE48_STUDY_SLATES_SCHOOLING_GAIN}% Schooling for ${namesSummary}).`,
+  };
+}
+
 export interface TileContextCardProps {
   state: GameState;
   tx: number;
@@ -4448,7 +5907,40 @@ export function TileContextCard({
     state.weather?.type,
   ]);
 
+  const livingExpansionWave48 = (state as unknown as Wave48AugmentedState)?.livingExpansion;
+
+  const wave48Vm = useMemo(() => {
+    if (!vm) return null;
+    return buildWave48AlienTileViewModel(state, state.tiles?.[ty]?.[tx]);
+  }, [
+    state,
+    vm,
+    tx,
+    ty,
+    actionTick,
+    state.gridVersion,
+    inspectedStruct?.type,
+    inspectedStruct?.hp,
+    inspectedStruct?.brokenDown,
+    livingExpansionWave48?.alienAscension,
+    livingExpansionWave48?.dynastyInnov,
+    state.resources.steel,
+    state.resources.silver,
+    state.resources.component,
+    state.resources.raw_food,
+    state.resources.meal,
+    state.pawns?.length,
+    state.weather?.type,
+  ]);
+
   if (!vm) return null;
+
+  const handleWave48Action = (action: Wave48AlienTileAction) => {
+    const res = executeWave48AlienTileAction(state, state.tiles?.[ty]?.[tx], action);
+    setMachineFeedback({ ok: res.ok, text: res.message });
+    setActionTick((t) => t + 1);
+    if (res.ok) onMutate?.();
+  };
 
   const handleWave42FortificationAction = (kind: Wave42FortificationActionKind) => {
     const res = buildWave42TileFortificationAction(state, tx, ty, kind);
@@ -4905,7 +6397,7 @@ export function TileContextCard({
             <div
               data-testid="tile-context-power-specialty-badge"
               className={`rounded-lg border px-2.5 py-1.5 flex items-center gap-1.5 text-[11px] font-semibold ${
-                vm.structureType === 'vanometric_cell'
+                vm.structureType === 'vanometric_cell' || vm.structureType === 'zero_point_gen'
                   ? 'bg-[#13262E]/90 border-[#38BDF8]/55 text-[#BAE6FD]'
                   : vm.structureType === 'geothermal_generator'
                     ? 'bg-[#132926]/90 border-[#2DD4BF]/55 text-[#99F6E4]'
@@ -4914,7 +6406,7 @@ export function TileContextCard({
                       : 'bg-[#172821]/85 border-[#71BD88]/50 text-[#C8F3D6]'
               }`}
             >
-              {vm.structureType === 'vanometric_cell' ? (
+              {vm.structureType === 'vanometric_cell' || vm.structureType === 'zero_point_gen' ? (
                 <Sparkles className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" aria-hidden />
               ) : vm.structureType === 'solar_panel' && vm.statusBadge === 'Night Standby' ? (
                 <Moon className="w-3.5 h-3.5 text-[#9BB7DB] shrink-0" aria-hidden />
@@ -5229,6 +6721,482 @@ export function TileContextCard({
               }`}
             >
               {machineFeedback.text}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Body: Wave 48 Alien Production, Power, Citadel Wall & Children's Schoolhouse */}
+      {wave48Vm && (
+        <div data-testid="wave48-alien-tile-panel" className="space-y-1.5 min-w-0">
+          {wave48Vm.xenoLab && (
+            <div
+              data-testid="wave48-xeno-lab-card"
+              className="rounded-lg bg-[#0F1E26]/90 border border-[#22D3EE]/55 px-2.5 py-2 space-y-2 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#A5F3FC] min-w-0">
+                  <Sparkles className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" aria-hidden />
+                  <span className="break-words">Alien Salvage Vault &amp; Decoding Lab</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2] shrink-0">
+                  {wave48Vm.xenoLab.powerDrawW}W · {wave48Vm.xenoLab.totalSalvageCount} Salvage
+                </span>
+              </div>
+
+              <div
+                data-testid="wave48-xeno-lab-vault"
+                className="grid grid-cols-2 gap-1.5"
+              >
+                {wave48Vm.xenoLab.salvageVault.map((artifact) => (
+                  <div
+                    key={artifact.id}
+                    className="min-w-0 rounded-md bg-[#11191C]/85 border border-[#3E5056]/70 px-2 py-1 flex items-center justify-between gap-1.5"
+                  >
+                    <span className="text-[#C9D6D9] truncate">{artifact.name}</span>
+                    <span
+                      className={`font-bold rf-nums shrink-0 ${
+                        artifact.count > 0 ? 'text-[#22D3EE]' : 'text-[#74888B]'
+                      }`}
+                    >
+                      {artifact.count}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <div
+                data-testid="wave48-xeno-lab-decoding"
+                className="rounded-md bg-[#11191C]/80 border border-[#22D3EE]/40 px-2 py-1.5 space-y-1 min-w-0"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                  <span className="font-semibold text-[#F1EDE2] break-words">
+                    {wave48Vm.xenoLab.decodingStatusLabel}
+                  </span>
+                  <span className="rf-nums text-[#98DBEC] shrink-0">
+                    {wave48Vm.xenoLab.unlockedBlueprintCount}/{wave48Vm.xenoLab.totalBlueprintCount} Blueprints
+                  </span>
+                </div>
+                {wave48Vm.xenoLab.activeDecoding && (
+                  <>
+                    <div className="h-1.5 rounded-full bg-[#1D2B30] overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-[#22D3EE]"
+                        style={{ width: `${wave48Vm.xenoLab.activeDecoding.progressPct}%` }}
+                      />
+                    </div>
+                    <div className="text-[#AEC0C1] leading-snug break-words">
+                      Lead Scientist: {wave48Vm.xenoLab.activeDecoding.scientistName} ·{' '}
+                      {wave48Vm.xenoLab.activeDecoding.eurekaCount} Eurekas ·{' '}
+                      {wave48Vm.xenoLab.activeDecoding.glitchCount} Glitches
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div
+                data-testid="wave48-xeno-lab-links"
+                className="flex items-center gap-1.5 text-[#C8F3D6] leading-snug break-words"
+              >
+                <Link2 className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                <span>{wave48Vm.xenoLab.linkSummaryLabel}</span>
+              </div>
+            </div>
+          )}
+
+          {wave48Vm.xenoForge && (
+            <div
+              data-testid="wave48-xeno-forge-card"
+              className="rounded-lg bg-[#1A1228]/90 border border-[#A855F7]/55 px-2.5 py-2 space-y-2 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#E9D5FF] min-w-0">
+                  <Sparkles className="w-3.5 h-3.5 text-[#C084FC] shrink-0" aria-hidden />
+                  <span className="break-words">Alien Arsenal Crafting Bay</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2] shrink-0">
+                  {wave48Vm.xenoForge.powerDrawW}W · {wave48Vm.xenoForge.totalForgedCount} Forged
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                {wave48Vm.xenoForge.items.map((item) => (
+                  <div
+                    key={item.itemId}
+                    data-testid={`wave48-forge-row-${item.itemId}`}
+                    className="rounded-md bg-[#11191C]/85 border border-[#3E5056]/70 px-2 py-1.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold text-[#F1EDE2] break-words">{item.name}</span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#271C3B] border border-[#A855F7]/45 text-[#D8B4FE] font-semibold">
+                          {item.categoryLabel}
+                        </span>
+                        <span className="rf-nums text-[#98DBEC] font-semibold">
+                          Owned: {item.craftedCount}
+                        </span>
+                      </div>
+                      <div className="text-[#9CE3B2] rf-nums leading-snug break-words">
+                        {item.statsLabel}
+                      </div>
+                      <div className="text-[#AEC0C1] leading-snug break-words">
+                        Cost: <strong className="text-[#F1EDE2]">{item.costLabel}</strong>
+                      </div>
+                      {item.disabledReason && (
+                        <div className="text-[#FFD08A] font-semibold leading-snug break-words">
+                          {item.disabledReason}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`wave48-forge-btn-${item.itemId}`}
+                      disabled={!item.canCraft}
+                      title={item.disabledReason ?? `Forge ${item.name} (${item.costLabel})`}
+                      onClick={() =>
+                        handleWave48Action({ kind: 'craft_alien_equipment', itemId: item.itemId })
+                      }
+                      className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                      <span>Forge {item.name}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {wave48Vm.androidCradle && (
+            <div
+              data-testid="wave48-android-cradle-card"
+              className="rounded-lg bg-[#0F1F2E]/90 border border-[#38BDF8]/55 px-2.5 py-2 space-y-2 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#BAE6FD] min-w-0">
+                  <Zap className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" aria-hidden />
+                  <span className="break-words">Xeno-Android Ascension Bay</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2] shrink-0">
+                  {wave48Vm.androidCradle.powerDrawW}W · {wave48Vm.androidCradle.ascendedCount}/
+                  {wave48Vm.androidCradle.maxAndroids} Androids
+                </span>
+              </div>
+
+              <div className="rounded-md bg-[#11191C]/80 border border-[#3E5056]/70 px-2 py-1.5 space-y-0.5 text-[#C9D6D9]">
+                <div className="break-words">
+                  Ascension Cost:{' '}
+                  <strong className="text-[#F1EDE2]">{wave48Vm.androidCradle.costLabel}</strong>
+                </div>
+                <div className="text-[#9CE3B2] leading-snug break-words">
+                  Grants zero bleeding, -70°C to +80°C climate immunity, infection immunity &amp; +28% work/combat efficiency.
+                </div>
+              </div>
+
+              {wave48Vm.androidCradle.ascendedNames.length > 0 && (
+                <div
+                  data-testid="wave48-android-ascended-roster"
+                  className="text-[#98DBEC] font-semibold leading-snug break-words"
+                >
+                  Ascended Xeno-Androids: {wave48Vm.androidCradle.ascendedNames.join(', ')}
+                </div>
+              )}
+
+              {wave48Vm.androidCradle.candidates.length === 0 ? (
+                <div className="rounded-md bg-[#11191C]/80 border border-[#3E5056]/70 px-2 py-1.5 text-[#AEC0C1]">
+                  No eligible adult colonists currently awaiting Xeno-Android ascension.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {wave48Vm.androidCradle.candidates.slice(0, 6).map((cand) => (
+                    <div
+                      key={cand.colonistId}
+                      data-testid={`wave48-android-candidate-${cand.colonistId}`}
+                      className="rounded-md bg-[#11191C]/85 border border-[#3E5056]/70 px-2 py-1.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="font-bold text-[#F1EDE2] break-words">
+                          {cand.colonistName}
+                        </div>
+                        <div className="text-[#AEC0C1] leading-snug break-words">
+                          {cand.creedReactionLabel}
+                        </div>
+                        {cand.disabledReason && (
+                          <div className="text-[#FFD08A] font-semibold leading-snug break-words">
+                            {cand.disabledReason}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`wave48-ascend-btn-${cand.colonistId}`}
+                        disabled={!cand.canAscend}
+                        title={
+                          cand.disabledReason ??
+                          `Ascend ${cand.colonistName} (${wave48Vm.androidCradle!.costLabel})`
+                        }
+                        onClick={() =>
+                          handleWave48Action({
+                            kind: 'ascend_android',
+                            colonistId: cand.colonistId,
+                          })
+                        }
+                        className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                        <span>Ascend {cand.colonistName}</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {wave48Vm.synthKitchen && (
+            <div
+              data-testid="wave48-synth-kitchen-card"
+              className="rounded-lg bg-[#0F2422]/90 border border-[#14B8A6]/55 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#99F6E4] min-w-0">
+                  <Cog className="w-3.5 h-3.5 text-[#2DD4BF] shrink-0" aria-hidden />
+                  <span className="break-words">Molecular Synth-Kitchen</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2] shrink-0">
+                  {wave48Vm.synthKitchen.powerDrawW}W · Raw Food: {wave48Vm.synthKitchen.rawFoodAvailable} · Meals:{' '}
+                  {wave48Vm.synthKitchen.mealsStock}
+                </span>
+              </div>
+              <p className="text-[#C9D6D9] leading-snug break-words">
+                Zero-waste molecular cooking converts {wave48Vm.synthKitchen.rawFoodCost} Raw Food into{' '}
+                {wave48Vm.synthKitchen.mealsProduced} high-nutrition Meals.
+              </p>
+              {wave48Vm.synthKitchen.disabledReason && (
+                <div
+                  data-testid="wave48-synth-kitchen-reason"
+                  className="text-[#FFD08A] font-semibold leading-snug break-words"
+                >
+                  {wave48Vm.synthKitchen.disabledReason}
+                </div>
+              )}
+              <button
+                type="button"
+                data-testid="wave48-synth-meals-btn"
+                disabled={!wave48Vm.synthKitchen.canRun}
+                title={
+                  wave48Vm.synthKitchen.disabledReason ?? wave48Vm.synthKitchen.actionLabel
+                }
+                onClick={() => handleWave48Action({ kind: 'synth_kitchen_batch' })}
+                className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                <span>{wave48Vm.synthKitchen.actionLabel}</span>
+              </button>
+            </div>
+          )}
+
+          {wave48Vm.zeroPointGen && (
+            <div
+              data-testid="wave48-zero-point-card"
+              className="rounded-lg bg-[#0D212B]/90 border border-[#06B6D4]/60 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#A5F3FC] min-w-0">
+                  <Zap className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" aria-hidden />
+                  <span className="break-words">{wave48Vm.zeroPointGen.wattageHeadline}</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2] shrink-0">
+                  {wave48Vm.zeroPointGen.operationalReactors}/{wave48Vm.zeroPointGen.builtReactors} Online
+                </span>
+              </div>
+              <div className="text-[#9CE3B2] font-semibold leading-snug break-words">
+                {wave48Vm.zeroPointGen.fuelRequirementLabel}
+              </div>
+              <div
+                data-testid="wave48-zero-point-grid-summary"
+                className="rounded-md bg-[#11191C]/85 border border-[#3E5056]/70 px-2 py-1 text-[#C9D6D9] rf-nums leading-snug break-words"
+              >
+                {wave48Vm.zeroPointGen.gridSummaryLabel}
+              </div>
+            </div>
+          )}
+
+          {wave48Vm.bioAlloyWall && (
+            <div
+              data-testid="wave48-bio-alloy-wall-card"
+              className="rounded-lg bg-[#0D2322]/90 border border-[#14B8A6]/60 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#99F6E4] min-w-0">
+                  <Shield className="w-3.5 h-3.5 text-[#2DD4BF] shrink-0" aria-hidden />
+                  <span className="break-words">Self-Healing Bio-Alloy Citadel Wall</span>
+                </span>
+                <span className="font-bold rf-nums text-[#F1EDE2] shrink-0">
+                  {wave48Vm.bioAlloyWall.hp}/{wave48Vm.bioAlloyWall.maxHp} HP ·{' '}
+                  {wave48Vm.bioAlloyWall.coverLabel}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-[#1D2B30] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[#2DD4BF]"
+                  style={{ width: `${wave48Vm.bioAlloyWall.hpPct}%` }}
+                />
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span
+                  data-testid="wave48-bio-alloy-regen"
+                  className={`font-semibold break-words ${
+                    wave48Vm.bioAlloyWall.regenPausedByFire ? 'text-[#FFB4AC]' : 'text-[#9CE3B2]'
+                  }`}
+                >
+                  {wave48Vm.bioAlloyWall.regenStatusLabel}
+                </span>
+                <span className="rf-nums text-[#AEC0C1] shrink-0">
+                  Colony Citadel Walls: {wave48Vm.bioAlloyWall.colonyBioAlloyWallCount}
+                </span>
+              </div>
+              <p className="text-[#AEC0C1] leading-snug break-words">
+                {wave48Vm.bioAlloyWall.insulationNote}
+              </p>
+            </div>
+          )}
+
+          {wave48Vm.civilizationPerk && (
+            <div
+              data-testid="wave48-civ-perk-card"
+              className="rounded-lg bg-[#17162B]/90 border border-[#818CF8]/60 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#E0E7FF] min-w-0">
+                  <Rocket className="w-3.5 h-3.5 text-[#C084FC] shrink-0" aria-hidden />
+                  <span className="break-words">{wave48Vm.civilizationPerk.perkTitle}</span>
+                </span>
+                <span
+                  data-testid="wave48-civ-perk-badge"
+                  className={`inline-flex items-center self-start sm:self-auto px-1.5 py-0.5 rounded-md border text-[10px] font-bold leading-none shrink-0 ${
+                    wave48Vm.operational
+                      ? 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                      : 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                  }`}
+                >
+                  {wave48Vm.civilizationPerk.perkStatusBadge}
+                </span>
+              </div>
+              <p className="text-[#C9D6D9] leading-snug break-words">
+                {wave48Vm.civilizationPerk.perkSummary}
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {wave48Vm.civilizationPerk.perkMetrics.map((metric) => (
+                  <span
+                    key={metric}
+                    className="px-2 py-0.5 rounded-md bg-[#11191C]/85 border border-[#818CF8]/45 text-[#E0E7FF] font-semibold rf-nums"
+                  >
+                    {metric}
+                  </span>
+                ))}
+              </div>
+              <div className="text-[#AEC0C1] rf-nums">
+                Active Colony Units: {wave48Vm.civilizationPerk.activeUnits}/
+                {wave48Vm.civilizationPerk.builtUnits}
+              </div>
+            </div>
+          )}
+
+          {wave48Vm.schoolhouse && (
+            <div
+              data-testid="wave48-schoolhouse-card"
+              className="rounded-lg bg-[#241D12]/90 border border-[#F59E0B]/60 px-2.5 py-2 space-y-2 text-[11px] min-w-0"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                <span className="flex items-center gap-1.5 font-semibold text-[#FDE68A] min-w-0">
+                  <BookOpen className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" aria-hidden />
+                  <span className="break-words">Indoor Children&apos;s Schoolhouse &amp; Playroom</span>
+                </span>
+                <span
+                  data-testid="wave48-schoolhouse-shelter-badge"
+                  className={`inline-flex items-center self-start sm:self-auto gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold leading-none shrink-0 ${
+                    wave48Vm.schoolhouse.indoors
+                      ? 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                      : 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                  }`}
+                >
+                  <Home className="w-3 h-3 shrink-0" aria-hidden />
+                  <span>{wave48Vm.schoolhouse.shelterBadge}</span>
+                </span>
+              </div>
+
+              <p className="text-[#C9D6D9] leading-snug break-words">
+                {wave48Vm.schoolhouse.shelterNote}
+              </p>
+
+              {wave48Vm.schoolhouse.children.length === 0 ? (
+                <div
+                  data-testid="wave48-schoolhouse-empty"
+                  className="rounded-md bg-[#11191C]/80 border border-[#3E5056]/70 px-2 py-1.5 text-[#AEC0C1]"
+                >
+                  No colony children enrolled yet. Children born in the colony will gather here to study and play indoors.
+                </div>
+              ) : (
+                <div data-testid="wave48-schoolhouse-children" className="space-y-1.5">
+                  {wave48Vm.schoolhouse.children.map((child) => (
+                    <div
+                      key={child.id}
+                      data-testid={`wave48-school-child-${child.id}`}
+                      className="rounded-md bg-[#11191C]/85 border border-[#3E5056]/70 px-2 py-1.5 space-y-1 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                        <span className="font-bold text-[#F1EDE2] break-words">
+                          {child.summaryLabel}
+                        </span>
+                        <span className="rf-nums font-bold text-[#9CE3B2] shrink-0">
+                          {child.schoolingPct}% Schooling
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[#1D2B30] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#F59E0B]"
+                          style={{ width: `${child.schoolingPct}%` }}
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[#AEC0C1]">
+                        <span>{child.activityLabel}</span>
+                        <span>Trait: {child.traitLabel}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[#AEC0C1] min-w-0">
+                <span className="rf-nums">
+                  Silver in stock:{' '}
+                  <strong className="text-[#F1EDE2]">{wave48Vm.schoolhouse.silverAvailable}</strong>
+                </span>
+                {wave48Vm.schoolhouse.supplySlatesDisabledReason && (
+                  <span
+                    data-testid="wave48-schoolhouse-slates-reason"
+                    className="font-semibold text-[#FFD08A] break-words"
+                  >
+                    {wave48Vm.schoolhouse.supplySlatesDisabledReason}
+                  </span>
+                )}
+              </div>
+
+              <button
+                type="button"
+                data-testid="wave48-supply-slates-btn"
+                disabled={!wave48Vm.schoolhouse.canSupplySlates}
+                title={
+                  wave48Vm.schoolhouse.supplySlatesDisabledReason ??
+                  wave48Vm.schoolhouse.supplySlatesLabel
+                }
+                onClick={() => handleWave48Action({ kind: 'supply_study_slates' })}
+                className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <BookOpen className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                <span>{wave48Vm.schoolhouse.supplySlatesLabel}</span>
+              </button>
             </div>
           )}
         </div>
