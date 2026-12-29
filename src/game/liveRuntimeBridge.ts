@@ -14,7 +14,6 @@ import {
 import { computeColonyForecast, type ColdRiskLevel } from './ai/colonyForecast';
 import { emitLiving, handsFreeActive } from './ai/living';
 import {
-  DISTRICT_PLANNER_MIN_DAY,
   evaluateColonyDistrictQuarters,
   planAutonomousCityDistricts,
   type AutonomousDistrictPlanResult,
@@ -12282,7 +12281,7 @@ function stepLiveWave41StrategicSiegeDaily(s: GameState, clock: BridgeRuntimeClo
 // milestone logging, exact 30Hz === 60Hz parity, and zero nondeterministic RNG.
 // ============================================================================
 
-export const LIVE_CITY_QUARTERS_START_DAY = DISTRICT_PLANNER_MIN_DAY;
+export const LIVE_CITY_QUARTERS_START_DAY = 14;
 export const LIVE_CITY_QUARTERS_SAVE_VERSION = 1 as const;
 
 export interface CompactCityQuarterEntry {
