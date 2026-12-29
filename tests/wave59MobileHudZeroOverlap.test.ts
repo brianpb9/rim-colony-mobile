@@ -272,6 +272,10 @@ export function runWave59MobileHudZeroOverlapTests(): Wave59MobileHudZeroOverlap
         appSrc.includes('{activeRaidersAtCamp && !compactLandscapeBuildOpen && !anyFullModalOpen'),
       'App.tsx wires !hideTacticalForDrawer to DefenseCard & CombatOrders, passes isLandscape, and yields BattleScalesBar in compact landscape Build mode'
     );
+    check(
+      appSrc.includes("!(compactLandscape && dockTab === 'build')"),
+      'App.tsx hides PAUSED raid banner while compactLandscape Build Drawer is open (0 tooltip overlap)'
+    );
 
     // SSR rendering of CombatOrders across portrait, landscape, and landscape-inspector modes
     const raidState = makeWave59Colony(590202);

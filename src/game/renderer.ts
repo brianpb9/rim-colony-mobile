@@ -6211,23 +6211,35 @@ export function computeSpeechBubbleHudSafeRect(
   const isCompactLandscape = h <= 460;
   const isNarrowPortrait = !isCompactLandscape && w <= 440;
 
-  const safeTop = isCompactLandscape ? 104 : hostiles ? 156 : 124;
+  const safeTop = isCompactLandscape
+    ? 104
+    : isNarrowPortrait
+      ? hostiles
+        ? 380
+        : 326
+      : hostiles
+        ? 156
+        : 124;
   const safeBottom = h - (isCompactLandscape ? 84 : 118);
-  const safeRight = Math.max(12, w - 12);
+  const safeRight =
+    isNarrowPortrait || isCompactLandscape
+      ? Math.max(24, w - 58)
+      : Math.max(12, w - 12);
 
   let leftRailClearX = 12;
   let leftRailTop = safeTop;
   let leftRailBottom = safeTop;
   if (isCompactLandscape) {
-    // Compact landscape (e.g. 844x390): left colonist cards & rail occupy x: 0..168
-    leftRailClearX = Math.min(170, Math.max(12, Math.floor(w * 0.3)));
+    // Compact landscape (e.g. 844x390): left colonist cards (Lina/Bram/Dax) occupy x: 0..206
+    leftRailClearX = Math.min(212, Math.max(12, Math.floor(w * 0.3)));
     leftRailTop = safeTop;
     leftRailBottom = Math.max(safeTop, safeBottom);
   } else if (isNarrowPortrait) {
-    // Narrow mobile portrait (e.g. 390x844): left colonist cards & rail occupy x: 0..146
-    leftRailClearX = Math.min(148, Math.max(12, Math.floor(w * 0.42)));
+    // Narrow mobile portrait (e.g. 390x844): top HUD + colonist portrait row (y<=318) + Hostiles badge (y<=372)
+    // sit above safeTop, while right-side Zoom/Center buttons occupy x>=336 (cleared by safeRight=w-58).
+    leftRailClearX = 12;
     leftRailTop = safeTop;
-    leftRailBottom = Math.max(safeTop, safeBottom);
+    leftRailBottom = safeTop;
   }
 
   const safeLeft = Math.min(leftRailClearX, Math.max(12, safeRight - 24));

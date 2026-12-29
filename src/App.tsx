@@ -2640,7 +2640,7 @@ export function App() {
           </div>
 
           {/* Explicit Non-Darkening PAUSED Banner */}
-          {state.speed === 0 && !(compactMap && state.pauseReason === 'manual') && (
+          {state.speed === 0 && !(compactMap && state.pauseReason === 'manual') && !(compactLandscape && dockTab === 'build') && (
             <div
               data-testid="paused-banner"
               className={`pointer-events-auto flex items-center rounded-xl bg-[#1C282D]/95 border border-[#E8AD55] shadow-lg max-w-full ${

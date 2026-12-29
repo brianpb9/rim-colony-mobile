@@ -407,21 +407,21 @@ export function runWave59SpeechHudClampTests(): {
     check(
       portraitCalm.isNarrowPortrait &&
         !portraitCalm.isCompactLandscape &&
-        portraitCalm.safeTop === 124 &&
+        portraitCalm.safeTop === 326 &&
         portraitCalm.safeBottom === 726 &&
-        portraitCalm.safeRight === 378 &&
-        portraitCalm.leftRailClearX >= 146 &&
-        portraitCalm.safeLeft >= 146 &&
-        portraitCalm.safeRight - portraitCalm.safeLeft >= 200,
-      `390x844 calm portrait safe rect clears top bar (124), bottom dock (726), left portrait rail (>=146, got ${portraitCalm.leftRailClearX}) & right edge (378)`
+        portraitCalm.safeRight === 332 &&
+        portraitCalm.leftRailClearX === 12 &&
+        portraitCalm.safeLeft === 12 &&
+        portraitCalm.safeRight - portraitCalm.safeLeft >= 300,
+      `390x844 calm portrait safe rect clears top HUD + Lina/Bram/Dax row (326), bottom dock (726), left margin (12) & right Zoom rail (332)`
     );
 
     check(
-      portraitHostiles.safeTop === 156 &&
+      portraitHostiles.safeTop === 380 &&
         portraitHostiles.safeTop > portraitCalm.safeTop &&
         portraitHostiles.safeBottom === 726 &&
-        portraitHostiles.safeRight === 378 &&
-        portraitHostiles.leftRailClearX >= 146,
+        portraitHostiles.safeRight === 332 &&
+        portraitHostiles.leftRailClearX === 12,
       `390x844 hostiles portrait raises safeTop to ${portraitHostiles.safeTop} to clear Hostiles Active badge`
     );
 
@@ -430,12 +430,12 @@ export function runWave59SpeechHudClampTests(): {
         !landscapeCalm.isNarrowPortrait &&
         landscapeCalm.safeTop === 104 &&
         landscapeCalm.safeBottom === 306 &&
-        landscapeCalm.safeRight === 832 &&
-        landscapeCalm.leftRailClearX >= 168 &&
-        landscapeCalm.safeLeft >= 168 &&
+        landscapeCalm.safeRight === 786 &&
+        landscapeCalm.leftRailClearX >= 206 &&
+        landscapeCalm.safeLeft >= 206 &&
         landscapeHostiles.safeTop === 104 &&
         landscapeHostiles.safeBottom === 306,
-      `844x390 compact landscape safe rect clears top resource bar (+0W/+All, top=${landscapeCalm.safeTop}), bottom dock (${landscapeCalm.safeBottom}), left rail (>=168, got ${landscapeCalm.leftRailClearX}) & right edge (832)`
+      `844x390 compact landscape safe rect clears top resource bar (+0W/+All, top=${landscapeCalm.safeTop}), bottom dock (${landscapeCalm.safeBottom}), left portrait rail (>=206, got ${landscapeCalm.leftRailClearX}) & right Zoom rail (786)`
     );
 
     check(
@@ -461,19 +461,28 @@ export function runWave59SpeechHudClampTests(): {
   }
 
   // =========================================================================
-  // 2. placeSpeechBubbleInHudSafeZone: Left-Rail Shift, Right-Edge Clamp,
-  //    Clean Ellipsis Truncation, Vertical Suppression & Purity
+  // 2. placeSpeechBubbleInHudSafeZone: Portrait Row / Hostiles / Zoom Rail,
+  //    Landscape Left-Rail Shift, Clean Ellipsis Truncation, Suppression & Purity
   // =========================================================================
   {
     const portraitRect = computeSpeechBubbleHudSafeRect(390, 844, false);
     const portraitHostileRect = computeSpeechBubbleHudSafeRect(390, 844, true);
     const landscapeRect = computeSpeechBubbleHudSafeRect(844, 390, false);
 
-    // 2a. 390x844 left-rail non-overlap (colonist standing behind Lina/Bram/Dax rail at x=42)
+    // 2a. 390x844 left-edge clamp below portrait row (colonist at x=42, y=420 + off-edge x=4)
     const leftShifted = placeSpeechBubbleInHudSafeZone({
       pawnX: 42,
-      pawnY: 320,
-      preferredY: 277,
+      pawnY: 420,
+      preferredY: 377,
+      text: 'Hauling warm coats south!',
+      hasGlyph: true,
+      safeRect: portraitRect,
+      measureTextWidth: monoMeasure,
+    });
+    const offEdgeShifted = placeSpeechBubbleInHudSafeZone({
+      pawnX: 4,
+      pawnY: 420,
+      preferredY: 377,
       text: 'Hauling warm coats south!',
       hasGlyph: true,
       safeRect: portraitRect,
@@ -481,22 +490,27 @@ export function runWave59SpeechHudClampTests(): {
     });
     check(
       leftShifted !== null &&
-        leftShifted.pillLeft >= portraitRect.leftRailClearX &&
-        leftShifted.pillLeft >= 146 &&
+        leftShifted.pillLeft >= portraitRect.safeLeft &&
+        leftShifted.pillLeft >= 12 &&
         leftShifted.pillRight <= portraitRect.safeRight &&
+        leftShifted.pillRight <= 332 &&
         leftShifted.y >= portraitRect.safeTop &&
         leftShifted.y + leftShifted.h <= portraitRect.safeBottom &&
-        !leftShifted.showTail,
-      '390x844 pawn behind left portrait rail shifts pill clear of x=0..146 with no detached tail'
+        leftShifted.showTail &&
+        leftShifted.tailX === 42 &&
+        offEdgeShifted !== null &&
+        offEdgeShifted.pillLeft >= 12 &&
+        !offEdgeShifted.showTail,
+      '390x844 left-edge pawn stays inside [12, 332] below top portrait row with aligned tail and suppresses detached tail off-edge'
     );
 
-    // 2b. 390x844 right-edge clamping & long text clean ellipsis re-truncation
+    // 2b. 390x844 right Zoom-rail clamping & long text clean ellipsis re-truncation
     const longMsg =
       'Lina · Building the fortified granite perimeter wall before the winter raid arrives!';
     const rightClamped = placeSpeechBubbleInHudSafeZone({
       pawnX: 376,
-      pawnY: 410,
-      preferredY: 367,
+      pawnY: 460,
+      preferredY: 417,
       text: longMsg,
       hasGlyph: true,
       safeRect: portraitRect,
@@ -506,16 +520,16 @@ export function runWave59SpeechHudClampTests(): {
       rightClamped !== null &&
         rightClamped.pillLeft >= portraitRect.safeLeft &&
         rightClamped.pillRight <= portraitRect.safeRight &&
-        rightClamped.pillRight <= 378 &&
+        rightClamped.pillRight <= 332 &&
         rightClamped.w <= portraitRect.safeRight - portraitRect.safeLeft &&
         rightClamped.truncated &&
         rightClamped.text.endsWith('…') &&
         !rightClamped.text.endsWith('……') &&
         monoMeasure(rightClamped.text) + 12 + rightClamped.glyphSlot <= rightClamped.w + 0.01,
-      `390x844 long right-edge bubble truncates cleanly with single ellipsis and stays strictly inside [${portraitRect.safeLeft}, ${portraitRect.safeRight}]`
+      `390x844 long right-edge bubble truncates cleanly with single ellipsis and clears right Zoom rail inside [${portraitRect.safeLeft}, ${portraitRect.safeRight}]`
     );
 
-    // 2c. 844x390 landscape left-rail clear & right-edge zero clipping
+    // 2c. 844x390 landscape left-rail clear (>=206) & right Zoom-rail zero clipping (<=786)
     const landLeft = placeSpeechBubbleInHudSafeZone({
       pawnX: 64,
       pawnY: 220,
@@ -536,19 +550,19 @@ export function runWave59SpeechHudClampTests(): {
     });
     check(
       landLeft !== null &&
-        landLeft.pillLeft >= 168 &&
-        landLeft.pillRight <= 832 &&
+        landLeft.pillLeft >= 206 &&
+        landLeft.pillRight <= 786 &&
         landLeft.y >= 104 &&
         landLeft.y + 18 <= 306,
-      '844x390 landscape left pawn bubble clears left rail (>=168) and top/bottom HUD'
+      '844x390 landscape left pawn bubble clears Dax portrait rail (>=206) and top/bottom HUD'
     );
     check(
       landRight !== null &&
-        landRight.pillLeft >= 168 &&
-        landRight.pillRight <= 832 &&
+        landRight.pillLeft >= 206 &&
+        landRight.pillRight <= 786 &&
         landRight.y >= 104 &&
         landRight.y + 18 <= 306,
-      '844x390 landscape right-edge pawn bubble stays strictly <= 832 (0 clipping)'
+      '844x390 landscape right-edge pawn bubble stays strictly <= 786 (clears right Zoom rail)'
     );
 
     // 2d. Automatic vertical suppression under top Resource Bar, Hostiles Active badge & bottom Dock
@@ -621,9 +635,9 @@ export function runWave59SpeechHudClampTests(): {
     const occupiedList: SpeechBubbleRect[] = [];
     const occupiedSnapshot = JSON.stringify(occupiedList);
     const first = placeSpeechBubbleInHudSafeZone({
-      pawnX: 260,
-      pawnY: 190,
-      preferredY: 147,
+      pawnX: 220,
+      pawnY: 392,
+      preferredY: 349,
       text: 'First speech',
       hasGlyph: false,
       safeRect: portraitRect,
@@ -636,11 +650,11 @@ export function runWave59SpeechHudClampTests(): {
     );
     if (first) {
       occupiedList.push(first.reservedRect);
-      // Second bubble stacks upward to y = 147 - 21 = 126 >= 124 (fits!)
+      // Second bubble stacks upward to y = 349 - 21 = 328 >= 326 (fits!)
       const second = placeSpeechBubbleInHudSafeZone({
-        pawnX: 260,
-        pawnY: 190,
-        preferredY: 147,
+        pawnX: 220,
+        pawnY: 392,
+        preferredY: 349,
         text: 'Second speech',
         hasGlyph: false,
         safeRect: portraitRect,
@@ -655,11 +669,11 @@ export function runWave59SpeechHudClampTests(): {
       );
       if (second) {
         occupiedList.push(second.reservedRect);
-        // Third bubble would stack to y = 147 - 42 = 105 < 124 -> must suppress!
+        // Third bubble would stack to y = 349 - 42 = 307 < 326 -> must suppress!
         const third = placeSpeechBubbleInHudSafeZone({
-          pawnX: 260,
-          pawnY: 190,
-          preferredY: 147,
+          pawnX: 220,
+          pawnY: 392,
+          preferredY: 349,
           text: 'Third speech pushes past top HUD',
           hasGlyph: false,
           safeRect: portraitRect,
@@ -668,7 +682,7 @@ export function runWave59SpeechHudClampTests(): {
         });
         check(
           third === null,
-          'Stacked bubble pushed above safeTop (<124) is cleanly suppressed instead of entering HUD'
+          'Stacked bubble pushed above safeTop (<326) is cleanly suppressed instead of entering portrait HUD'
         );
       }
     }
@@ -676,8 +690,8 @@ export function runWave59SpeechHudClampTests(): {
     // 2f. NaN guard on inputs
     const nanPlaced = placeSpeechBubbleInHudSafeZone({
       pawnX: Number.NaN,
-      pawnY: 300,
-      preferredY: 250,
+      pawnY: 420,
+      preferredY: 380,
       text: 'Bad coord',
       hasGlyph: false,
       safeRect: portraitRect,
@@ -695,8 +709,8 @@ export function runWave59SpeechHudClampTests(): {
     const cam = { x: 20 * TILE_SIZE, y: 20 * TILE_SIZE, zoom: 1.0 };
 
     const state = makeCleanSpeechHudState(590302);
-    // Lina: behind left portrait rail (sx=44, sy=360) -> must shift right >= 146 & not clip right
-    const posLina = screenToTile(44, 360, W, H, cam);
+    // Lina: left side below portrait row (sx=44, sy=450) -> must stay in [12, 332]
+    const posLina = screenToTile(44, 450, W, H, cam);
     state.pawns[0].x = posLina.x;
     state.pawns[0].y = posLina.y;
     state.pawns[0].speechBubble = {
@@ -706,8 +720,8 @@ export function runWave59SpeechHudClampTests(): {
       until: state.gameTime + 10,
     };
 
-    // Bram: near right viewport edge (sx=372, sy=440) -> must clamp <= 378 (0 right clipping)
-    const posBram = screenToTile(372, 440, W, H, cam);
+    // Bram: near right Zoom-in button (sx=372, sy=480) -> must clamp <= 332 (0 Zoom rail overlap)
+    const posBram = screenToTile(372, 480, W, H, cam);
     state.pawns[1].x = posBram.x;
     state.pawns[1].y = posBram.y;
     state.pawns[1].speechBubble = {
@@ -717,8 +731,8 @@ export function runWave59SpeechHudClampTests(): {
       until: state.gameTime + 10,
     };
 
-    // Dax: parked under top Resource Bar (sx=240, sy=84) -> MUST be suppressed
-    const posDax = screenToTile(240, 84, W, H, cam);
+    // Dax: parked behind Dax portrait card (sx=180, sy=266) -> MUST be suppressed
+    const posDax = screenToTile(180, 266, W, H, cam);
     state.pawns[2].x = posDax.x;
     state.pawns[2].y = posDax.y;
     state.pawns[2].speechBubble = {
@@ -739,8 +753,8 @@ export function runWave59SpeechHudClampTests(): {
       until: state.gameTime + 10,
     };
 
-    // Kael: open middle-right safe lane (sx=260, sy=520) -> MUST render cleanly
-    const posKael = screenToTile(260, 520, W, H, cam);
+    // Kael: open middle safe lane (sx=220, sy=560) -> MUST render cleanly
+    const posKael = screenToTile(220, 560, W, H, cam);
     state.pawns[4].x = posKael.x;
     state.pawns[4].y = posKael.y;
     state.pawns[4].speechBubble = {
@@ -751,7 +765,7 @@ export function runWave59SpeechHudClampTests(): {
     };
 
     // FloatingTexts: one under top bar (suppressed), one under bottom dock (suppressed), one safe right-edge (clamped)
-    const ftTop = screenToTile(200, 70, W, H, cam);
+    const ftTop = screenToTile(200, 200, W, H, cam);
     const ftBot = screenToTile(200, 780, W, H, cam);
     const ftSafeRight = screenToTile(380, 580, W, H, cam);
     state.floatingTexts = [
@@ -791,7 +805,7 @@ export function runWave59SpeechHudClampTests(): {
       );
       check(
         speechPills.length === 3,
-        `390x844 renders exactly 3 safe speech pills (Lina, Bram, Kael) while suppressing top/bottom HUD pawns (got ${speechPills.length})`
+        `390x844 renders exactly 3 safe speech pills (Lina, Bram, Kael) while suppressing top portrait/bottom HUD pawns (got ${speechPills.length})`
       );
 
       let allInsideSafe = true;
@@ -802,8 +816,8 @@ export function runWave59SpeechHudClampTests(): {
         const p = speechPills[i];
         if (
           p.x < safeRect.safeLeft - 0.01 ||
-          p.x < 146 ||
           p.x + p.w > safeRect.safeRight + 0.01 ||
+          p.x + p.w > 332.01 ||
           p.y < safeRect.safeTop - 0.01 ||
           p.y + p.h > safeRect.safeBottom + 0.01
         ) {
@@ -816,7 +830,7 @@ export function runWave59SpeechHudClampTests(): {
       }
       check(
         allInsideSafe && !anyOverlap && !anyMinimapOverlap,
-        '390x844 EVERY drawn speech pill roundRect lies strictly inside HUD-safe bounds with 0 left-rail/right-edge/minimap/pairwise overlap'
+        '390x844 EVERY drawn speech pill roundRect lies strictly inside HUD-safe bounds with 0 portrait-row/Zoom-rail/minimap/pairwise overlap'
       );
 
       const drawnTexts = recA.texts.map((t) => t.text);
@@ -824,7 +838,7 @@ export function runWave59SpeechHudClampTests(): {
         !drawnTexts.some((t) => t.includes('TOP_BAR_SUPPRESSED')) &&
           !drawnTexts.some((t) => t.includes('BOTTOM_DOCK_SUPPRESSED')) &&
           drawnTexts.some((t) => t.includes('Hearth fire feels warm!')),
-        '390x844 suppresses top/bottom HUD speech texts while keeping safe-zone bubble text crisp'
+        '390x844 suppresses top-portrait/bottom HUD speech texts while keeping safe-zone bubble text crisp'
       );
 
       const safeFloatDrawn = recA.texts.find((t) => t.text === '+12 Wood');
@@ -840,9 +854,9 @@ export function runWave59SpeechHudClampTests(): {
         '390x844 floatingTexts suppress top/bottom HUD entries and clamp right-edge floating text inside [8, width-8] & [safeTop, safeBottom]'
       );
 
-      // Hostiles active variant on 390x844: pawn under Hostiles Active badge (sy=148) must be suppressed
+      // Hostiles active variant on 390x844: pawn under Hostiles Active badge (sy=346) must be suppressed
       const hostileState = structuredClone(state);
-      const posRaider = screenToTile(260, 620, W, H, cam);
+      const posRaider = screenToTile(220, 620, W, H, cam);
       hostileState.pawns.push({
         ...structuredClone(hostileState.pawns[0]),
         id: 'w59_raider_1',
@@ -852,7 +866,7 @@ export function runWave59SpeechHudClampTests(): {
         y: posRaider.y,
         speechBubble: null,
       });
-      const posUnderHostiles = screenToTile(240, 148, W, H, cam);
+      const posUnderHostiles = screenToTile(200, 346, W, H, cam);
       hostileState.pawns[2].x = posUnderHostiles.x;
       hostileState.pawns[2].y = posUnderHostiles.y;
       hostileState.pawns[2].speechBubble = {
@@ -878,7 +892,7 @@ export function runWave59SpeechHudClampTests(): {
               p.y + p.h <= hostileSafe.safeBottom + 0.01
           ) &&
           !recHostile.texts.some((t) => t.text.includes('HOSTILES_BADGE_SUPPRESSED')),
-        '390x844 with active raiders enforces safeTop=156 and suppresses bubbles behind Hostiles Active badge'
+        '390x844 with active raiders enforces safeTop=380 and suppresses bubbles behind Hostiles Active badge'
       );
     } finally {
       Math.random = origRandom;
