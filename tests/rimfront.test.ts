@@ -317,6 +317,10 @@ import { runWave57CompAlienClassicFixTests } from './wave57CompAlienClassicFix.t
 import { runWave59MobileHudZeroOverlapTests } from './wave59MobileHudZeroOverlap.test';
 import { runWave59AiMindZeroTruncationTests } from './wave59AiMindZeroTruncation.test';
 import { runWave59SpeechHudClampTests } from './wave59SpeechHudClamp.test';
+import { runWave61RimworldMedQualTests } from './wave61RimworldMedQual.test';
+import { runWave61RimworldMoodMentalTests } from './wave61RimworldMoodMental.test';
+import { runWave61MultiUniverseCoreTests } from './wave61MultiUniverseCore.test';
+import { runWave61RendererMedQualFxTests } from './wave61RendererMedQualFx.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6222,6 +6226,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 365 (Wave 59 Mobile HUD Zero-Overlap, Offline Zero-Error Fonts & Build Drawer 44px Quick-Filter Guide in App.tsx, index.css, CombatOrders.tsx & index.html)',fn:async()=>{const r=await runWave59MobileHudZeroOverlapTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 366 (Wave 59 AI Mind Feed & PhoneBrain Zero-Truncation 390x844 Mobile Polish — SSR Verified, >=44px & 0 Raw snake_case)',fn:async()=>{const r=await runWave59AiMindZeroTruncationTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 367 (Wave 59 2.5D Canvas Speech Bubble & Floating Text HUD Safe-Zone Clamping across 390x844 & 844x390 in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave59SpeechHudClampTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 368 (Wave 61 RimWorld Disease/Immunity Race, 6 Bionic Organs Surgery & 7-Tier Masterwork/Legendary Quality Core — Zero Arbitrage & <2.5KB Save)',fn:async()=>{const r=await runWave61RimworldMedQualTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 369 (Wave 61 RimWorld 3-Tier Mental Breaks + Catharsis, 7-Kind Joy Variety/Tolerance, 7-Tier Room Impressiveness & 6 High-Mood Inspirations Core — <2.5KB Save)',fn:async()=>{const r=await runWave61RimworldMoodMentalTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 370 (Wave 61 Galactic Star-Sectors, 5 Alien Civilizations, Orbital Megastructures & 4 Parallel Universes Multiverse Expansion Core — Zero Arbitrage & <3KB Save)',fn:async()=>{const r=await runWave61MultiUniverseCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 371 (Wave 61 2.5D Volumetric Med/Quality/Inspiration/Multiverse Rift FX & 390x844 Plans/Watch Speech Clearance in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave61RendererMedQualFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

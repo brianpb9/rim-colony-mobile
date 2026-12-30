@@ -6236,19 +6236,21 @@ export function computeSpeechBubbleHudSafeRect(
     leftRailBottom = Math.max(safeTop, safeBottom);
   } else if (isNarrowPortrait) {
     // Narrow mobile portrait (e.g. 390x844): top HUD + colonist portrait row (y<=318) + Hostiles badge (y<=372)
-    // sit above safeTop, while right-side Zoom/Center buttons occupy x>=336 (cleared by safeRight=w-58).
-    leftRailClearX = 12;
-    leftRailTop = safeTop;
-    leftRailBottom = safeTop;
+    // sit above safeTop, right-side Zoom/Center buttons occupy x>=336 (cleared by safeRight=w-58),
+    // and left-side Plans (x=6..62, y=350..396) & Watch (x=6..62, y=402..448) occupy x: 0..64, y: 344..456.
+    leftRailClearX = 68;
+    leftRailTop = 344;
+    leftRailBottom = 456;
   }
 
-  const safeLeft = Math.min(leftRailClearX, Math.max(12, safeRight - 24));
+  const clampedLeftRailX = Math.min(leftRailClearX, Math.max(12, safeRight - 24));
+  const safeLeft = isCompactLandscape ? clampedLeftRailX : 12;
   return {
     safeLeft,
     safeRight,
     safeTop,
     safeBottom,
-    leftRailClearX: safeLeft,
+    leftRailClearX: clampedLeftRailX,
     leftRailTop,
     leftRailBottom,
     isCompactLandscape,
@@ -6375,11 +6377,12 @@ export function placeSpeechBubbleInHudSafeZone(
 
     const inLeftRailBand =
       safeRect.leftRailBottom > safeRect.leftRailTop &&
-      y < safeRect.leftRailBottom &&
-      y + pillH > safeRect.leftRailTop;
-    const laneLeft = inLeftRailBand
+      y + pillH > safeRect.leftRailTop &&
+      y < safeRect.leftRailBottom;
+    const effectiveSafeLeft = inLeftRailBand
       ? Math.max(safeRect.safeLeft, safeRect.leftRailClearX)
       : safeRect.safeLeft;
+    const laneLeft = effectiveSafeLeft;
     const laneRight = safeRect.safeRight;
     const maxW = laneRight - laneLeft;
     if (maxW < 24) continue;
@@ -10243,6 +10246,16 @@ export function renderGame(
 
   // Wave 53: Passive 2.5D Seasonal Grand Festival Parades, Floating Lanterns & Geopolitical Crusade Banners (0 draw calls on Day 1 / quiet days)
   drawLiveFestivalAndGeoFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
+  // Wave 61: Passive 2.5D Volumetric Medical Immunity Arcs, Masterwork/Legendary & Inspiration Auras, and Multiverse Rift Beacon + Sky Constellation Crest (0 draw calls on Day 1 empty worlds)
+  drawLiveWave61MedQualMultiverseFx(
     ctx,
     state,
     { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
@@ -43385,3 +43398,1494 @@ export function drawLiveFestivalAndGeoFx(
     }
   }
 }
+
+// ============================================================================
+// Wave 61 Track 4: 2.5D Volumetric Frontier Life FX Pack
+// (Medical Immunity vs Severity Dual-Arc, Masterwork/Legendary Quality Glint &
+//  Inspiration Laurel Halo, and Multiverse Phase-Gate Rift + Sky Constellation)
+// Strictly 0 RNG, 0 NaN, 0 state mutation, 0 Suite 203 guarded hexes, and
+// strictly 0 draw calls on Day 1 empty worlds!
+// ============================================================================
+
+export interface Wave61MedicalImmunityArcOptions {
+  immunity: number;
+  severity: number;
+  tended?: boolean;
+  hospitalBed?: boolean;
+  diseaseName?: string;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export type Wave61AuraMode = 'quality_glint' | 'inspiration_halo';
+export type Wave61QualityTier = 'masterwork' | 'legendary';
+
+export interface Wave61QualityInspirationAuraOptions {
+  mode?: Wave61AuraMode;
+  quality?: Wave61QualityTier | string;
+  inspirationKind?: string;
+  isSculpture?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave61MultiverseConstellationOptions {
+  universeNumber?: number;
+  universeId?: string;
+  universeName?: string;
+  hasPhaseGate?: boolean;
+  quantumAnchors?: number;
+  showLabel?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave61MultiverseRiftBeaconOptions {
+  universeNumber?: number;
+  universeId?: string;
+  universeName?: string;
+  hasPhaseGate?: boolean;
+  quantumAnchors?: number;
+  showSkyCrest?: boolean;
+  skyCrestOffsetY?: number;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave61MedicalPatientOverlay {
+  pawnId: string;
+  tileX: number;
+  tileY: number;
+  immunity: number;
+  severity: number;
+  tended: boolean;
+  hospitalBed: boolean;
+  diseaseName: string;
+  phase: number;
+}
+
+export interface Wave61QualityStructureOverlay {
+  tileX: number;
+  tileY: number;
+  quality: Wave61QualityTier;
+  isSculpture: boolean;
+  phase: number;
+}
+
+export interface Wave61InspiredPawnOverlay {
+  pawnId: string;
+  tileX: number;
+  tileY: number;
+  inspirationKind: string;
+  phase: number;
+}
+
+export interface Wave61MultiverseOverlay {
+  universeNumber: number;
+  universeId: string;
+  universeName: string;
+  hasPhaseGate: boolean;
+  quantumAnchors: number;
+  phaseGateTiles: Array<{ tileX: number; tileY: number; phase: number }>;
+}
+
+export interface Wave61ResolvedVisualState {
+  medicalPatients: Wave61MedicalPatientOverlay[];
+  qualityStructures: Wave61QualityStructureOverlay[];
+  inspiredPawns: Wave61InspiredPawnOverlay[];
+  multiverse: Wave61MultiverseOverlay | null;
+}
+
+const WAVE61_MULTIVERSE_CREST_MIN_ZOOM = 0.55;
+const WAVE61_MULTIVERSE_CREST_MAX_ZOOM = 2.0;
+
+const WAVE61_UNIVERSE_REALM_LABELS: Readonly<Record<string, { num: number; label: string }>> =
+  Object.freeze({
+    prime_frontier: Object.freeze({ num: 1, label: 'Prime Frontier' }),
+    aetherium_realm: Object.freeze({ num: 2, label: 'Aetherium Realm' }),
+    chronos_echo: Object.freeze({ num: 3, label: 'Chronos-Echo' }),
+    void_singularity: Object.freeze({ num: 4, label: 'Void-Singularity' }),
+  });
+
+function hashStringW61(input: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+function clampUnitW61(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  if (v <= 0) return 0;
+  if (v >= 1) return 1;
+  return v;
+}
+
+function formatPlainEnglishLabelW61(raw: unknown, fallback: string, maxLen = 28): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  const titled = cleaned
+    .split(' ')
+    .map((word) => (word.length > 0 ? word[0].toUpperCase() + word.slice(1) : ''))
+    .join(' ');
+  return titled.slice(0, maxLen);
+}
+
+function resolveUniverseDisplayMetaW61(
+  universeNumber: number,
+  universeId?: string,
+  universeName?: string
+): { num: number; id: string; displayName: string } {
+  const key = typeof universeId === 'string' ? universeId.trim().toLowerCase() : '';
+  const knownByKey = key ? WAVE61_UNIVERSE_REALM_LABELS[key] : undefined;
+  const safeNum = Math.max(
+    1,
+    Math.min(
+      99,
+      Math.floor(
+        Number.isFinite(universeNumber) && universeNumber >= 1
+          ? universeNumber
+          : knownByKey?.num ?? 1
+      )
+    )
+  );
+
+  let fallbackName = 'Prime Frontier';
+  let resolvedId = key || 'prime_frontier';
+  if (knownByKey) {
+    fallbackName = knownByKey.label;
+  } else if (safeNum === 2) {
+    fallbackName = 'Aetherium Realm';
+    resolvedId = 'aetherium_realm';
+  } else if (safeNum === 3) {
+    fallbackName = 'Chronos-Echo';
+    resolvedId = 'chronos_echo';
+  } else if (safeNum >= 4) {
+    fallbackName = 'Void-Singularity';
+    resolvedId = 'void_singularity';
+  }
+
+  const displayName =
+    typeof universeName === 'string' && universeName.trim().length > 0 && !universeName.includes('_')
+      ? universeName.trim().slice(0, 28)
+      : formatPlainEnglishLabelW61(universeName, fallbackName, 28);
+
+  return { num: safeNum, id: resolvedId, displayName };
+}
+
+function traceStarPolygonW61(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  points: number,
+  rOuter: number,
+  rInner: number,
+  rotOffset = 0
+): void {
+  const total = Math.max(4, points * 2);
+  ctx.beginPath();
+  for (let i = 0; i < total; i++) {
+    const a = rotOffset + (i * Math.PI) / points - Math.PI * 0.5;
+    const r = i % 2 === 0 ? rOuter : rInner;
+    const sx = cx + Math.cos(a) * r;
+    const sy = cy + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.closePath();
+}
+
+/**
+ * Renders a crisp 2.5D volumetric emerald-vs-amber dual-arc immunity vs disease
+ * severity ring above bed-resting sick colonists in Hospital/Med beds.
+ *
+ * Pure deterministic (0 RNG, 0 NaN, balanced save/restore, Suite 203 hex clean).
+ */
+export function drawMedicalImmunityArc25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave61MedicalImmunityArcOptions
+): void {
+  if (!ctx || !Number.isFinite(x) || !Number.isFinite(y) || !opts) return;
+
+  const immunity = clampUnitW61(Number(opts.immunity));
+  const severity = clampUnitW61(Number(opts.severity));
+  if (immunity <= 0 && severity <= 0) return;
+
+  const scale = Math.max(0.4, Math.min(2.4, finiteOr(Number(opts.scale ?? 1), 1)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+
+  const bobY = reducedMotion ? 0 : Math.sin(safeTime * 2.4 + phase) * 1.15;
+  const pulse = reducedMotion ? 0.84 : 0.72 + 0.28 * Math.sin(safeTime * 3.6 + phase);
+  const winning = immunity >= severity;
+  const critical = severity >= 0.72 && severity > immunity;
+  const hospitalBed = Boolean(opts.hospitalBed);
+  const tended = Boolean(opts.tended);
+
+  ctx.save();
+  ctx.translate(x, y + bobY);
+  ctx.scale(scale, scale);
+
+  // 1. Soft volumetric clinical radial aura (culled in lowPerf)
+  if (!lowPerf) {
+    const aura = ctx.createRadialGradient(0, 0, 3, 0, 0, 19.5);
+    if (winning) {
+      aura.addColorStop(0, `rgba(52, 211, 153, ${(0.34 * pulse).toFixed(3)})`);
+      aura.addColorStop(0.6, `rgba(16, 185, 129, ${(0.14 * pulse).toFixed(3)})`);
+      aura.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    } else {
+      aura.addColorStop(0, `rgba(251, 191, 36, ${(0.36 * pulse).toFixed(3)})`);
+      aura.addColorStop(0.6, `rgba(245, 158, 11, ${(0.16 * pulse).toFixed(3)})`);
+      aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    }
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, 19.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 2. Crisp dark obsidian-slate clinical medallion bezel
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.beginPath();
+  ctx.arc(0, 0, 13.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = hospitalBed ? '#38bdf8' : '#334155';
+  ctx.lineWidth = hospitalBed ? 1.25 : 1.05;
+  ctx.beginPath();
+  ctx.arc(0, 0, 13.8, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 3. Dual recessed circular track grooves (outer = immunity, inner = disease severity)
+  const rOuter = 10.8;
+  const rInner = 7.4;
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.26)';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.arc(0, 0, rOuter, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.lineWidth = 2.0;
+  ctx.beginPath();
+  ctx.arc(0, 0, rInner, 0, Math.PI * 2);
+  ctx.stroke();
+
+  const startAngle = -Math.PI * 0.5;
+
+  // 4. Outer Emerald Immunity Arc
+  if (immunity > 0.005) {
+    const immEnd = startAngle + immunity * Math.PI * 2;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#059669';
+    ctx.lineWidth = 2.7;
+    ctx.beginPath();
+    ctx.arc(0, 0, rOuter, startAngle, immEnd);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, rOuter, startAngle, immEnd);
+    ctx.stroke();
+
+    const ix = Math.cos(immEnd) * rOuter;
+    const iy = Math.sin(immEnd) * rOuter;
+    ctx.fillStyle = '#6ee7b7';
+    ctx.beginPath();
+    ctx.arc(ix, iy, 1.55, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 5. Inner Amber Disease Severity Arc (Suite 203 clean amber/burnt-orange palette)
+  if (severity > 0.005) {
+    const sevEnd = startAngle + severity * Math.PI * 2;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = critical ? '#f97316' : '#d97706';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.arc(0, 0, rInner, startAngle, sevEnd);
+    ctx.stroke();
+
+    ctx.strokeStyle = critical ? '#fb923c' : '#fbbf24';
+    ctx.lineWidth = 1.45;
+    ctx.beginPath();
+    ctx.arc(0, 0, rInner, startAngle, sevEnd);
+    ctx.stroke();
+
+    const sx = Math.cos(sevEnd) * rInner;
+    const sy = Math.sin(sevEnd) * rInner;
+    ctx.fillStyle = '#fde68a';
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 6. Center crisp clinical cross emblem
+  ctx.fillStyle = critical ? '#fef08a' : '#ecfdf5';
+  ctx.fillRect(-1.1, -3.3, 2.2, 6.6);
+  ctx.fillRect(-3.3, -1.1, 6.6, 2.2);
+
+  // 7. Tended / Hospital Bed vitals indicator beacon pip
+  if (tended || hospitalBed) {
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.arc(9.8, -9.8, 2.35, 0, Math.PI * 2);
+    ctx.fill();
+    if (!lowPerf) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(9.4, -10.2, 0.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 8. High-urgency amber pulse ring when severity dangerously leads immunity
+  if (critical && !lowPerf) {
+    ctx.strokeStyle = `rgba(249, 115, 22, ${(0.52 * pulse).toFixed(3)})`;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(0, 0, 15.2 + pulse * 1.4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders either:
+ * - `mode: 'quality_glint'` — a subtle shimmering golden volumetric star glint
+ *   on Masterwork/Legendary structures or sculptures, OR
+ * - `mode: 'inspiration_halo'` — an orbiting golden Inspiration laurel halo
+ *   above Inspired colonists.
+ *
+ * Pure deterministic (0 RNG, 0 NaN, balanced save/restore, Suite 203 hex clean).
+ */
+export function drawQualityInspirationAura25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave61QualityInspirationAuraOptions = {}
+): void {
+  if (!ctx || !Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const mode: Wave61AuraMode =
+    opts.mode ?? (opts.inspirationKind ? 'inspiration_halo' : 'quality_glint');
+  const scale = Math.max(0.4, Math.min(2.4, finiteOr(Number(opts.scale ?? 1), 1)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  if (mode === 'inspiration_halo') {
+    const hoverY = reducedMotion ? 0 : Math.sin(safeTime * 2.5 + phase) * 1.45;
+    const pulse = reducedMotion ? 0.86 : 0.74 + 0.26 * Math.sin(safeTime * 3.1 + phase);
+    const orbitAngle = reducedMotion ? 0.45 : safeTime * 1.9 + phase;
+    const kindKey = String(opts.inspirationKind ?? 'inspired_creativity').toLowerCase();
+    const gemColor =
+      kindKey.includes('surgery') || kindKey.includes('taming')
+        ? '#34d399'
+        : kindKey.includes('frenzy')
+          ? '#38bdf8'
+          : '#fde047';
+
+    ctx.translate(0, hoverY);
+
+    // 1. Soft volumetric golden laurel aura (culled in lowPerf)
+    if (!lowPerf) {
+      const aura = ctx.createRadialGradient(0, 0, 2, 0, 0, 20.5);
+      aura.addColorStop(0, `rgba(254, 240, 138, ${(0.38 * pulse).toFixed(3)})`);
+      aura.addColorStop(0.55, `rgba(251, 191, 36, ${(0.18 * pulse).toFixed(3)})`);
+      aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(0, 0, 20.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 2. Tilted 2.5D golden halo ring
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 12.2, 4.6, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.ellipse(0, -0.35, 11.4, 4.1, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 3. Paired sculpted golden laurel leaf arcs flanking both sides of the halo
+    for (const side of [-1, 1] as const) {
+      for (let leaf = 0; leaf < 3; leaf++) {
+        const lx = side * (11.2 - leaf * 2.3);
+        const ly = 2.2 - leaf * 2.6;
+        const tilt = side * (-0.55 - leaf * 0.22);
+        ctx.save();
+        ctx.translate(lx, ly);
+        ctx.rotate(tilt);
+        ctx.fillStyle = leaf === 1 ? '#fde047' : '#fbbf24';
+        ctx.strokeStyle = '#b45309';
+        ctx.lineWidth = 0.65;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 3.1, 1.35, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // 4. Apex diamond Inspiration crest gem
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.moveTo(0, -9.2);
+    ctx.lineTo(3.1, -5.8);
+    ctx.lineTo(0, -2.6);
+    ctx.lineTo(-3.1, -5.8);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = gemColor;
+    ctx.beginPath();
+    ctx.moveTo(0, -8.2);
+    ctx.lineTo(2.0, -5.8);
+    ctx.lineTo(0, -3.6);
+    ctx.lineTo(-2.0, -5.8);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#fffbeb';
+    ctx.beginPath();
+    ctx.arc(-0.4, -6.4, 0.75, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 5. Orbiting golden Inspiration starlight beads gliding along the elliptical halo
+    const beadCount = lowPerf ? 2 : 3;
+    for (let i = 0; i < beadCount; i++) {
+      const a = orbitAngle + (i * Math.PI * 2) / beadCount;
+      const bx = Math.cos(a) * 13.6;
+      const by = Math.sin(a) * 5.2;
+      ctx.fillStyle = '#fef9c3';
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.arc(bx, by, 1.55, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Quality glint mode (Masterwork / Legendary structures & sculptures)
+  const isLegendary = String(opts.quality ?? 'masterwork').toLowerCase() === 'legendary';
+  const isSculpture = Boolean(opts.isSculpture);
+  const shimmer = reducedMotion
+    ? 0.86
+    : 0.68 + 0.32 * Math.sin(safeTime * (isLegendary ? 3.8 : 2.9) + phase);
+  const spin = reducedMotion ? 0.2 : safeTime * (isLegendary ? 0.78 : 0.45) + phase;
+
+  // 1. Volumetric golden radial glow (culled in lowPerf)
+  if (!lowPerf) {
+    const auraR = isLegendary ? 18.5 : 13.5;
+    const aura = ctx.createRadialGradient(0, 0, 1.2, 0, 0, auraR);
+    aura.addColorStop(0, `rgba(255, 251, 235, ${(0.52 * shimmer).toFixed(3)})`);
+    aura.addColorStop(0.45, `rgba(250, 204, 21, ${(0.28 * shimmer).toFixed(3)})`);
+    aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, auraR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 2. Sculpture gilded pedestal ring glint
+  if (isSculpture) {
+    ctx.strokeStyle = isLegendary ? '#fde047' : '#fbbf24';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.ellipse(0, 9.5, 9.8, 3.4, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 3. Legendary secondary diagonal champagne starburst
+  if (isLegendary) {
+    const diagOuter = 10.2 * (0.86 + 0.16 * shimmer);
+    ctx.fillStyle = '#f59e0b';
+    traceStarPolygonW61(ctx, 0, 0, 4, diagOuter, diagOuter * 0.24, Math.PI * 0.25 - spin * 0.45);
+    ctx.fill();
+
+    ctx.strokeStyle = '#fcd34d';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(0, 0, 6.2 + shimmer * 1.4, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // 4. Primary 4-point volumetric golden star glint
+  const rOuter = (isLegendary ? 9.4 : 7.4) * (0.88 + 0.15 * shimmer);
+  ctx.fillStyle = '#fbbf24';
+  ctx.strokeStyle = '#b45309';
+  ctx.lineWidth = 0.7;
+  traceStarPolygonW61(ctx, 0, 0, 4, rOuter, rOuter * 0.27, spin * 0.3);
+  ctx.fill();
+  ctx.stroke();
+
+  // Luminous ivory-gold inner diamond core
+  ctx.fillStyle = '#fffbeb';
+  traceStarPolygonW61(ctx, 0, 0, 4, rOuter * 0.56, rOuter * 0.18, spin * 0.3);
+  ctx.fill();
+
+  // 5. Shimmering ascending golden glint motes (culled in lowPerf)
+  if (!lowPerf) {
+    const moteCount = isLegendary ? 3 : 2;
+    for (let i = 0; i < moteCount; i++) {
+      const a = spin * 1.4 + (i * Math.PI * 2) / moteCount;
+      const dist = (isLegendary ? 11.4 : 8.8) + Math.sin(safeTime * 2.6 + i * 1.9 + phase) * 1.4;
+      const mx = Math.cos(a) * dist;
+      const my = Math.sin(a) * dist * 0.65 - 1.5;
+      ctx.fillStyle = i % 2 === 0 ? '#fef08a' : '#fde047';
+      ctx.beginPath();
+      ctx.arc(mx, my, isLegendary ? 1.45 : 1.15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders the subtle Multiverse Constellation Crest in the upper sky (showing
+ * interconnected star-nodes for active Parallel Universes and a crisp plain-
+ * English cosmic crest label with 0 raw snake_case).
+ *
+ * Pure deterministic (0 RNG, 0 NaN, balanced save/restore, Suite 203 hex clean).
+ */
+export function drawMultiverseConstellationCrest25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave61MultiverseConstellationOptions = {}
+): void {
+  if (!ctx || !Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const meta = resolveUniverseDisplayMetaW61(
+    Number(opts.universeNumber ?? 1),
+    opts.universeId,
+    opts.universeName
+  );
+  const hasPhaseGate = Boolean(opts.hasPhaseGate);
+  const scale = Math.max(0.4, Math.min(2.2, finiteOr(Number(opts.scale ?? 1), 1)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const pulse = reducedMotion ? 0.86 : 0.74 + 0.26 * Math.sin(safeTime * 2.1 + phase);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // 1. Subtle translucent cosmic nebula sky veil (culled in lowPerf)
+  if (!lowPerf) {
+    const nebula = ctx.createRadialGradient(0, -4, 4, 0, -4, 62);
+    nebula.addColorStop(0, `rgba(124, 58, 237, ${(0.22 * pulse).toFixed(3)})`);
+    nebula.addColorStop(0.55, `rgba(34, 211, 238, ${(0.12 * pulse).toFixed(3)})`);
+    nebula.addColorStop(1, 'rgba(15, 23, 42, 0)');
+    ctx.fillStyle = nebula;
+    ctx.beginPath();
+    ctx.ellipse(0, -4, 62, 18, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 2. Five-star celestial constellation crown arc
+  const stars: ReadonlyArray<readonly [number, number]> = [
+    [-46, 3],
+    [-23, -6],
+    [0, -11],
+    [23, -6],
+    [46, 3],
+  ];
+
+  // Hairline cosmic constellation filaments
+  ctx.strokeStyle = 'rgba(165, 243, 252, 0.48)';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  for (let i = 0; i < stars.length; i++) {
+    const [sx, sy] = stars[i];
+    if (i === 0) ctx.moveTo(sx, sy);
+    else ctx.lineTo(sx, sy);
+  }
+  ctx.stroke();
+
+  // Golden harmonic chord spanning the inner constellation wings
+  ctx.strokeStyle = 'rgba(251, 191, 36, 0.36)';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(stars[0][0], stars[0][1]);
+  ctx.quadraticCurveTo(0, -18, stars[4][0], stars[4][1]);
+  ctx.stroke();
+
+  // Constellation star nodes (lit proportionally to Universe # + Phase Gate readiness)
+  const litNodes = Math.min(stars.length, Math.max(2, meta.num + (hasPhaseGate ? 1 : 0)));
+  for (let i = 0; i < stars.length; i++) {
+    const [sx, sy] = stars[i];
+    const isApex = i === 2;
+    const isLit = i < litNodes || isApex;
+    const nodeTwinkle = reducedMotion ? 1 : 0.88 + 0.14 * Math.sin(safeTime * 2.8 + i * 1.1 + phase);
+    const outerR = (isApex ? 4.4 : isLit ? 3.2 : 2.1) * nodeTwinkle;
+
+    ctx.fillStyle = isApex ? '#fde047' : isLit ? (i % 2 === 0 ? '#67e8f9' : '#c084fc') : '#64748b';
+    traceStarPolygonW61(ctx, sx, sy, 4, outerR, outerR * 0.34, 0);
+    ctx.fill();
+
+    if (isLit) {
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(sx, sy, isApex ? 1.2 : 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (isApex && !lowPerf) {
+      ctx.strokeStyle = `rgba(253, 224, 71, ${(0.55 * pulse).toFixed(3)})`;
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, 7.2, 2.7, -0.22, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // 3. Subtle translucent plain-English Universe/Rift constellation pill
+  if (opts.showLabel !== false) {
+    const label =
+      meta.num >= 2
+        ? `Universe #${meta.num} · ${meta.displayName}`
+        : 'Phase Gate · Dimensional Rift';
+    ctx.font = 'bold 10px sans-serif';
+    const measured =
+      typeof ctx.measureText === 'function'
+        ? finiteOr(ctx.measureText(label).width, label.length * 5.8)
+        : label.length * 5.8;
+    const pillW = Math.max(122, Math.min(250, measured + 22));
+    const pillH = 18;
+    const pillLeft = -pillW * 0.5;
+    const pillTop = 4;
+
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.74)';
+    ctx.strokeStyle = meta.num >= 2 ? '#a855f7' : '#22d3ee';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(pillLeft, pillTop, pillW, pillH, 9);
+    } else {
+      ctx.rect(pillLeft, pillTop, pillW, pillH);
+    }
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 0, pillTop + pillH * 0.5 + 0.5);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Renders a volumetric shimmering dimensional rift halo & orbiting quantum
+ * anchor rings above a built `phase_gate` (plus an optional subtle multiverse
+ * constellation crest in the upper sky when `showSkyCrest !== false`).
+ *
+ * Pure deterministic (0 RNG, 0 NaN, balanced save/restore, Suite 203 hex clean).
+ */
+export function drawMultiverseRiftBeacon25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave61MultiverseRiftBeaconOptions = {}
+): void {
+  if (!ctx || !Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const meta = resolveUniverseDisplayMetaW61(
+    Number(opts.universeNumber ?? 1),
+    opts.universeId,
+    opts.universeName
+  );
+  const quantumAnchors = Math.max(
+    1,
+    Math.min(4, Math.floor(finiteOr(Number(opts.quantumAnchors ?? Math.max(1, meta.num)), 1)))
+  );
+  const scale = Math.max(0.4, Math.min(2.4, finiteOr(Number(opts.scale ?? 1), 1)));
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const pulse = reducedMotion ? 0.86 : 0.72 + 0.28 * Math.sin(safeTime * 2.9 + phase);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // 1. Grounded dimensional emitter shadow & cyan-amethyst base containment rings
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.5, 21.5, 7.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.ellipse(0, 3.8, 18.8, 6.6, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#a855f7';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.ellipse(0, 3.8, 13.4, 4.7, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 2. Rising volumetric shimmering dimensional rift veil column
+  const riftCy = -30;
+  if (!lowPerf) {
+    const colGrad = ctx.createLinearGradient(0, 3.5, 0, riftCy - 16);
+    colGrad.addColorStop(0, `rgba(34, 211, 238, ${(0.34 * pulse).toFixed(3)})`);
+    colGrad.addColorStop(0.55, `rgba(168, 85, 247, ${(0.28 * pulse).toFixed(3)})`);
+    colGrad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    ctx.fillStyle = colGrad;
+  } else {
+    ctx.fillStyle = 'rgba(124, 58, 237, 0.22)';
+  }
+  ctx.beginPath();
+  ctx.moveTo(-12.5, 3.5);
+  ctx.lineTo(-7.2, riftCy - 14);
+  ctx.lineTo(7.2, riftCy - 14);
+  ctx.lineTo(12.5, 3.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // 3. Volumetric shimmering dimensional rift corona & vertical portal tear
+  if (!lowPerf) {
+    const corona = ctx.createRadialGradient(0, riftCy, 2.0, 0, riftCy, 26.5);
+    corona.addColorStop(0, `rgba(248, 250, 252, ${(0.56 * pulse).toFixed(3)})`);
+    corona.addColorStop(0.32, `rgba(34, 211, 238, ${(0.42 * pulse).toFixed(3)})`);
+    corona.addColorStop(0.66, `rgba(168, 85, 247, ${(0.24 * pulse).toFixed(3)})`);
+    corona.addColorStop(1, 'rgba(124, 58, 237, 0)');
+    ctx.fillStyle = corona;
+    ctx.beginPath();
+    ctx.arc(0, riftCy, 26.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Outer shimmering dimensional rift halo
+  ctx.strokeStyle = '#67e8f9';
+  ctx.lineWidth = 1.55;
+  ctx.beginPath();
+  ctx.ellipse(0, riftCy, 15.2 + pulse * 1.4, 19.6 + pulse * 1.2, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Dimensional portal almond/lens core
+  const tearW = 8.4 + pulse * 1.1;
+  const tearH = 16.5;
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.moveTo(0, riftCy - tearH);
+  ctx.quadraticCurveTo(tearW, riftCy, 0, riftCy + tearH);
+  ctx.quadraticCurveTo(-tearW, riftCy, 0, riftCy - tearH);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#7c3aed';
+  ctx.lineWidth = 2.0;
+  ctx.stroke();
+
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.05;
+  ctx.beginPath();
+  ctx.moveTo(0, riftCy - tearH + 2.2);
+  ctx.quadraticCurveTo(tearW * 0.65, riftCy, 0, riftCy + tearH - 2.2);
+  ctx.quadraticCurveTo(-tearW * 0.65, riftCy, 0, riftCy - tearH + 2.2);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Singularity filament & luminous center star
+  ctx.strokeStyle = '#f8fafc';
+  ctx.lineWidth = 1.3;
+  ctx.beginPath();
+  ctx.moveTo(0, riftCy - tearH * 0.62);
+  ctx.lineTo(0, riftCy + tearH * 0.62);
+  ctx.stroke();
+
+  ctx.fillStyle = '#fde68a';
+  traceStarPolygonW61(ctx, 0, riftCy, 4, 4.6 * pulse, 1.5, reducedMotion ? 0 : safeTime * 0.9);
+  ctx.fill();
+
+  // 4. Orbiting Quantum Anchor Rings (2.5D gyroscopic tilted rings + anchor nodes)
+  const drawGyroRing = (
+    rx: number,
+    ry: number,
+    tilt: number,
+    ringColor: string,
+    nodeColor: string,
+    speed: number,
+    nodes: number
+  ) => {
+    ctx.strokeStyle = ringColor;
+    ctx.lineWidth = 1.35;
+    ctx.beginPath();
+    ctx.ellipse(0, riftCy, rx, ry, tilt, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const cosT = Math.cos(tilt);
+    const sinT = Math.sin(tilt);
+    for (let i = 0; i < nodes; i++) {
+      const a = (reducedMotion ? 0.4 : safeTime * speed + phase) + (i * Math.PI * 2) / nodes;
+      const lx = Math.cos(a) * rx;
+      const ly = Math.sin(a) * ry;
+      const ox = lx * cosT - ly * sinT;
+      const oy = riftCy + lx * sinT + ly * cosT;
+      ctx.fillStyle = nodeColor;
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.75;
+      ctx.beginPath();
+      ctx.arc(ox, oy, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  };
+
+  drawGyroRing(22.5, 8.2, -0.42, '#38bdf8', '#fde047', 1.35, 2);
+  drawGyroRing(21.0, 7.6, 0.42, '#c084fc', '#fbbf24', -1.15, 2);
+
+  if (meta.num >= 2 || quantumAnchors >= 2) {
+    drawGyroRing(25.5, 6.2, 0, '#fbbf24', '#67e8f9', 0.85, Math.min(4, quantumAnchors));
+  }
+
+  // 5. Spiraling dimensional starlight motes (culled in lowPerf)
+  if (!lowPerf) {
+    for (let m = 0; m < 6; m++) {
+      const frac = reducedMotion
+        ? 0.14 + m * 0.14
+        : (((safeTime * 0.5 + phase * 0.2 + m / 6) % 1) + 1) % 1;
+      const ang = frac * Math.PI * 4 + m * 1.05;
+      const rad = 14.5 - frac * 6.5;
+      const mx = Math.cos(ang) * rad;
+      const my = 2.0 - frac * 48.0;
+      ctx.fillStyle = m % 3 === 0 ? '#a5f3fc' : m % 3 === 1 ? '#e9d5ff' : '#fde68a';
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 6. Optional inline subtle Multiverse Constellation Crest above the rift apex
+  if (opts.showSkyCrest !== false) {
+    const crestOffsetY = finiteOr(Number(opts.skyCrestOffsetY ?? -66), -66);
+    drawMultiverseConstellationCrest25d(ctx, 0, crestOffsetY, {
+      universeNumber: meta.num,
+      universeId: meta.id,
+      universeName: meta.displayName,
+      hasPhaseGate: opts.hasPhaseGate ?? true,
+      quantumAnchors,
+      timeSec: safeTime,
+      phaseOffset: phase,
+      scale: 0.78,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  ctx.restore();
+}
+
+function readOptionalDuckRecordW61(obj: unknown, key: string): Record<string, unknown> | null {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const val = (obj as Record<string, unknown>)[key];
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
+  return val as Record<string, unknown>;
+}
+
+/**
+ * Pure Read-Only Visual State Extractor for Wave 61 Track 4 2.5D Volumetric FX.
+ *
+ * Strictly zero state mutation. Returns `null` immediately on Day 1 empty worlds
+ * (no sick bed-resting patients in Hospital/Med beds, no Masterwork/Legendary
+ * structures/sculptures, no Inspired colonists, no `phase_gate`, Universe `#1`).
+ */
+export function resolveLiveWave61MedQualMultiverseVisualState(
+  state: GameState
+): Wave61ResolvedVisualState | null {
+  if (!state) return null;
+
+  const stateRec = state as unknown as Record<string, unknown>;
+  const livingExp = readOptionalDuckRecordW61(stateRec, 'livingExpansion');
+
+  // Collect optional Wave 36 furniture placements (read-only)
+  const structTemp =
+    readOptionalDuckRecordW61(livingExp, 'structuresTemp') ??
+    readOptionalDuckRecordW61(stateRec, 'structuresTemp');
+  const tempPlacements = Array.isArray(structTemp?.placements)
+    ? (structTemp?.placements as Array<Record<string, unknown>>)
+    : [];
+
+  // Build read-only Hospital Bed coordinate lookup from Wave 36 placements
+  const hospitalBedCoords: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < tempPlacements.length; i++) {
+    const p = tempPlacements[i];
+    if (!p) continue;
+    const pid = String(p.id ?? '');
+    if (
+      (pid === 'hospital_bed' || pid === 'med_bed') &&
+      typeof p.x === 'number' &&
+      Number.isFinite(p.x) &&
+      typeof p.y === 'number' &&
+      Number.isFinite(p.y)
+    ) {
+      hospitalBedCoords.push({ x: p.x, y: p.y });
+    }
+  }
+
+  // Optional Wave 61 Track 1 Medical Quality patient map (read-only duck-typed lookup)
+  const medRoot =
+    readOptionalDuckRecordW61(livingExp, 'medicalQuality') ??
+    readOptionalDuckRecordW61(livingExp, 'rimworldMedicalQuality') ??
+    readOptionalDuckRecordW61(stateRec, 'medicalQuality') ??
+    readOptionalDuckRecordW61(stateRec, 'rimworldMedicalQuality');
+  const duckPatientsById = new Map<
+    string,
+    { immunity: number; severity: number; tended: boolean; diseaseName: string; inBed: boolean }
+  >();
+  const rawPatients =
+    medRoot?.activeCases ?? medRoot?.patients ?? medRoot?.activeDiseases ?? medRoot?.cases;
+  if (Array.isArray(rawPatients)) {
+    for (let i = 0; i < rawPatients.length; i++) {
+      const entry = rawPatients[i] as Record<string, unknown> | null;
+      if (!entry || typeof entry !== 'object') continue;
+      const cid = String(entry.colonistId ?? entry.pawnId ?? entry.id ?? '');
+      const sev = Number(entry.severity ?? 0);
+      if (!cid || !Number.isFinite(sev) || sev <= 0.01) continue;
+      duckPatientsById.set(cid, {
+        immunity: clampUnitW61(Number(entry.immunity ?? 0)),
+        severity: clampUnitW61(sev),
+        tended: Boolean(
+          entry.tended ||
+            Number(entry.tendQuality ?? 0) > 0 ||
+            Number(entry.activeTendQuality ?? 0) > 0
+        ),
+        diseaseName: formatPlainEnglishLabelW61(entry.diseaseId ?? entry.disease ?? entry.name, 'Illness'),
+        inBed: Boolean(entry.inBed || entry.bedRest || entry.hospitalBed),
+      });
+    }
+  } else if (rawPatients && typeof rawPatients === 'object') {
+    for (const [cid, val] of Object.entries(rawPatients as Record<string, unknown>)) {
+      if (!val || typeof val !== 'object') continue;
+      const entry = val as Record<string, unknown>;
+      const sev = Number(entry.severity ?? 0);
+      if (!Number.isFinite(sev) || sev <= 0.01) continue;
+      duckPatientsById.set(cid, {
+        immunity: clampUnitW61(Number(entry.immunity ?? 0)),
+        severity: clampUnitW61(sev),
+        tended: Boolean(entry.tended || Number(entry.tendQuality ?? 0) > 0),
+        diseaseName: formatPlainEnglishLabelW61(entry.diseaseId ?? entry.disease ?? entry.name, 'Illness'),
+        inBed: Boolean(entry.inBed || entry.bedRest || entry.hospitalBed),
+      });
+    }
+  }
+
+  // Optional Wave 61 Track 2 Mood/Mental Inspirations lookup (read-only)
+  const moodRoot =
+    readOptionalDuckRecordW61(livingExp, 'moodMental') ??
+    readOptionalDuckRecordW61(livingExp, 'rimworldMoodMental') ??
+    readOptionalDuckRecordW61(stateRec, 'moodMental') ??
+    readOptionalDuckRecordW61(stateRec, 'rimworldMoodMental');
+  const duckInspirationsById = new Map<string, string>();
+  const rawInsp = moodRoot?.inspirations ?? moodRoot?.activeInspirations;
+  if (Array.isArray(rawInsp)) {
+    for (let i = 0; i < rawInsp.length; i++) {
+      const entry = rawInsp[i] as Record<string, unknown> | null;
+      if (!entry || typeof entry !== 'object') continue;
+      const cid = String(entry.colonistId ?? entry.pawnId ?? entry.id ?? '');
+      const kind = String(entry.kind ?? entry.inspirationId ?? entry.type ?? '');
+      const remaining = entry.remainingDays !== undefined ? Number(entry.remainingDays) : 1;
+      if (cid && kind && (!Number.isFinite(remaining) || remaining > 0)) {
+        duckInspirationsById.set(cid, kind);
+      }
+    }
+  } else if (rawInsp && typeof rawInsp === 'object') {
+    for (const [cid, val] of Object.entries(rawInsp as Record<string, unknown>)) {
+      if (typeof val === 'string' && val.trim().length > 0) {
+        duckInspirationsById.set(cid, val.trim());
+      } else if (val && typeof val === 'object') {
+        const entry = val as Record<string, unknown>;
+        const kind = String(entry.kind ?? entry.inspirationId ?? entry.type ?? '');
+        const remaining = entry.remainingDays !== undefined ? Number(entry.remainingDays) : 1;
+        if (kind && (!Number.isFinite(remaining) || remaining > 0)) {
+          duckInspirationsById.set(cid, kind);
+        }
+      }
+    }
+  }
+
+  // 1. Resolve sick bed-resting colonists in Hospital/Med beds & Inspired colonists
+  const medicalPatients: Wave61MedicalPatientOverlay[] = [];
+  const inspiredPawns: Wave61InspiredPawnOverlay[] = [];
+  const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+
+  for (let i = 0; i < pawns.length; i++) {
+    const p = pawns[i];
+    if (!p || p.dead || !isAtCamp(p)) continue;
+    const anchor = pawnAnchor(state, p);
+    if (!Number.isFinite(anchor.x) || !Number.isFinite(anchor.y)) continue;
+
+    // 1a. Sick patient resting in Hospital/Med bed
+    const duckCase = duckPatientsById.get(p.id);
+    const nativeIllness =
+      p.illness && Number.isFinite(p.illness.severity) && p.illness.severity > 0.01
+        ? p.illness
+        : null;
+    if (nativeIllness || duckCase) {
+      const tx = Math.floor(anchor.x);
+      const ty = Math.floor(anchor.y);
+      const tileStructType = String(state.tiles?.[ty]?.[tx]?.structure?.type ?? '');
+      const onTileMedBed = tileStructType === 'med_bed' || tileStructType === 'hospital_bed';
+      const onTempHospitalBed = hospitalBedCoords.some(
+        (b) => Math.abs(b.x + 0.5 - anchor.x) <= 0.85 && Math.abs(b.y + 0.5 - anchor.y) <= 0.85
+      );
+      const onMedOrHospitalBed = onTileMedBed || onTempHospitalBed;
+      const isBedResting =
+        isResting(p) ||
+        p.job?.type === 'sleep' ||
+        Boolean(p.downed) ||
+        /rest|heal|recover|bed|hospital|treat/i.test(String(p.job?.label ?? '')) ||
+        Boolean(duckCase?.inBed);
+
+      if (onMedOrHospitalBed && isBedResting) {
+        const severity = clampUnitW61(
+          duckCase ? duckCase.severity : Number(nativeIllness?.severity ?? 0)
+        );
+        const immunity = clampUnitW61(
+          duckCase ? duckCase.immunity : Number(nativeIllness?.immunity ?? 0)
+        );
+        if (severity > 0.01 || immunity > 0.01) {
+          medicalPatients.push({
+            pawnId: p.id,
+            tileX: anchor.x,
+            tileY: anchor.y,
+            immunity,
+            severity,
+            tended: Boolean(
+              duckCase?.tended ||
+                (typeof p.medicalRecoveryUntil === 'number' && p.medicalRecoveryUntil > state.gameTime) ||
+                immunity > 0.05
+            ),
+            hospitalBed: tileStructType === 'hospital_bed' || onTempHospitalBed,
+            diseaseName: duckCase
+              ? duckCase.diseaseName
+              : formatPlainEnglishLabelW61(nativeIllness?.name, 'Illness'),
+            phase: (hashStringW61(p.id) & 255) * 0.025,
+          });
+        }
+      }
+    }
+
+    // 1b. Inspired colonist detection (pawn property, Wave 61 moodMental map, or active inspired_* thought)
+    if (p.faction === 'colony') {
+      let inspirationKind: string | null = duckInspirationsById.get(p.id) ?? null;
+      if (!inspirationKind) {
+        const pawnRec = p as unknown as Record<string, unknown>;
+        const rawPawnInsp = pawnRec.inspiration;
+        if (typeof rawPawnInsp === 'string' && rawPawnInsp.trim().length > 0) {
+          inspirationKind = rawPawnInsp.trim();
+        } else if (rawPawnInsp && typeof rawPawnInsp === 'object') {
+          const obj = rawPawnInsp as Record<string, unknown>;
+          const kind = String(obj.kind ?? obj.id ?? obj.type ?? '');
+          const exp = obj.expiresAt !== undefined ? Number(obj.expiresAt) : Infinity;
+          const rem = obj.remainingDays !== undefined ? Number(obj.remainingDays) : 1;
+          if (
+            kind &&
+            (!Number.isFinite(exp) || exp > state.gameTime) &&
+            (!Number.isFinite(rem) || rem > 0)
+          ) {
+            inspirationKind = kind;
+          }
+        }
+      }
+      if (!inspirationKind && Array.isArray(p.thoughts)) {
+        for (let tIdx = 0; tIdx < p.thoughts.length; tIdx++) {
+          const th = p.thoughts[tIdx];
+          if (
+            th &&
+            typeof th.id === 'string' &&
+            /^(inspired_|go_frenzy|shoot_frenzy)/i.test(th.id) &&
+            (!Number.isFinite(th.expiresAt) || th.expiresAt > state.gameTime)
+          ) {
+            inspirationKind = th.id;
+            break;
+          }
+        }
+      }
+
+      if (inspirationKind) {
+        inspiredPawns.push({
+          pawnId: p.id,
+          tileX: anchor.x,
+          tileY: anchor.y,
+          inspirationKind,
+          phase: (hashStringW61(p.id) & 255) * 0.025,
+        });
+      }
+    }
+  }
+
+  // 2. Scan tiles once for Masterwork/Legendary structures & built `phase_gate` tiles
+  const qualityStructures: Wave61QualityStructureOverlay[] = [];
+  const qualityTileKeys = new Set<string>();
+  const phaseGateTiles: Array<{ tileX: number; tileY: number; phase: number }> = [];
+  const sculptureFallbackAnchors: Array<{ x: number; y: number }> = [];
+
+  const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+  for (let ty = 0; ty < tiles.length; ty++) {
+    const row = tiles[ty];
+    if (!Array.isArray(row)) continue;
+    for (let tx = 0; tx < row.length; tx++) {
+      const s = row[tx]?.structure;
+      if (!s) continue;
+      const sType = String(s.type ?? '');
+      const sQuality = String(s.quality ?? '').toLowerCase();
+
+      if (sQuality === 'masterwork' || sQuality === 'legendary') {
+        const key = `${tx},${ty}`;
+        qualityTileKeys.add(key);
+        qualityStructures.push({
+          tileX: tx,
+          tileY: ty,
+          quality: sQuality as Wave61QualityTier,
+          isSculpture: /sculpture|statue|monument|art_bench/i.test(sType),
+          phase: ((tx * 13 + ty * 29) & 255) * 0.025,
+        });
+      }
+
+      if (sType === 'phase_gate') {
+        phaseGateTiles.push({
+          tileX: tx,
+          tileY: ty,
+          phase: ((tx * 17 + ty * 31) & 255) * 0.025,
+        });
+      }
+
+      if (
+        sculptureFallbackAnchors.length < 4 &&
+        (sType === 'art_bench' || sType === 'monument' || sType === 'temple')
+      ) {
+        sculptureFallbackAnchors.push({ x: tx, y: ty });
+      }
+    }
+  }
+
+  // Also include Masterwork/Legendary Wave 36 furniture placements (deduped by tile)
+  for (let i = 0; i < tempPlacements.length; i++) {
+    const p = tempPlacements[i];
+    if (!p) continue;
+    const pq = String(p.quality ?? '').toLowerCase();
+    if (pq !== 'masterwork' && pq !== 'legendary') continue;
+    const tx = Number(p.x);
+    const ty = Number(p.y);
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+    const key = `${Math.floor(tx)},${Math.floor(ty)}`;
+    if (qualityTileKeys.has(key)) continue;
+    qualityTileKeys.add(key);
+    qualityStructures.push({
+      tileX: tx,
+      tileY: ty,
+      quality: pq as Wave61QualityTier,
+      isSculpture: /sculpture|statue|monument|art/i.test(String(p.id ?? '')),
+      phase: ((Math.floor(tx) * 19 + Math.floor(ty) * 37) & 255) * 0.025,
+    });
+  }
+
+  // Also include Masterwork/Legendary colony sculptures (strictly 0 ops when sculptures is empty)
+  const sculptures = Array.isArray(state.sculptures) ? state.sculptures : [];
+  let sculptureSlot = 0;
+  for (let i = 0; i < sculptures.length && sculptureSlot < 4; i++) {
+    const sc = sculptures[i] as unknown as Record<string, unknown> | null;
+    if (!sc || typeof sc !== 'object') continue;
+    const sq = String(sc.quality ?? '').toLowerCase();
+    if (sq !== 'masterwork' && sq !== 'legendary') continue;
+    let sx = Number(sc.x);
+    let sy = Number(sc.y);
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) {
+      const anchor = sculptureFallbackAnchors[sculptureSlot % Math.max(1, sculptureFallbackAnchors.length)];
+      if (!anchor) continue;
+      sx = anchor.x;
+      sy = anchor.y;
+    }
+    const key = `sc:${Math.floor(sx)},${Math.floor(sy)}`;
+    if (qualityTileKeys.has(key)) continue;
+    qualityTileKeys.add(key);
+    qualityStructures.push({
+      tileX: sx,
+      tileY: sy,
+      quality: sq as Wave61QualityTier,
+      isSculpture: true,
+      phase: ((Math.floor(sx) * 23 + Math.floor(sy) * 41 + sculptureSlot * 17) & 255) * 0.025,
+    });
+    sculptureSlot++;
+  }
+
+  // 3. Resolve Multiverse / Universe #2+ & Phase Gate state (strictly read-only)
+  const mvRoot =
+    readOptionalDuckRecordW61(livingExp, 'multiUniverse') ??
+    readOptionalDuckRecordW61(livingExp, 'multiverse') ??
+    readOptionalDuckRecordW61(stateRec, 'multiUniverse') ??
+    readOptionalDuckRecordW61(stateRec, 'multiverse');
+
+  let rawUniverseNum = 1;
+  let rawUniverseId: string | undefined;
+  let rawUniverseName: string | undefined;
+  let quantumAnchors = 0;
+
+  if (mvRoot) {
+    const parsedNum = Number(
+      mvRoot.universeNumber ??
+        mvRoot.currentUniverseNumber ??
+        mvRoot.universeIndex ??
+        mvRoot.currentUniverseIndex ??
+        mvRoot.u ??
+        1
+    );
+    if (Number.isFinite(parsedNum) && parsedNum >= 1) {
+      rawUniverseNum = Math.floor(parsedNum);
+    }
+    if (typeof mvRoot.currentUniverseId === 'string') rawUniverseId = mvRoot.currentUniverseId;
+    else if (typeof mvRoot.universeId === 'string') rawUniverseId = mvRoot.universeId;
+    else if (typeof mvRoot.realmId === 'string') rawUniverseId = mvRoot.realmId;
+
+    if (typeof mvRoot.currentUniverseName === 'string') rawUniverseName = mvRoot.currentUniverseName;
+    else if (typeof mvRoot.universeName === 'string') rawUniverseName = mvRoot.universeName;
+    else if (typeof mvRoot.realmName === 'string') rawUniverseName = mvRoot.realmName;
+
+    const parsedAnchors = Number(mvRoot.quantumAnchors ?? mvRoot.builtQuantumAnchors ?? 0);
+    if (Number.isFinite(parsedAnchors) && parsedAnchors > 0) {
+      quantumAnchors = Math.min(4, Math.floor(parsedAnchors));
+    }
+  }
+
+  // Fallback top-level numeric universe indicator (e.g. state.universeNumber)
+  if (rawUniverseNum <= 1) {
+    const topUni = Number(stateRec.universeNumber ?? livingExp?.universeNumber ?? 1);
+    if (Number.isFinite(topUni) && topUni >= 2) {
+      rawUniverseNum = Math.floor(topUni);
+    }
+  }
+
+  const resolvedUni = resolveUniverseDisplayMetaW61(rawUniverseNum, rawUniverseId, rawUniverseName);
+  const hasPhaseGate = phaseGateTiles.length > 0;
+  const multiverse: Wave61MultiverseOverlay | null =
+    hasPhaseGate || resolvedUni.num >= 2
+      ? {
+          universeNumber: resolvedUni.num,
+          universeId: resolvedUni.id,
+          universeName: resolvedUni.displayName,
+          hasPhaseGate,
+          quantumAnchors: Math.max(hasPhaseGate ? 1 : 0, quantumAnchors),
+          phaseGateTiles,
+        }
+      : null;
+
+  if (
+    medicalPatients.length === 0 &&
+    qualityStructures.length === 0 &&
+    inspiredPawns.length === 0 &&
+    !multiverse
+  ) {
+    return null;
+  }
+
+  return {
+    medicalPatients,
+    qualityStructures,
+    inspiredPawns,
+    multiverse,
+  };
+}
+
+/**
+ * Passive Wave 61 Track 4 2.5D Volumetric Frontier Life FX Pack wired into `renderGame`.
+ *
+ * ZERO-COST NO-OP ON DAY 1 EMPTY WORLDS: when `resolveLiveWave61MedQualMultiverseVisualState(state)`
+ * returns `null`, emits strictly 0 canvas operations and 0 `save()`/`restore()` calls.
+ */
+export function drawLiveWave61MedQualMultiverseFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveWave61MedQualMultiverseVisualState(state);
+  if (!visual) return;
+
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const margin = 1.8;
+
+  // 1. Masterwork / Legendary Structure & Sculpture Golden Volumetric Star Glints
+  for (let i = 0; i < visual.qualityStructures.length; i++) {
+    const q = visual.qualityStructures[i];
+    if (
+      q.tileX < view.minX - margin ||
+      q.tileX > view.maxX + margin ||
+      q.tileY < view.minY - margin ||
+      q.tileY > view.maxY + margin
+    ) {
+      continue;
+    }
+    drawQualityInspirationAura25d(
+      ctx,
+      (q.tileX + 0.5) * TILE_SIZE + 8,
+      (q.tileY + 0.5) * TILE_SIZE - 10,
+      {
+        mode: 'quality_glint',
+        quality: q.quality,
+        isSculpture: q.isSculpture,
+        timeSec: safeTime,
+        phaseOffset: q.phase,
+        lowPerf,
+        reducedMotion,
+      }
+    );
+  }
+
+  // 2. Bed-Resting Sick Colonists in Hospital/Med Beds — Emerald-vs-Amber Dual-Arc Immunity Ring
+  for (let i = 0; i < visual.medicalPatients.length; i++) {
+    const pt = visual.medicalPatients[i];
+    if (
+      pt.tileX < view.minX - margin ||
+      pt.tileX > view.maxX + margin ||
+      pt.tileY < view.minY - margin ||
+      pt.tileY > view.maxY + margin
+    ) {
+      continue;
+    }
+    drawMedicalImmunityArc25d(ctx, pt.tileX * TILE_SIZE, pt.tileY * TILE_SIZE - 23, {
+      immunity: pt.immunity,
+      severity: pt.severity,
+      tended: pt.tended,
+      hospitalBed: pt.hospitalBed,
+      diseaseName: pt.diseaseName,
+      timeSec: safeTime,
+      phaseOffset: pt.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 3. Inspired Colonists — Orbiting Golden Inspiration Laurel Halo
+  for (let i = 0; i < visual.inspiredPawns.length; i++) {
+    const ip = visual.inspiredPawns[i];
+    if (
+      ip.tileX < view.minX - margin ||
+      ip.tileX > view.maxX + margin ||
+      ip.tileY < view.minY - margin ||
+      ip.tileY > view.maxY + margin
+    ) {
+      continue;
+    }
+    drawQualityInspirationAura25d(ctx, ip.tileX * TILE_SIZE, ip.tileY * TILE_SIZE - 21, {
+      mode: 'inspiration_halo',
+      inspirationKind: ip.inspirationKind,
+      timeSec: safeTime,
+      phaseOffset: ip.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 4. Multiverse Dimensional Rift Halo + Orbiting Quantum Anchor Rings above `phase_gate`
+  //    AND subtle Multiverse Constellation Crest in the upper sky (when phase_gate built or Universe #2+)
+  if (visual.multiverse) {
+    const mv = visual.multiverse;
+    const gateMargin = 2.5;
+    for (let i = 0; i < mv.phaseGateTiles.length; i++) {
+      const gate = mv.phaseGateTiles[i];
+      if (
+        gate.tileX < view.minX - gateMargin ||
+        gate.tileX > view.maxX + gateMargin ||
+        gate.tileY < view.minY - gateMargin ||
+        gate.tileY > view.maxY + gateMargin
+      ) {
+        continue;
+      }
+      drawMultiverseRiftBeacon25d(
+        ctx,
+        (gate.tileX + 0.5) * TILE_SIZE,
+        (gate.tileY + 0.5) * TILE_SIZE,
+        {
+          universeNumber: mv.universeNumber,
+          universeId: mv.universeId,
+          universeName: mv.universeName,
+          hasPhaseGate: true,
+          quantumAnchors: Math.max(1, mv.quantumAnchors),
+          showSkyCrest: false,
+          timeSec: safeTime,
+          phaseOffset: gate.phase,
+          lowPerf,
+          reducedMotion,
+        }
+      );
+    }
+
+    // Subtle upper-sky Multiverse Constellation Crest (zoom-gated cleanly below Wave 51 crest)
+    if (
+      view.zoom >= WAVE61_MULTIVERSE_CREST_MIN_ZOOM &&
+      view.zoom <= WAVE61_MULTIVERSE_CREST_MAX_ZOOM
+    ) {
+      const invZoom = 1 / view.zoom;
+      const crestX = view.camX;
+      const crestY = view.viewTop + 58 * invZoom;
+      ctx.save();
+      ctx.translate(crestX, crestY);
+      ctx.scale(invZoom, invZoom);
+      drawMultiverseConstellationCrest25d(ctx, 0, 0, {
+        universeNumber: mv.universeNumber,
+        universeId: mv.universeId,
+        universeName: mv.universeName,
+        hasPhaseGate: mv.hasPhaseGate,
+        quantumAnchors: mv.quantumAnchors,
+        timeSec: safeTime,
+        lowPerf,
+        reducedMotion,
+      });
+      ctx.restore();
+    }
+  }
+}
+

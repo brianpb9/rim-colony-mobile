@@ -410,10 +410,12 @@ export function runWave59SpeechHudClampTests(): {
         portraitCalm.safeTop === 326 &&
         portraitCalm.safeBottom === 726 &&
         portraitCalm.safeRight === 332 &&
-        portraitCalm.leftRailClearX === 12 &&
+        portraitCalm.leftRailClearX === 68 &&
+        portraitCalm.leftRailTop === 344 &&
+        portraitCalm.leftRailBottom === 456 &&
         portraitCalm.safeLeft === 12 &&
         portraitCalm.safeRight - portraitCalm.safeLeft >= 300,
-      `390x844 calm portrait safe rect clears top HUD + Lina/Bram/Dax row (326), bottom dock (726), left margin (12) & right Zoom rail (332)`
+      `390x844 calm portrait safe rect clears top HUD + Lina/Bram/Dax row (326), bottom dock (726), Plans/Watch left-rail band (x>=68 for y=344..456), wide left margin (12 below 456) & right Zoom rail (332)`
     );
 
     check(
@@ -421,8 +423,11 @@ export function runWave59SpeechHudClampTests(): {
         portraitHostiles.safeTop > portraitCalm.safeTop &&
         portraitHostiles.safeBottom === 726 &&
         portraitHostiles.safeRight === 332 &&
-        portraitHostiles.leftRailClearX === 12,
-      `390x844 hostiles portrait raises safeTop to ${portraitHostiles.safeTop} to clear Hostiles Active badge`
+        portraitHostiles.leftRailClearX === 68 &&
+        portraitHostiles.leftRailTop === 344 &&
+        portraitHostiles.leftRailBottom === 456 &&
+        portraitHostiles.safeLeft === 12,
+      `390x844 hostiles portrait raises safeTop to ${portraitHostiles.safeTop} while preserving Plans/Watch left-rail clearance (x>=68, y=344..456)`
     );
 
     check(
@@ -461,16 +466,16 @@ export function runWave59SpeechHudClampTests(): {
   }
 
   // =========================================================================
-  // 2. placeSpeechBubbleInHudSafeZone: Portrait Row / Hostiles / Zoom Rail,
-  //    Landscape Left-Rail Shift, Clean Ellipsis Truncation, Suppression & Purity
+  // 2. placeSpeechBubbleInHudSafeZone: Portrait Row / Plans & Watch Rail /
+  //    Below-456 Wide Lane / Hostiles / Zoom Rail, Landscape Shift & Purity
   // =========================================================================
   {
     const portraitRect = computeSpeechBubbleHudSafeRect(390, 844, false);
     const portraitHostileRect = computeSpeechBubbleHudSafeRect(390, 844, true);
     const landscapeRect = computeSpeechBubbleHudSafeRect(844, 390, false);
 
-    // 2a. 390x844 left-edge clamp below portrait row (colonist at x=42, y=420 + off-edge x=4)
-    const leftShifted = placeSpeechBubbleInHudSafeZone({
+    // 2a. 390x844 Plans/Watch band (y=344..456 -> pillLeft >= 68) AND below-456 wide band ([12, 332])
+    const plansWatchBandShifted = placeSpeechBubbleInHudSafeZone({
       pawnX: 42,
       pawnY: 420,
       preferredY: 377,
@@ -479,35 +484,51 @@ export function runWave59SpeechHudClampTests(): {
       safeRect: portraitRect,
       measureTextWidth: monoMeasure,
     });
+    const below456WideLeft = placeSpeechBubbleInHudSafeZone({
+      pawnX: 42,
+      pawnY: 540,
+      preferredY: 497,
+      text: 'Hauling warm coats south!',
+      hasGlyph: true,
+      safeRect: portraitRect,
+      measureTextWidth: monoMeasure,
+    });
     const offEdgeShifted = placeSpeechBubbleInHudSafeZone({
       pawnX: 4,
-      pawnY: 420,
-      preferredY: 377,
+      pawnY: 540,
+      preferredY: 497,
       text: 'Hauling warm coats south!',
       hasGlyph: true,
       safeRect: portraitRect,
       measureTextWidth: monoMeasure,
     });
     check(
-      leftShifted !== null &&
-        leftShifted.pillLeft >= portraitRect.safeLeft &&
-        leftShifted.pillLeft >= 12 &&
-        leftShifted.pillRight <= portraitRect.safeRight &&
-        leftShifted.pillRight <= 332 &&
-        leftShifted.y >= portraitRect.safeTop &&
-        leftShifted.y + leftShifted.h <= portraitRect.safeBottom &&
-        leftShifted.showTail &&
-        leftShifted.tailX === 42 &&
+      plansWatchBandShifted !== null &&
+        plansWatchBandShifted.pillLeft >= 68 &&
+        plansWatchBandShifted.pillRight <= 332 &&
+        plansWatchBandShifted.y >= portraitRect.safeTop &&
+        plansWatchBandShifted.y + plansWatchBandShifted.h <= portraitRect.safeBottom &&
+        !plansWatchBandShifted.showTail,
+      '390x844 bubble inside Plans/Watch vertical band (y=344..456) strictly clears x >= 68 and suppresses detached tail over buttons'
+    );
+    check(
+      below456WideLeft !== null &&
+        below456WideLeft.pillLeft >= 12 &&
+        below456WideLeft.pillLeft < 68 &&
+        below456WideLeft.pillRight <= 332 &&
+        below456WideLeft.y >= 456 &&
+        below456WideLeft.showTail &&
+        below456WideLeft.tailX === 42 &&
         offEdgeShifted !== null &&
         offEdgeShifted.pillLeft >= 12 &&
         !offEdgeShifted.showTail,
-      '390x844 left-edge pawn stays inside [12, 332] below top portrait row with aligned tail and suppresses detached tail off-edge'
+      '390x844 bubble below y >= 456 enjoys full [12, 332] wide lane with aligned tail and suppresses detached tail off-edge'
     );
 
-    // 2b. 390x844 right Zoom-rail clamping & long text clean ellipsis re-truncation
+    // 2b. 390x844 right Zoom-rail clamping & long text clean ellipsis re-truncation (both bands)
     const longMsg =
       'Lina · Building the fortified granite perimeter wall before the winter raid arrives!';
-    const rightClamped = placeSpeechBubbleInHudSafeZone({
+    const rightClampedInRail = placeSpeechBubbleInHudSafeZone({
       pawnX: 376,
       pawnY: 460,
       preferredY: 417,
@@ -516,17 +537,32 @@ export function runWave59SpeechHudClampTests(): {
       safeRect: portraitRect,
       measureTextWidth: monoMeasure,
     });
+    const rightClampedWide = placeSpeechBubbleInHudSafeZone({
+      pawnX: 376,
+      pawnY: 560,
+      preferredY: 517,
+      text: longMsg,
+      hasGlyph: true,
+      safeRect: portraitRect,
+      measureTextWidth: monoMeasure,
+    });
     check(
-      rightClamped !== null &&
-        rightClamped.pillLeft >= portraitRect.safeLeft &&
-        rightClamped.pillRight <= portraitRect.safeRight &&
-        rightClamped.pillRight <= 332 &&
-        rightClamped.w <= portraitRect.safeRight - portraitRect.safeLeft &&
-        rightClamped.truncated &&
-        rightClamped.text.endsWith('…') &&
-        !rightClamped.text.endsWith('……') &&
-        monoMeasure(rightClamped.text) + 12 + rightClamped.glyphSlot <= rightClamped.w + 0.01,
-      `390x844 long right-edge bubble truncates cleanly with single ellipsis and clears right Zoom rail inside [${portraitRect.safeLeft}, ${portraitRect.safeRight}]`
+      rightClampedInRail !== null &&
+        rightClampedInRail.pillLeft >= 68 &&
+        rightClampedInRail.pillRight <= 332 &&
+        rightClampedInRail.w <= 332 - 68 &&
+        rightClampedInRail.truncated &&
+        rightClampedInRail.text.endsWith('…') &&
+        !rightClampedInRail.text.endsWith('……') &&
+        monoMeasure(rightClampedInRail.text) + 12 + rightClampedInRail.glyphSlot <=
+          rightClampedInRail.w + 0.01 &&
+        rightClampedWide !== null &&
+        rightClampedWide.pillLeft >= 12 &&
+        rightClampedWide.pillRight <= 332 &&
+        rightClampedWide.w > rightClampedInRail.w &&
+        rightClampedWide.truncated &&
+        rightClampedWide.text.endsWith('…'),
+      `390x844 long right-edge bubble truncates cleanly with single ellipsis inside [68, 332] in Plans/Watch band and uses wider [12, 332] lane below y>=456`
     );
 
     // 2c. 844x390 landscape left-rail clear (>=206) & right Zoom-rail zero clipping (<=786)
@@ -811,11 +847,16 @@ export function runWave59SpeechHudClampTests(): {
       let allInsideSafe = true;
       let anyOverlap = false;
       let anyMinimapOverlap = false;
+      let anyPlansWatchOverlap = false;
       const mmBox = { x: minimap.mx - 3, y: minimap.my - 3, w: minimap.mw + 6, h: minimap.mh + 6 };
+      const plansBtnBox = { x: 6, y: 350, w: 56, h: 46 };
+      const watchBtnBox = { x: 6, y: 402, w: 56, h: 46 };
       for (let i = 0; i < speechPills.length; i++) {
         const p = speechPills[i];
+        const inLeftButtonsBand = p.y + p.h > safeRect.leftRailTop && p.y < safeRect.leftRailBottom;
+        const requiredLeft = inLeftButtonsBand ? Math.max(safeRect.safeLeft, safeRect.leftRailClearX) : safeRect.safeLeft;
         if (
-          p.x < safeRect.safeLeft - 0.01 ||
+          p.x < requiredLeft - 0.01 ||
           p.x + p.w > safeRect.safeRight + 0.01 ||
           p.x + p.w > 332.01 ||
           p.y < safeRect.safeTop - 0.01 ||
@@ -823,14 +864,15 @@ export function runWave59SpeechHudClampTests(): {
         ) {
           allInsideSafe = false;
         }
+        if (rectsOverlap(p, plansBtnBox) || rectsOverlap(p, watchBtnBox)) anyPlansWatchOverlap = true;
         if (rectsOverlap(p, mmBox)) anyMinimapOverlap = true;
         for (let j = i + 1; j < speechPills.length; j++) {
           if (rectsOverlap(p, speechPills[j])) anyOverlap = true;
         }
       }
       check(
-        allInsideSafe && !anyOverlap && !anyMinimapOverlap,
-        '390x844 EVERY drawn speech pill roundRect lies strictly inside HUD-safe bounds with 0 portrait-row/Zoom-rail/minimap/pairwise overlap'
+        allInsideSafe && !anyOverlap && !anyMinimapOverlap && !anyPlansWatchOverlap,
+        '390x844 EVERY drawn speech pill roundRect lies strictly inside HUD-safe bounds with 0 portrait-row/Plans-Watch/Zoom-rail/minimap/pairwise overlap'
       );
 
       const drawnTexts = recA.texts.map((t) => t.text);
