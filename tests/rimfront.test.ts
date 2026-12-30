@@ -329,6 +329,10 @@ import { runWave63LiveAgriCaravanBridgeTests } from './wave63LiveAgriCaravanBrid
 import { runWave63UiAgriCaravansTests } from './wave63UiAgriCaravans.test';
 import { runWave63AutoLlmAgriCaravanTests } from './wave63AutoLlmAgriCaravan.test';
 import { runWave63RendererAgriCaravanFxTests } from './wave63RendererAgriCaravanFx.test';
+import { runWave64MechanoidClustersCoreTests } from './wave64MechanoidClustersCore.test';
+import { runWave64RoyaltyPsycastsCoreTests } from './wave64RoyaltyPsycastsCore.test';
+import { runWave64BiotechXenogeneticsCoreTests } from './wave64BiotechXenogeneticsCore.test';
+import { runWave64IdeologyPreceptsCoreTests } from './wave64IdeologyPreceptsCore.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6246,6 +6250,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 377 (Wave 63 Mobile Pack-Animal World Caravans/6 Quests UI in WorldModal & Soil Fertility/Crop Blight/4-Tier Animal Training UI in CivicDynastyTab — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave63UiAgriCaravansTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 378 (Wave 63 Autopilot Crop Blight Quarantine, Animal Training & Autonomous Pack-Animal Quest Caravans + Leader LLM Agri Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave63AutoLlmAgriCaravanTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 379 (Wave 63 2.5D Volumetric Crop Blight Spores, Climate Hazard Atmospheres, Trained Companion Pack-Saddles/Collars & Pack-Animal Caravan Silhouettes in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave63RendererAgriCaravanFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 380 (Wave 64 RimWorld Mechanoid Hives & Clusters Core — Auto-Mortars, Proximity/Countdown Activators, High/Low Bullet Shields, Psychic Suppressor, Defoliator, Toxic Spewer, 4 Mechs & EMP Adaptation — 0 Enemy Nerfs & <2.5KB Save)',fn:async()=>{const r=await runWave64MechanoidClustersCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 381 (Wave 64 RimWorld Royalty Imperial Titles, Throne Rooms, 5 Meditation Focuses, Neural Heat/Psyfocus, 8 Tactical Psycasts & 3 Imperial Permits Core — Zero Arbitrage & <2.5KB Save)',fn:async()=>{const r=await runWave64RoyaltyPsycastsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 382 (Wave 64 RimWorld Biotech Xenogenetics, 12 Heritable Genes & Exact -5..+5 Metabolic Efficiency, Gene Extractor, Xenogerms, Mechanitor Bandwidth, 4 Combat Mechs & Toxic Wastepacks Core — <2.5KB Save)',fn:async()=>{const r=await runWave64BiotechXenogeneticsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 383 (Wave 64 RimWorld Deep Ideology Precepts, 8 Memes, 12 Precepts, Moral Guide Certainty Conversion, 5 Altar Rituals & 3 Sacred Relic Hunt Chains Core — Zero Arbitrage & <2.5KB Save)',fn:async()=>{const r=await runWave64IdeologyPreceptsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

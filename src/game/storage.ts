@@ -2279,12 +2279,6 @@ function compactRuntimeBridgeMetadata(
             }
           },
           () => {
-            const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
-            if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [], fc: [], pm: [] };
-            const fObj = compactedLe.federation as Record<string, unknown> | undefined;
-            if (fObj) compactedLe.federation = { ...fObj, rc: [], vt: [] };
-          },
-          () => {
             const mqObj = compactedLe.rimworldMedQual as Record<string, unknown> | undefined;
             if (mqObj && typeof mqObj === 'object') {
               compactedLe.rimworldMedQual = { ...mqObj, aw: [], ev: [], ft: [] };
@@ -2307,6 +2301,18 @@ function compactRuntimeBridgeMetadata(
                 ...(Array.isArray(agObj.qs) ? { qs: agObj.qs.slice(0, 1) } : {}),
               };
             }
+          },
+          () => {
+            const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
+            if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [] };
+            const fObj = compactedLe.federation as Record<string, unknown> | undefined;
+            if (fObj) compactedLe.federation = { ...fObj, rc: [] };
+          },
+          () => {
+            const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
+            if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [], fc: [], pm: [] };
+            const fObj = compactedLe.federation as Record<string, unknown> | undefined;
+            if (fObj) compactedLe.federation = { ...fObj, rc: [], vt: [] };
           },
         ];
         const stopLeBytes = aggressivePrune ? 7900 : 8750;

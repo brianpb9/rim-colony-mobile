@@ -5243,17 +5243,7 @@ function applyLivingExpansionBudgetDiet(
         }
       },
       () => {
-        if (target.commsOrbital) {
-          const co = target.commsOrbital as unknown as Record<string, unknown>;
-          target.commsOrbital = { ...co, tr: [], fc: [], pm: [] } as unknown as CompactCommsOrbitalPodsSave;
-        }
-        if (target.federation) {
-          const f = target.federation as unknown as Record<string, unknown>;
-          target.federation = { ...f, rc: [], vt: [] } as unknown as CompactFederationSave;
-        }
-      },
-      () => {
-        // Final extreme-load Day-300 + Exoplanet floor (< 9.6 KB with 23+ live subsystems)
+        // Trim secondary/idle caches before ever clearing active Comms pod missions/calls or Federation votes
         if (target.rimworldMedQual && typeof target.rimworldMedQual === 'object') {
           target.rimworldMedQual = { ...target.rimworldMedQual, aw: [], ev: [], ft: [] };
         }
@@ -5308,6 +5298,27 @@ function applyLivingExpansionBudgetDiet(
             }
           }
           target.ideoligion = faithCopy;
+        }
+      },
+      () => {
+        if (target.commsOrbital) {
+          const co = target.commsOrbital as unknown as Record<string, unknown>;
+          target.commsOrbital = { ...co, tr: [] } as unknown as CompactCommsOrbitalPodsSave;
+        }
+        if (target.federation) {
+          const f = target.federation as unknown as Record<string, unknown>;
+          target.federation = { ...f, rc: [] } as unknown as CompactFederationSave;
+        }
+      },
+      () => {
+        // Absolute final Day-300 + Exoplanet floor (< 9.6 KB with 23+ live subsystems)
+        if (target.commsOrbital) {
+          const co = target.commsOrbital as unknown as Record<string, unknown>;
+          target.commsOrbital = { ...co, tr: [], fc: [], pm: [] } as unknown as CompactCommsOrbitalPodsSave;
+        }
+        if (target.federation) {
+          const f = target.federation as unknown as Record<string, unknown>;
+          target.federation = { ...f, rc: [], vt: [] } as unknown as CompactFederationSave;
         }
       },
     ];
