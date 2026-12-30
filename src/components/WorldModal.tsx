@@ -10,6 +10,8 @@ import {
   BookOpen,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   Clock,
   Coins,
@@ -437,6 +439,41 @@ import {
   type SupplyCostManifest as GeopoliticsSupplyCostManifest,
   type SupplyShortfall as GeopoliticsSupplyShortfall,
 } from '../game/systems/rivalGeopolitics';
+import {
+  ANIMAL_SPECIES_CATALOG,
+  ANIMAL_TRAINING_CATALOG,
+  BASE_CARAVAN_TILES_PER_DAY,
+  CARAVAN_STATUS_LABELS,
+  CLIMATE_HAZARD_CATALOG,
+  COLONIST_MEALS_PER_DAY,
+  COMPONENT_WEIGHT_KG,
+  DEFAULT_OUTDOOR_TEMP_C,
+  MAX_ACTIVE_CARAVANS,
+  MEAL_WEIGHT_KG,
+  SILVER_WEIGHT_KG,
+  TRADE_GOOD_CATALOG,
+  WORLD_QUEST_CATALOG,
+  WORLD_QUEST_STATUS_LABELS,
+  computeCaravanCarryCapacityKg,
+  computeEffectiveOutdoorEnvironment,
+  createAgriTamingCaravanState,
+  deserializeAgriTamingFromSave,
+  dispatchWorldCaravan,
+  getAgriTamingCaravanDigest,
+  resolveWorldQuest,
+  sanitizePlainEnglishLabel,
+  serializeAgriTamingForSave,
+  type AgriTamingCaravanState,
+  type AnimalSpeciesId,
+  type CaravanStatus,
+  type ClimateHazardId,
+  type ColonyAnimal,
+  type TradeGoodId,
+  type WorldCaravan,
+  type WorldQuest,
+  type WorldQuestStatus,
+  type WorldQuestType,
+} from '../game/systems/rimworldAgriTamingCaravans';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -11272,6 +11309,1282 @@ export function executeWave53ResolveUltimatum(
   };
 }
 
+// ============================================================================
+// Wave 63 Track 2: Mobile Pack-Animal Caravans & Timed Frontier Quests
+// ============================================================================
+
+export const WAVE63_AGRI_MAX_PERSIST_BYTES = 900;
+export const WAVE63_CARAVAN_SILVER_FEE = 15;
+
+type StateWithWave63Agri = GameState & {
+  livingExpansion?: {
+    rimworldAgri?: unknown;
+    [key: string]: unknown;
+  };
+  wave63RimworldAgri?: unknown;
+};
+
+export interface Wave63ClimateHazardBannerVm {
+  id: ClimateHazardId;
+  label: string;
+  remainingDays: number;
+  startedDay: number;
+  tempDeltaC: number;
+  tempDeltaLabel: string;
+  outdoorLightPenaltyPct: number;
+  killsOutdoorCrops: boolean;
+  outdoorToxicPerDay: number;
+  severity: 'critical' | 'warning';
+  warningLine: string;
+  hydroponicsGuidance: string;
+}
+
+export interface Wave63PackAnimalSummaryVm {
+  id: string;
+  name: string;
+  speciesId: AnimalSpeciesId;
+  speciesLabel: string;
+  packCarryKg: number;
+  caravanSpeedBonusPct: number;
+  combatPower: number;
+  attackTrained: boolean;
+  onCaravanId: string | null;
+  available: boolean;
+}
+
+export interface Wave63WorldQuestCardVm {
+  id: string;
+  questType: WorldQuestType;
+  typeLabel: string;
+  title: string;
+  status: WorldQuestStatus;
+  statusLabel: string;
+  distanceTiles: number;
+  expiresOnDay: number;
+  daysUntilExpiry: number;
+  expiryLabel: string;
+  threatPower: number;
+  requiredSkill: number;
+  requiredGoodId: TradeGoodId | null;
+  requiredGoodLabel: string | null;
+  requiredGoodQty: number;
+  rewardSilver: number;
+  rewardComponents: number;
+  rewardGoodwill: number;
+  rewardItemWeightKg: number;
+  rewardPreview: string;
+  assignedCaravanId: string | null;
+  assignedCaravanStatus: CaravanStatus | null;
+  assignedCaravanAtSite: boolean;
+  recommendedColonistCount: number;
+  recommendedAnimalIds: string[];
+  recommendedAnimalLabels: string[];
+  recommendedMeals: number;
+  recommendedSilverFee: number;
+  estimatedCargoKg: number;
+  estimatedCapacityKg: number;
+  estimatedOneWayDays: number;
+  canDispatch: boolean;
+  dispatchDisabledReason: string | null;
+  canResolve: boolean;
+  resolveDisabledReason: string | null;
+}
+
+export interface Wave63ActiveCaravanStripVm {
+  id: string;
+  name: string;
+  questId: string | null;
+  questTitle: string | null;
+  status: CaravanStatus;
+  statusLabel: string;
+  colonistCount: number;
+  animalIds: string[];
+  packAnimalSummary: string;
+  cargoWeightKg: number;
+  carryCapacityKg: number;
+  loadPct: number;
+  mealsRemaining: number;
+  daysOfFoodLeft: number;
+  progressTiles: number;
+  distanceTiles: number;
+  tilesPerDay: number;
+  returnEtaDays: number;
+  etaLabel: string;
+  healthPct: number;
+  ambushesEncountered: number;
+  rewardSilverCarried: number;
+  rewardComponentsCarried: number;
+  lowFoodWarning: boolean;
+  canResolveNow: boolean;
+}
+
+export interface Wave63CaravanQuestsViewModel {
+  day: number;
+  persistedPresent: boolean;
+  effectiveOutdoorTempC: number;
+  effectiveOutdoorLightPct: number;
+  hasActiveHazard: boolean;
+  toxicFalloutActive: boolean;
+  highestColonistToxicPct: number;
+  exposedColonistsCount: number;
+  hydroponicsProtectedCount: number;
+  activeHazards: Wave63ClimateHazardBannerVm[];
+  hazardShelterGuidance: string;
+  availableMeals: number;
+  availableSilver: number;
+  livingCampAdults: number;
+  availablePackAnimals: Wave63PackAnimalSummaryVm[];
+  totalAvailableCarryKg: number;
+  quests: Wave63WorldQuestCardVm[];
+  openQuestCount: number;
+  inProgressQuestCount: number;
+  completedQuestCount: number;
+  caravans: Wave63ActiveCaravanStripVm[];
+  activeCaravanCount: number;
+  maxActiveCaravans: number;
+  factionGoodwill: number;
+  headline: string;
+  climateSummary: string;
+  caravanQuestSummary: string;
+  alerts: string[];
+  recentChronicle: string[];
+}
+
+export interface Wave63DispatchCaravanOptions {
+  questId: string;
+  colonistCount?: number;
+  animalIds?: readonly string[];
+  mealsPacked?: number;
+  silverFee?: number;
+  cargoGoodId?: TradeGoodId | null;
+  cargoGoodQty?: number;
+  extraCargoKg?: number;
+  name?: string;
+}
+
+export interface Wave63DispatchCaravanActionResult {
+  ok: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'quest_unavailable'
+    | 'insufficient_colonists'
+    | 'insufficient_resources'
+    | 'over_capacity'
+    | 'dispatch_rejected';
+  caravanId: string;
+  questId: string;
+  mealsSpent: number;
+  silverSpent: number;
+  totalCargoKg: number;
+  maxCarryCapacityKg: number;
+  estimatedOneWayDays: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave63ResolveQuestActionResult {
+  ok: boolean;
+  success: boolean;
+  questId: string;
+  questType: WorldQuestType;
+  caravanId: string;
+  caravanCombatPower: number;
+  enemyThreatPower: number;
+  rewardSilverLoaded: number;
+  rewardComponentsLoaded: number;
+  goodwillDelta: number;
+  prisonerRescued: boolean;
+  goodsDelivered: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+function wave63Round2(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.round(val * 100) / 100;
+}
+
+function wave63Utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function wave63DeriveOutdoorBaseTemp(state: GameState | null | undefined): number {
+  const biome = state?.biome;
+  const season = state?.season;
+  let temp = biome === 'desert' ? 30 : biome === 'tundra' ? 6 : DEFAULT_OUTDOOR_TEMP_C;
+  if (season === 'winter') temp -= 10;
+  else if (season === 'summer') temp += 6;
+  return temp;
+}
+
+function cloneWave63AgriState(
+  src: Readonly<AgriTamingCaravanState>
+): AgriTamingCaravanState {
+  return {
+    version: src.version,
+    seed: src.seed,
+    day: src.day,
+    baseOutdoorTempC: src.baseOutdoorTempC,
+    stockpile: { ...src.stockpile },
+    factionGoodwill: src.factionGoodwill,
+    totalHarvests: src.totalHarvests,
+    totalBlightQuarantines: src.totalBlightQuarantines,
+    totalTrainings: src.totalTrainings,
+    totalCaravansCompleted: src.totalCaravansCompleted,
+    totalQuestsCompleted: src.totalQuestsCompleted,
+    totalQuestsFailed: src.totalQuestsFailed,
+    totalAmbushesSurvived: src.totalAmbushesSurvived,
+    totalAnimalsLost: src.totalAnimalsLost,
+    rescuedColonists: src.rescuedColonists,
+    seq: src.seq,
+    plots: Array.isArray(src.plots) ? src.plots.map((p) => ({ ...p })) : [],
+    activeHazards: Array.isArray(src.activeHazards)
+      ? src.activeHazards.map((h) => ({ ...h }))
+      : [],
+    colonistToxics: Array.isArray(src.colonistToxics)
+      ? src.colonistToxics.map((c) => ({ ...c }))
+      : [],
+    animals: Array.isArray(src.animals)
+      ? src.animals.map((a) => ({ ...a, training: { ...a.training } }))
+      : [],
+    griefs: Array.isArray(src.griefs) ? src.griefs.map((g) => ({ ...g })) : [],
+    caravans: Array.isArray(src.caravans)
+      ? src.caravans.map((cv) => ({ ...cv, animalIds: [...cv.animalIds] }))
+      : [],
+    quests: Array.isArray(src.quests) ? src.quests.map((q) => ({ ...q })) : [],
+    chronicle: Array.isArray(src.chronicle) ? src.chronicle.map((e) => ({ ...e })) : [],
+  };
+}
+
+function readWave63AgriState(state: GameState | null | undefined): {
+  agri: AgriTamingCaravanState;
+  persistedPresent: boolean;
+  rawMeta: { ld?: number; hd?: number };
+} {
+  const safeDay = Math.max(1, Math.floor(wave50SafeNum(state?.day, 1)));
+  const fallback = (): {
+    agri: AgriTamingCaravanState;
+    persistedPresent: boolean;
+    rawMeta: { ld?: number; hd?: number };
+  } => ({
+    agri: createAgriTamingCaravanState({
+      seed: wave50DeriveSeed(state ?? ({} as GameState)),
+      day: safeDay,
+      baseOutdoorTempC: wave63DeriveOutdoorBaseTemp(state),
+    }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  const host = state as StateWithWave63Agri | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.rimworldAgri;
+  if (!candidate) return fallback();
+
+  const rawMeta: { ld?: number; hd?: number } = {};
+  if (typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)) {
+    const rec = candidate as Record<string, unknown>;
+    if (typeof rec.ld === 'number' && Number.isFinite(rec.ld)) {
+      rawMeta.ld = Math.floor(rec.ld);
+    }
+    if (typeof rec.hd === 'number' && Number.isFinite(rec.hd)) {
+      rawMeta.hd = Math.floor(rec.hd);
+    }
+  }
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return fallback();
+    try {
+      return {
+        agri: deserializeAgriTamingFromSave(trimmed),
+        persistedPresent: true,
+        rawMeta,
+      };
+    } catch {
+      return fallback();
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') {
+          return {
+            agri: deserializeAgriTamingFromSave(inner),
+            persistedPresent: true,
+            rawMeta,
+          };
+        }
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const rec = inner as Record<string, unknown>;
+          if (Array.isArray(rec.plots) && Array.isArray(rec.animals) && Array.isArray(rec.quests)) {
+            return {
+              agri: cloneWave63AgriState(rec as unknown as AgriTamingCaravanState),
+              persistedPresent: true,
+              rawMeta,
+            };
+          }
+          return {
+            agri: deserializeAgriTamingFromSave(rec),
+            persistedPresent: true,
+            rawMeta,
+          };
+        }
+      } catch {
+        return fallback();
+      }
+    }
+    if (Array.isArray(obj.plots) && Array.isArray(obj.animals) && Array.isArray(obj.quests)) {
+      return {
+        agri: cloneWave63AgriState(obj as unknown as AgriTamingCaravanState),
+        persistedPresent: true,
+        rawMeta,
+      };
+    }
+    if (
+      Array.isArray(obj.st) ||
+      Array.isArray(obj.pl) ||
+      Array.isArray(obj.an) ||
+      Array.isArray(obj.qs) ||
+      Array.isArray(obj.cv) ||
+      Array.isArray(obj.hz)
+    ) {
+      try {
+        return {
+          agri: deserializeAgriTamingFromSave(obj),
+          persistedPresent: true,
+          rawMeta,
+        };
+      } catch {
+        return fallback();
+      }
+    }
+  }
+
+  return fallback();
+}
+
+function persistWave63AgriCompact(
+  state: GameState,
+  next: Readonly<AgriTamingCaravanState>,
+  rawMeta: { ld?: number; hd?: number },
+  opts: { keepCaravanId?: string; keepQuestId?: string } = {}
+): number {
+  const compact = JSON.parse(serializeAgriTamingForSave(next)) as Record<string, unknown>;
+  if (typeof rawMeta.ld === 'number' && Number.isFinite(rawMeta.ld)) {
+    compact.ld = Math.floor(rawMeta.ld);
+  }
+  if (typeof rawMeta.hd === 'number' && Number.isFinite(rawMeta.hd)) {
+    compact.hd = Math.floor(rawMeta.hd);
+  }
+
+  const measure = (): number => wave63Utf8ByteLength(JSON.stringify(compact));
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.ch)) {
+    const ch = compact.ch as unknown[];
+    while (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && ch.length > 0) {
+      ch.shift();
+      bytes = measure();
+    }
+  }
+
+  // 2. Drop closed quests not linked to an active caravan or protected target
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.qs)) {
+    const qs = compact.qs as unknown[][];
+    const activeQuestIds = new Set<string>();
+    if (Array.isArray(compact.cv)) {
+      for (const row of compact.cv as unknown[][]) {
+        if (typeof row[2] === 'string' && row[2].length > 0) activeQuestIds.add(row[2]);
+      }
+    }
+    for (let i = qs.length - 1; i >= 0 && bytes > WAVE63_AGRI_MAX_PERSIST_BYTES; i -= 1) {
+      const qid = String(qs[i]?.[0] ?? '');
+      const statusIdx = Number(qs[i]?.[5] ?? 0);
+      if (statusIdx >= 2 && qid !== opts.keepQuestId && !activeQuestIds.has(qid)) {
+        qs.splice(i, 1);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 3. Drop returned/lost caravans not matching protected caravan
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.cv)) {
+    const cv = compact.cv as unknown[][];
+    for (let i = cv.length - 1; i >= 0 && bytes > WAVE63_AGRI_MAX_PERSIST_BYTES; i -= 1) {
+      const cid = String(cv[i]?.[0] ?? '');
+      const statusIdx = Number(cv[i]?.[3] ?? 0);
+      if (statusIdx >= 3 && cid !== opts.keepCaravanId) {
+        cv.splice(i, 1);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 4. Trim zero-buildup colonist toxic entries first, then lowest buildup
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.tx)) {
+    const tx = compact.tx as unknown[][];
+    while (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && tx.length > 0) {
+      let dropIdx = tx.findIndex((r) => Number(r?.[2] ?? 0) <= 0);
+      if (dropIdx < 0) dropIdx = 0;
+      tx.splice(dropIdx, 1);
+      bytes = measure();
+    }
+  }
+
+  // 5. Shorten display strings gently while preserving plain English
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES) {
+    if (Array.isArray(compact.pl)) {
+      for (const row of compact.pl as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(compact.an)) {
+      for (const row of compact.an as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+        if (typeof row[8] === 'string') row[8] = row[8].slice(0, 10);
+      }
+    }
+    if (Array.isArray(compact.qs)) {
+      for (const row of compact.qs as unknown[][]) {
+        if (typeof row[2] === 'string') row[2] = row[2].slice(0, 14);
+      }
+    }
+    if (Array.isArray(compact.cv)) {
+      for (const row of compact.cv as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 12);
+      }
+    }
+    bytes = measure();
+  }
+
+  // 6. Drop oldest griefs if still over budget
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.gr)) {
+    const gr = compact.gr as unknown[];
+    while (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && gr.length > 0) {
+      gr.shift();
+      bytes = measure();
+    }
+  }
+
+  // 7. Extreme synthetic stress fallback: trim oldest non-protected quests, plots, then non-caravan animals
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.qs)) {
+    const qs = compact.qs as unknown[][];
+    while (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && qs.length > 1) {
+      const idx = qs.findIndex((r) => String(r?.[0] ?? '') !== opts.keepQuestId);
+      if (idx < 0) break;
+      qs.splice(idx, 1);
+      bytes = measure();
+    }
+  }
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.pl)) {
+    const pl = compact.pl as unknown[][];
+    while (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && pl.length > 1) {
+      const idx = pl.findIndex((r) => Number(r?.[7] ?? 0) <= 0);
+      pl.splice(idx >= 0 ? idx : 0, 1);
+      bytes = measure();
+    }
+  }
+  if (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.an)) {
+    const an = compact.an as unknown[][];
+    while (bytes > WAVE63_AGRI_MAX_PERSIST_BYTES && an.length > 1) {
+      const idx = an.findIndex((r) => !r?.[12] || r[12] === 0);
+      if (idx < 0) break;
+      an.splice(idx, 1);
+      bytes = measure();
+    }
+  }
+
+  const host = state as StateWithWave63Agri;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.rimworldAgri = compact;
+  if ('wave63RimworldAgri' in host) {
+    delete host.wave63RimworldAgri;
+  }
+  return bytes;
+}
+
+function getWave63LivingCampAdults(state: GameState | null | undefined): Pawn[] {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  return pawns.filter(
+    (p) =>
+      p &&
+      p.faction === 'colony' &&
+      !p.dead &&
+      !p.downed &&
+      !p.isYouth &&
+      !p.awayOnExpeditionId
+  );
+}
+
+function computeWave63CaravanCargoWeightKg(cv: Readonly<WorldCaravan>): number {
+  const mealKg = Math.max(0, cv.mealsRemaining) * MEAL_WEIGHT_KG;
+  const goodKg =
+    cv.cargoGoodId && cv.cargoGoodQty > 0
+      ? cv.cargoGoodQty * TRADE_GOOD_CATALOG[cv.cargoGoodId].weightKg
+      : 0;
+  const silverKg = Math.max(0, cv.rewardSilverCarried) * SILVER_WEIGHT_KG;
+  const compKg = Math.max(0, cv.rewardComponentsCarried) * COMPONENT_WEIGHT_KG;
+  return wave63Round2(
+    mealKg + goodKg + Math.max(0, cv.extraCargoKg) + silverKg + compKg + Math.max(0, cv.rewardItemWeightKg)
+  );
+}
+
+function computeWave63QuestRewardPreview(quest: Readonly<WorldQuest>): string {
+  const parts: string[] = [];
+  if (quest.questType === 'prisoner_rescue') {
+    parts.push('Captive Settler');
+  }
+  if (quest.rewardSilver > 0) {
+    parts.push(`${quest.rewardSilver} Silver`);
+  }
+  if (quest.rewardComponents > 0) {
+    parts.push(`${quest.rewardComponents} Components`);
+  }
+  if (quest.rewardGoodwill > 0) {
+    parts.push(`+${quest.rewardGoodwill} Goodwill`);
+  }
+  if (quest.rewardItemWeightKg > 0 && parts.length === 0) {
+    parts.push(`Salvage (${quest.rewardItemWeightKg} kg)`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Frontier Bounty';
+}
+
+function estimateWave63CaravanPlan(
+  quest: Readonly<WorldQuest>,
+  availablePackAnimals: ReadonlyArray<Readonly<ColonyAnimal>>,
+  livingAdultsCount: number,
+  agri: Readonly<AgriTamingCaravanState>,
+  state: GameState | null | undefined,
+  explicit?: Partial<Wave63DispatchCaravanOptions>
+): {
+  colonistCount: number;
+  selectedAnimals: ColonyAnimal[];
+  mealsPacked: number;
+  silverFee: number;
+  cargoGoodId: TradeGoodId | null;
+  cargoGoodQty: number;
+  extraCargoKg: number;
+  cargoWeightKg: number;
+  carryCapacityKg: number;
+  tilesPerDay: number;
+  estimatedOneWayDays: number;
+  requiredGoodShortfall: string | null;
+} {
+  const defaultColonists =
+    livingAdultsCount >= 3 ? 2 : Math.max(1, Math.min(1, livingAdultsCount));
+  const colonistCount = Math.max(
+    1,
+    Math.floor(explicit?.colonistCount ?? defaultColonists)
+  );
+
+  // Choose pack animals: explicit IDs or best available pack/mount animals (Muffalo / Horse / Thrumbo first)
+  let selectedAnimals: ColonyAnimal[];
+  if (Array.isArray(explicit?.animalIds)) {
+    selectedAnimals = explicit.animalIds
+      .map((aid) => agri.animals.find((a) => a.id === aid))
+      .filter((a): a is ColonyAnimal => Boolean(a));
+  } else {
+    const sorted = [...availablePackAnimals].sort((a, b) => {
+      const sa = ANIMAL_SPECIES_CATALOG[a.speciesId];
+      const sb = ANIMAL_SPECIES_CATALOG[b.speciesId];
+      const scoreA = sa.packCarryKg + sa.caravanSpeedBonusPct * 1.5;
+      const scoreB = sb.packCarryKg + sb.caravanSpeedBonusPct * 1.5;
+      return scoreB - scoreA;
+    });
+    selectedAnimals = sorted.slice(0, 2);
+  }
+
+  // Estimate speed bonus from Horses / Thrumbos
+  let speedBonusPct = 0;
+  let mountsUsed = 0;
+  const speedSorted = [...selectedAnimals].sort(
+    (a, b) =>
+      ANIMAL_SPECIES_CATALOG[b.speciesId].caravanSpeedBonusPct -
+      ANIMAL_SPECIES_CATALOG[a.speciesId].caravanSpeedBonusPct
+  );
+  for (const a of speedSorted) {
+    if (mountsUsed >= colonistCount) break;
+    const bonus = ANIMAL_SPECIES_CATALOG[a.speciesId].caravanSpeedBonusPct;
+    if (bonus > 0) {
+      speedBonusPct += bonus / colonistCount;
+      mountsUsed += 1;
+    }
+  }
+  const tilesPerDay = wave63Round2(BASE_CARAVAN_TILES_PER_DAY * (1 + speedBonusPct / 100));
+  const estimatedOneWayDays = Math.max(1, Math.ceil(quest.distanceTiles / tilesPerDay));
+
+  const defaultMeals = Math.max(
+    colonistCount * COLONIST_MEALS_PER_DAY * 2,
+    Math.ceil(estimatedOneWayDays * 2 * colonistCount * COLONIST_MEALS_PER_DAY * 0.75)
+  );
+  const mealsPacked = Math.max(1, Math.floor(explicit?.mealsPacked ?? defaultMeals));
+  const silverFee =
+    explicit?.silverFee !== undefined
+      ? Math.max(0, Math.floor(explicit.silverFee))
+      : WAVE63_CARAVAN_SILVER_FEE;
+
+  let cargoGoodId: TradeGoodId | null = null;
+  let cargoGoodQty = 0;
+  if (explicit?.cargoGoodId !== undefined) {
+    cargoGoodId = explicit.cargoGoodId;
+    cargoGoodQty = cargoGoodId ? Math.max(0, Math.floor(explicit.cargoGoodQty ?? 0)) : 0;
+  } else if (quest.questType === 'trade_request' && quest.requiredGoodId && quest.requiredGoodQty > 0) {
+    cargoGoodId = quest.requiredGoodId;
+    cargoGoodQty = quest.requiredGoodQty;
+  }
+
+  let requiredGoodShortfall: string | null = null;
+  if (cargoGoodId && cargoGoodQty > 0) {
+    const res = state?.resources;
+    const agriHave = Math.max(0, Math.floor(agri.stockpile[cargoGoodId] ?? 0));
+    const gameHave =
+      cargoGoodId === 'food'
+        ? Math.max(0, Math.floor(wave50SafeNum(res?.raw_food, 0)))
+        : cargoGoodId === 'herbal_medicine'
+          ? Math.max(0, Math.floor(wave50SafeNum(res?.medicine, 0)))
+          : cargoGoodId === 'devilstrand_cloth'
+            ? Math.max(0, Math.floor(wave50SafeNum(state?.wardrobe?.cloth, 0)))
+            : 0;
+    const availableGood = Math.max(agriHave, gameHave);
+    if (availableGood < cargoGoodQty) {
+      requiredGoodShortfall = `Need ${cargoGoodQty} ${TRADE_GOOD_CATALOG[cargoGoodId].label} (${availableGood} on hand)`;
+    }
+  }
+
+  const baseExtraKg = Math.max(0, Number(explicit?.extraCargoKg ?? 0) || 0);
+  const silverFeeKg = silverFee * SILVER_WEIGHT_KG;
+  const extraCargoKg = wave63Round2(baseExtraKg + silverFeeKg);
+  const goodKg =
+    cargoGoodId && cargoGoodQty > 0
+      ? cargoGoodQty * TRADE_GOOD_CATALOG[cargoGoodId].weightKg
+      : 0;
+  const cargoWeightKg = wave63Round2(mealsPacked * MEAL_WEIGHT_KG + goodKg + extraCargoKg);
+  const carryCapacityKg = computeCaravanCarryCapacityKg(colonistCount, selectedAnimals);
+
+  return {
+    colonistCount,
+    selectedAnimals,
+    mealsPacked,
+    silverFee,
+    cargoGoodId,
+    cargoGoodQty,
+    extraCargoKg,
+    cargoWeightKg,
+    carryCapacityKg,
+    tilesPerDay,
+    estimatedOneWayDays,
+    requiredGoodShortfall,
+  };
+}
+
+export function buildWave63CaravanQuestsViewModel(
+  state: GameState
+): Wave63CaravanQuestsViewModel {
+  const { agri, persistedPresent } = readWave63AgriState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, agri.day)));
+  const env = computeEffectiveOutdoorEnvironment(agri.baseOutdoorTempC, agri.activeHazards);
+  const digest = getAgriTamingCaravanDigest(agri);
+
+  const availableMeals = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.meal, 0)));
+  const availableSilver = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.silver, 0)));
+  const campAdults = getWave63LivingCampAdults(state);
+  const livingCampAdults = campAdults.length;
+
+  const highestColonistToxicPct = agri.colonistToxics.reduce(
+    (max, c) => Math.max(max, Math.round(c.toxicBuildupPct)),
+    0
+  );
+  const exposedColonistsCount = agri.colonistToxics.filter((c) => c.outdoorExposed).length;
+  const hydroponicsProtectedCount = agri.plots.filter(
+    (p) => p.soilType === 'hydroponics_basin' && p.roofed && p.powered && p.sunLampActive
+  ).length;
+
+  const activeHazards: Wave63ClimateHazardBannerVm[] = agri.activeHazards
+    .filter((h) => h.remainingDays > 0)
+    .map((h) => {
+      const spec = CLIMATE_HAZARD_CATALOG[h.id];
+      const tempDeltaLabel =
+        spec.tempDeltaC > 0
+          ? `+${spec.tempDeltaC} C`
+          : spec.tempDeltaC < 0
+            ? `${spec.tempDeltaC} C`
+            : '0 C';
+      const warningParts: string[] = [];
+      if (spec.outdoorToxicPerDay > 0) {
+        warningParts.push(`+${spec.outdoorToxicPerDay}%/day outdoor toxic buildup`);
+      }
+      if (spec.killsOutdoorCrops) {
+        warningParts.push('exposed outdoor crops dying');
+      }
+      if (spec.tempDeltaC !== 0) {
+        warningParts.push(`outdoor temperature shift ${tempDeltaLabel} (now ${env.effectiveOutdoorTempC} C)`);
+      }
+      if (spec.outdoorLightPenaltyPct > 0) {
+        warningParts.push(`-${spec.outdoorLightPenaltyPct}% outdoor sunlight (${env.effectiveOutdoorLightPct}% light)`);
+      }
+      if (spec.outdoorToxicPerDay > 0 && highestColonistToxicPct > 0) {
+        warningParts.push(`peak settler toxic buildup ${highestColonistToxicPct}%`);
+      }
+      const hydroponicsGuidance =
+        h.id === 'toxic_fallout'
+          ? 'Keep settlers and animals under roofs; rely on powered Hydroponics Basins with Sun Lamps (280% fertility, weather-immune) until fallout clears.'
+          : h.id === 'volcanic_winter'
+            ? 'Dimmed ash skies slow open fields by 45%; powered indoor Hydroponics Basins with Sun Lamps maintain full 280% growth.'
+            : h.id === 'cold_snap'
+              ? 'Freezing gusts threaten exposed harvests; heated indoor Hydroponics Basins with Sun Lamps shield food output.'
+              : 'Extreme outdoor heat stresses field plots and caravans; cooled indoor Hydroponics Basins preserve steady harvests.';
+      return {
+        id: h.id,
+        label: spec.label,
+        remainingDays: h.remainingDays,
+        startedDay: h.startedDay,
+        tempDeltaC: spec.tempDeltaC,
+        tempDeltaLabel,
+        outdoorLightPenaltyPct: spec.outdoorLightPenaltyPct,
+        killsOutdoorCrops: spec.killsOutdoorCrops,
+        outdoorToxicPerDay: spec.outdoorToxicPerDay,
+        severity: h.id === 'toxic_fallout' || h.id === 'cold_snap' ? 'critical' : 'warning',
+        warningLine: sanitizePlainEnglishLabel(warningParts.join(' · '), spec.description, 160),
+        hydroponicsGuidance,
+      };
+    });
+
+  const hazardShelterGuidance =
+    activeHazards.length > 0
+      ? activeHazards[0].hydroponicsGuidance
+      : 'Skies are clear across the frontier. Powered Hydroponics Basins with Sun Lamps still provide 280% weather-immune shelter for emergencies.';
+
+  const availableAnimalsRaw = agri.animals.filter((a) => a.onCaravanId === null && a.healthPct > 0);
+  const availablePackAnimals: Wave63PackAnimalSummaryVm[] = availableAnimalsRaw.map((a) => {
+    const sp = ANIMAL_SPECIES_CATALOG[a.speciesId];
+    return {
+      id: a.id,
+      name: sanitizePlainEnglishLabel(a.name, sp.label, 22),
+      speciesId: a.speciesId,
+      speciesLabel: sp.label,
+      packCarryKg: sp.packCarryKg,
+      caravanSpeedBonusPct: sp.caravanSpeedBonusPct,
+      combatPower: sp.combatPower,
+      attackTrained: a.training.release_attack >= ANIMAL_TRAINING_CATALOG.release_attack.stepsRequired,
+      onCaravanId: a.onCaravanId,
+      available: a.onCaravanId === null && a.healthPct > 0,
+    };
+  });
+
+  const totalAvailableCarryKg = computeCaravanCarryCapacityKg(
+    Math.min(livingCampAdults, 2),
+    availableAnimalsRaw.slice(0, 2)
+  );
+
+  const activeCaravansRaw = agri.caravans.filter(
+    (c) => c.status === 'outbound' || c.status === 'at_site' || c.status === 'returning'
+  );
+
+  const caravans: Wave63ActiveCaravanStripVm[] = agri.caravans.map((cv) => {
+    const attachedAnimals = agri.animals.filter((a) => cv.animalIds.includes(a.id));
+    const carryCapacityKg = computeCaravanCarryCapacityKg(cv.colonistCount, attachedAnimals);
+    const cargoWeightKg = computeWave63CaravanCargoWeightKg(cv);
+    const loadPct = carryCapacityKg > 0 ? Math.min(100, Math.round((cargoWeightKg / carryCapacityKg) * 100)) : 0;
+
+    const speciesCounts = new Map<string, number>();
+    for (const a of attachedAnimals) {
+      const lbl = ANIMAL_SPECIES_CATALOG[a.speciesId].label;
+      speciesCounts.set(lbl, (speciesCounts.get(lbl) ?? 0) + 1);
+    }
+    const packAnimalSummary =
+      speciesCounts.size > 0
+        ? Array.from(speciesCounts.entries())
+            .map(([lbl, cnt]) => (cnt > 1 ? `${cnt} ${lbl}s` : `1 ${lbl}`))
+            .join(', ')
+        : 'Foot Settlers Only';
+
+    const dailyMeals = Math.max(1, cv.colonistCount * COLONIST_MEALS_PER_DAY);
+    const daysOfFoodLeft = wave63Round2(cv.mealsRemaining / dailyMeals);
+    const safeSpeed = Math.max(0.5, cv.tilesPerDay || BASE_CARAVAN_TILES_PER_DAY);
+    const fullLegDays = Math.max(1, Math.ceil(cv.distanceTiles / safeSpeed));
+
+    let returnEtaDays = 0;
+    let etaLabel = CARAVAN_STATUS_LABELS[cv.status];
+    if (cv.status === 'outbound') {
+      const outLeft = Math.max(0, cv.distanceTiles - cv.progressTiles);
+      const outDays = Math.max(1, Math.ceil(outLeft / safeSpeed));
+      returnEtaDays = outDays + fullLegDays;
+      etaLabel = `Site in ${outDays}d · Return ETA ${returnEtaDays}d`;
+    } else if (cv.status === 'at_site') {
+      returnEtaDays = fullLegDays;
+      etaLabel = `At Destination · Return ETA ${returnEtaDays}d`;
+    } else if (cv.status === 'returning') {
+      const homeLeft = Math.max(0, cv.distanceTiles - cv.progressTiles);
+      returnEtaDays = Math.max(1, Math.ceil(homeLeft / safeSpeed));
+      etaLabel = `Returns Home in ${returnEtaDays}d`;
+    }
+
+    const linkedQuest = cv.questId ? agri.quests.find((q) => q.id === cv.questId) : null;
+    return {
+      id: cv.id,
+      name: sanitizePlainEnglishLabel(cv.name, 'Frontier Caravan', 26),
+      questId: cv.questId,
+      questTitle: linkedQuest
+        ? sanitizePlainEnglishLabel(linkedQuest.title, WORLD_QUEST_CATALOG[linkedQuest.questType].defaultTitle, 32)
+        : null,
+      status: cv.status,
+      statusLabel: CARAVAN_STATUS_LABELS[cv.status],
+      colonistCount: cv.colonistCount,
+      animalIds: [...cv.animalIds],
+      packAnimalSummary,
+      cargoWeightKg,
+      carryCapacityKg,
+      loadPct,
+      mealsRemaining: wave63Round2(cv.mealsRemaining),
+      daysOfFoodLeft,
+      progressTiles: wave63Round2(cv.progressTiles),
+      distanceTiles: cv.distanceTiles,
+      tilesPerDay: safeSpeed,
+      returnEtaDays,
+      etaLabel,
+      healthPct: Math.round(cv.healthPct),
+      ambushesEncountered: cv.ambushesEncountered,
+      rewardSilverCarried: cv.rewardSilverCarried,
+      rewardComponentsCarried: cv.rewardComponentsCarried,
+      lowFoodWarning: cv.mealsRemaining <= dailyMeals && cv.status !== 'returned' && cv.status !== 'lost',
+      canResolveNow:
+        cv.status === 'at_site' &&
+        Boolean(linkedQuest && linkedQuest.status === 'in_progress'),
+    };
+  });
+
+  const quests: Wave63WorldQuestCardVm[] = agri.quests.map((q) => {
+    const spec = WORLD_QUEST_CATALOG[q.questType];
+    const daysUntilExpiry = q.expiresOnDay - day;
+    const expiryLabel =
+      q.status === 'completed'
+        ? 'Completed'
+        : q.status === 'failed'
+          ? 'Failed'
+          : q.status === 'expired' || daysUntilExpiry < 0
+            ? 'Expired'
+            : daysUntilExpiry === 0
+              ? 'Expires Today'
+              : `${daysUntilExpiry}d left`;
+
+    const assignedCv = q.assignedCaravanId
+      ? agri.caravans.find((c) => c.id === q.assignedCaravanId) ?? null
+      : null;
+    const plan = estimateWave63CaravanPlan(q, availableAnimalsRaw, livingCampAdults, agri, state);
+
+    let dispatchDisabledReason: string | null = null;
+    if (state?.gameOver || state?.victory) {
+      dispatchDisabledReason = 'Campaign ended';
+    } else if (q.status !== 'available') {
+      dispatchDisabledReason = `Quest ${WORLD_QUEST_STATUS_LABELS[q.status]}`;
+    } else if (day > q.expiresOnDay) {
+      dispatchDisabledReason = 'Quest expired';
+    } else if (agri.caravans.length >= MAX_ACTIVE_CARAVANS) {
+      dispatchDisabledReason = `Max ${MAX_ACTIVE_CARAVANS} caravans active`;
+    } else if (livingCampAdults < plan.colonistCount) {
+      dispatchDisabledReason = `Need ${plan.colonistCount} healthy settlers`;
+    } else if (availableMeals < plan.mealsPacked) {
+      dispatchDisabledReason = `Need ${plan.mealsPacked} Meals (${availableMeals} on hand)`;
+    } else if (availableSilver < plan.silverFee) {
+      dispatchDisabledReason = `Need ${plan.silverFee} Silver (${availableSilver} on hand)`;
+    } else if (plan.requiredGoodShortfall) {
+      dispatchDisabledReason = plan.requiredGoodShortfall;
+    } else if (plan.cargoWeightKg > plan.carryCapacityKg) {
+      dispatchDisabledReason = `Overweight (${plan.cargoWeightKg}/${plan.carryCapacityKg} kg)`;
+    }
+
+    let resolveDisabledReason: string | null = null;
+    if (state?.gameOver || state?.victory) {
+      resolveDisabledReason = 'Campaign ended';
+    } else if (q.status !== 'in_progress') {
+      resolveDisabledReason = `Quest ${WORLD_QUEST_STATUS_LABELS[q.status]}`;
+    } else if (!assignedCv) {
+      resolveDisabledReason = 'No caravan assigned';
+    } else if (assignedCv.status !== 'at_site') {
+      resolveDisabledReason = `Caravan ${CARAVAN_STATUS_LABELS[assignedCv.status]}`;
+    }
+
+    return {
+      id: q.id,
+      questType: q.questType,
+      typeLabel: spec.label,
+      title: sanitizePlainEnglishLabel(q.title, spec.defaultTitle, 32),
+      status: q.status,
+      statusLabel: WORLD_QUEST_STATUS_LABELS[q.status],
+      distanceTiles: q.distanceTiles,
+      expiresOnDay: q.expiresOnDay,
+      daysUntilExpiry,
+      expiryLabel,
+      threatPower: q.threatPower,
+      requiredSkill: q.requiredSkill,
+      requiredGoodId: q.requiredGoodId,
+      requiredGoodLabel: q.requiredGoodId ? TRADE_GOOD_CATALOG[q.requiredGoodId].label : null,
+      requiredGoodQty: q.requiredGoodQty,
+      rewardSilver: q.rewardSilver,
+      rewardComponents: q.rewardComponents,
+      rewardGoodwill: q.rewardGoodwill,
+      rewardItemWeightKg: q.rewardItemWeightKg,
+      rewardPreview: computeWave63QuestRewardPreview(q),
+      assignedCaravanId: q.assignedCaravanId,
+      assignedCaravanStatus: assignedCv?.status ?? null,
+      assignedCaravanAtSite: assignedCv?.status === 'at_site',
+      recommendedColonistCount: plan.colonistCount,
+      recommendedAnimalIds: plan.selectedAnimals.map((a) => a.id),
+      recommendedAnimalLabels: plan.selectedAnimals.map(
+        (a) => `${sanitizePlainEnglishLabel(a.name, ANIMAL_SPECIES_CATALOG[a.speciesId].label, 18)} (${ANIMAL_SPECIES_CATALOG[a.speciesId].label})`
+      ),
+      recommendedMeals: plan.mealsPacked,
+      recommendedSilverFee: plan.silverFee,
+      estimatedCargoKg: plan.cargoWeightKg,
+      estimatedCapacityKg: plan.carryCapacityKg,
+      estimatedOneWayDays: plan.estimatedOneWayDays,
+      canDispatch: dispatchDisabledReason === null,
+      dispatchDisabledReason,
+      canResolve: resolveDisabledReason === null,
+      resolveDisabledReason,
+    };
+  });
+
+  const openQuestCount = quests.filter((q) => q.status === 'available').length;
+  const inProgressQuestCount = quests.filter((q) => q.status === 'in_progress').length;
+  const completedQuestCount = agri.totalQuestsCompleted;
+
+  return {
+    day,
+    persistedPresent,
+    effectiveOutdoorTempC: env.effectiveOutdoorTempC,
+    effectiveOutdoorLightPct: env.effectiveOutdoorLightPct,
+    hasActiveHazard: activeHazards.length > 0,
+    toxicFalloutActive: env.toxicFalloutActive,
+    highestColonistToxicPct,
+    exposedColonistsCount,
+    hydroponicsProtectedCount,
+    activeHazards,
+    hazardShelterGuidance,
+    availableMeals,
+    availableSilver,
+    livingCampAdults,
+    availablePackAnimals,
+    totalAvailableCarryKg,
+    quests,
+    openQuestCount,
+    inProgressQuestCount,
+    completedQuestCount,
+    caravans,
+    activeCaravanCount: activeCaravansRaw.length,
+    maxActiveCaravans: MAX_ACTIVE_CARAVANS,
+    factionGoodwill: agri.factionGoodwill,
+    headline: sanitizePlainEnglishLabel(digest.headline, 'Pack-Animal Caravans & Frontier Quests', 120),
+    climateSummary: sanitizePlainEnglishLabel(digest.climateSummary, 'Clear skies across the frontier.', 140),
+    caravanQuestSummary: sanitizePlainEnglishLabel(digest.caravanQuestSummary, 'No caravans active.', 140),
+    alerts: digest.alerts.map((line) => sanitizePlainEnglishLabel(line, 'Frontier alert.', 140)),
+    recentChronicle: digest.recentChronicle.map((line) =>
+      sanitizePlainEnglishLabel(line, 'Frontier dispatch.', 120)
+    ),
+  };
+}
+
+export function executeWave63DispatchCaravan(
+  state: GameState,
+  opts: Wave63DispatchCaravanOptions
+): Wave63DispatchCaravanActionResult {
+  const fail = (
+    code: Wave63DispatchCaravanActionResult['code'],
+    summary: string,
+    totalCargoKg = 0,
+    maxCarryCapacityKg = 0
+  ): Wave63DispatchCaravanActionResult => ({
+    ok: false,
+    code,
+    caravanId: '',
+    questId: opts?.questId ?? '',
+    mealsSpent: 0,
+    silverSpent: 0,
+    totalCargoKg,
+    maxCarryCapacityKg,
+    estimatedOneWayDays: 0,
+    persistedBytes: 0,
+    summary: sanitizePlainEnglishLabel(summary, 'Caravan dispatch blocked.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot dispatch a pack caravan after the campaign has ended.');
+  }
+
+  const { agri, rawMeta } = readWave63AgriState(state);
+  const working = cloneWave63AgriState(agri);
+  const safeDay = Math.max(1, Math.floor(wave50SafeNum(state.day, working.day)));
+  working.day = Math.max(working.day, safeDay);
+
+  const quest = working.quests.find((q) => q.id === opts?.questId);
+  if (!quest || quest.status !== 'available' || working.day > quest.expiresOnDay) {
+    return fail(
+      'quest_unavailable',
+      quest
+        ? `Quest ${sanitizePlainEnglishLabel(quest.title, 'World Quest', 32)} is no longer open for dispatch.`
+        : 'Target world quest was not found.'
+    );
+  }
+
+  const campAdults = getWave63LivingCampAdults(state);
+  const availableAnimals = working.animals.filter((a) => a.onCaravanId === null && a.healthPct > 0);
+  const plan = estimateWave63CaravanPlan(quest, availableAnimals, campAdults.length, working, state, opts);
+
+  if (campAdults.length < plan.colonistCount) {
+    return fail(
+      'insufficient_colonists',
+      `Dispatching this caravan requires ${plan.colonistCount} healthy adult settlers (${campAdults.length} available).`
+    );
+  }
+
+  const availableMeals = Math.max(0, Math.floor(wave50SafeNum(state.resources?.meal, 0)));
+  const availableSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+
+  if (availableMeals < plan.mealsPacked) {
+    return fail(
+      'insufficient_resources',
+      `Caravan requires ${plan.mealsPacked} trail Meals (only ${availableMeals} in colony pantry).`,
+      plan.cargoWeightKg,
+      plan.carryCapacityKg
+    );
+  }
+  if (availableSilver < plan.silverFee) {
+    return fail(
+      'insufficient_resources',
+      `Caravan charter requires ${plan.silverFee} Silver (only ${availableSilver} in colony treasury).`,
+      plan.cargoWeightKg,
+      plan.carryCapacityKg
+    );
+  }
+
+  // Sync colony supply pools onto cloned agri state (atomic: state.resources untouched until dispatch succeeds!)
+  working.stockpile.food = availableMeals;
+  let drawFromGameResource: 'raw_food' | 'medicine' | 'cloth' | null = null;
+  if (plan.cargoGoodId && plan.cargoGoodQty > 0) {
+    const agriHave = Math.max(0, Math.floor(working.stockpile[plan.cargoGoodId] ?? 0));
+    if (agriHave < plan.cargoGoodQty) {
+      if (
+        plan.cargoGoodId === 'food' &&
+        Math.floor(wave50SafeNum(state.resources?.raw_food, 0)) >= plan.cargoGoodQty
+      ) {
+        working.stockpile.food = Math.max(
+          working.stockpile.food,
+          plan.mealsPacked + plan.cargoGoodQty
+        );
+        drawFromGameResource = 'raw_food';
+      } else if (
+        plan.cargoGoodId === 'herbal_medicine' &&
+        Math.floor(wave50SafeNum(state.resources?.medicine, 0)) >= plan.cargoGoodQty
+      ) {
+        working.stockpile.herbal_medicine = Math.floor(wave50SafeNum(state.resources?.medicine, 0));
+        drawFromGameResource = 'medicine';
+      } else if (
+        plan.cargoGoodId === 'devilstrand_cloth' &&
+        Math.floor(wave50SafeNum(state.wardrobe?.cloth, 0)) >= plan.cargoGoodQty
+      ) {
+        working.stockpile.devilstrand_cloth = Math.floor(wave50SafeNum(state.wardrobe?.cloth, 0));
+        drawFromGameResource = 'cloth';
+      }
+    }
+  }
+
+  // Compute deterministic escort skills & combat power from real camp settlers
+  const escort = campAdults.slice(0, plan.colonistCount);
+  const colonistCombatPower = escort.reduce(
+    (sum, p) =>
+      sum +
+      32 +
+      Math.max(p.skills?.shooting ?? 0, p.skills?.melee ?? 0) * 6 +
+      (p.weapon && p.weapon !== 'fists' ? 14 : 0),
+    0
+  );
+  const socialSkill = escort.reduce(
+    (best, p) => Math.max(best, Math.round(p.skills?.intellectual ?? 4)),
+    4
+  );
+  const breachSkill = escort.reduce(
+    (best, p) =>
+      Math.max(best, Math.round(p.skills?.intellectual ?? 4), Math.round(p.skills?.construction ?? 4)),
+    4
+  );
+  const plantsSkill = escort.reduce(
+    (best, p) => Math.max(best, Math.round(p.skills?.growing ?? 4)),
+    4
+  );
+
+  const caravanId = `cv-${working.day}-${working.seq + working.caravans.length + 1}`;
+  const requestedAnimalIds = Array.isArray(opts.animalIds)
+    ? [...opts.animalIds]
+    : plan.selectedAnimals.map((a) => a.id);
+
+  const dispatchRes = dispatchWorldCaravan(working, {
+    id: caravanId,
+    name: opts.name,
+    questId: quest.id,
+    colonistCount: plan.colonistCount,
+    colonistCombatPower,
+    socialSkill,
+    breachSkill,
+    plantsSkill,
+    animalIds: requestedAnimalIds,
+    mealsPacked: plan.mealsPacked,
+    cargoGoodId: plan.cargoGoodId,
+    cargoGoodQty: plan.cargoGoodQty,
+    extraCargoKg: plan.extraCargoKg,
+    biomeForageEfficiency: state.biome === 'tundra' ? 0.2 : state.biome === 'desert' ? 0.3 : 0.65,
+    useColonyStockpile: true,
+  });
+
+  if (!dispatchRes.result.ok) {
+    const overCap = dispatchRes.result.totalCargoKg > dispatchRes.result.maxCarryCapacityKg;
+    return fail(
+      overCap ? 'over_capacity' : 'dispatch_rejected',
+      dispatchRes.result.summary,
+      dispatchRes.result.totalCargoKg,
+      dispatchRes.result.maxCarryCapacityKg
+    );
+  }
+
+  // Atomic commit: deduct real Meals, Silver & any drawn colony goods, then persist <= 900 B compact wire
+  state.resources.meal = Math.max(0, availableMeals - plan.mealsPacked);
+  state.resources.silver = Math.max(0, availableSilver - plan.silverFee);
+  if (drawFromGameResource === 'raw_food' && plan.cargoGoodQty > 0) {
+    state.resources.raw_food = Math.max(
+      0,
+      Math.floor(wave50SafeNum(state.resources.raw_food, 0)) - plan.cargoGoodQty
+    );
+  } else if (drawFromGameResource === 'medicine' && plan.cargoGoodQty > 0) {
+    state.resources.medicine = Math.max(
+      0,
+      Math.floor(wave50SafeNum(state.resources.medicine, 0)) - plan.cargoGoodQty
+    );
+  } else if (drawFromGameResource === 'cloth' && state.wardrobe && plan.cargoGoodQty > 0) {
+    state.wardrobe.cloth = Math.max(
+      0,
+      Math.floor(wave50SafeNum(state.wardrobe.cloth, 0)) - plan.cargoGoodQty
+    );
+  }
+
+  const persistedBytes = persistWave63AgriCompact(state, dispatchRes.state, rawMeta, {
+    keepCaravanId: dispatchRes.result.caravanId,
+    keepQuestId: quest.id,
+  });
+
+  const cleanSummary = sanitizePlainEnglishLabel(
+    `${dispatchRes.result.summary} Spent ${plan.mealsPacked} Meals and ${plan.silverFee} Silver.`,
+    'Pack-animal caravan dispatched.',
+    180
+  );
+  recordGrandAtlasChronicle(state, null, 'Pack Caravan Dispatched', cleanSummary, 'good');
+
+  return {
+    ok: true,
+    code: 'ok',
+    caravanId: dispatchRes.result.caravanId,
+    questId: quest.id,
+    mealsSpent: plan.mealsPacked,
+    silverSpent: plan.silverFee,
+    totalCargoKg: dispatchRes.result.totalCargoKg,
+    maxCarryCapacityKg: dispatchRes.result.maxCarryCapacityKg,
+    estimatedOneWayDays: dispatchRes.result.estimatedOneWayDays,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
+export function executeWave63ResolveQuest(
+  state: GameState,
+  questId: string
+): Wave63ResolveQuestActionResult {
+  const fail = (
+    questType: WorldQuestType,
+    caravanId: string,
+    summary: string
+  ): Wave63ResolveQuestActionResult => ({
+    ok: false,
+    success: false,
+    questId,
+    questType,
+    caravanId,
+    caravanCombatPower: 0,
+    enemyThreatPower: 0,
+    rewardSilverLoaded: 0,
+    rewardComponentsLoaded: 0,
+    goodwillDelta: 0,
+    prisonerRescued: false,
+    goodsDelivered: 0,
+    persistedBytes: 0,
+    summary: sanitizePlainEnglishLabel(summary, 'World quest could not be resolved.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('item_stash', '', 'Cannot resolve world quests after the campaign has ended.');
+  }
+
+  const { agri, rawMeta } = readWave63AgriState(state);
+  const res = resolveWorldQuest(agri, { questId });
+  if (!res.result.ok) {
+    return fail(res.result.questType, res.result.caravanId, res.result.summary);
+  }
+
+  const persistedBytes = persistWave63AgriCompact(state, res.state, rawMeta, {
+    keepCaravanId: res.result.caravanId,
+    keepQuestId: questId,
+  });
+
+  const cleanSummary = sanitizePlainEnglishLabel(
+    res.result.summary,
+    res.result.success ? 'Frontier quest completed.' : 'Frontier quest failed.',
+    180
+  );
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    res.result.success ? 'Frontier Quest Resolved' : 'Frontier Quest Repelled',
+    cleanSummary,
+    res.result.success ? 'good' : 'danger'
+  );
+
+  return {
+    ok: true,
+    success: res.result.success,
+    questId: res.result.questId,
+    questType: res.result.questType,
+    caravanId: res.result.caravanId,
+    caravanCombatPower: res.result.caravanCombatPower,
+    enemyThreatPower: res.result.enemyThreatPower,
+    rewardSilverLoaded: res.result.rewardSilverLoaded,
+    rewardComponentsLoaded: res.result.rewardComponentsLoaded,
+    goodwillDelta: res.result.goodwillDelta,
+    prisonerRescued: res.result.prisonerRescued,
+    goodsDelivered: res.result.goodsDelivered,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -12238,6 +13551,39 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     if (res.ok) onMutate();
   };
 
+  const [wave63CaravansOpen, setWave63CaravansOpen] = useState(true);
+  const [wave63CaravanFeedback, setWave63CaravanFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const wave63CaravansVm = useMemo(
+    () => buildWave63CaravanQuestsViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleWave63DispatchCaravan = (questId: string) => {
+    const res = executeWave63DispatchCaravan(state, { questId });
+    setWave63CaravanFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave63ResolveQuest = (questId: string) => {
+    const res = executeWave63ResolveQuest(state, questId);
+    setWave63CaravanFeedback({
+      tone: res.ok && res.success ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
   const project = focusProject(state);
   const hasPoliticsAlert =
     state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
@@ -12251,7 +13597,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
       badge:
         grandAtlasVm.activeAssault ||
         rivalGeoVm.activeUltimatums.length > 0 ||
-        rivalGeoVm.activeRaidAlerts.length > 0
+        rivalGeoVm.activeRaidAlerts.length > 0 ||
+        wave63CaravansVm.hasActiveHazard ||
+        wave63CaravansVm.caravans.some((c) => c.canResolveNow)
           ? true
           : undefined,
     },
@@ -15772,6 +17120,410 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                         </div>
                       )}
                     </div>
+                  </section>
+
+                  {/* ============================================================== */}
+                  {/* WAVE 63 DECK: PACK-ANIMAL CARAVANS & TIMED FRONTIER QUESTS     */}
+                  {/* ============================================================== */}
+                  <section
+                    data-testid="wave63-caravans-quests-panel"
+                    className="rounded-2xl bg-[#101A24] border border-emerald-400/35 p-3 sm:p-4 space-y-3 min-w-0"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Truck className="w-4 h-4 text-emerald-300 shrink-0" aria-hidden="true" />
+                          <h3 className="text-sm sm:text-base font-extrabold text-[#F1EDE2] min-w-0 break-words">
+                            Pack-Animal Caravans &amp; Timed Frontier Quests
+                          </h3>
+                        </div>
+                        <p className="text-[11px] text-[#AEC0C1] break-words">
+                          {wave63CaravansVm.climateSummary}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          data-testid="wave63-quests-count-badge"
+                          className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-emerald-950/80 text-emerald-200 border border-emerald-400/45 rf-nums"
+                        >
+                          {wave63CaravansVm.openQuestCount} Open Quests · {wave63CaravansVm.activeCaravanCount}/
+                          {wave63CaravansVm.maxActiveCaravans} Caravans
+                        </span>
+                        {wave63CaravansVm.hasActiveHazard && (
+                          <span
+                            data-testid="wave63-hazard-alert-pill"
+                            className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-950/90 text-rose-200 border border-rose-400/60"
+                          >
+                            Climate Alert ({wave63CaravansVm.activeHazards.length})
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          data-testid="wave63-caravans-toggle"
+                          aria-expanded={wave63CaravansOpen}
+                          aria-label={
+                            wave63CaravansOpen
+                              ? 'Collapse Pack-Animal Caravans and Frontier Quests deck'
+                              : 'Expand Pack-Animal Caravans and Frontier Quests deck'
+                          }
+                          onClick={() => setWave63CaravansOpen((v) => !v)}
+                          className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 border border-slate-500/60 text-xs font-bold text-[#F1EDE2] flex items-center justify-center shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          {wave63CaravansOpen ? (
+                            <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {wave63CaravanFeedback && (
+                      <div
+                        role="status"
+                        data-testid="wave63-caravan-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 ${
+                          wave63CaravanFeedback.tone === 'good'
+                            ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-100'
+                            : 'bg-amber-950/75 border-amber-400/50 text-amber-100'
+                        }`}
+                      >
+                        <span className="min-w-0 break-words">{wave63CaravanFeedback.text}</span>
+                        <button
+                          type="button"
+                          onClick={() => setWave63CaravanFeedback(null)}
+                          className="min-h-[44px] px-3 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-slate-600/60 text-xs font-bold text-[#F1EDE2] shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+
+                    {wave63CaravansOpen && (
+                      <div className="space-y-3 min-w-0">
+                        {/* 1. Active Prolonged Climate Hazard Banner */}
+                        {wave63CaravansVm.activeHazards.length > 0 ? (
+                          <div
+                            data-testid="wave63-climate-hazard-banner"
+                            className="space-y-2 min-w-0"
+                          >
+                            {wave63CaravansVm.activeHazards.map((hz) => (
+                              <div
+                                key={hz.id}
+                                data-testid={`wave63-hazard-${hz.id}`}
+                                className={`rounded-xl border p-3 space-y-1.5 min-w-0 ${
+                                  hz.severity === 'critical'
+                                    ? 'bg-rose-950/65 border-rose-400/60'
+                                    : 'bg-amber-950/65 border-amber-400/55'
+                                }`}
+                              >
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <AlertTriangle
+                                      className={`w-4 h-4 shrink-0 ${
+                                        hz.severity === 'critical' ? 'text-rose-300' : 'text-amber-300'
+                                      }`}
+                                      aria-hidden="true"
+                                    />
+                                    <strong className="text-xs sm:text-sm font-extrabold text-[#F1EDE2] min-w-0 break-words">
+                                      Prolonged Climate Hazard: {hz.label}
+                                    </strong>
+                                  </div>
+                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-slate-950/80 text-amber-200 border border-amber-400/45 rf-nums self-start sm:self-auto shrink-0">
+                                    {hz.remainingDays}d left · {wave63CaravansVm.effectiveOutdoorTempC} C ·{' '}
+                                    {wave63CaravansVm.effectiveOutdoorLightPct}% Sun
+                                  </span>
+                                </div>
+                                <p className="text-xs font-semibold text-[#F1EDE2] break-words">
+                                  {hz.warningLine}
+                                </p>
+                                <p className="text-[11px] text-emerald-200 break-words">
+                                  Shelter Guidance: {hz.hydroponicsGuidance}
+                                  {wave63CaravansVm.hydroponicsProtectedCount > 0
+                                    ? ` (${wave63CaravansVm.hydroponicsProtectedCount} active Hydroponics Basin${wave63CaravansVm.hydroponicsProtectedCount === 1 ? '' : 's'} online)`
+                                    : ''}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          <div
+                            data-testid="wave63-climate-clear-strip"
+                            className="rounded-xl bg-[#14222D] border border-slate-700/75 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0"
+                          >
+                            <span className="text-xs font-bold text-emerald-200 break-words">
+                              Clear Frontier Skies · {wave63CaravansVm.effectiveOutdoorTempC} C ·{' '}
+                              {wave63CaravansVm.effectiveOutdoorLightPct}% Outdoor Sunlight
+                            </span>
+                            <span className="text-[11px] text-[#AEC0C1] break-words">
+                              Hydroponics Shelter Ready ({wave63CaravansVm.hydroponicsProtectedCount} indoor basins)
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Expedition Supply & Pack Capacity Strip */}
+                        <div
+                          data-testid="wave63-caravan-reserves-strip"
+                          className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs min-w-0"
+                        >
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Trail Meals
+                            </div>
+                            <div className="text-sm font-extrabold text-[#F1EDE2] rf-nums">
+                              {wave63CaravansVm.availableMeals} Meals
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Treasury
+                            </div>
+                            <div className="text-sm font-extrabold text-amber-200 rf-nums">
+                              {wave63CaravansVm.availableSilver} Silver
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Pack Beasts Ready
+                            </div>
+                            <div className="text-sm font-extrabold text-emerald-200 rf-nums break-words">
+                              {wave63CaravansVm.availablePackAnimals.length} Ready
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Est. Carry Cap
+                            </div>
+                            <div className="text-sm font-extrabold text-cyan-200 rf-nums">
+                              {wave63CaravansVm.totalAvailableCarryKg} kg
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* 2. Active Pack-Animal Caravans Strip */}
+                        <div
+                          data-testid="wave63-active-caravans-section"
+                          className="rounded-xl bg-[#141F2B] border border-slate-700/75 p-3 space-y-2 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                            <h4 className="text-xs font-extrabold text-[#F1EDE2] flex items-center gap-1.5 min-w-0">
+                              <Route className="w-3.5 h-3.5 text-cyan-300 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 break-words">Active Pack-Animal Caravans</span>
+                            </h4>
+                            <span className="text-[11px] font-bold text-cyan-200 rf-nums shrink-0">
+                              {wave63CaravansVm.activeCaravanCount}/{wave63CaravansVm.maxActiveCaravans} On Trail ·{' '}
+                              {wave63CaravansVm.completedQuestCount} Quests Cleared
+                            </span>
+                          </div>
+
+                          {wave63CaravansVm.caravans.length > 0 ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                              {wave63CaravansVm.caravans.map((cv) => (
+                                <article
+                                  key={cv.id}
+                                  data-testid={`wave63-caravan-${cv.id}`}
+                                  className="rounded-xl bg-[#0F1822] border border-slate-700/75 p-2.5 space-y-2 min-w-0"
+                                >
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                                    <strong className="text-xs font-extrabold text-[#F1EDE2] min-w-0 break-words">
+                                      {cv.name}
+                                    </strong>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border self-start sm:self-auto shrink-0 ${
+                                        cv.status === 'at_site'
+                                          ? 'bg-emerald-950/85 text-emerald-200 border-emerald-400/55'
+                                          : cv.status === 'returning'
+                                            ? 'bg-cyan-950/85 text-cyan-200 border-cyan-400/55'
+                                            : cv.status === 'lost'
+                                              ? 'bg-rose-950/85 text-rose-200 border-rose-400/55'
+                                              : 'bg-amber-950/80 text-amber-200 border-amber-400/50'
+                                      }`}
+                                    >
+                                      {cv.statusLabel}
+                                    </span>
+                                  </div>
+
+                                  <div className="text-[11px] text-[#CBD8D9] space-y-0.5 rf-nums break-words">
+                                    <p className="break-words">
+                                      Pack: <strong className="text-[#F1EDE2]">{cv.packAnimalSummary}</strong> ·{' '}
+                                      {cv.colonistCount} Settler{cv.colonistCount === 1 ? '' : 's'}
+                                    </p>
+                                    <p className="break-words">
+                                      Cargo Load:{' '}
+                                      <strong className="text-cyan-200">
+                                        {cv.cargoWeightKg} / {cv.carryCapacityKg} kg ({cv.loadPct}%)
+                                      </strong>
+                                    </p>
+                                    <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          cv.loadPct >= 90 ? 'bg-amber-400' : 'bg-cyan-400'
+                                        }`}
+                                        style={{ width: `${cv.loadPct}%` }}
+                                      />
+                                    </div>
+                                    <p className="break-words">
+                                      Trail Meals:{' '}
+                                      <strong className={cv.lowFoodWarning ? 'text-rose-300' : 'text-emerald-200'}>
+                                        {cv.mealsRemaining} ({cv.daysOfFoodLeft}d)
+                                      </strong>{' '}
+                                      · {cv.etaLabel}
+                                    </p>
+                                    {(cv.rewardSilverCarried > 0 || cv.rewardComponentsCarried > 0) && (
+                                      <p className="text-amber-200 font-semibold break-words">
+                                        Returning Loot: {cv.rewardSilverCarried} Silver · {cv.rewardComponentsCarried}{' '}
+                                        Components
+                                      </p>
+                                    )}
+                                  </div>
+
+                                  {cv.canResolveNow && cv.questId && (
+                                    <button
+                                      type="button"
+                                      data-testid={`wave63-caravan-resolve-${cv.questId}`}
+                                      onClick={() => handleWave63ResolveQuest(cv.questId!)}
+                                      className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-emerald-900/85 hover:bg-emerald-800/90 border border-emerald-400/60 text-xs font-extrabold text-[#F1EDE2] flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                    >
+                                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                                      <span>Resolve Quest at Destination</span>
+                                    </button>
+                                  )}
+                                </article>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-[#AEC0C1] break-words">
+                              No pack-animal caravans on the road. Assign Muffalo or Horses from your colony herd to carry heavy supplies and loot.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* 3. Timed Frontier World Quests List (All 6 Types) */}
+                        <div
+                          data-testid="wave63-world-quests-section"
+                          className="rounded-xl bg-[#141F2B] border border-slate-700/75 p-3 space-y-2 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                            <h4 className="text-xs font-extrabold text-[#F1EDE2] flex items-center gap-1.5 min-w-0">
+                              <Compass className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 break-words">Timed Frontier World Quests</span>
+                            </h4>
+                            <span className="text-[11px] font-bold text-amber-200 rf-nums shrink-0">
+                              {wave63CaravansVm.openQuestCount} Open · {wave63CaravansVm.inProgressQuestCount} Dispatched
+                            </span>
+                          </div>
+
+                          {wave63CaravansVm.quests.length > 0 ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
+                              {wave63CaravansVm.quests.map((q) => (
+                                <article
+                                  key={q.id}
+                                  data-testid={`wave63-quest-${q.id}`}
+                                  className="rounded-xl bg-[#0F1822] border border-slate-700/75 p-2.5 space-y-2 flex flex-col justify-between min-w-0"
+                                >
+                                  <div className="space-y-1.5 min-w-0">
+                                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-1.5 min-w-0">
+                                      <div className="min-w-0">
+                                        <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-slate-800 text-amber-200 border border-amber-400/35 mb-1">
+                                          {q.typeLabel}
+                                        </span>
+                                        <strong className="block text-xs sm:text-sm font-extrabold text-[#F1EDE2] break-words">
+                                          {q.title}
+                                        </strong>
+                                      </div>
+                                      <span
+                                        className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border self-start shrink-0 rf-nums ${
+                                          q.status === 'available'
+                                            ? 'bg-emerald-950/80 text-emerald-200 border-emerald-400/50'
+                                            : q.status === 'in_progress'
+                                              ? 'bg-cyan-950/80 text-cyan-200 border-cyan-400/50'
+                                              : q.status === 'completed'
+                                                ? 'bg-slate-800 text-emerald-300 border-emerald-500/40'
+                                                : 'bg-rose-950/80 text-rose-200 border-rose-400/50'
+                                        }`}
+                                      >
+                                        {q.statusLabel} · {q.expiryLabel}
+                                      </span>
+                                    </div>
+
+                                    <div className="text-[11px] text-[#CBD8D9] space-y-0.5 rf-nums break-words">
+                                      <p className="break-words">
+                                        Distance: <strong className="text-[#F1EDE2]">{q.distanceTiles} tiles</strong> (
+                                        {q.estimatedOneWayDays}d each way) · Expires Day {q.expiresOnDay}
+                                      </p>
+                                      <p className="break-words">
+                                        Reward: <strong className="text-amber-200">{q.rewardPreview}</strong>
+                                      </p>
+                                      {q.threatPower > 0 && (
+                                        <p className="text-rose-200 break-words">
+                                          Defender Power: {q.threatPower}
+                                          {q.requiredSkill > 0 ? ` · Req. Skill ${q.requiredSkill}` : ''}
+                                        </p>
+                                      )}
+                                      {q.requiredGoodLabel && q.requiredGoodQty > 0 && (
+                                        <p className="text-cyan-200 break-words">
+                                          Delivery Contract: {q.requiredGoodQty} {q.requiredGoodLabel}
+                                        </p>
+                                      )}
+                                      {q.status === 'available' && (
+                                        <p className="text-[#AEC0C1] break-words">
+                                          Loadout: {q.recommendedColonistCount} Settler
+                                          {q.recommendedColonistCount === 1 ? '' : 's'}
+                                          {q.recommendedAnimalLabels.length > 0
+                                            ? ` + ${q.recommendedAnimalLabels.join(', ')}`
+                                            : ''}{' '}
+                                          · {q.estimatedCargoKg}/{q.estimatedCapacityKg} kg
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  <div className="pt-1">
+                                    {q.status === 'in_progress' ? (
+                                      <button
+                                        type="button"
+                                        data-testid={`wave63-resolve-quest-${q.id}`}
+                                        disabled={!q.canResolve}
+                                        title={q.resolveDisabledReason ?? `Resolve ${q.title}`}
+                                        onClick={() => handleWave63ResolveQuest(q.id)}
+                                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-emerald-900/85 hover:bg-emerald-800/90 border border-emerald-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                      >
+                                        <span>Resolve Quest</span>
+                                        <span className="text-[10px] font-semibold break-words">
+                                          {q.resolveDisabledReason ?? 'Caravan at Site — Execute Mission'}
+                                        </span>
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        data-testid={`wave63-dispatch-quest-${q.id}`}
+                                        disabled={!q.canDispatch}
+                                        title={
+                                          q.dispatchDisabledReason ??
+                                          `Dispatch Pack Caravan to ${q.title} (${q.recommendedMeals} Meals, ${q.recommendedSilverFee} Silver)`
+                                        }
+                                        onClick={() => handleWave63DispatchCaravan(q.id)}
+                                        className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                      >
+                                        <span>Dispatch Pack Caravan</span>
+                                        <span className="text-[10px] font-semibold break-words rf-nums">
+                                          {q.dispatchDisabledReason ??
+                                            `${q.recommendedMeals} Meals · ${q.recommendedSilverFee} Silver · ${q.estimatedCargoKg}/${q.estimatedCapacityKg} kg`}
+                                        </span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </article>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-[#AEC0C1] break-words">
+                              No timed frontier quests posted yet. Keep scouts alert and pack animals ready for Item Stash, Prisoner Rescue, Peace Talks, Bandit Camp, Ancient Vault, and Trade Request contracts.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </section>
                 </>
               )}

@@ -229,6 +229,32 @@ import {
   serializeMoodMentalForSave,
   type RimworldMoodMentalState,
 } from './systems/rimworldMoodMental';
+import {
+  ANIMAL_SPECIES_CATALOG,
+  ANIMAL_TRAINING_CATALOG,
+  BASE_CARAVAN_TILES_PER_DAY,
+  BONDED_ANIMAL_MOOD_BONUS,
+  COLONIST_MEALS_PER_DAY,
+  MAX_ACTIVE_CARAVANS,
+  MEAL_WEIGHT_KG,
+  SILVER_WEIGHT_KG,
+  TRADE_GOOD_CATALOG,
+  WORLD_QUEST_CATALOG,
+  computeCaravanCarryCapacityKg,
+  createAgriTamingCaravanState,
+  deserializeAgriTamingFromSave,
+  dispatchWorldCaravan,
+  quarantineCropBlight,
+  serializeAgriTamingForSave,
+  trainColonyAnimal,
+  type AgriTamingCaravanState,
+  type AnimalSpeciesId,
+  type AnimalTrainingSkill,
+  type ColonyAnimal,
+  type TradeGoodId,
+  type WorldQuest,
+  type WorldQuestType,
+} from './systems/rimworldAgriTamingCaravans';
 import type { GameState, Pawn, Tile, RoleType, StructureType, TechId, WeaponType } from './types';
 
 type Tool=KitKind;
@@ -313,6 +339,9 @@ const compFabTradeCooldown=new WeakMap<GameState,number>();
 const medTendCooldown=new WeakMap<GameState,number>();
 const inspiredCraftCooldown=new WeakMap<GameState,number>();
 const bionicSurgeryCooldown=new WeakMap<GameState,number>();
+const blightQuarantineCooldown=new WeakMap<GameState,number>();
+const animalTrainCooldown=new WeakMap<GameState,number>();
+const questCaravanCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -405,6 +434,9 @@ export function releaseIndustry(s:GameState) {
   medTendCooldown.delete(s);
   inspiredCraftCooldown.delete(s);
   bionicSurgeryCooldown.delete(s);
+  blightQuarantineCooldown.delete(s);
+  animalTrainCooldown.delete(s);
+  questCaravanCooldown.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -7847,6 +7879,996 @@ export function stepAutopilotMedMoodCare(s: GameState): AutoMedMoodCareResult {
   return { acted: false, reason: blockedByCooldown ? 'cooldown' : 'no_med_mood_action' };
 }
 
+// ── Wave 63 Track 3: Autopilot Crop Blight Quarantine, Animal Training & Autonomous Quest Caravans ──
+
+export const AUTO_AGRI_CARAVAN_MIN_DAY = 8;
+export const AUTO_BLIGHT_QUARANTINE_COOLDOWN_SEC = 18;
+export const AUTO_ANIMAL_TRAIN_MIN_DAY = 10;
+export const AUTO_ANIMAL_TRAIN_MIN_RAW_FOOD = 30;
+export const AUTO_ANIMAL_TRAIN_COOLDOWN_SEC = 45;
+export const AUTO_ANIMAL_DECAY_REFRESH_THRESHOLD = 45;
+export const AUTO_QUEST_CARAVAN_MIN_DAY = 12;
+export const AUTO_QUEST_CARAVAN_MIN_MEALS = 24;
+export const AUTO_QUEST_CARAVAN_MIN_SILVER = 80;
+export const AUTO_QUEST_CARAVAN_SILVER_COST = 15;
+export const AUTO_QUEST_CARAVAN_MIN_ADULTS = 4;
+export const AUTO_QUEST_CARAVAN_MIN_HOME_MEAL_RESERVE = 12;
+export const AUTO_QUEST_CARAVAN_COOLDOWN_SEC = 180;
+const AUTO_WAVE63_COMPACT_MAX_BYTES = 900;
+
+const AUTO_CARAVAN_ELIGIBLE_QUEST_TYPES: readonly WorldQuestType[] = [
+  'item_stash',
+  'peace_talks',
+  'trade_request',
+];
+
+export interface AutoAgriCaravanCareResult {
+  acted: boolean;
+  kind?: 'blight_quarantine' | 'animal_train' | 'quest_caravan';
+  plotId?: string;
+  plotName?: string;
+  blightedPctCleared?: number;
+  tilesDestroyed?: number;
+  remainingIntactRatio?: number;
+  animalId?: string;
+  animalName?: string;
+  speciesId?: AnimalSpeciesId;
+  trainingSkill?: AnimalTrainingSkill;
+  trained?: boolean;
+  trainingLevelAfter?: number;
+  bondedNow?: boolean;
+  rawFoodSpent?: number;
+  caravanId?: string;
+  questId?: string;
+  questType?: WorldQuestType;
+  questTitle?: string;
+  packAnimalIds?: string[];
+  mealsSpent?: number;
+  silverSpent?: number;
+  totalCargoKg?: number;
+  maxCarryCapacityKg?: number;
+  note?: string;
+  reason?: string;
+}
+
+interface AutoAgriReadResult {
+  state: AgriTamingCaravanState;
+  persisted: boolean;
+  bridgeMeta: { ld?: number; hd?: number };
+}
+
+/** Pure read-only decoder for `livingExpansion.rimworldAgri` (handles compact obj, wrapped `{ p }`, JSON string, or full state). */
+function readAutoAgriTamingState(s: GameState): AutoAgriReadResult {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6204));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.rimworldAgri;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeAgriTamingFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta: { ld?: number; hd?: number } = {};
+    if (typeof obj.ld === 'number' && Number.isFinite(obj.ld)) bridgeMeta.ld = Math.floor(obj.ld);
+    if (typeof obj.hd === 'number' && Number.isFinite(obj.hd)) bridgeMeta.hd = Math.floor(obj.hd);
+
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeAgriTamingFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.pl) || Array.isArray(obj.an) || typeof obj.v === 'number')) {
+      return {
+        state: deserializeAgriTamingFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.plots) && Array.isArray(obj.animals)) {
+      const base = createAgriTamingCaravanState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: AgriTamingCaravanState = {
+        ...base,
+        ...(obj as Partial<AgriTamingCaravanState>),
+        stockpile:
+          obj.stockpile && typeof obj.stockpile === 'object'
+            ? { ...base.stockpile, ...(obj.stockpile as Partial<AgriTamingCaravanState['stockpile']>) }
+            : base.stockpile,
+        plots: (obj.plots as AgriTamingCaravanState['plots']).map((p) => ({ ...p })),
+        activeHazards: Array.isArray(obj.activeHazards)
+          ? (obj.activeHazards as AgriTamingCaravanState['activeHazards']).map((h) => ({ ...h }))
+          : [],
+        colonistToxics: Array.isArray(obj.colonistToxics)
+          ? (obj.colonistToxics as AgriTamingCaravanState['colonistToxics']).map((c) => ({ ...c }))
+          : [],
+        animals: (obj.animals as AgriTamingCaravanState['animals']).map((a) => ({
+          ...a,
+          training: { ...a.training },
+        })),
+        griefs: Array.isArray(obj.griefs)
+          ? (obj.griefs as AgriTamingCaravanState['griefs']).map((g) => ({ ...g }))
+          : [],
+        caravans: Array.isArray(obj.caravans)
+          ? (obj.caravans as AgriTamingCaravanState['caravans']).map((c) => ({
+              ...c,
+              animalIds: Array.isArray(c.animalIds) ? [...c.animalIds] : [],
+            }))
+          : [],
+        quests: Array.isArray(obj.quests)
+          ? (obj.quests as AgriTamingCaravanState['quests']).map((q) => ({ ...q }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as AgriTamingCaravanState['chronicle']).map((e) => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeAgriTamingFromSave(serializeAgriTamingForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createAgriTamingCaravanState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 900 B` UTF-8) under `livingExpansion.rimworldAgri`, preserving optional `ld`/`hd` metadata. */
+function persistAutoAgriTamingState(
+  s: GameState,
+  nextSt: AgriTamingCaravanState,
+  bridgeMeta?: { ld?: number; hd?: number }
+): void {
+  const payloadObj = JSON.parse(serializeAgriTamingForSave(nextSt)) as Record<string, unknown>;
+  if (bridgeMeta?.ld !== undefined) payloadObj.ld = bridgeMeta.ld;
+  if (bridgeMeta?.hd !== undefined) payloadObj.hd = bridgeMeta.hd;
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  // 2. Drop completed/failed/expired quests (status index >= 2)
+  if (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.qs)) {
+    payloadObj.qs = (payloadObj.qs as Array<unknown[]>).filter((row) => !Array.isArray(row) || Number(row[5]) < 2);
+    bytes = measure();
+  }
+  // 3. Drop returned/lost caravans (status index >= 3)
+  if (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cv)) {
+    payloadObj.cv = (payloadObj.cv as Array<unknown[]>).filter((row) => !Array.isArray(row) || Number(row[3]) < 3);
+    bytes = measure();
+  }
+  // 4. Drop zero-buildup toxic entries
+  if (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.tx)) {
+    payloadObj.tx = (payloadObj.tx as Array<unknown[]>).filter((row) => !Array.isArray(row) || Number(row[2]) > 0);
+    bytes = measure();
+  }
+  // 5. Shorten display labels cleanly while keeping identifiers & telemetry intact
+  if (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES) {
+    if (Array.isArray(payloadObj.pl)) {
+      for (const row of payloadObj.pl as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(payloadObj.an)) {
+      for (const row of payloadObj.an as Array<unknown[]>) {
+        if (Array.isArray(row)) {
+          if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+          if (typeof row[8] === 'string') row[8] = row[8].slice(0, 10);
+        }
+      }
+    }
+    if (Array.isArray(payloadObj.qs)) {
+      for (const row of payloadObj.qs as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[2] === 'string') row[2] = row[2].slice(0, 14);
+      }
+    }
+    if (Array.isArray(payloadObj.cv)) {
+      for (const row of payloadObj.cv as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 12);
+      }
+    }
+    if (Array.isArray(payloadObj.tx)) {
+      for (const row of payloadObj.tx as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(payloadObj.gr)) {
+      for (const row of payloadObj.gr as Array<unknown[]>) {
+        if (Array.isArray(row)) {
+          if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+          if (typeof row[2] === 'string') row[2] = row[2].slice(0, 10);
+        }
+      }
+    }
+    bytes = measure();
+  }
+  // 6. Trim non-critical toxic/grief rows
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.tx) && payloadObj.tx.length > 0) {
+    payloadObj.tx.pop();
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.gr) && payloadObj.gr.length > 0) {
+    payloadObj.gr.shift();
+    bytes = measure();
+  }
+  // 7. Trim extra available (unassigned) quests beyond 2, keeping in_progress quests intact
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.qs)) {
+    const qsArr = payloadObj.qs as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = qsArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(qsArr[i]) && Number(qsArr[i][5]) === 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    qsArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  // 8. Trim healthy unblighted plots beyond 1, keeping blighted plots intact
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.pl)) {
+    const plArr = payloadObj.pl as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = plArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(plArr[i]) && Number(plArr[i][7]) <= 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    plArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  // 9. Trim non-caravan animals from tail until within 900 B budget
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.an)) {
+    const anArr = payloadObj.an as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = anArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(anArr[i]) && anArr[i][12] === 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    anArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  // 10. Final hard cap safety fallback if ultra-dense state still exceeds 900 B
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.pl) && payloadObj.pl.length > 0) {
+    payloadObj.pl.pop();
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.qs) && payloadObj.qs.length > 0) {
+    payloadObj.qs.pop();
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.an) && payloadObj.an.length > 0) {
+    payloadObj.an.pop();
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.rimworldAgri = payloadObj;
+}
+
+function hasActiveAutoAgriRaid(s: GameState): boolean {
+  if (s.defense || s.pendingRaidNegotiation) return true;
+  if (
+    s.pawns.some(
+      (p) => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && p.faction === 'raider'
+    )
+  ) {
+    return true;
+  }
+  const siege = getAutoStrategicSiegeState(s);
+  if (siege?.activeRaid && siege.activeRaid.phase !== 'repelled' && siege.activeRaid.raidersAlive > 0) {
+    return true;
+  }
+  return false;
+}
+
+function resolveAutoHandlingSkill(p: Pawn): number {
+  const grow = Math.max(0, Math.floor(p.skills.growing ?? 0));
+  const social = Math.max(0, Math.floor(p.origin?.socialSkill ?? 0));
+  return Math.max(0, Math.min(20, Math.max(grow, social)));
+}
+
+function resolveAutoSocialSkill(p: Pawn): number {
+  const originSocial = Math.max(0, Math.floor(p.origin?.socialSkill ?? 0));
+  const intel = Math.max(0, Math.floor(p.skills.intellectual ?? 0));
+  const grow = Math.max(0, Math.floor(p.skills.growing ?? 0));
+  return Math.max(0, Math.min(20, Math.max(originSocial, Math.round((intel + grow) / 2))));
+}
+
+function selectAutoAnimalTrainingSkill(animal: ColonyAnimal): AnimalTrainingSkill | null {
+  if (animal.training.obedience < ANIMAL_TRAINING_CATALOG.obedience.stepsRequired) {
+    return 'obedience';
+  }
+  const order: readonly AnimalTrainingSkill[] =
+    animal.speciesId === 'warg' || animal.speciesId === 'thrumbo'
+      ? ['release_attack', 'rescue', 'haul']
+      : ['haul', 'rescue', 'release_attack'];
+  for (const sk of order) {
+    if (animal.training[sk] < ANIMAL_TRAINING_CATALOG[sk].stepsRequired) {
+      return sk;
+    }
+  }
+  if (animal.trainingDecayProgress >= AUTO_ANIMAL_DECAY_REFRESH_THRESHOLD) {
+    return 'obedience';
+  }
+  return null;
+}
+
+function estimateAutoColonistCombatPower(pawns: readonly Pawn[]): number {
+  let total = 0;
+  for (const p of pawns) {
+    const combatSkill = Math.max(p.skills.shooting ?? 0, p.skills.melee ?? 0);
+    const wBonus =
+      p.weapon === 'charge_rifle'
+        ? 24
+        : p.weapon === 'rifle' || p.weapon === 'smg'
+          ? 18
+          : p.weapon === 'pistol' || p.weapon === 'bow'
+            ? 10
+            : 4;
+    total += 28 + combatSkill * 3.5 + wBonus;
+  }
+  return Math.max(25, Math.round(total));
+}
+
+function resolveAutoBiomeForageEfficiency(s: GameState): number {
+  if (s.biome === 'temperate') return 0.55;
+  if (s.biome === 'desert') return 0.25;
+  if (s.biome === 'tundra') return 0.20;
+  return 0.45;
+}
+
+/**
+ * Wave 63 Track 3 — Autopilot Crop Blight Quarantine, Animal Training Maintenance & Autonomous Pack-Animal Quest Caravans.
+ * Strictly Day 1-7 zero-touch untouched (`AUTO_AGRI_CARAVAN_MIN_DAY = 8`), respects Autopilot (`permitted(s)`),
+ * `!s.care?.active` (Suite 61), active raid & `unsafeForBiomeResilience(s)`, and `weaponQueue` shields (Suites 106/110/358/364)
+ * with ZERO freebies, ZERO non-seeded RNG, compact `<= 900 B` persistence, and 100% plain English:
+ *
+ * - Priority 1 (Day 8+): Urgent Crop Blight Quarantine — immediately cuts infected plants (`quarantineCropBlight`)
+ *   before `+18%/day` spread wipes the fields (0 free harvest).
+ * - Priority 2 (Day 10+, `raw_food >= 30`, no active raid, empty `weaponQueue`): Animal Training Maintenance —
+ *   selects highest-priority tamed animal needing Obedience -> Haul / Rescue / Release Attack or decaying from wildness
+ *   and executes `trainColonyAnimal` deducting real `raw_food` (with `WeakMap` cooldown).
+ * - Priority 3 (Day 12+, `meal >= 24`, `silver >= 80`, living camp adults `>= 4`, no active raid,
+ *   `activeCaravans.length === 0`, empty `weaponQueue`): Autonomous Pack-Animal Quest Caravan — dispatches a real paid
+ *   caravan (`dispatchWorldCaravan`) using available pack animals (`muffalo`/`horse`) and real trail meals toward an
+ *   available `item_stash`, `peace_talks`, or `trade_request` quest without ever exceeding real kg carry capacity.
+ */
+export function stepAutopilotAgriCaravanCare(s: GameState): AutoAgriCaravanCareResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_AGRI_CARAVAN_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (s.care?.active) {
+    return { acted: false, reason: 'care_active' };
+  }
+  if (hasActiveAutoAgriRaid(s)) {
+    return { acted: false, reason: 'active_raid' };
+  }
+  if (unsafeForBiomeResilience(s)) {
+    return { acted: false, reason: 'unsafe' };
+  }
+
+  const readAgri = readAutoAgriTamingState(s);
+  if (!readAgri.persisted) {
+    return { acted: false, reason: 'no_agri_state' };
+  }
+
+  const localCrew = s.pawns.filter(local);
+  const capableCrew = localCrew.filter(
+    (p) => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  );
+  if (capableCrew.length === 0) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  let blockedByCooldown = false;
+
+  // ── Priority 1 (Day 8+): Urgent Crop Blight Quarantine (0 free harvest, halts +18%/day spread) ──
+  const blightedPlots = readAgri.state.plots
+    .filter((p) => p.blightedPct > 0)
+    .sort((a, b) => {
+      if (Math.abs(b.blightedPct - a.blightedPct) > 1e-6) return b.blightedPct - a.blightedPct;
+      const valDiff =
+        b.growthProgress * b.totalTiles * b.intactRatio -
+        a.growthProgress * a.totalTiles * a.intactRatio;
+      if (Math.abs(valDiff) > 1e-6) return valDiff;
+      return a.id.localeCompare(b.id);
+    });
+
+  if (blightedPlots.length > 0) {
+    if (s.gameTime < (blightQuarantineCooldown.get(s) ?? -Infinity)) {
+      blockedByCooldown = true;
+    } else {
+      const targetPlot = blightedPlots[0];
+      const growers = [...capableCrew].sort((a, b) => {
+        const aScore = (role(a, 'grower') ? 100 : 0) + Math.floor(a.skills.growing ?? 0);
+        const bScore = (role(b, 'grower') ? 100 : 0) + Math.floor(b.skills.growing ?? 0);
+        if (bScore !== aScore) return bScore - aScore;
+        return a.id.localeCompare(b.id);
+      });
+      const leadGrower = growers[0];
+      const workerCount = Math.min(3, Math.max(1, growers.filter((p) => role(p, 'grower')).length || 1));
+      const workerSkill = Math.max(0, Math.min(20, Math.floor(leadGrower.skills.growing ?? 5)));
+
+      const prevLivingExisted = Boolean(aug.livingExpansion);
+      const prevAgriEntry = aug.livingExpansion?.rimworldAgri;
+      const rollbackQuarantine = () => {
+        try {
+          if (prevLivingExisted && aug.livingExpansion) {
+            if (prevAgriEntry === undefined) {
+              if ('rimworldAgri' in aug.livingExpansion) delete aug.livingExpansion.rimworldAgri;
+            } else if (aug.livingExpansion.rimworldAgri !== prevAgriEntry) {
+              aug.livingExpansion.rimworldAgri = prevAgriEntry;
+            }
+          } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+            delete aug.livingExpansion;
+          }
+        } catch {
+          // Persisted slot already threw; colony resources were never modified.
+        }
+      };
+
+      try {
+        const qRes = quarantineCropBlight(readAgri.state, {
+          plotId: targetPlot.id,
+          workerCount,
+          workerSkill,
+        });
+        if (!qRes.result.ok) {
+          rollbackQuarantine();
+          return { acted: false, reason: 'quarantine_rejected' };
+        }
+        qRes.state.day = Math.max(qRes.state.day, dayInt);
+        persistAutoAgriTamingState(s, qRes.state, readAgri.bridgeMeta);
+        blightQuarantineCooldown.set(s, s.gameTime + AUTO_BLIGHT_QUARANTINE_COOLDOWN_SEC);
+
+        const growerClean = sanitizeAutoPlainEnglish(leadGrower.name, 20) || 'Lead Grower';
+        const plotClean = sanitizeAutoPlainEnglish(targetPlot.name, 22) || 'Crop Field';
+        const savedPct = Math.round(qRes.result.remainingIntactRatio * 100);
+        const note = `${growerClean} quarantined blight in ${plotClean} (cut ${qRes.result.tilesDestroyed} infected tiles, ${savedPct}% healthy left).`;
+
+        if (s.living) {
+          emitLiving(s, {
+            kind: 'effect',
+            actor: leadGrower.id,
+            plan: `auto-blight-quarantine-${targetPlot.id.replace(/_/g, '-')}-d${dayInt}`,
+            decision: 'Urgent Crop Blight Quarantine',
+            action: 'quarantine_crop_blight',
+            text: note,
+            before: `${Math.round(targetPlot.blightedPct)}% blighted`,
+            after: `${savedPct}% intact, 0% blight`,
+            x: Math.floor(leadGrower.x),
+            y: Math.floor(leadGrower.y),
+          });
+        }
+
+        return {
+          acted: true,
+          kind: 'blight_quarantine',
+          plotId: targetPlot.id,
+          plotName: plotClean,
+          blightedPctCleared: qRes.result.blightedPctCleared,
+          tilesDestroyed: qRes.result.tilesDestroyed,
+          remainingIntactRatio: qRes.result.remainingIntactRatio,
+          note,
+        };
+      } catch {
+        rollbackQuarantine();
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+    }
+  }
+
+  // Suite 106/110/358/364 shield: active weapon forging blocks non-emergency training & caravan dispatch
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  const rawFoodBefore = Number(s.resources.raw_food ?? 0);
+  const mealBefore = Number(s.resources.meal ?? 0);
+  const silverBefore = Number(s.resources.silver ?? 0);
+  const medBefore = Number(s.resources.medicine ?? 0);
+  const availRawFood = Math.max(0, Math.floor(rawFoodBefore));
+  const availMeal = Math.max(0, Math.floor(mealBefore));
+  const availSilver = Math.max(0, Math.floor(silverBefore));
+  const availMed = Math.max(0, Math.floor(medBefore));
+  const availCloth = Math.max(0, Math.floor(s.wardrobe?.cloth ?? 0));
+
+  // ── Priority 2 (Day 10+, raw_food >= 30, no active raid): Animal Training Maintenance ──
+  if (dayInt >= AUTO_ANIMAL_TRAIN_MIN_DAY && availRawFood >= AUTO_ANIMAL_TRAIN_MIN_RAW_FOOD) {
+    const candidates: Array<{
+      animal: ColonyAnimal;
+      skill: AnimalTrainingSkill;
+      handler: Pawn;
+      handlerSkill: number;
+      urgency: number;
+    }> = [];
+
+    for (const animal of readAgri.state.animals) {
+      if (animal.onCaravanId !== null || animal.healthPct <= 0) continue;
+      const targetSkill = selectAutoAnimalTrainingSkill(animal);
+      if (!targetSkill) continue;
+      const sp = ANIMAL_SPECIES_CATALOG[animal.speciesId];
+      if (availRawFood < sp.trainFoodCost) continue;
+
+      const eligibleHandlers = capableCrew
+        .map((p) => ({ pawn: p, skill: resolveAutoHandlingSkill(p) }))
+        .filter((h) => h.skill >= sp.minHandlingSkill)
+        .sort((a, b) => {
+          const aBond = animal.bondedColonistId === a.pawn.id ? 1 : 0;
+          const bBond = animal.bondedColonistId === b.pawn.id ? 1 : 0;
+          if (bBond !== aBond) return bBond - aBond;
+          if (b.skill !== a.skill) return b.skill - a.skill;
+          return a.pawn.id.localeCompare(b.pawn.id);
+        });
+      const chosen = eligibleHandlers[0];
+      if (!chosen) continue;
+
+      const decayUrgency =
+        animal.trainingDecayProgress >= 60 ? 300 : animal.trainingDecayProgress >= AUTO_ANIMAL_DECAY_REFRESH_THRESHOLD ? 200 : 0;
+      const obedienceUrgency =
+        targetSkill === 'obedience' && animal.training.obedience < ANIMAL_TRAINING_CATALOG.obedience.stepsRequired
+          ? 120
+          : 0;
+      const speciesWeight =
+        animal.speciesId === 'muffalo' || animal.speciesId === 'horse'
+          ? 25
+          : animal.speciesId === 'warg' || animal.speciesId === 'thrumbo'
+            ? 20
+            : 15;
+      const urgency =
+        decayUrgency +
+        obedienceUrgency +
+        Math.round(animal.trainingDecayProgress) +
+        speciesWeight +
+        (animal.bondedColonistId ? 10 : 0);
+
+      candidates.push({
+        animal,
+        skill: targetSkill,
+        handler: chosen.pawn,
+        handlerSkill: chosen.skill,
+        urgency,
+      });
+    }
+
+    candidates.sort(
+      (a, b) =>
+        b.urgency - a.urgency ||
+        b.animal.trainingDecayProgress - a.animal.trainingDecayProgress ||
+        a.animal.id.localeCompare(b.animal.id)
+    );
+
+    if (candidates.length > 0) {
+      if (s.gameTime < (animalTrainCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const pick = candidates[0];
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevAgriEntry = aug.livingExpansion?.rimworldAgri;
+        const handlerMoodBefore = pick.handler.mood;
+        const handlerThoughtsBefore = pick.handler.thoughts.map((th) => ({ ...th }));
+
+        const rollbackTrain = () => {
+          s.resources.raw_food = rawFoodBefore;
+          pick.handler.mood = handlerMoodBefore;
+          pick.handler.thoughts = handlerThoughtsBefore;
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevAgriEntry === undefined) {
+                if ('rimworldAgri' in aug.livingExpansion) delete aug.livingExpansion.rimworldAgri;
+              } else if (aug.livingExpansion.rimworldAgri !== prevAgriEntry) {
+                aug.livingExpansion.rimworldAgri = prevAgriEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; resources and pawn state restored above.
+          }
+        };
+
+        try {
+          const handlerClean = sanitizeAutoPlainEnglish(pick.handler.name, 18) || 'Animal Handler';
+          const trainRes = trainColonyAnimal(readAgri.state, {
+            animalId: pick.animal.id,
+            skill: pick.skill,
+            handlerId: pick.handler.id,
+            handlerName: handlerClean,
+            handlerSkill: pick.handlerSkill,
+            foodAvailable: availRawFood,
+          });
+          if (!trainRes.result.ok || trainRes.result.foodConsumed <= 0) {
+            rollbackTrain();
+            return { acted: false, reason: 'train_rejected' };
+          }
+
+          s.resources.raw_food = Math.max(
+            0,
+            Math.round((rawFoodBefore - trainRes.result.foodConsumed) * 100) / 100
+          );
+          trainRes.state.day = Math.max(trainRes.state.day, dayInt);
+          persistAutoAgriTamingState(s, trainRes.state, readAgri.bridgeMeta);
+
+          if (trainRes.result.bondedNow) {
+            pick.handler.mood = Math.max(
+              0,
+              Math.min(100, Math.round((pick.handler.mood ?? 65) + BONDED_ANIMAL_MOOD_BONUS))
+            );
+            addThought(
+              pick.handler,
+              'bonded_animal_companion',
+              'Bonded Animal Companion',
+              BONDED_ANIMAL_MOOD_BONUS,
+              SECONDS_PER_DAY * 2.0,
+              s.gameTime
+            );
+          }
+
+          animalTrainCooldown.set(s, s.gameTime + AUTO_ANIMAL_TRAIN_COOLDOWN_SEC);
+
+          const animalClean = sanitizeAutoPlainEnglish(pick.animal.name, 18) || ANIMAL_SPECIES_CATALOG[pick.animal.speciesId].label;
+          const skillLabel = ANIMAL_TRAINING_CATALOG[pick.skill].label;
+          const stepsReq = ANIMAL_TRAINING_CATALOG[pick.skill].stepsRequired;
+          const note = trainRes.result.bondedNow
+            ? `${handlerClean} trained ${animalClean} in ${skillLabel} (${trainRes.result.levelAfter}/${stepsReq}) and formed a lifelong bond (-${trainRes.result.foodConsumed} Raw Food).`
+            : trainRes.result.trained
+              ? `${handlerClean} trained ${animalClean} in ${skillLabel} (${trainRes.result.levelAfter}/${stepsReq}, -${trainRes.result.foodConsumed} Raw Food).`
+              : `${handlerClean} drilled ${animalClean} in ${skillLabel} (-${trainRes.result.foodConsumed} Raw Food; animal stayed distracted).`;
+
+          if (s.living) {
+            emitLiving(s, {
+              kind: 'effect',
+              actor: pick.handler.id,
+              plan: `auto-animal-train-${pick.animal.id.replace(/_/g, '-')}-d${dayInt}`,
+              decision: `Animal Training: ${skillLabel}`,
+              action: 'train_colony_animal',
+              text: note,
+              before: `${skillLabel} ${trainRes.result.levelBefore}/${stepsReq}`,
+              after: `${skillLabel} ${trainRes.result.levelAfter}/${stepsReq}`,
+              x: Math.floor(pick.handler.x),
+              y: Math.floor(pick.handler.y),
+            });
+          }
+
+          return {
+            acted: true,
+            kind: 'animal_train',
+            animalId: pick.animal.id,
+            animalName: animalClean,
+            speciesId: pick.animal.speciesId,
+            trainingSkill: pick.skill,
+            trained: trainRes.result.trained,
+            trainingLevelAfter: trainRes.result.levelAfter,
+            bondedNow: trainRes.result.bondedNow,
+            rawFoodSpent: trainRes.result.foodConsumed,
+            note,
+          };
+        } catch {
+          rollbackTrain();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+  }
+
+  // ── Priority 3 (Day 12+, meal >= 24, silver >= 80, living camp adults >= 4, no active raid, activeCaravans === 0): Autonomous Pack-Animal Quest Caravan ──
+  const livingCampAdults = localCrew.filter((p) => !p.isYouth && (p.age ?? 18) >= 18);
+  const capableCampAdults = capableCrew.filter((p) => !p.isYouth && (p.age ?? 18) >= 18);
+  const activeCaravans = readAgri.state.caravans.filter(
+    (c) => c.status === 'outbound' || c.status === 'at_site' || c.status === 'returning'
+  );
+
+  if (
+    dayInt >= AUTO_QUEST_CARAVAN_MIN_DAY &&
+    availMeal >= AUTO_QUEST_CARAVAN_MIN_MEALS &&
+    availSilver >= AUTO_QUEST_CARAVAN_MIN_SILVER &&
+    livingCampAdults.length >= AUTO_QUEST_CARAVAN_MIN_ADULTS &&
+    capableCampAdults.length >= 2 &&
+    activeCaravans.length === 0
+  ) {
+    const packAnimals = readAgri.state.animals
+      .filter(
+        (a) =>
+          a.onCaravanId === null &&
+          a.healthPct >= 50 &&
+          (a.speciesId === 'horse' || a.speciesId === 'muffalo')
+      )
+      .sort((a, b) => {
+        const aHorse = a.speciesId === 'horse' ? 1 : 0;
+        const bHorse = b.speciesId === 'horse' ? 1 : 0;
+        if (bHorse !== aHorse) return bHorse - aHorse;
+        if (Math.abs(b.healthPct - a.healthPct) > 1e-6) return b.healthPct - a.healthPct;
+        return a.id.localeCompare(b.id);
+      })
+      .slice(0, 2);
+
+    if (packAnimals.length > 0) {
+      const colonistCount = Math.min(2, Math.max(1, capableCampAdults.length - 2));
+      const rankedSettlers = [...capableCampAdults].sort((a, b) => {
+        const aPower = (a.skills.shooting ?? 0) + (a.skills.melee ?? 0) + resolveAutoSocialSkill(a);
+        const bPower = (b.skills.shooting ?? 0) + (b.skills.melee ?? 0) + resolveAutoSocialSkill(b);
+        if (bPower !== aPower) return bPower - aPower;
+        return a.id.localeCompare(b.id);
+      });
+      const caravanSettlers = rankedSettlers.slice(0, colonistCount);
+      const colonistCombatPower = estimateAutoColonistCombatPower(caravanSettlers);
+      const socialSkill = caravanSettlers.reduce((mx, p) => Math.max(mx, resolveAutoSocialSkill(p)), 4);
+      const breachSkill = caravanSettlers.reduce(
+        (mx, p) => Math.max(mx, Math.floor(p.skills.intellectual ?? p.skills.construction ?? 4)),
+        4
+      );
+      const plantsSkill = caravanSettlers.reduce((mx, p) => Math.max(mx, Math.floor(p.skills.growing ?? 4)), 4);
+
+      const speedBonusPct = packAnimals.reduce((sum, a, idx) => {
+        if (idx >= colonistCount) return sum;
+        return sum + ANIMAL_SPECIES_CATALOG[a.speciesId].caravanSpeedBonusPct / colonistCount;
+      }, 0);
+      const estTilesPerDay = BASE_CARAVAN_TILES_PER_DAY * (1 + speedBonusPct / 100);
+      const maxCarryKg = computeCaravanCarryCapacityKg(colonistCount, packAnimals);
+      const silverCargoKg = Math.round(AUTO_QUEST_CARAVAN_SILVER_COST * SILVER_WEIGHT_KG * 100) / 100;
+      const maxSpendableMeals = Math.max(0, availMeal - AUTO_QUEST_CARAVAN_MIN_HOME_MEAL_RESERVE);
+
+      type QuestCandidate = {
+        quest: WorldQuest;
+        mealsPacked: number;
+        cargoGoodId: TradeGoodId | null;
+        cargoGoodQty: number;
+        cargoSource: 'none' | 'agri_stockpile' | 'raw_food' | 'medicine' | 'cloth';
+      };
+
+      const questCandidates: QuestCandidate[] = [];
+      for (const q of readAgri.state.quests) {
+        if (q.status !== 'available' || q.expiresOnDay < dayInt + 1) continue;
+        if (!AUTO_CARAVAN_ELIGIBLE_QUEST_TYPES.includes(q.questType)) continue;
+
+        let cargoGoodId: TradeGoodId | null = null;
+        let cargoGoodQty = 0;
+        let cargoSource: QuestCandidate['cargoSource'] = 'none';
+
+        if (q.questType === 'trade_request' && q.requiredGoodId && q.requiredGoodQty > 0) {
+          const gid = q.requiredGoodId;
+          const qty = q.requiredGoodQty;
+          if ((readAgri.state.stockpile[gid] ?? 0) >= qty) {
+            cargoGoodId = gid;
+            cargoGoodQty = qty;
+            cargoSource = 'agri_stockpile';
+          } else if (gid === 'food' && availRawFood >= qty + 16) {
+            cargoGoodId = gid;
+            cargoGoodQty = qty;
+            cargoSource = 'raw_food';
+          } else if (gid === 'herbal_medicine' && availMed >= qty + 4) {
+            cargoGoodId = gid;
+            cargoGoodQty = qty;
+            cargoSource = 'medicine';
+          } else if (gid === 'devilstrand_cloth' && availCloth >= qty + 2) {
+            cargoGoodId = gid;
+            cargoGoodQty = qty;
+            cargoSource = 'cloth';
+          } else {
+            continue;
+          }
+        }
+
+        const oneWayDays = Math.max(1, Math.ceil(q.distanceTiles / estTilesPerDay));
+        if (dayInt + oneWayDays > q.expiresOnDay) continue;
+
+        const idealMeals = Math.max(
+          6,
+          Math.min(20, Math.ceil(colonistCount * COLONIST_MEALS_PER_DAY * oneWayDays * 1.15))
+        );
+        const mealsPacked = Math.min(idealMeals, maxSpendableMeals);
+        if (mealsPacked < 6) continue;
+
+        const cargoGoodKg =
+          cargoGoodId && cargoGoodQty > 0
+            ? cargoGoodQty * TRADE_GOOD_CATALOG[cargoGoodId].weightKg
+            : 0;
+        const totalOutKg =
+          Math.round((mealsPacked * MEAL_WEIGHT_KG + cargoGoodKg + silverCargoKg) * 100) / 100;
+        if (totalOutKg > maxCarryKg) continue;
+
+        questCandidates.push({
+          quest: q,
+          mealsPacked,
+          cargoGoodId,
+          cargoGoodQty,
+          cargoSource,
+        });
+      }
+
+      questCandidates.sort((a, b) => {
+        if (a.quest.expiresOnDay !== b.quest.expiresOnDay) {
+          return a.quest.expiresOnDay - b.quest.expiresOnDay;
+        }
+        const typeOrder = (t: WorldQuestType) =>
+          t === 'peace_talks' ? 0 : t === 'trade_request' ? 1 : 2;
+        const tDiff = typeOrder(a.quest.questType) - typeOrder(b.quest.questType);
+        if (tDiff !== 0) return tDiff;
+        return a.quest.id.localeCompare(b.quest.id);
+      });
+
+      if (questCandidates.length > 0) {
+        if (s.gameTime < (questCaravanCooldown.get(s) ?? -Infinity)) {
+          blockedByCooldown = true;
+        } else {
+          const chosen = questCandidates[0];
+          const prevLivingExisted = Boolean(aug.livingExpansion);
+          const prevAgriEntry = aug.livingExpansion?.rimworldAgri;
+          const clothBefore = s.wardrobe?.cloth ?? 0;
+
+          const rollbackCaravan = () => {
+            s.resources.meal = mealBefore;
+            s.resources.silver = silverBefore;
+            s.resources.raw_food = rawFoodBefore;
+            s.resources.medicine = medBefore;
+            if (s.wardrobe) s.wardrobe.cloth = clothBefore;
+            try {
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevAgriEntry === undefined) {
+                  if ('rimworldAgri' in aug.livingExpansion) delete aug.livingExpansion.rimworldAgri;
+                } else if (aug.livingExpansion.rimworldAgri !== prevAgriEntry) {
+                  aug.livingExpansion.rimworldAgri = prevAgriEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                delete aug.livingExpansion;
+              }
+            } catch {
+              // Persisted slot already threw; resources restored above.
+            }
+          };
+
+          try {
+            // Clear finished returned/lost caravan rows so MAX_ACTIVE_CARAVANS only counts active expeditions
+            const workingAgri: AgriTamingCaravanState = {
+              ...readAgri.state,
+              day: Math.max(readAgri.state.day, dayInt),
+              caravans: readAgri.state.caravans.filter(
+                (c) => c.status === 'outbound' || c.status === 'at_site' || c.status === 'returning'
+              ),
+            };
+            const caravanId = `acv-d${dayInt}-${(workingAgri.seq + 1) % 999}`;
+            const questTitleClean =
+              sanitizeAutoPlainEnglish(chosen.quest.title, 22) ||
+              WORLD_QUEST_CATALOG[chosen.quest.questType].label;
+            const packIds = packAnimals.map((a) => a.id);
+
+            const dispRes = dispatchWorldCaravan(workingAgri, {
+              id: caravanId,
+              name: `${questTitleClean.slice(0, 14)} Train`,
+              questId: chosen.quest.id,
+              colonistCount,
+              colonistCombatPower,
+              socialSkill,
+              breachSkill,
+              plantsSkill,
+              animalIds: packIds,
+              mealsPacked: chosen.mealsPacked,
+              cargoGoodId: chosen.cargoGoodId,
+              cargoGoodQty: chosen.cargoGoodQty,
+              extraCargoKg: silverCargoKg,
+              biomeForageEfficiency: resolveAutoBiomeForageEfficiency(s),
+              useColonyStockpile: false,
+            });
+            if (!dispRes.result.ok) {
+              rollbackCaravan();
+              return { acted: false, reason: 'caravan_rejected' };
+            }
+
+            // Deduct REAL trail meals, outfitting silver, and any trade-request goods (ZERO freebies!)
+            s.resources.meal = Math.max(
+              0,
+              Math.round((mealBefore - chosen.mealsPacked) * 100) / 100
+            );
+            s.resources.silver = Math.max(
+              0,
+              Math.round((silverBefore - AUTO_QUEST_CARAVAN_SILVER_COST) * 100) / 100
+            );
+            if (chosen.cargoGoodId && chosen.cargoGoodQty > 0) {
+              if (chosen.cargoSource === 'agri_stockpile') {
+                dispRes.state.stockpile[chosen.cargoGoodId] = Math.max(
+                  0,
+                  dispRes.state.stockpile[chosen.cargoGoodId] - chosen.cargoGoodQty
+                );
+              } else if (chosen.cargoSource === 'raw_food') {
+                s.resources.raw_food = Math.max(
+                  0,
+                  Math.round((rawFoodBefore - chosen.cargoGoodQty) * 100) / 100
+                );
+              } else if (chosen.cargoSource === 'medicine') {
+                s.resources.medicine = Math.max(
+                  0,
+                  Math.round((medBefore - chosen.cargoGoodQty) * 100) / 100
+                );
+              } else if (chosen.cargoSource === 'cloth' && s.wardrobe) {
+                s.wardrobe.cloth = Math.max(0, clothBefore - chosen.cargoGoodQty);
+              }
+            }
+
+            dispRes.state.day = Math.max(dispRes.state.day, dayInt);
+            persistAutoAgriTamingState(s, dispRes.state, readAgri.bridgeMeta);
+            questCaravanCooldown.set(s, s.gameTime + AUTO_QUEST_CARAVAN_COOLDOWN_SEC);
+
+            const questKindLabel = WORLD_QUEST_CATALOG[chosen.quest.questType].label;
+            const packText = packAnimals
+              .map((a) => ANIMAL_SPECIES_CATALOG[a.speciesId].label)
+              .join(' & ');
+            const note = `Dispatched ${questKindLabel} caravan to ${questTitleClean} (${colonistCount} settlers, ${packText}, ${dispRes.result.totalCargoKg}/${dispRes.result.maxCarryCapacityKg} kg, -${chosen.mealsPacked} Meals, -${AUTO_QUEST_CARAVAN_SILVER_COST} Silver).`;
+
+            const leadScout = caravanSettlers[0];
+            if (s.living && leadScout) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: leadScout.id,
+                plan: `auto-quest-caravan-${chosen.quest.id.replace(/_/g, '-')}-d${dayInt}`,
+                decision: `Autonomous ${questKindLabel} Caravan`,
+                action: 'dispatch_quest_caravan',
+                text: note,
+                before: `${questKindLabel} open`,
+                after: `Caravan en route (${dispRes.result.estimatedOneWayDays}d)`,
+                x: Math.floor(leadScout.x),
+                y: Math.floor(leadScout.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'quest_caravan',
+              caravanId: dispRes.result.caravanId,
+              questId: chosen.quest.id,
+              questType: chosen.quest.questType,
+              questTitle: questTitleClean,
+              packAnimalIds: packIds,
+              mealsSpent: chosen.mealsPacked,
+              silverSpent: AUTO_QUEST_CARAVAN_SILVER_COST,
+              totalCargoKg: dispRes.result.totalCargoKg,
+              maxCarryCapacityKg: dispRes.result.maxCarryCapacityKg,
+              note,
+            };
+          } catch {
+            rollbackCaravan();
+            return { acted: false, reason: 'persist_failed_rollback' };
+          }
+        }
+      }
+    }
+  }
+
+  return { acted: false, reason: blockedByCooldown ? 'cooldown' : 'no_agri_caravan_action' };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafeForBiomeResilience);
@@ -7981,6 +9003,10 @@ export function stepAutoIndustry(s:GameState) {
   const medMoodCare=stepAutopilotMedMoodCare(s);
   if(medMoodCare.acted && medMoodCare.note){
     r.note=medMoodCare.note;
+  }
+  const agriCaravanCare=stepAutopilotAgriCaravanCare(s);
+  if(agriCaravanCare.acted && agriCaravanCare.note){
+    r.note=agriCaravanCare.note;
   }
   const civMission=stepAutonomousCivilizationMission(s);
   if(civMission.acted && civMission.note){

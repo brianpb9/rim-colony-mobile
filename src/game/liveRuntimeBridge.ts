@@ -888,6 +888,80 @@ import {
   type RoomRole,
   type TrackedColonyRoom,
 } from './systems/rimworldMoodMental';
+import {
+  ANIMAL_SPECIES_CATALOG,
+  ANIMAL_SPECIES_IDS,
+  ANIMAL_TRAINING_CATALOG,
+  ANIMAL_TRAINING_SKILLS,
+  BONDED_ANIMAL_MOOD_BONUS,
+  BONDED_PET_GRIEF_MOOD_PENALTY,
+  CARAVAN_STATUS_LABELS,
+  CLIMATE_HAZARD_CATALOG,
+  CLIMATE_HAZARD_IDS,
+  COLONIST_MEALS_PER_DAY,
+  CROP_BLIGHT_DAILY_SPREAD_PCT,
+  CROP_BLIGHT_INITIAL_PCT,
+  CROP_CATALOG,
+  CROP_IDS,
+  MEAL_WEIGHT_KG,
+  SILVER_WEIGHT_KG,
+  SOIL_TIER_CATALOG,
+  SOIL_TIER_IDS,
+  TRADE_GOOD_CATALOG,
+  TRADE_GOOD_IDS,
+  WORLD_QUEST_CATALOG,
+  WORLD_QUEST_STATUS_LABELS,
+  WORLD_QUEST_TYPES,
+  computeAgriTradeQuote,
+  computeCaravanCarryCapacityKg,
+  computeCropEffectiveFertility,
+  computeEffectiveOutdoorEnvironment,
+  computePlotDailyGrowthRate,
+  computeZeroArbitrageTradeRequestPayout,
+  createAgriTamingCaravanState,
+  deserializeAgriTamingFromSave,
+  dispatchWorldCaravan,
+  getAgriTamingCaravanDigest,
+  getColonistAnimalMoodDelta,
+  quarantineCropBlight,
+  recordAnimalLoss,
+  registerCropPlot,
+  resolveWorldQuest,
+  sanitizePlainEnglishLabel,
+  serializeAgriTamingForSave,
+  spawnWorldQuest,
+  stepAgriTamingCaravanDaily,
+  tameWildAnimal,
+  trainColonyAnimal,
+  triggerClimateHazard,
+  triggerCropBlight,
+  type ActiveClimateHazard,
+  type AgriTamingCaravanDigest,
+  type AgriTamingCaravanState,
+  type AnimalSpeciesId,
+  type AnimalTrainingSkill,
+  type BondedPetGrief,
+  type CaravanStatus,
+  type ClimateHazardId,
+  type ColonyAnimal,
+  type CompactAgriTamingSave,
+  type CropId,
+  type CropPlot,
+  type DispatchWorldCaravanResult,
+  type QuarantineCropBlightResult,
+  type RecordAnimalLossResult,
+  type ResolveWorldQuestResult,
+  type SoilTierId,
+  type SpawnWorldQuestInput,
+  type StepAgriTamingDailyReport,
+  type TameWildAnimalResult,
+  type TradeGoodId,
+  type TrainColonyAnimalResult,
+  type WorldCaravan,
+  type WorldQuest,
+  type WorldQuestStatus,
+  type WorldQuestType,
+} from './systems/rimworldAgriTamingCaravans';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -1053,6 +1127,8 @@ export interface LivingExpansionStorage {
   rimworldMedQual?: CompactLiveRimworldMedQualSave;
   /** Compact Live RimWorld Mood, Mental Breaks/Catharsis, Joy Variety, Room Impressiveness & Inspirations save (strictly Day 8+, <= 900 B). */
   rimworldMoodMental?: CompactLiveRimworldMoodMentalSave;
+  /** Compact Live RimWorld Agriculture, Crop Blight, Climate Hazards, Animal Training/Bonding & Pack-Animal World Caravans/Quests save (strictly Day 8+, <= 900 B). */
+  rimworldAgri?: CompactLiveRimworldAgriSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -4598,6 +4674,16 @@ function applyLivingExpansionBudgetDiet(
         );
       }
     }
+    if (target.rimworldAgri) {
+      const decoded = decodeCompactRimworldAgriFromSave(target.rimworldAgri);
+      if (decoded) {
+        target.rimworldAgri = encodeCompactRimworldAgriForSave(
+          decoded.state,
+          { lastEvalDay: decoded.lastEvalDay, lastHazardDay: decoded.lastHazardDay },
+          true
+        );
+      }
+    }
     bytes = getLivingExpansionByteLength(target);
   }
 
@@ -4807,6 +4893,9 @@ function applyLivingExpansionBudgetDiet(
     if (target.rimworldMoodMental && typeof target.rimworldMoodMental === 'object') {
       target.rimworldMoodMental = trimCompactRimworldMoodMentalStage2(target.rimworldMoodMental, false);
     }
+    if (target.rimworldAgri && typeof target.rimworldAgri === 'object') {
+      target.rimworldAgri = trimCompactRimworldAgriStage2(target.rimworldAgri, false);
+    }
     bytes = getLivingExpansionByteLength(target);
   }
 
@@ -4900,6 +4989,11 @@ function applyLivingExpansionBudgetDiet(
       () => {
         if (target.rimworldMoodMental && typeof target.rimworldMoodMental === 'object') {
           target.rimworldMoodMental = trimCompactRimworldMoodMentalStage2(target.rimworldMoodMental, true);
+        }
+      },
+      () => {
+        if (target.rimworldAgri && typeof target.rimworldAgri === 'object') {
+          target.rimworldAgri = trimCompactRimworldAgriStage2(target.rimworldAgri, true);
         }
       },
       () => {
@@ -5007,7 +5101,7 @@ function applyLivingExpansionBudgetDiet(
       () => {
         if (target.storyteller?.p) {
           const stP = { ...target.storyteller.p };
-          if (Array.isArray(stP.rh) && stP.rh.length > 1) stP.rh = stP.rh.slice(-1);
+          if (Array.isArray(stP.rh) && stP.rh.length > 3) stP.rh = stP.rh.slice(-3);
           target.storyteller = { ...target.storyteller, p: stP };
         }
       },
@@ -5072,12 +5166,12 @@ function applyLivingExpansionBudgetDiet(
         }
       },
       () => {
-        if (target.storyteller?.p && Array.isArray(target.storyteller.p.ch) && target.storyteller.p.ch.length > 0) {
+        if (target.storyteller?.p && Array.isArray(target.storyteller.p.ch) && target.storyteller.p.ch.length > 1) {
           target.storyteller = {
             ...target.storyteller,
             p: {
               ...target.storyteller.p,
-              ch: [],
+              ch: target.storyteller.p.ch.slice(-1),
             },
           };
         }
@@ -5124,6 +5218,12 @@ function applyLivingExpansionBudgetDiet(
         }
       },
       () => {
+        // Trim non-urgent agri chronicles/closed quests/excess calm plots before touching dynasty children or Federation/Comms
+        if (target.rimworldAgri && typeof target.rimworldAgri === 'object') {
+          target.rimworldAgri = trimCompactRimworldAgriExtreme(target.rimworldAgri);
+        }
+      },
+      () => {
         // Only if still over budget after all prose chronicles & calm mood entries are cleared AND marriage list is empty
         // (so pruning graduated records cannot trigger extra re-births): prune old already-graduated adult
         // history entries (graduated >= 3 days ago) while preserving 100% of active non-graduated children,
@@ -5150,6 +5250,64 @@ function applyLivingExpansionBudgetDiet(
         if (target.federation) {
           const f = target.federation as unknown as Record<string, unknown>;
           target.federation = { ...f, rc: [], vt: [] } as unknown as CompactFederationSave;
+        }
+      },
+      () => {
+        // Final extreme-load Day-300 + Exoplanet floor (< 9.6 KB with 23+ live subsystems)
+        if (target.rimworldMedQual && typeof target.rimworldMedQual === 'object') {
+          target.rimworldMedQual = { ...target.rimworldMedQual, aw: [], ev: [], ft: [] };
+        }
+        if (target.rimworldMoodMental && typeof target.rimworldMoodMental === 'object') {
+          const mm = target.rimworldMoodMental as unknown as Record<string, unknown>;
+          const notableCo = Array.isArray(mm.co)
+            ? mm.co.filter((row) => Array.isArray(row) && (row[6] !== 0 || row[7] !== 0 || row[8] !== 0))
+            : [];
+          target.rimworldMoodMental = { ...mm, ch: [], rm: [], co: notableCo } as unknown as CompactLiveRimworldMoodMentalSave;
+        }
+        if (target.townMemoirs?.p) {
+          target.townMemoirs = { ...target.townMemoirs, p: { ...target.townMemoirs.p, lm: [], mh: [] } };
+        }
+        if (target.norlandCourt && Array.isArray(target.norlandCourt.b) && target.norlandCourt.b.length > 0) {
+          target.norlandCourt = { ...target.norlandCourt, b: [] };
+        }
+        if (target.rimworldAgri && typeof target.rimworldAgri === 'object') {
+          const ag = target.rimworldAgri as unknown as Record<string, unknown>;
+          const activePl = Array.isArray(ag.pl)
+            ? ag.pl.filter((row) => Array.isArray(row) && Number(row[7]) > 0).slice(0, 1)
+            : [];
+          const activeQs = Array.isArray(ag.qs)
+            ? ag.qs.filter((row) => Array.isArray(row) && Number(row[5]) === 1).slice(0, 1)
+            : [];
+          const activeAn = Array.isArray(ag.an)
+            ? ag.an.filter((row) => Array.isArray(row) && (row[7] !== 0 || row[12] !== 0)).slice(0, 2)
+            : [];
+          target.rimworldAgri = {
+            ...ag,
+            ch: [],
+            tx: [],
+            pl: activePl,
+            qs: activeQs,
+            an: activeAn,
+          } as unknown as CompactLiveRimworldAgriSave;
+        }
+        if (target.domesticEconomy && typeof target.domesticEconomy === 'object') {
+          const econCopy = cloneDomesticEconomy(target.domesticEconomy);
+          const entries = Object.entries(econCopy.wallets).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+          if (entries.length > 2) {
+            const topWallets: Record<string, number> = {};
+            for (const [k, v] of entries.slice(0, 2)) topWallets[k] = v;
+            econCopy.wallets = topWallets;
+            target.domesticEconomy = econCopy;
+          }
+        }
+        if (target.ideoligion) {
+          const faithCopy = cloneIdeoligionFaith(target.ideoligion);
+          for (const [id, cf] of Object.entries(faithCopy.colonists)) {
+            if (!cf.role && cf.creedId === faithCopy.colonyCreed) {
+              delete faithCopy.colonists[id];
+            }
+          }
+          target.ideoligion = faithCopy;
         }
       },
     ];
@@ -5322,6 +5480,16 @@ export function compactLivingExpansionMetadata(
       out.rimworldMoodMental = encodeCompactRimworldMoodMentalForSave(
         decoded.state,
         { lastEvalDay: decoded.lastEvalDay },
+        aggressivePrune
+      );
+    }
+  }
+  if (exp.rimworldAgri) {
+    const decoded = decodeCompactRimworldAgriFromSave(exp.rimworldAgri);
+    if (decoded) {
+      out.rimworldAgri = encodeCompactRimworldAgriForSave(
+        decoded.state,
+        { lastEvalDay: decoded.lastEvalDay, lastHazardDay: decoded.lastHazardDay },
         aggressivePrune
       );
     }
@@ -26778,6 +26946,3270 @@ export function getLiveMedMoodUiSnapshot(s: GameState): LiveMedMoodUiSnapshot {
 }
 
 // ============================================================================
+// Wave 63 Track 1 — Live RimWorld Agriculture, Crop Blight, Prolonged Climate
+// Hazards, Animal Taming/Training/Bonding & Pack-Animal World Caravans/Quests
+// Bridge (Day 8+ Lazy, Organic Hazards Day 12+, 30Hz === 60Hz, <= 900 B,
+// zero non-seeded RNG)
+// ============================================================================
+
+export const LIVE_AGRI_CARAVAN_START_DAY = 8;
+export const LIVE_AGRI_CARAVAN_ORGANIC_HAZARD_START_DAY = 12;
+export const LIVE_AGRI_CARAVAN_QUEST_START_DAY = 10;
+export const LIVE_AGRI_CARAVAN_MAX_OPEN_QUESTS = 4;
+export const LIVE_AGRI_CARAVAN_HAZARD_COOLDOWN_DAYS = 9;
+export const LIVE_AGRI_CARAVAN_QUEST_COOLDOWN_DAYS = 5;
+export const LIVE_AGRI_CARAVAN_MAX_SAVE_BYTES = 900;
+
+export interface CompactLiveRimworldAgriSave extends CompactAgriTamingSave {
+  /** Last bridge daily evaluation integer day (O(1) 30Hz === 60Hz idempotency). */
+  ld?: number;
+  /** Last organic/explicit blight or climate hazard integer day (fair cooldown). */
+  hd?: number;
+}
+
+export interface LiveCropBlightOptions {
+  plotId?: string;
+  initialBlightedPct?: number;
+  force?: boolean;
+}
+
+export interface LiveCropBlightResult {
+  ok: boolean;
+  plotId: string | null;
+  plotName: string | null;
+  cropLabel: string | null;
+  blightedPct: number;
+  day: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveQuarantineCropBlightResult {
+  ok: boolean;
+  plotId: string | null;
+  plotName: string | null;
+  blightedPctCleared: number;
+  tilesDestroyed: number;
+  remainingIntactRatio: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveClimateHazardResult {
+  ok: boolean;
+  hazardId: ClimateHazardId;
+  hazardLabel: string;
+  durationDays: number;
+  effectiveOutdoorTempC: number;
+  effectiveOutdoorLightPct: number;
+  day: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveTameAnimalOptions {
+  name?: string;
+  inspiredTaming?: boolean;
+}
+
+export interface LiveTameAnimalResult {
+  ok: boolean;
+  tamed: boolean;
+  animalId: string | null;
+  animalName: string | null;
+  speciesId: AnimalSpeciesId;
+  speciesLabel: string;
+  handlerId: string | null;
+  handlerName: string;
+  handlerSkill: number;
+  foodConsumed: number;
+  successChance: number;
+  revengeTriggered: boolean;
+  handlerDamageTaken: number;
+  bonded: boolean;
+  inspiredTamingUsed: boolean;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveTrainAnimalResult {
+  ok: boolean;
+  trained: boolean;
+  animalId: string;
+  animalName: string;
+  skill: AnimalTrainingSkill;
+  skillLabel: string;
+  handlerId: string | null;
+  handlerName: string;
+  levelBefore: number;
+  levelAfter: number;
+  mastered: boolean;
+  foodConsumed: number;
+  successChance: number;
+  bondedNow: boolean;
+  bondedColonistName: string | null;
+  inspiredTamingUsed: boolean;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveAnimalLossResult {
+  ok: boolean;
+  animalId: string;
+  wasBonded: boolean;
+  griefTriggeredFor: string | null;
+  moodPenaltyApplied: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveSpawnWorldQuestResult {
+  ok: boolean;
+  quest: WorldQuest | null;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveDispatchWorldCaravanOptions {
+  questId: string;
+  caravanId?: string;
+  name?: string;
+  colonistIds?: string[];
+  colonistCount?: number;
+  animalIds?: string[];
+  mealsPacked: number;
+  silverCarried?: number;
+  cargoGoodId?: TradeGoodId | null;
+  cargoGoodQty?: number;
+  extraCargoKg?: number;
+}
+
+export interface LiveDispatchWorldCaravanResult {
+  ok: boolean;
+  caravanId: string;
+  questId: string;
+  colonistCount: number;
+  animalCount: number;
+  mealsDeducted: number;
+  silverDeducted: number;
+  cargoGoodId: TradeGoodId | null;
+  cargoGoodDeducted: number;
+  totalCargoKg: number;
+  maxCarryCapacityKg: number;
+  tilesPerDay: number;
+  estimatedOneWayDays: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveResolveWorldQuestResult {
+  ok: boolean;
+  success: boolean;
+  questId: string;
+  questType: WorldQuestType;
+  questTypeLabel: string;
+  caravanId: string;
+  caravanCombatPower: number;
+  enemyThreatPower: number;
+  rewardSilverLoaded: number;
+  rewardComponentsLoaded: number;
+  goodwillDelta: number;
+  prisonerRescued: boolean;
+  goodsDelivered: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveAgriCaravanDailyStepResult {
+  day: number;
+  initializedNow: boolean;
+  plotsSynced: number;
+  hydroponicsPlots: number;
+  harvestsCompleted: number;
+  rawFoodDeposited: number;
+  medicineDeposited: number;
+  clothDeposited: number;
+  returnedMealsDeposited: number;
+  returnedSilverDeposited: number;
+  returnedComponentsDeposited: number;
+  blightSpreadEvents: number;
+  cropsLostToWeatherOrBlight: number;
+  trainingDecayStepsLost: number;
+  caravanMealsConsumed: number;
+  caravanAmbushes: number;
+  caravansReturned: number;
+  questsExpired: number;
+  questSpawnedId: string | null;
+  organicHazardTriggered: string | null;
+  organicBlightTriggeredPlotId: string | null;
+  saveBytes: number;
+}
+
+export interface LiveAgriCaravanUiSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  headline: string;
+  environment: {
+    baseOutdoorTempC: number;
+    effectiveOutdoorTempC: number;
+    effectiveOutdoorLightPct: number;
+    toxicFalloutActive: boolean;
+    volcanicWinterActive: boolean;
+    coldSnapActive: boolean;
+    heatWaveActive: boolean;
+  };
+  hazards: Array<{
+    id: ClimateHazardId;
+    label: string;
+    remainingDays: number;
+    startedDay: number;
+    description: string;
+  }>;
+  plots: Array<{
+    id: string;
+    name: string;
+    cropId: CropId;
+    cropLabel: string;
+    soilType: SoilTierId;
+    soilLabel: string;
+    fertilityPct: number;
+    effectiveFertilityPct: number;
+    totalTiles: number;
+    growthPct: number;
+    intactPct: number;
+    blightedPct: number;
+    roofed: boolean;
+    powered: boolean;
+    sunLampActive: boolean;
+    indoorWeatherImmune: boolean;
+  }>;
+  animals: Array<{
+    id: string;
+    name: string;
+    speciesId: AnimalSpeciesId;
+    speciesLabel: string;
+    wildnessPct: number;
+    packCarryKg: number;
+    combatPower: number;
+    training: Record<AnimalTrainingSkill, number>;
+    masteredLabels: string[];
+    decayPct: number;
+    bondAffinityPct: number;
+    bondedColonistId: string | null;
+    bondedColonistName: string | null;
+    moodBonus: number;
+    healthPct: number;
+    toxicBuildupPct: number;
+    onCaravanId: string | null;
+  }>;
+  griefs: Array<{
+    colonistId: string;
+    colonistName: string;
+    animalName: string;
+    speciesLabel: string;
+    moodPenalty: number;
+    remainingDays: number;
+  }>;
+  caravans: Array<{
+    id: string;
+    name: string;
+    questId: string | null;
+    status: CaravanStatus;
+    statusLabel: string;
+    colonistCount: number;
+    animalCount: number;
+    animalIds: string[];
+    mealsRemaining: number;
+    cargoKg: number;
+    maxCarryCapacityKg: number;
+    progressTiles: number;
+    distanceTiles: number;
+    tilesPerDay: number;
+    etaDays: number;
+    healthPct: number;
+    ambushesEncountered: number;
+    rewardSilverCarried: number;
+    rewardComponentsCarried: number;
+  }>;
+  quests: Array<{
+    id: string;
+    questType: WorldQuestType;
+    typeLabel: string;
+    title: string;
+    status: WorldQuestStatus;
+    statusLabel: string;
+    distanceTiles: number;
+    expiresOnDay: number;
+    daysRemaining: number;
+    threatPower: number;
+    requiredSkill: number;
+    requiredGoodId: TradeGoodId | null;
+    requiredGoodLabel: string | null;
+    requiredGoodQty: number;
+    rewardSilver: number;
+    rewardComponents: number;
+    rewardGoodwill: number;
+    assignedCaravanId: string | null;
+  }>;
+  counts: {
+    plots: number;
+    blightedPlots: number;
+    hydroponicsPlots: number;
+    activeHazards: number;
+    tamedAnimals: number;
+    bondedAnimals: number;
+    activeGriefs: number;
+    activeCaravans: number;
+    openQuests: number;
+    totalHarvests: number;
+    totalBlightQuarantines: number;
+    totalTrainings: number;
+    totalCaravansCompleted: number;
+    totalQuestsCompleted: number;
+    totalQuestsFailed: number;
+  };
+  digest: AgriTamingCaravanDigest;
+  saveBytes: number;
+}
+
+function toPlainWave63English(text: string, maxLen = 160): string {
+  const step1 = sanitizePlainEnglishLabel(text, 'Colony frontier notice.', maxLen);
+  return toPlainWave53English(step1, maxLen);
+}
+
+function deriveAgriCaravanSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x63c3f503) >>> 0) || 6303;
+}
+
+function inferAgriLastHazardDay(
+  state: Readonly<AgriTamingCaravanState>,
+  explicitHd: number
+): number {
+  let latest = Math.max(0, Math.floor(explicitHd));
+  for (const h of state.activeHazards) {
+    if (h.startedDay > latest) latest = Math.floor(h.startedDay);
+  }
+  for (const e of state.chronicle) {
+    if (e.category === 'hazard' && e.day > latest) latest = Math.floor(e.day);
+  }
+  return latest;
+}
+
+function decodeCompactRimworldAgriFromSave(
+  saved: unknown
+): { state: AgriTamingCaravanState; lastEvalDay: number; lastHazardDay: number } | null {
+  if (!saved) return null;
+  try {
+    let rawObj: Record<string, unknown> | null = null;
+    if (typeof saved === 'string') {
+      if (!saved.trim().startsWith('{')) return null;
+      const parsed = JSON.parse(saved) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawObj = parsed;
+    } else if (typeof saved === 'object' && !Array.isArray(saved)) {
+      rawObj = saved as Record<string, unknown>;
+    }
+    if (!rawObj) return null;
+
+    let payloadObj: Record<string, unknown> = rawObj;
+    let outerDay: number | null = null;
+    let outerHd = 0;
+
+    if ('p' in rawObj && rawObj.p !== undefined) {
+      if (typeof rawObj.d === 'number' && Number.isFinite(rawObj.d)) {
+        outerDay = Math.max(0, Math.floor(rawObj.d));
+      }
+      if (typeof rawObj.hd === 'number' && Number.isFinite(rawObj.hd)) {
+        outerHd = Math.max(0, Math.floor(rawObj.hd));
+      }
+      if (typeof rawObj.p === 'string') {
+        const inner = JSON.parse(rawObj.p) as Record<string, unknown>;
+        if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null;
+        payloadObj = inner;
+      } else if (rawObj.p && typeof rawObj.p === 'object' && !Array.isArray(rawObj.p)) {
+        payloadObj = rawObj.p as Record<string, unknown>;
+      } else {
+        return null;
+      }
+    }
+
+    let state: AgriTamingCaravanState;
+    if (Array.isArray(payloadObj.st)) {
+      state = deserializeAgriTamingFromSave(payloadObj);
+    } else if (Array.isArray(payloadObj.plots) && payloadObj.stockpile) {
+      state = deserializeAgriTamingFromSave(
+        serializeAgriTamingForSave(payloadObj as unknown as AgriTamingCaravanState)
+      );
+    } else {
+      return null;
+    }
+
+    const lastEvalDay =
+      typeof payloadObj.ld === 'number' && Number.isFinite(payloadObj.ld)
+        ? Math.max(0, Math.floor(payloadObj.ld))
+        : typeof rawObj.ld === 'number' && Number.isFinite(rawObj.ld)
+          ? Math.max(0, Math.floor(rawObj.ld))
+          : outerDay !== null
+            ? outerDay
+            : Math.floor(state.day);
+
+    const rawHd = Math.max(
+      outerHd,
+      typeof payloadObj.hd === 'number' && Number.isFinite(payloadObj.hd)
+        ? Math.max(0, Math.floor(payloadObj.hd))
+        : 0,
+      typeof rawObj.hd === 'number' && Number.isFinite(rawObj.hd)
+        ? Math.max(0, Math.floor(rawObj.hd))
+        : 0
+    );
+
+    return {
+      state,
+      lastEvalDay,
+      lastHazardDay: inferAgriLastHazardDay(state, rawHd),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function agriAnimalPriority(a: Readonly<ColonyAnimal>): number {
+  let score = 0;
+  if (a.onCaravanId !== null) score += 1000;
+  if (a.bondedColonistId !== null) score += 600;
+  const totalTrain =
+    a.training.obedience + a.training.release_attack + a.training.rescue + a.training.haul;
+  score += totalTrain * 20;
+  score += ANIMAL_SPECIES_CATALOG[a.speciesId].packCarryKg;
+  return score;
+}
+
+function agriPlotPriority(p: Readonly<CropPlot>): number {
+  let score = 0;
+  if (p.blightedPct > 0) score += 1000 + p.blightedPct;
+  if (p.soilType === 'hydroponics_basin') score += 500;
+  score += Math.round(p.growthProgress * 100);
+  score += p.totalTiles;
+  return score;
+}
+
+function encodeCompactRimworldAgriForSave(
+  core: Readonly<AgriTamingCaravanState>,
+  meta: { lastEvalDay: number; lastHazardDay?: number },
+  aggressivePrune = false
+): CompactLiveRimworldAgriSave {
+  const byteLimit = aggressivePrune ? 460 : 880;
+  const maxPlots = aggressivePrune ? 4 : 6;
+  const maxAnimals = aggressivePrune ? 4 : 8;
+  const maxCh = aggressivePrune ? 1 : 2;
+  const maxNameLen = aggressivePrune ? 12 : 16;
+  const maxChLen = aggressivePrune ? 40 : 56;
+
+  const activeCaravans = core.caravans.filter(
+    (c) => c.status !== 'returned' && c.status !== 'lost'
+  );
+  const caravanQuestIds = new Set(
+    activeCaravans.map((c) => c.questId).filter((id): id is string => Boolean(id))
+  );
+
+  // Keep in-progress & caravan-referenced quests first, then available (capped), drop expired/closed
+  const inProgressQuests = core.quests.filter(
+    (q) => q.status === 'in_progress' || caravanQuestIds.has(q.id)
+  );
+  const openQuests = core.quests
+    .filter((q) => q.status === 'available' && !caravanQuestIds.has(q.id))
+    .slice(0, aggressivePrune ? 2 : LIVE_AGRI_CARAVAN_MAX_OPEN_QUESTS);
+  const keptQuests = [...inProgressQuests, ...openQuests].map((q) => ({
+    ...q,
+    title: toPlainWave63English(q.title, aggressivePrune ? 16 : 22),
+  }));
+
+  const hasToxicFallout = core.activeHazards.some((h) => h.id === 'toxic_fallout');
+  const keptToxics = core.colonistToxics
+    .filter((c) => c.toxicBuildupPct > 0 || (hasToxicFallout && c.outdoorExposed))
+    .sort((a, b) => b.toxicBuildupPct - a.toxicBuildupPct || a.id.localeCompare(b.id))
+    .slice(0, aggressivePrune ? 2 : 4)
+    .map((c) => ({
+      ...c,
+      name: toPlainWave63English(c.name, 12),
+      toxicBuildupPct: Math.round(c.toxicBuildupPct),
+    }));
+
+  const keptPlots = [...core.plots]
+    .sort((a, b) => agriPlotPriority(b) - agriPlotPriority(a) || a.id.localeCompare(b.id))
+    .slice(0, maxPlots)
+    .map((p) => ({
+      ...p,
+      name: toPlainWave63English(p.name, maxNameLen),
+      growthProgress: Math.round(p.growthProgress * 100) / 100,
+      intactRatio: Math.round(p.intactRatio * 100) / 100,
+      blightedPct: Math.round(p.blightedPct),
+      indoorTempC: Math.round(p.indoorTempC),
+    }));
+
+  const keptAnimals = [...core.animals]
+    .sort((a, b) => agriAnimalPriority(b) - agriAnimalPriority(a) || a.id.localeCompare(b.id))
+    .slice(0, maxAnimals)
+    .map((a) => ({
+      ...a,
+      name: toPlainWave63English(a.name, maxNameLen),
+      bondedColonistName: a.bondedColonistName
+        ? toPlainWave63English(a.bondedColonistName, 12)
+        : null,
+      training: { ...a.training },
+      trainingDecayProgress: Math.round(a.trainingDecayProgress),
+      bondAffinity: Math.round(a.bondAffinity),
+      toxicBuildupPct: Math.round(a.toxicBuildupPct),
+      healthPct: Math.round(a.healthPct),
+    }));
+
+  const keptGriefs = core.griefs
+    .filter((g) => g.remainingDays > 0)
+    .slice(-(aggressivePrune ? 2 : 4))
+    .map((g) => ({
+      ...g,
+      colonistName: toPlainWave63English(g.colonistName, 12),
+      animalName: toPlainWave63English(g.animalName, 12),
+    }));
+
+  const trimmed: AgriTamingCaravanState = {
+    ...core,
+    day: Math.max(1, Math.floor(core.day)),
+    baseOutdoorTempC: Math.round(core.baseOutdoorTempC),
+    stockpile: { ...core.stockpile },
+    plots: keptPlots,
+    activeHazards: core.activeHazards.filter((h) => h.remainingDays > 0).map((h) => ({ ...h })),
+    colonistToxics: keptToxics,
+    animals: keptAnimals,
+    griefs: keptGriefs,
+    caravans: activeCaravans.map((c) => ({
+      ...c,
+      name: toPlainWave63English(c.name, maxNameLen),
+      animalIds: [...c.animalIds],
+      mealsRemaining: Math.round(c.mealsRemaining * 10) / 10,
+      progressTiles: Math.round(c.progressTiles * 10) / 10,
+      tilesPerDay: Math.round(c.tilesPerDay * 10) / 10,
+      healthPct: Math.round(c.healthPct),
+    })),
+    quests: keptQuests,
+    chronicle: core.chronicle.slice(-maxCh).map((e) => ({
+      ...e,
+      day: Math.max(1, Math.floor(e.day)),
+      text: toPlainWave63English(e.text, maxChLen),
+    })),
+  };
+
+  const payload = JSON.parse(
+    serializeAgriTamingForSave(trimmed)
+  ) as CompactLiveRimworldAgriSave;
+  payload.ld = Math.max(0, Math.floor(meta.lastEvalDay));
+  const hd = inferAgriLastHazardDay(core, meta.lastHazardDay ?? 0);
+  if (hd > 0) payload.hd = hd;
+
+  const measure = (): number => getLivingExpansionByteLength(payload);
+  let bytes = measure();
+
+  const activeCvQuestIds = new Set(
+    (payload.cv ?? [])
+      .map((row) => (Array.isArray(row) && typeof row[2] === 'string' ? row[2] : ''))
+      .filter((id) => id.length > 0)
+  );
+  const activeCvAnimalIds = new Set<string>();
+  for (const row of payload.cv ?? []) {
+    if (Array.isArray(row) && Array.isArray(row[9])) {
+      for (const aid of row[9]) {
+        if (typeof aid === 'string') activeCvAnimalIds.add(aid);
+      }
+    }
+  }
+
+  // Deterministic byte-budget trimming preserving active hazards, blighted plots, active caravans & bonded animals
+  while (bytes > byteLimit && Array.isArray(payload.ch) && payload.ch.length > 0) {
+    payload.ch.shift();
+    bytes = measure();
+  }
+  if (bytes > byteLimit && Array.isArray(payload.qs)) {
+    payload.qs = payload.qs.filter((row) => {
+      if (!Array.isArray(row)) return false;
+      const statusIdx = Number(row[5]);
+      return statusIdx < 2 || activeCvQuestIds.has(String(row[0] ?? ''));
+    });
+    bytes = measure();
+  }
+  if (bytes > byteLimit && Array.isArray(payload.tx)) {
+    payload.tx = payload.tx.filter((row) => Array.isArray(row) && Number(row[2]) > 0);
+    bytes = measure();
+  }
+  if (bytes > byteLimit) {
+    for (const row of payload.pl ?? []) {
+      if (Array.isArray(row) && typeof row[1] === 'string' && row[1].length > 10) {
+        row[1] = row[1].slice(0, 10).trim();
+      }
+    }
+    for (const row of payload.an ?? []) {
+      if (Array.isArray(row)) {
+        if (typeof row[1] === 'string' && row[1].length > 10) row[1] = row[1].slice(0, 10).trim();
+        if (typeof row[8] === 'string' && row[8].length > 10) row[8] = row[8].slice(0, 10).trim();
+      }
+    }
+    for (const row of payload.qs ?? []) {
+      if (Array.isArray(row) && typeof row[2] === 'string' && row[2].length > 12) {
+        row[2] = row[2].slice(0, 12).trim();
+      }
+    }
+    for (const row of payload.cv ?? []) {
+      if (Array.isArray(row) && typeof row[1] === 'string' && row[1].length > 10) {
+        row[1] = row[1].slice(0, 10).trim();
+      }
+    }
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.qs) && payload.qs.length > 1) {
+    let dropIdx = -1;
+    for (let i = payload.qs.length - 1; i >= 0; i--) {
+      const row = payload.qs[i];
+      if (Array.isArray(row) && Number(row[5]) !== 1 && !activeCvQuestIds.has(String(row[0] ?? ''))) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    payload.qs.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.tx) && payload.tx.length > 1) {
+    payload.tx.pop();
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.gr) && payload.gr.length > 1) {
+    payload.gr.shift();
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.pl) && payload.pl.length > 2) {
+    let dropIdx = -1;
+    for (let i = payload.pl.length - 1; i >= 0; i--) {
+      const row = payload.pl[i];
+      if (Array.isArray(row) && Number(row[7]) <= 0 && Number(row[3]) !== 3) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) dropIdx = payload.pl.length - 1;
+    payload.pl.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.an) && payload.an.length > 2) {
+    let dropIdx = -1;
+    for (let i = payload.an.length - 1; i >= 0; i--) {
+      const row = payload.an[i];
+      const aid = Array.isArray(row) ? String(row[0] ?? '') : '';
+      const bonded = Array.isArray(row) && row[7] !== 0;
+      if (!activeCvAnimalIds.has(aid) && !bonded) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) {
+      for (let i = payload.an.length - 1; i >= 0; i--) {
+        const row = payload.an[i];
+        const aid = Array.isArray(row) ? String(row[0] ?? '') : '';
+        if (!activeCvAnimalIds.has(aid)) {
+          dropIdx = i;
+          break;
+        }
+      }
+    }
+    if (dropIdx < 0) break;
+    payload.an.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  // Final hard guard to guarantee <= LIVE_AGRI_CARAVAN_MAX_SAVE_BYTES even under artificial max stress
+  while (bytes > byteLimit && Array.isArray(payload.qs) && payload.qs.length > 0) {
+    const idx = payload.qs.findIndex(
+      (row) => Array.isArray(row) && !activeCvQuestIds.has(String(row[0] ?? ''))
+    );
+    if (idx < 0) break;
+    payload.qs.splice(idx, 1);
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.tx) && payload.tx.length > 0) {
+    payload.tx.pop();
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.gr) && payload.gr.length > 0) {
+    payload.gr.shift();
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.pl) && payload.pl.length > 1) {
+    payload.pl.pop();
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.an) && payload.an.length > 1) {
+    payload.an.pop();
+    bytes = measure();
+  }
+  while (bytes > LIVE_AGRI_CARAVAN_MAX_SAVE_BYTES && Array.isArray(payload.cv) && payload.cv.length > 1) {
+    payload.cv.pop();
+    bytes = measure();
+  }
+  if (bytes > LIVE_AGRI_CARAVAN_MAX_SAVE_BYTES && Array.isArray(payload.pl) && payload.pl.length > 0) {
+    payload.pl = [];
+    bytes = measure();
+  }
+
+  return payload;
+}
+
+function trimCompactRimworldAgriStage2(
+  src: CompactLiveRimworldAgriSave,
+  clearAllHistory: boolean
+): CompactLiveRimworldAgriSave {
+  const srcCv = Array.isArray(src.cv)
+    ? src.cv.filter((row) => Array.isArray(row) && Number(row[3]) < 3)
+    : [];
+  const activeCvQuestIds = new Set(
+    srcCv
+      .map((row) => (Array.isArray(row) && typeof row[2] === 'string' ? row[2] : ''))
+      .filter((id) => id.length > 0)
+  );
+  const srcQs = Array.isArray(src.qs) ? src.qs : [];
+  const inProgQs = srcQs.filter(
+    (row) => Array.isArray(row) && (Number(row[5]) === 1 || activeCvQuestIds.has(String(row[0] ?? '')))
+  );
+  const openQs = srcQs
+    .filter(
+      (row) =>
+        Array.isArray(row) &&
+        Number(row[5]) === 0 &&
+        !activeCvQuestIds.has(String(row[0] ?? ''))
+    )
+    .slice(0, clearAllHistory ? 1 : 2);
+  const srcTx = Array.isArray(src.tx)
+    ? src.tx.filter((row) => Array.isArray(row) && Number(row[2]) > 0)
+    : [];
+  const srcPl = Array.isArray(src.pl) ? src.pl : [];
+  const urgentPl = srcPl.filter(
+    (row) => Array.isArray(row) && (Number(row[7]) > 0 || Number(row[3]) === 3)
+  );
+  const calmPl = srcPl.filter(
+    (row) => Array.isArray(row) && Number(row[7]) <= 0 && Number(row[3]) !== 3
+  );
+  const maxPlots = clearAllHistory ? 2 : 4;
+  const keptPl = [...urgentPl, ...calmPl].slice(0, Math.max(urgentPl.length, maxPlots));
+
+  return {
+    ...src,
+    ch: clearAllHistory
+      ? []
+      : Array.isArray(src.ch)
+        ? src.ch.slice(-1).map((row) =>
+            Array.isArray(row) && typeof row[2] === 'string' && row[2].length > 40
+              ? ([row[0], row[1], row[2].slice(0, 40).trim()] as [number, number, string])
+              : row
+          )
+        : [],
+    cv: srcCv,
+    qs: [...inProgQs, ...openQs],
+    tx: srcTx.slice(0, clearAllHistory ? 1 : 2),
+    pl: keptPl,
+  };
+}
+
+function trimCompactRimworldAgriExtreme(
+  src: CompactLiveRimworldAgriSave
+): CompactLiveRimworldAgriSave {
+  const base = trimCompactRimworldAgriStage2(src, true);
+  const activeCvQuestIds = new Set(
+    (base.cv ?? [])
+      .map((row) => (Array.isArray(row) && typeof row[2] === 'string' ? row[2] : ''))
+      .filter((id) => id.length > 0)
+  );
+  const activeCvAnimalIds = new Set<string>();
+  for (const row of base.cv ?? []) {
+    if (Array.isArray(row) && Array.isArray(row[9])) {
+      for (const aid of row[9]) {
+        if (typeof aid === 'string') activeCvAnimalIds.add(aid);
+      }
+    }
+  }
+  const urgentPl = (base.pl ?? []).filter(
+    (row) => Array.isArray(row) && (Number(row[7]) > 0 || Number(row[3]) === 3)
+  );
+  const keptPl = urgentPl.length > 0 ? urgentPl.slice(0, 2) : (base.pl ?? []).slice(0, 1);
+  const keyAn = (base.an ?? []).filter(
+    (row) =>
+      Array.isArray(row) &&
+      (row[7] !== 0 || activeCvAnimalIds.has(String(row[0] ?? '')))
+  );
+  const keptAn = keyAn.length > 0 ? keyAn.slice(0, 3) : (base.an ?? []).slice(0, 1);
+  const inProgQs = (base.qs ?? []).filter(
+    (row) => Array.isArray(row) && (Number(row[5]) === 1 || activeCvQuestIds.has(String(row[0] ?? '')))
+  );
+  const keptQs = inProgQs.length > 0 ? inProgQs : (base.qs ?? []).slice(0, 1);
+
+  return {
+    ...base,
+    ch: [],
+    pl: keptPl,
+    an: keptAn,
+    qs: keptQs,
+    tx: (base.tx ?? []).filter((row) => Array.isArray(row) && Number(row[2]) >= 25).slice(0, 1),
+  };
+}
+
+function persistLiveRimworldAgri(
+  s: GameState,
+  core: AgriTamingCaravanState,
+  meta: { lastEvalDay: number; lastHazardDay?: number }
+): CompactLiveRimworldAgriSave {
+  const compact = encodeCompactRimworldAgriForSave(core, meta, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.rimworldAgri = compact;
+  return compact;
+}
+
+function recordAgriCaravanThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    day: number;
+    actorId: 'frontier-agronomist' | 'caravan-quartermaster';
+    actorName: string;
+    aiCategory: AiThoughtCategory;
+    emitChronicle: boolean;
+    newsCategory?: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+    actorPawn?: Pawn | null;
+  }
+): void {
+  const day = Math.max(1, Math.floor(opts.day));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainWave63English(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainWave63English(opts.title, 92);
+  const cleanHeadline = toPlainWave63English(opts.headline, 180);
+  const cleanSituation = toPlainWave63English(opts.situation, 160);
+  const cleanDecision = toPlainWave63English(opts.decision, 124);
+  const cleanOutcome = toPlainWave63English(opts.outcome, 160);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 93, chosen: true },
+      {
+        label: 'Defer agricultural, livestock, or caravan action until tomorrow',
+        score: 24,
+        rejectedReason: 'Prompt frontier stewardship protects harvests, herds, and overland expeditions',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  // Critical invariant: ALWAYS emit BOTH steward->Leader report AND Leader->steward approval!
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: opts.actorId,
+    speakerName: opts.actorName,
+    speakerRole: opts.actorName,
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'colony-leader',
+    speakerName: leaderName,
+    speakerRole: 'Colony Leader',
+    targetName: opts.actorName,
+    intent: 'approval',
+    message: `Acknowledged: ${cleanDecision}.`,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+
+  if (opts.emitChronicle) {
+    announceWave32Chronicle(
+      s,
+      cleanTitle,
+      cleanHeadline,
+      opts.newsCategory ?? 'house',
+      opts.plan,
+      opts.actorPawn
+    );
+  }
+}
+
+function mapLiveCropToRimworldCrop(tile: Tile): CropId {
+  const raw = tile.crop ?? tile.cropPlan ?? 'rice';
+  if (raw === 'yarrow' || raw === 'aloe') return 'healroot';
+  if (raw === 'cotton' || raw === 'flax') return 'devilstrand';
+  if (raw === 'potato' || raw === 'sweetpotato') return 'potato';
+  if (raw === 'maize' || raw === 'squash' || raw === 'wheat') return 'corn';
+  return 'rice';
+}
+
+function mapLiveTerrainToSoilTier(terrain: Tile['terrain']): SoilTierId {
+  if (terrain === 'rich_soil') return 'rich_soil';
+  if (terrain === 'sand' || terrain === 'dirt' || terrain === 'snow') return 'stony_soil';
+  return 'normal_soil';
+}
+
+const LIVE_SOIL_ID_CODE: Readonly<Record<SoilTierId, string>> = Object.freeze({
+  stony_soil: 'stony',
+  normal_soil: 'norm',
+  rich_soil: 'rich',
+  hydroponics_basin: 'hydro',
+});
+
+const LIVE_CROP_ID_CODE: Readonly<Record<CropId, string>> = Object.freeze({
+  rice: 'rice',
+  potato: 'pot',
+  corn: 'corn',
+  healroot: 'heal',
+  devilstrand: 'dev',
+});
+
+function hasOperationalNearbySunLamp(sunLamps: ReadonlyArray<Tile>, x: number, y: number): boolean {
+  for (const lamp of sunLamps) {
+    const dx = lamp.x - x;
+    const dy = lamp.y - y;
+    if (dx * dx + dy * dy <= 36) return true;
+  }
+  return false;
+}
+
+/**
+ * Syncs REAL live colony grow tiles & operational `hydroponics_basin` + `sun_lamp` structures
+ * into `agriCore.plots`. Never fabricates fake plots when a colony has no real grow tiles or basins!
+ */
+function syncLiveColonyPlotsIntoAgriState(
+  s: GameState,
+  agriCore: AgriTamingCaravanState,
+  ambientTempC: number
+): { state: AgriTamingCaravanState; plotsSynced: number; hydroponicsPlots: number } {
+  let next = agriCore;
+  if (!Array.isArray(s.tiles) || s.tiles.length === 0) {
+    return {
+      state: next,
+      plotsSynced: next.plots.length,
+      hydroponicsPlots: next.plots.filter((p) => p.soilType === 'hydroponics_basin').length,
+    };
+  }
+
+  const idx = getColonyIndex(s);
+  const power = getColonyPower(s);
+  const gridPowered =
+    power.powered && (power.generated > 0 || power.storedWh > 0) && s.weather?.type !== 'solar_flare';
+
+  const activeSunLamps = (idx.structureTiles.sun_lamp ?? []).filter(
+    (t) =>
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct'
+  );
+  const activeHydroBasins = (idx.structureTiles.hydroponics_basin ?? []).filter(
+    (t) =>
+      t.structure &&
+      t.structure.hp > 0 &&
+      !t.structure.brokenDown &&
+      !t.fire &&
+      t.designation !== 'deconstruct'
+  );
+
+  interface Bucket {
+    id: string;
+    name: string;
+    cropId: CropId;
+    soilType: SoilTierId;
+    count: number;
+    growthSum: number;
+    roofedCount: number;
+    sunLampCount: number;
+  }
+
+  const buckets = new Map<string, Bucket>();
+
+  // 1. Operational Hydroponics Basins (280% indoor weather-immune with roof + power + Sun Lamp)
+  const hydroCoordSet = new Set<string>();
+  for (const tile of activeHydroBasins) {
+    hydroCoordSet.add(`${tile.x},${tile.y}`);
+    const cropId = mapLiveCropToRimworldCrop(tile);
+    const id = `live_hydro_${LIVE_CROP_ID_CODE[cropId]}`;
+    const existing = buckets.get(id);
+    const roofed = isTileEnclosed(s, tile.x, tile.y);
+    const hasLamp = hasOperationalNearbySunLamp(activeSunLamps, tile.x, tile.y);
+    const growth = Math.max(0, Math.min(0.95, Number.isFinite(tile.cropGrowth) ? tile.cropGrowth : 0));
+    if (existing) {
+      existing.count += 1;
+      existing.growthSum += growth;
+      if (roofed) existing.roofedCount += 1;
+      if (hasLamp) existing.sunLampCount += 1;
+    } else {
+      buckets.set(id, {
+        id,
+        name: `Hydroponics ${CROP_CATALOG[cropId].label}`,
+        cropId,
+        soilType: 'hydroponics_basin',
+        count: 1,
+        growthSum: growth,
+        roofedCount: roofed ? 1 : 0,
+        sunLampCount: hasLamp ? 1 : 0,
+      });
+    }
+  }
+
+  // 2. Real Live Grow Zones & Planted Crop Tiles (Stony / Normal / Rich Soil)
+  const seenGrowCoords = new Set<string>();
+  const farmTiles: Tile[] = [];
+  for (const t of idx.growTiles ?? []) {
+    const key = `${t.x},${t.y}`;
+    if (hydroCoordSet.has(key) || seenGrowCoords.has(key)) continue;
+    seenGrowCoords.add(key);
+    farmTiles.push(t);
+  }
+  for (const t of idx.riceTiles ?? []) {
+    const key = `${t.x},${t.y}`;
+    if (hydroCoordSet.has(key) || seenGrowCoords.has(key)) continue;
+    seenGrowCoords.add(key);
+    farmTiles.push(t);
+  }
+
+  for (const tile of farmTiles) {
+    if (tile.structure && tile.structure.hp > 0) continue;
+    const soilType = mapLiveTerrainToSoilTier(tile.terrain);
+    const cropId = mapLiveCropToRimworldCrop(tile);
+    const id = `live_${LIVE_SOIL_ID_CODE[soilType]}_${LIVE_CROP_ID_CODE[cropId]}`;
+    const existing = buckets.get(id);
+    const roofed = isTileEnclosed(s, tile.x, tile.y);
+    const hasLamp = roofed && hasOperationalNearbySunLamp(activeSunLamps, tile.x, tile.y);
+    const growth = Math.max(0, Math.min(0.95, Number.isFinite(tile.cropGrowth) ? tile.cropGrowth : 0));
+    if (existing) {
+      existing.count += 1;
+      existing.growthSum += growth;
+      if (roofed) existing.roofedCount += 1;
+      if (hasLamp) existing.sunLampCount += 1;
+    } else {
+      buckets.set(id, {
+        id,
+        name: `${SOIL_TIER_CATALOG[soilType].label} ${CROP_CATALOG[cropId].label}`,
+        cropId,
+        soilType,
+        count: 1,
+        growthSum: growth,
+        roofedCount: roofed ? 1 : 0,
+        sunLampCount: hasLamp ? 1 : 0,
+      });
+    }
+  }
+
+  // Deterministic ordering: Hydroponics first, then largest fields, then ID
+  const orderedBuckets = Array.from(buckets.values())
+    .sort((a, b) => {
+      const aHydro = a.soilType === 'hydroponics_basin' ? 1 : 0;
+      const bHydro = b.soilType === 'hydroponics_basin' ? 1 : 0;
+      if (aHydro !== bHydro) return bHydro - aHydro;
+      if (b.count !== a.count) return b.count - a.count;
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, 6);
+
+  const liveBucketIds = new Set(orderedBuckets.map((b) => b.id));
+  const preservedPlots = next.plots.filter(
+    (p) => !p.id.startsWith('live_') || liveBucketIds.has(p.id)
+  );
+  if (preservedPlots.length !== next.plots.length) {
+    next = { ...next, plots: preservedPlots };
+  }
+
+  for (const bucket of orderedBuckets) {
+    const prevPlot = next.plots.find((p) => p.id === bucket.id);
+    const isHydro = bucket.soilType === 'hydroponics_basin';
+    const roofed = bucket.roofedCount >= Math.ceil(bucket.count / 2);
+    const hasSunLamp = bucket.sunLampCount >= Math.ceil(bucket.count / 2);
+    const powered = isHydro ? gridPowered : roofed && gridPowered;
+    const sunLampActive = powered && hasSunLamp;
+    const indoorTempC =
+      roofed && (powered || sunLampActive || ambientTempC >= 12)
+        ? 21
+        : Math.round(Math.max(12, ambientTempC));
+
+    if (prevPlot) {
+      const updatedPlots = next.plots.map((p) =>
+        p.id === bucket.id
+          ? {
+              ...p,
+              name: toPlainWave63English(bucket.name, 22),
+              totalTiles: Math.max(1, Math.min(200, bucket.count)),
+              roofed,
+              powered,
+              sunLampActive,
+              indoorTempC,
+            }
+          : p
+      );
+      next = { ...next, plots: updatedPlots };
+    } else if (next.plots.length < 8) {
+      const initGrowth = Math.round((bucket.growthSum / Math.max(1, bucket.count)) * 10000) / 10000;
+      const reg = registerCropPlot(next, {
+        id: bucket.id,
+        name: toPlainWave63English(bucket.name, 22),
+        cropId: bucket.cropId,
+        soilType: bucket.soilType,
+        totalTiles: bucket.count,
+        growthProgress: initGrowth,
+        roofed,
+        powered,
+        sunLampActive,
+        indoorTempC,
+      });
+      if (reg.ok) {
+        next = reg.state;
+      }
+    }
+  }
+
+  return {
+    state: next,
+    plotsSynced: next.plots.length,
+    hydroponicsPlots: next.plots.filter((p) => p.soilType === 'hydroponics_basin').length,
+  };
+}
+
+function syncPawnAnimalAndHazardThoughts(
+  s: GameState,
+  agriCore: Readonly<AgriTamingCaravanState>,
+  day: number
+): void {
+  const baseQuantizedTime = quantizedBridgeTimeForDay(s, day);
+  const livingCamp = getLivingAtCampColonists(s).sort((a, b) => a.id.localeCompare(b.id));
+  const toxicActive = agriCore.activeHazards.some((h) => h.id === 'toxic_fallout');
+
+  for (const p of livingCamp) {
+    const moodDelta = getColonistAnimalMoodDelta(agriCore, p.id);
+    if (moodDelta.livingBondedCount > 0) {
+      const bondedPet = agriCore.animals.find(
+        (a) => a.bondedColonistId === p.id && a.healthPct > 0
+      );
+      const petLabel = bondedPet ? toPlainWave63English(bondedPet.name, 16) : 'Companion';
+      upsertLiveMedMoodThought(
+        p,
+        'rw_bonded_animal',
+        `Bonded Companion (${petLabel})`,
+        BONDED_ANIMAL_MOOD_BONUS,
+        SECONDS_PER_DAY * 1.5,
+        baseQuantizedTime
+      );
+    }
+    if (moodDelta.activeGriefCount > 0) {
+      const activeGrief = agriCore.griefs.find(
+        (g) => g.colonistId === p.id && g.remainingDays > 0
+      );
+      const lostName = activeGrief ? toPlainWave63English(activeGrief.animalName, 16) : 'Companion';
+      const durDays = Math.max(1, activeGrief?.remainingDays ?? 5);
+      upsertLiveMedMoodThought(
+        p,
+        'rw_bonded_pet_grief',
+        `Mourning Bonded ${lostName}`,
+        BONDED_PET_GRIEF_MOOD_PENALTY,
+        SECONDS_PER_DAY * durDays,
+        baseQuantizedTime
+      );
+    }
+    if (toxicActive) {
+      const tox = agriCore.colonistToxics.find((c) => c.id === p.id);
+      if (tox && tox.toxicBuildupPct >= 25) {
+        upsertLiveMedMoodThought(
+          p,
+          'rw_toxic_exposure',
+          'Toxic Fallout Exposure',
+          -5,
+          SECONDS_PER_DAY * 1.2,
+          baseQuantizedTime
+        );
+      }
+    }
+  }
+}
+
+function applyColonyFactionGoodwillDelta(s: GameState, delta: number): void {
+  if (!Number.isFinite(delta) || delta === 0) return;
+  if (!Array.isArray(s.factions) || s.factions.length === 0) return;
+  const target =
+    s.factions.find((f) => f.goodwill > -80) ?? s.factions[0];
+  if (!target) return;
+  target.goodwill = Math.max(-100, Math.min(100, Math.round(target.goodwill + delta)));
+}
+
+function resolveLiveHandlerPawn(
+  s: GameState,
+  handlerPawnId?: string
+): { pawn: Pawn | null; id: string; name: string; skill: number; hasInspiredTaming: boolean } {
+  const livingCamp = getLivingAtCampColonists(s)
+    .filter((p) => !p.downed)
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  let chosen: Pawn | null = null;
+  if (handlerPawnId) {
+    chosen = livingCamp.find((p) => p.id === handlerPawnId) ?? null;
+  }
+  if (!chosen && livingCamp.length > 0) {
+    chosen = [...livingCamp].sort((a, b) => {
+      const skA = Math.floor(a.skills?.growing ?? 0);
+      const skB = Math.floor(b.skills?.growing ?? 0);
+      if (skB !== skA) return skB - skA;
+      return a.id.localeCompare(b.id);
+    })[0];
+  }
+
+  let hasInspiredTaming = false;
+  if (chosen) {
+    const aug = s as BridgeAugmentedState;
+    const decodedMood = decodeCompactRimworldMoodMentalFromSave(aug.livingExpansion?.rimworldMoodMental);
+    if (decodedMood) {
+      const rec = decodedMood.state.colonists.find((c) => c.id === chosen!.id);
+      if (rec?.inspiration?.id === 'inspired_taming') {
+        hasInspiredTaming = true;
+      }
+    }
+  }
+
+  return {
+    pawn: chosen,
+    id: chosen?.id ?? 'handler',
+    name: toPlainWave63English(chosen?.name ?? 'Colony Handler', 18),
+    skill: chosen ? Math.max(0, Math.min(20, Math.floor(chosen.skills?.growing ?? 0))) : 0,
+    hasInspiredTaming,
+  };
+}
+
+function consumeLiveInspiredTamingIfPresent(s: GameState, colonistId: string): boolean {
+  const aug = s as BridgeAugmentedState;
+  const decodedMood = decodeCompactRimworldMoodMentalFromSave(aug.livingExpansion?.rimworldMoodMental);
+  if (!decodedMood) return false;
+  const rec = decodedMood.state.colonists.find((c) => c.id === colonistId);
+  if (rec?.inspiration?.id !== 'inspired_taming') return false;
+  const consumed = consumeColonistInspiration(decodedMood.state, {
+    colonistId,
+    expectedInspiration: 'inspired_taming',
+  });
+  if (!consumed.result.ok) return false;
+  persistLiveRimworldMoodMental(s, consumed.state, { lastEvalDay: decodedMood.lastEvalDay });
+  return true;
+}
+
+function pickBiomeWeightedClimateHazard(
+  seed: number,
+  day: number,
+  biome: GameState['biome'],
+  season?: GameState['season']
+): ClimateHazardId {
+  const r = deterministicUnitFloat(seed, day, 'w63-hazard-pick', `${biome}:${season ?? 'spring'}`);
+  if (biome === 'tundra' || season === 'winter') {
+    if (r < 0.42) return 'cold_snap';
+    if (r < 0.76) return 'volcanic_winter';
+    if (r < 0.94) return 'toxic_fallout';
+    return 'heat_wave';
+  }
+  if (biome === 'desert' || season === 'summer') {
+    if (r < 0.42) return 'heat_wave';
+    if (r < 0.72) return 'toxic_fallout';
+    if (r < 0.90) return 'volcanic_winter';
+    return 'cold_snap';
+  }
+  if (r < 0.28) return 'toxic_fallout';
+  if (r < 0.56) return 'volcanic_winter';
+  if (r < 0.78) return 'cold_snap';
+  return 'heat_wave';
+}
+
+function buildDeterministicWorldQuestInput(
+  seed: number,
+  day: number,
+  existingQuests: ReadonlyArray<WorldQuest>
+): SpawnWorldQuestInput {
+  const openTypes = new Set(
+    existingQuests.filter((q) => q.status === 'available' || q.status === 'in_progress').map((q) => q.questType)
+  );
+  const candidateTypes = WORLD_QUEST_TYPES.filter((qt) => !openTypes.has(qt));
+  const pool = candidateTypes.length > 0 ? candidateTypes : WORLD_QUEST_TYPES;
+  const idx = Math.floor(deterministicUnitFloat(seed, day, 'w63-quest-type', String(existingQuests.length)) * pool.length);
+  const questType = pool[idx % pool.length];
+  const id = `wq_d${day}_${questType.slice(0, 3)}`;
+
+  if (questType === 'trade_request') {
+    const goods: readonly TradeGoodId[] = ['food', 'muffalo_wool', 'herbal_medicine', 'devilstrand_cloth'];
+    const gIdx = Math.floor(deterministicUnitFloat(seed, day, 'w63-quest-good', id) * goods.length);
+    const requiredGoodId = goods[gIdx % goods.length];
+    const requiredGoodQty =
+      requiredGoodId === 'food'
+        ? 40
+        : requiredGoodId === 'herbal_medicine'
+          ? 8
+          : requiredGoodId === 'devilstrand_cloth'
+            ? 15
+            : 30;
+    const safePayout = computeZeroArbitrageTradeRequestPayout(requiredGoodId, requiredGoodQty);
+    return {
+      id,
+      questType,
+      title: `${TRADE_GOOD_CATALOG[requiredGoodId].label} Contract`,
+      requiredGoodId,
+      requiredGoodQty,
+      rewardSilver: safePayout,
+    };
+  }
+
+  return {
+    id,
+    questType,
+  };
+}
+
+function createZeroFreebieAgriState(s: GameState, day: number): AgriTamingCaravanState {
+  return createAgriTamingCaravanState({
+    seed: deriveAgriCaravanSeed(s),
+    day,
+    baseOutdoorTempC: getDeterministicAmbientTempC(s),
+    stockpile: {
+      food: 0,
+      herbal_medicine: 0,
+      devilstrand_cloth: 0,
+      muffalo_wool: 0,
+      milk: 0,
+      thrumbofur: 0,
+      silver: 0,
+      components: 0,
+    },
+  });
+}
+
+function computeLiveCaravanCargoWeightKg(cv: Readonly<WorldCaravan>): number {
+  const mealKg = Math.max(0, cv.mealsRemaining) * MEAL_WEIGHT_KG;
+  const goodKg =
+    cv.cargoGoodId && cv.cargoGoodQty > 0
+      ? cv.cargoGoodQty * TRADE_GOOD_CATALOG[cv.cargoGoodId].weightKg
+      : 0;
+  const silverKg = cv.rewardSilverCarried * SILVER_WEIGHT_KG;
+  const compKg = cv.rewardComponentsCarried * 0.6;
+  return Math.round((mealKg + goodKg + cv.extraCargoKg + silverKg + compKg + cv.rewardItemWeightKg) * 100) / 100;
+}
+
+/**
+ * Triggers a RimWorld Crop Blight outbreak on a real tracked colony crop plot (Day 8+).
+ * Zero fake plots, zero non-seeded RNG, 100% plain English Chronicle + 2-way AI Mind.
+ */
+export function triggerLiveCropBlight(
+  s: GameState,
+  opts?: LiveCropBlightOptions
+): LiveCropBlightResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+
+  if (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted) {
+    return {
+      ok: false,
+      plotId: null,
+      plotName: null,
+      cropLabel: null,
+      blightedPct: 0,
+      day,
+      summary: `Frontier agriculture outbreaks unlock on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  let agriCore = decoded?.state ?? createZeroFreebieAgriState(s, day);
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+  const lastHazardDay = decoded?.lastHazardDay ?? 0;
+
+  const synced = syncLiveColonyPlotsIntoAgriState(s, agriCore, getDeterministicAmbientTempC(s));
+  agriCore = synced.state;
+
+  const targetPlot = opts?.plotId
+    ? agriCore.plots.find((p) => p.id === opts.plotId) ?? null
+    : agriCore.plots.find(
+        (p) => p.blightedPct === 0 && (opts?.force || !CROP_CATALOG[p.cropId].spontaneousBlightImmune)
+      ) ??
+      agriCore.plots[0] ??
+      null;
+
+  if (!targetPlot) {
+    return {
+      ok: false,
+      plotId: null,
+      plotName: null,
+      cropLabel: null,
+      blightedPct: 0,
+      day,
+      summary: 'No active colony crop plot is available for a crop blight outbreak.',
+      saveBytes: persisted ? getLivingExpansionByteLength(persisted) : 0,
+    };
+  }
+
+  const res = triggerCropBlight(agriCore, {
+    plotId: targetPlot.id,
+    initialBlightedPct: opts?.initialBlightedPct ?? CROP_BLIGHT_INITIAL_PCT,
+    force: opts?.force,
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      plotId: targetPlot.id,
+      plotName: toPlainWave63English(targetPlot.name, 22),
+      cropLabel: CROP_CATALOG[targetPlot.cropId].label,
+      blightedPct: targetPlot.blightedPct,
+      day,
+      summary: toPlainWave63English(res.summary, 140),
+      saveBytes: persisted ? getLivingExpansionByteLength(persisted) : 0,
+    };
+  }
+
+  agriCore = res.state;
+  const updatedPlot = agriCore.plots.find((p) => p.id === targetPlot.id) ?? targetPlot;
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay,
+    lastHazardDay: Math.max(lastHazardDay, day),
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave63English(
+    `Crop blight infected ${updatedPlot.name} (${Math.round(updatedPlot.blightedPct)}% infected, spreads +${CROP_BLIGHT_DAILY_SPREAD_PCT}%/day unless quarantined).`,
+    170
+  );
+  addAlert(s, `Crop Blight: ${toPlainWave63English(updatedPlot.name, 22)}`, headline, 'warn');
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'frontier-agronomist',
+    actorName: 'Frontier Agronomist AI',
+    aiCategory: 'economy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Crop Blight Outbreak: ${toPlainWave63English(updatedPlot.name, 22)}`,
+    headline,
+    plan: `w63-blight-${updatedPlot.id}-d${day}`,
+    situation: `${toPlainWave63English(updatedPlot.name, 22)} showed ${Math.round(updatedPlot.blightedPct)}% crop blight on Day ${day}.`,
+    decision: 'Quarantine and cut infected crop rows immediately before daily blight spread wipes the field',
+    outcome: getAgriTamingCaravanDigest(agriCore).agricultureSummary,
+  });
+
+  return {
+    ok: true,
+    plotId: updatedPlot.id,
+    plotName: toPlainWave63English(updatedPlot.name, 22),
+    cropLabel: CROP_CATALOG[updatedPlot.cropId].label,
+    blightedPct: updatedPlot.blightedPct,
+    day,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Paid-sacrifice live quarantine action: cuts and destroys infected crop tiles with ZERO free harvest!
+ */
+export function quarantineLiveCropBlight(
+  s: GameState,
+  plotId?: string
+): LiveQuarantineCropBlightResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted) {
+    return {
+      ok: false,
+      plotId: plotId ?? null,
+      plotName: null,
+      blightedPctCleared: 0,
+      tilesDestroyed: 0,
+      remainingIntactRatio: 0,
+      summary: `Crop blight quarantine unlocks on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  if (!decoded) {
+    return {
+      ok: false,
+      plotId: plotId ?? null,
+      plotName: null,
+      blightedPctCleared: 0,
+      tilesDestroyed: 0,
+      remainingIntactRatio: 0,
+      summary: 'No active frontier agriculture state exists to quarantine.',
+      saveBytes: 0,
+    };
+  }
+
+  let agriCore = decoded.state;
+  const targetPlot = plotId
+    ? agriCore.plots.find((p) => p.id === plotId) ?? null
+    : agriCore.plots.find((p) => p.blightedPct > 0) ?? null;
+
+  if (!targetPlot) {
+    return {
+      ok: false,
+      plotId: plotId ?? null,
+      plotName: null,
+      blightedPctCleared: 0,
+      tilesDestroyed: 0,
+      remainingIntactRatio: 0,
+      summary: 'No blighted crop plot was found to quarantine.',
+      saveBytes: existingBytes,
+    };
+  }
+
+  const awakeGrowers = getLivingAtCampColonists(s).filter((p) => !p.downed);
+  if (awakeGrowers.length === 0) {
+    return {
+      ok: false,
+      plotId: targetPlot.id,
+      plotName: toPlainWave63English(targetPlot.name, 22),
+      blightedPctCleared: 0,
+      tilesDestroyed: 0,
+      remainingIntactRatio: targetPlot.intactRatio,
+      summary: 'Quarantining crop blight requires at least one awake settler at camp.',
+      saveBytes: existingBytes,
+    };
+  }
+
+  const bestGrowSkill = awakeGrowers.reduce(
+    (best, p) => Math.max(best, Math.floor(p.skills?.growing ?? 0)),
+    0
+  );
+  const res: { state: AgriTamingCaravanState; result: QuarantineCropBlightResult } =
+    quarantineCropBlight(agriCore, {
+      plotId: targetPlot.id,
+      workerCount: awakeGrowers.length,
+      workerSkill: bestGrowSkill,
+    });
+
+  if (!res.result.ok) {
+    return {
+      ok: false,
+      plotId: targetPlot.id,
+      plotName: toPlainWave63English(targetPlot.name, 22),
+      blightedPctCleared: 0,
+      tilesDestroyed: 0,
+      remainingIntactRatio: targetPlot.intactRatio,
+      summary: toPlainWave63English(res.result.summary, 140),
+      saveBytes: existingBytes,
+    };
+  }
+
+  agriCore = res.state;
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay: decoded.lastEvalDay,
+    lastHazardDay: decoded.lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave63English(
+    `Quarantined crop blight in ${targetPlot.name}: destroyed ${res.result.tilesDestroyed} infected tiles (${Math.round(res.result.remainingIntactRatio * 100)}% healthy crop preserved, zero salvaged yield).`,
+    170
+  );
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'frontier-agronomist',
+    actorName: 'Frontier Agronomist AI',
+    aiCategory: 'economy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Blight Quarantined: ${toPlainWave63English(targetPlot.name, 22)}`,
+    headline,
+    plan: `w63-quarantine-${targetPlot.id}-d${day}`,
+    situation: `Active blight (${Math.round(res.result.blightedPctCleared)}%) threatened ${toPlainWave63English(targetPlot.name, 22)}.`,
+    decision: 'Cut and burn infected crop tiles immediately to save the remaining healthy rows',
+    outcome: getAgriTamingCaravanDigest(agriCore).agricultureSummary,
+  });
+
+  return {
+    ok: true,
+    plotId: targetPlot.id,
+    plotName: toPlainWave63English(targetPlot.name, 22),
+    blightedPctCleared: res.result.blightedPctCleared,
+    tilesDestroyed: res.result.tilesDestroyed,
+    remainingIntactRatio: res.result.remainingIntactRatio,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Triggers a prolonged RimWorld climate hazard (Toxic Fallout, Volcanic Winter, Cold Snap, Heat Wave)
+ * from Day 8+ with plain-English alert, Chronicle, and 2-way AI Mind reporting.
+ */
+export function triggerLiveClimateHazard(
+  s: GameState,
+  hazardId: ClimateHazardId,
+  durationDays?: number
+): LiveClimateHazardResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+  const spec = CLIMATE_HAZARD_CATALOG[hazardId];
+
+  if (!spec || (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted)) {
+    return {
+      ok: false,
+      hazardId,
+      hazardLabel: spec?.label ?? 'Climate Hazard',
+      durationDays: 0,
+      effectiveOutdoorTempC: getDeterministicAmbientTempC(s),
+      effectiveOutdoorLightPct: 100,
+      day,
+      summary: !spec
+        ? 'Unrecognized frontier climate hazard.'
+        : `Prolonged climate hazards unlock on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  let agriCore = decoded?.state ?? createZeroFreebieAgriState(s, day);
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+
+  const synced = syncLiveColonyPlotsIntoAgriState(s, agriCore, getDeterministicAmbientTempC(s));
+  agriCore = synced.state;
+  const res = triggerClimateHazard(agriCore, { hazardId, durationDays });
+  if (!res.ok) {
+    return {
+      ok: false,
+      hazardId,
+      hazardLabel: spec.label,
+      durationDays: 0,
+      effectiveOutdoorTempC: agriCore.baseOutdoorTempC,
+      effectiveOutdoorLightPct: 100,
+      day,
+      summary: toPlainWave63English(res.summary, 140),
+      saveBytes: persisted ? getLivingExpansionByteLength(persisted) : 0,
+    };
+  }
+
+  agriCore = res.state;
+  const active = agriCore.activeHazards.find((h) => h.id === hazardId);
+  const env = computeEffectiveOutdoorEnvironment(agriCore.baseOutdoorTempC, agriCore.activeHazards);
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay,
+    lastHazardDay: day,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const finalDuration = active?.remainingDays ?? spec.defaultDurationDays;
+  const headline = toPlainWave63English(
+    `${spec.label} struck the frontier for ${finalDuration} days (outdoor ${env.effectiveOutdoorTempC} C, ${env.effectiveOutdoorLightPct}% sunlight).`,
+    170
+  );
+  addAlert(
+    s,
+    `Climate Hazard: ${spec.label}`,
+    headline,
+    hazardId === 'toxic_fallout' ? 'danger' : 'warn'
+  );
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'frontier-agronomist',
+    actorName: 'Frontier Agronomist AI',
+    aiCategory: 'economy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Climate Hazard: ${spec.label}`,
+    headline,
+    plan: `w63-hazard-${hazardId}-d${day}`,
+    situation: `${spec.label} arrived on Day ${day} with ${finalDuration} days forecast.`,
+    decision:
+      hazardId === 'toxic_fallout'
+        ? 'Shelter colonists and livestock indoors and rely on roofed powered Hydroponics Basins with Sun Lamps'
+        : 'Protect vulnerable outdoor crops and adjust food reserves for prolonged harsh weather',
+    outcome: getAgriTamingCaravanDigest(agriCore).climateSummary,
+  });
+
+  return {
+    ok: true,
+    hazardId,
+    hazardLabel: spec.label,
+    durationDays: finalDuration,
+    effectiveOutdoorTempC: env.effectiveOutdoorTempC,
+    effectiveOutdoorLightPct: env.effectiveOutdoorLightPct,
+    day,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Paid atomic action wrapper for taming a wild frontier animal (Husky, Muffalo, Horse, Warg, Thrumbo).
+ * Spends REAL `s.resources.raw_food` with strict rollback on shortfall or skill gating (ZERO freebies!).
+ */
+export function tameLiveFrontierAnimal(
+  s: GameState,
+  speciesId: AnimalSpeciesId,
+  handlerPawnId?: string,
+  opts?: LiveTameAnimalOptions
+): LiveTameAnimalResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+  const sp = ANIMAL_SPECIES_CATALOG[speciesId];
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (!sp || (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted)) {
+    return {
+      ok: false,
+      tamed: false,
+      animalId: null,
+      animalName: null,
+      speciesId,
+      speciesLabel: sp?.label ?? 'Frontier Animal',
+      handlerId: null,
+      handlerName: 'Colony Handler',
+      handlerSkill: 0,
+      foodConsumed: 0,
+      successChance: 0,
+      revengeTriggered: false,
+      handlerDamageTaken: 0,
+      bonded: false,
+      inspiredTamingUsed: false,
+      summary: !sp
+        ? 'Unrecognized frontier animal species.'
+        : `Frontier animal taming unlocks on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const handler = resolveLiveHandlerPawn(s, handlerPawnId);
+  if (!handler.pawn) {
+    return {
+      ok: false,
+      tamed: false,
+      animalId: null,
+      animalName: null,
+      speciesId,
+      speciesLabel: sp.label,
+      handlerId: null,
+      handlerName: handler.name,
+      handlerSkill: 0,
+      foodConsumed: 0,
+      successChance: 0,
+      revengeTriggered: false,
+      handlerDamageTaken: 0,
+      bonded: false,
+      inspiredTamingUsed: false,
+      summary: `No awake colony handler is available to tame a wild ${sp.label}.`,
+      saveBytes: existingBytes,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  let agriCore = decoded?.state ?? createZeroFreebieAgriState(s, day);
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+  const lastHazardDay = decoded?.lastHazardDay ?? 0;
+
+  const availRawFood = Math.max(0, Math.floor(s.resources?.raw_food ?? 0));
+  if (availRawFood < sp.tameFoodCost) {
+    return {
+      ok: false,
+      tamed: false,
+      animalId: null,
+      animalName: null,
+      speciesId,
+      speciesLabel: sp.label,
+      handlerId: handler.id,
+      handlerName: handler.name,
+      handlerSkill: handler.skill,
+      foodConsumed: 0,
+      successChance: 0,
+      revengeTriggered: false,
+      handlerDamageTaken: 0,
+      bonded: false,
+      inspiredTamingUsed: false,
+      summary: `Taming a wild ${sp.label} requires ${sp.tameFoodCost} raw food (only ${availRawFood} available).`,
+      saveBytes: existingBytes,
+    };
+  }
+
+  const inspiredTaming = Boolean(opts?.inspiredTaming || handler.hasInspiredTaming);
+  const newAnimalId = `an_${speciesId.slice(0, 3)}_${agriCore.seq + 1}_${day}`;
+  const animalName = toPlainWave63English(
+    opts?.name ?? `${sp.label} ${agriCore.animals.length + 1}`,
+    18
+  );
+
+  const prevRawFood = s.resources.raw_food;
+  const res: { state: AgriTamingCaravanState; result: TameWildAnimalResult } = tameWildAnimal(
+    agriCore,
+    {
+      animalId: newAnimalId,
+      name: animalName,
+      speciesId,
+      handlerId: handler.id,
+      handlerName: handler.name,
+      handlerSkill: handler.skill,
+      foodAvailable: availRawFood,
+      inspiredTaming,
+      outdoorExposed: true,
+    }
+  );
+
+  if (!res.result.ok) {
+    s.resources.raw_food = prevRawFood;
+    return {
+      ok: false,
+      tamed: false,
+      animalId: null,
+      animalName: null,
+      speciesId,
+      speciesLabel: sp.label,
+      handlerId: handler.id,
+      handlerName: handler.name,
+      handlerSkill: handler.skill,
+      foodConsumed: 0,
+      successChance: res.result.successChance,
+      revengeTriggered: false,
+      handlerDamageTaken: 0,
+      bonded: false,
+      inspiredTamingUsed: false,
+      summary: toPlainWave63English(res.result.summary, 150),
+      saveBytes: existingBytes,
+    };
+  }
+
+  // Atomic real deduction of raw_food spent on taming attempt
+  s.resources.raw_food = Math.max(0, prevRawFood - res.result.foodConsumed);
+  let inspiredUsed = false;
+  if (handler.hasInspiredTaming) {
+    inspiredUsed = consumeLiveInspiredTamingIfPresent(s, handler.id);
+  } else if (opts?.inspiredTaming) {
+    inspiredUsed = true;
+  }
+
+  agriCore = res.state;
+  let handlerDamageTaken = 0;
+  if (res.result.revengeTriggered) {
+    handlerDamageTaken = Math.min(18, Math.max(5, Math.floor(sp.combatPower * 0.14)));
+    handler.pawn.hp = Math.max(1, Math.round(handler.pawn.hp - handlerDamageTaken));
+  }
+  if (res.result.tamed && res.result.bonded) {
+    syncPawnAnimalAndHazardThoughts(s, agriCore, day);
+  }
+
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay,
+    lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const tamedAnimal = res.result.tamed
+    ? agriCore.animals.find((a) => a.id === newAnimalId) ?? agriCore.animals[agriCore.animals.length - 1]
+    : null;
+  const headline = toPlainWave63English(res.result.summary, 170);
+
+  if (res.result.revengeTriggered) {
+    addAlert(s, `Wild ${sp.label} Retaliation`, headline, 'warn');
+  }
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'frontier-agronomist',
+    actorName: 'Frontier Agronomist AI',
+    aiCategory: 'economy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: res.result.tamed
+      ? `Animal Tamed: ${tamedAnimal?.name ?? sp.label}`
+      : `Taming Attempt: Wild ${sp.label}`,
+    headline,
+    plan: `w63-tame-${speciesId}-${agriCore.seq}-d${day}`,
+    situation: `${handler.name} (Handling ${handler.skill}) approached a wild ${sp.label} with ${res.result.foodConsumed} raw food.`,
+    decision: res.result.tamed
+      ? `Integrate ${tamedAnimal?.name ?? sp.label} into the colony herd and begin Obedience training`
+      : 'Keep food reserves ready and improve handler skill before attempting another tame',
+    outcome: getAgriTamingCaravanDigest(agriCore).livestockSummary,
+    actorPawn: handler.pawn,
+  });
+
+  return {
+    ok: true,
+    tamed: res.result.tamed,
+    animalId: tamedAnimal?.id ?? null,
+    animalName: tamedAnimal?.name ?? null,
+    speciesId,
+    speciesLabel: sp.label,
+    handlerId: handler.id,
+    handlerName: handler.name,
+    handlerSkill: handler.skill,
+    foodConsumed: res.result.foodConsumed,
+    successChance: res.result.successChance,
+    revengeTriggered: res.result.revengeTriggered,
+    handlerDamageTaken,
+    bonded: res.result.bonded,
+    inspiredTamingUsed: inspiredUsed,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Paid atomic action wrapper for RimWorld 4-tier animal training (Obedience, Release Attack, Rescue, Haul).
+ * Deducts REAL `s.resources.raw_food`, enforces Obedience prerequisite, and syncs +5 Bonded morale thought!
+ */
+export function trainLiveColonyAnimal(
+  s: GameState,
+  animalId: string,
+  skill: AnimalTrainingSkill,
+  handlerPawnId?: string
+): LiveTrainAnimalResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+  const skillSpec = ANIMAL_TRAINING_CATALOG[skill];
+
+  if (!skillSpec || (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted)) {
+    return {
+      ok: false,
+      trained: false,
+      animalId,
+      animalName: 'Animal',
+      skill,
+      skillLabel: skillSpec?.label ?? 'Training',
+      handlerId: null,
+      handlerName: 'Colony Handler',
+      levelBefore: 0,
+      levelAfter: 0,
+      mastered: false,
+      foodConsumed: 0,
+      successChance: 0,
+      bondedNow: false,
+      bondedColonistName: null,
+      inspiredTamingUsed: false,
+      summary: !skillSpec
+        ? 'Unrecognized animal training skill.'
+        : `Animal training unlocks on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  if (!decoded) {
+    return {
+      ok: false,
+      trained: false,
+      animalId,
+      animalName: 'Animal',
+      skill,
+      skillLabel: skillSpec.label,
+      handlerId: null,
+      handlerName: 'Colony Handler',
+      levelBefore: 0,
+      levelAfter: 0,
+      mastered: false,
+      foodConsumed: 0,
+      successChance: 0,
+      bondedNow: false,
+      bondedColonistName: null,
+      inspiredTamingUsed: false,
+      summary: 'No tamed colony herd exists yet for animal training.',
+      saveBytes: 0,
+    };
+  }
+
+  let agriCore = decoded.state;
+  const targetAnimal = agriCore.animals.find((a) => a.id === animalId);
+  if (!targetAnimal) {
+    return {
+      ok: false,
+      trained: false,
+      animalId,
+      animalName: 'Animal',
+      skill,
+      skillLabel: skillSpec.label,
+      handlerId: null,
+      handlerName: 'Colony Handler',
+      levelBefore: 0,
+      levelAfter: 0,
+      mastered: false,
+      foodConsumed: 0,
+      successChance: 0,
+      bondedNow: false,
+      bondedColonistName: null,
+      inspiredTamingUsed: false,
+      summary: 'Colony animal not found in herd for training.',
+      saveBytes: existingBytes,
+    };
+  }
+
+  const sp = ANIMAL_SPECIES_CATALOG[targetAnimal.speciesId];
+  const handler = resolveLiveHandlerPawn(s, handlerPawnId);
+  if (!handler.pawn) {
+    return {
+      ok: false,
+      trained: false,
+      animalId: targetAnimal.id,
+      animalName: targetAnimal.name,
+      skill,
+      skillLabel: skillSpec.label,
+      handlerId: null,
+      handlerName: handler.name,
+      levelBefore: targetAnimal.training[skill],
+      levelAfter: targetAnimal.training[skill],
+      mastered: targetAnimal.training[skill] >= skillSpec.stepsRequired,
+      foodConsumed: 0,
+      successChance: 0,
+      bondedNow: false,
+      bondedColonistName: targetAnimal.bondedColonistName,
+      inspiredTamingUsed: false,
+      summary: `No awake colony handler is available to train ${targetAnimal.name}.`,
+      saveBytes: existingBytes,
+    };
+  }
+
+  const availRawFood = Math.max(0, Math.floor(s.resources?.raw_food ?? 0));
+  if (availRawFood < sp.trainFoodCost) {
+    return {
+      ok: false,
+      trained: false,
+      animalId: targetAnimal.id,
+      animalName: targetAnimal.name,
+      skill,
+      skillLabel: skillSpec.label,
+      handlerId: handler.id,
+      handlerName: handler.name,
+      levelBefore: targetAnimal.training[skill],
+      levelAfter: targetAnimal.training[skill],
+      mastered: targetAnimal.training[skill] >= skillSpec.stepsRequired,
+      foodConsumed: 0,
+      successChance: 0,
+      bondedNow: false,
+      bondedColonistName: targetAnimal.bondedColonistName,
+      inspiredTamingUsed: false,
+      summary: `Training ${targetAnimal.name} requires ${sp.trainFoodCost} raw food (only ${availRawFood} available).`,
+      saveBytes: existingBytes,
+    };
+  }
+
+  const prevRawFood = s.resources.raw_food;
+  const res: { state: AgriTamingCaravanState; result: TrainColonyAnimalResult } = trainColonyAnimal(
+    agriCore,
+    {
+      animalId: targetAnimal.id,
+      skill,
+      handlerId: handler.id,
+      handlerName: handler.name,
+      handlerSkill: handler.skill,
+      foodAvailable: availRawFood,
+      inspiredTaming: handler.hasInspiredTaming,
+    }
+  );
+
+  if (!res.result.ok) {
+    s.resources.raw_food = prevRawFood;
+    return {
+      ok: false,
+      trained: false,
+      animalId: targetAnimal.id,
+      animalName: targetAnimal.name,
+      skill,
+      skillLabel: skillSpec.label,
+      handlerId: handler.id,
+      handlerName: handler.name,
+      levelBefore: res.result.levelBefore,
+      levelAfter: res.result.levelAfter,
+      mastered: res.result.mastered,
+      foodConsumed: 0,
+      successChance: res.result.successChance,
+      bondedNow: false,
+      bondedColonistName: res.result.bondedColonistName,
+      inspiredTamingUsed: false,
+      summary: toPlainWave63English(res.result.summary, 150),
+      saveBytes: existingBytes,
+    };
+  }
+
+  s.resources.raw_food = Math.max(0, prevRawFood - res.result.foodConsumed);
+  let inspiredUsed = false;
+  if (handler.hasInspiredTaming) {
+    inspiredUsed = consumeLiveInspiredTamingIfPresent(s, handler.id);
+  }
+  agriCore = res.state;
+
+  if (res.result.bondedNow) {
+    syncPawnAnimalAndHazardThoughts(s, agriCore, day);
+  }
+
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay: decoded.lastEvalDay,
+    lastHazardDay: decoded.lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave63English(res.result.summary, 170);
+
+  if (res.result.bondedNow) {
+    addAlert(s, `Companion Bond Formed: ${targetAnimal.name}`, headline, 'good');
+  }
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'frontier-agronomist',
+    actorName: 'Frontier Agronomist AI',
+    aiCategory: 'economy',
+    emitChronicle: res.result.bondedNow || res.result.mastered,
+    newsCategory: 'house',
+    title: res.result.bondedNow
+      ? `Animal Bond: ${targetAnimal.name}`
+      : `Animal Training: ${targetAnimal.name} (${skillSpec.label})`,
+    headline,
+    plan: `w63-train-${targetAnimal.id}-${skill}-${agriCore.seq}-d${day}`,
+    situation: `${handler.name} drilled ${targetAnimal.name} in ${skillSpec.label} using ${res.result.foodConsumed} raw food.`,
+    decision: res.result.mastered
+      ? `Deploy ${targetAnimal.name} with mastered ${skillSpec.label} across colony work and patrols`
+      : `Continue regular ${skillSpec.label} drills to outpace daily wildness decay`,
+    outcome: getAgriTamingCaravanDigest(agriCore).livestockSummary,
+    actorPawn: handler.pawn,
+  });
+
+  return {
+    ok: true,
+    trained: res.result.trained,
+    animalId: targetAnimal.id,
+    animalName: targetAnimal.name,
+    skill,
+    skillLabel: skillSpec.label,
+    handlerId: handler.id,
+    handlerName: handler.name,
+    levelBefore: res.result.levelBefore,
+    levelAfter: res.result.levelAfter,
+    mastered: res.result.mastered,
+    foodConsumed: res.result.foodConsumed,
+    successChance: res.result.successChance,
+    bondedNow: res.result.bondedNow,
+    bondedColonistName: res.result.bondedColonistName,
+    inspiredTamingUsed: inspiredUsed,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Records authentic loss of a colony animal and triggers -8 Bonded Pet Grief thought onto the bonded colonist.
+ */
+export function recordLiveAnimalLoss(
+  s: GameState,
+  animalId: string,
+  cause = 'frontier danger'
+): LiveAnimalLossResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted) {
+    return {
+      ok: false,
+      animalId,
+      wasBonded: false,
+      griefTriggeredFor: null,
+      moodPenaltyApplied: 0,
+      summary: `Frontier livestock tracking unlocks on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  if (!decoded) {
+    return {
+      ok: false,
+      animalId,
+      wasBonded: false,
+      griefTriggeredFor: null,
+      moodPenaltyApplied: 0,
+      summary: 'No frontier herd exists to record animal loss.',
+      saveBytes: 0,
+    };
+  }
+
+  const res: { state: AgriTamingCaravanState; result: RecordAnimalLossResult } = recordAnimalLoss(
+    decoded.state,
+    { animalId, cause }
+  );
+  if (!res.result.ok) {
+    return {
+      ok: false,
+      animalId,
+      wasBonded: false,
+      griefTriggeredFor: null,
+      moodPenaltyApplied: 0,
+      summary: toPlainWave63English(res.result.summary, 140),
+      saveBytes: existingBytes,
+    };
+  }
+
+  const agriCore = res.state;
+  syncPawnAnimalAndHazardThoughts(s, agriCore, day);
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay: decoded.lastEvalDay,
+    lastHazardDay: decoded.lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave63English(res.result.summary, 170);
+
+  if (res.result.wasBonded) {
+    addAlert(s, 'Bonded Companion Lost', headline, 'warn');
+  }
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'frontier-agronomist',
+    actorName: 'Frontier Agronomist AI',
+    aiCategory: 'medical',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: res.result.wasBonded ? 'Bonded Companion Lost' : 'Colony Animal Lost',
+    headline,
+    plan: `w63-animal-loss-${animalId}-d${day}`,
+    situation: headline,
+    decision: res.result.wasBonded
+      ? 'Support the grieving bonded settler with comfort and recreation while rebuilding the herd'
+      : 'Review pasture shelter and perimeter security for surviving livestock',
+    outcome: getAgriTamingCaravanDigest(agriCore).livestockSummary,
+  });
+
+  return {
+    ok: true,
+    animalId,
+    wasBonded: res.result.wasBonded,
+    griefTriggeredFor: res.result.griefTriggeredFor,
+    moodPenaltyApplied: res.result.moodPenaltyApplied,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Spawns a timed RimWorld World Quest (Day 8+) with strict zero-arbitrage trade valuation.
+ */
+export function spawnLiveWorldQuest(
+  s: GameState,
+  input: SpawnWorldQuestInput
+): LiveSpawnWorldQuestResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+
+  if (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted) {
+    return {
+      ok: false,
+      quest: null,
+      summary: `World quests unlock on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  let agriCore = decoded?.state ?? createZeroFreebieAgriState(s, day);
+  if (agriCore.day < day) {
+    agriCore = { ...agriCore, day };
+  }
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+  const lastHazardDay = decoded?.lastHazardDay ?? 0;
+
+  const res = spawnWorldQuest(agriCore, input);
+  if (!res.ok || !res.quest) {
+    return {
+      ok: false,
+      quest: null,
+      summary: toPlainWave63English(res.summary, 150),
+      saveBytes: persisted ? getLivingExpansionByteLength(persisted) : 0,
+    };
+  }
+
+  agriCore = res.state;
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay,
+    lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave63English(res.summary, 170);
+
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'caravan-quartermaster',
+    actorName: 'Caravan Quartermaster AI',
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `World Quest: ${toPlainWave63English(res.quest.title, 28)}`,
+    headline,
+    plan: `w63-quest-spawn-${res.quest.id}-d${day}`,
+    situation: headline,
+    decision: 'Evaluate pack-animal carry capacity, trail meals, and escort strength before dispatching a caravan',
+    outcome: getAgriTamingCaravanDigest(agriCore).caravanQuestSummary,
+  });
+
+  return {
+    ok: true,
+    quest: res.quest,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Paid atomic action wrapper for dispatching a Pack-Animal World Caravan (Day 8+).
+ * Enforces real pack-animal + settler kg carry capacity and deducts REAL `s.resources.meal`,
+ * optional REAL `s.resources.silver`, and optional real trade cargo with 100% atomic rollback on shortfall!
+ */
+export function dispatchLiveWorldCaravan(
+  s: GameState,
+  opts: LiveDispatchWorldCaravanOptions
+): LiveDispatchWorldCaravanResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const fail = (
+    summary: string,
+    totalCargoKg = 0,
+    maxCarryCapacityKg = 0
+  ): LiveDispatchWorldCaravanResult => ({
+    ok: false,
+    caravanId: opts.caravanId ?? '',
+    questId: opts.questId,
+    colonistCount: 0,
+    animalCount: 0,
+    mealsDeducted: 0,
+    silverDeducted: 0,
+    cargoGoodId: opts.cargoGoodId ?? null,
+    cargoGoodDeducted: 0,
+    totalCargoKg,
+    maxCarryCapacityKg,
+    tilesPerDay: 0,
+    estimatedOneWayDays: 0,
+    summary: toPlainWave63English(summary, 160),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted) {
+    return fail(`World caravans unlock on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`);
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  if (!decoded) {
+    return fail('No frontier quest board is initialized yet for dispatching a caravan.');
+  }
+
+  let agriCore = decoded.state;
+  const livingCamp = getLivingAtCampColonists(s)
+    .filter((p) => !p.downed)
+    .sort((a, b) => a.id.localeCompare(b.id));
+  if (livingCamp.length === 0) {
+    return fail('No awake colony settlers are available to lead a world caravan.');
+  }
+
+  let selectedColonists: Pawn[];
+  if (Array.isArray(opts.colonistIds) && opts.colonistIds.length > 0) {
+    selectedColonists = livingCamp.filter((p) => opts.colonistIds!.includes(p.id));
+  } else {
+    const requested = Math.max(1, Math.floor(opts.colonistCount ?? Math.min(2, livingCamp.length)));
+    const maxSafe = livingCamp.length > 1 ? Math.min(requested, livingCamp.length - 1) : 1;
+    selectedColonists = [...livingCamp]
+      .sort(
+        (a, b) =>
+          (b.skills?.shooting ?? 0) +
+          (b.skills?.melee ?? 0) -
+          ((a.skills?.shooting ?? 0) + (a.skills?.melee ?? 0)) || a.id.localeCompare(b.id)
+      )
+      .slice(0, maxSafe);
+  }
+  if (selectedColonists.length === 0) {
+    return fail('Selected caravan colonists were not found awake at camp.');
+  }
+
+  const mealsPacked = Math.floor(opts.mealsPacked);
+  if (mealsPacked <= 0) {
+    return fail('A world caravan must pack real trail meals before departing.');
+  }
+  const silverCarried = Math.max(0, Math.floor(opts.silverCarried ?? 0));
+  const cargoGoodId = opts.cargoGoodId ?? null;
+  const cargoGoodQty = cargoGoodId ? Math.max(0, Math.floor(opts.cargoGoodQty ?? 0)) : 0;
+
+  // Snapshot ALL live resources for strict atomic rollback on any failure
+  const prevMeal = s.resources.meal;
+  const prevSilver = s.resources.silver;
+  const prevRawFood = s.resources.raw_food;
+  const prevMedicine = s.resources.medicine;
+  const prevWardrobeCloth = s.wardrobe?.cloth ?? 0;
+  const prevAgriStock = { ...agriCore.stockpile };
+
+  if (Math.floor(prevMeal ?? 0) < mealsPacked) {
+    return fail(
+      `Insufficient colony meals to pack ${mealsPacked} trail rations (only ${Math.floor(prevMeal ?? 0)} available).`
+    );
+  }
+  if (silverCarried > 0 && Math.floor(prevSilver ?? 0) < silverCarried) {
+    return fail(
+      `Insufficient colony silver for ${silverCarried} caravan silver outlay (only ${Math.floor(prevSilver ?? 0)} available).`
+    );
+  }
+  if (cargoGoodId && cargoGoodQty > 0) {
+    const gLabel = TRADE_GOOD_CATALOG[cargoGoodId].label;
+    if (cargoGoodId === 'food' && Math.floor(prevRawFood ?? 0) < cargoGoodQty) {
+      return fail(
+        `Insufficient raw food to load ${cargoGoodQty} ${gLabel} (only ${Math.floor(prevRawFood ?? 0)} available).`
+      );
+    }
+    if (cargoGoodId === 'herbal_medicine' && Math.floor(prevMedicine ?? 0) < cargoGoodQty) {
+      return fail(
+        `Insufficient medicine to load ${cargoGoodQty} ${gLabel} (only ${Math.floor(prevMedicine ?? 0)} available).`
+      );
+    }
+    if (cargoGoodId === 'devilstrand_cloth' && Math.floor(prevWardrobeCloth) < cargoGoodQty) {
+      return fail(
+        `Insufficient colony cloth to load ${cargoGoodQty} ${gLabel} (only ${Math.floor(prevWardrobeCloth)} available).`
+      );
+    }
+    if (
+      (cargoGoodId === 'muffalo_wool' || cargoGoodId === 'milk' || cargoGoodId === 'thrumbofur') &&
+      Math.floor(agriCore.stockpile[cargoGoodId] ?? 0) < cargoGoodQty
+    ) {
+      return fail(
+        `Insufficient ranch stockpile for ${cargoGoodQty} ${gLabel} (only ${Math.floor(agriCore.stockpile[cargoGoodId] ?? 0)} available).`
+      );
+    }
+  }
+
+  let colonistCombatPower = 0;
+  let socialSkill = 0;
+  let breachSkill = 0;
+  let plantsSkill = 0;
+  for (const p of selectedColonists) {
+    const shoot = Math.max(0, Math.floor(p.skills?.shooting ?? 0));
+    const melee = Math.max(0, Math.floor(p.skills?.melee ?? 0));
+    const weaponBonus =
+      p.weapon && p.weapon !== 'fists'
+        ? p.weapon === 'rifle' || p.weapon === 'charge_rifle'
+          ? 24
+          : 14
+        : 0;
+    colonistCombatPower += 32 + shoot * 4 + melee * 3 + weaponBonus;
+    socialSkill = Math.max(socialSkill, Math.floor(p.skills?.intellectual ?? 0));
+    breachSkill = Math.max(
+      breachSkill,
+      Math.floor(p.skills?.construction ?? 0),
+      Math.floor(p.skills?.mining ?? 0),
+      Math.floor(p.skills?.intellectual ?? 0)
+    );
+    plantsSkill = Math.max(plantsSkill, Math.floor(p.skills?.growing ?? 0));
+  }
+
+  const caravanId = opts.caravanId ?? `cv_d${day}_${agriCore.caravans.length + 1}_${agriCore.seq + 1}`;
+  const silverKg = silverCarried * SILVER_WEIGHT_KG;
+  const extraCargoKg = Math.round(((opts.extraCargoKg ?? 0) + silverKg) * 100) / 100;
+  const biomeForage = s.biome === 'temperate' ? 0.6 : s.biome === 'desert' ? 0.25 : 0.2;
+
+  const res: { state: AgriTamingCaravanState; result: DispatchWorldCaravanResult } =
+    dispatchWorldCaravan(agriCore, {
+      id: caravanId,
+      name: opts.name,
+      questId: opts.questId,
+      colonistCount: selectedColonists.length,
+      colonistCombatPower,
+      socialSkill,
+      breachSkill,
+      plantsSkill,
+      animalIds: opts.animalIds,
+      mealsPacked,
+      cargoGoodId,
+      cargoGoodQty,
+      extraCargoKg,
+      biomeForageEfficiency: biomeForage,
+      useColonyStockpile: false,
+    });
+
+  if (!res.result.ok) {
+    // Full atomic rollback
+    s.resources.meal = prevMeal;
+    s.resources.silver = prevSilver;
+    s.resources.raw_food = prevRawFood;
+    s.resources.medicine = prevMedicine;
+    if (s.wardrobe) s.wardrobe.cloth = prevWardrobeCloth;
+    agriCore.stockpile = prevAgriStock;
+    return fail(res.result.summary, res.result.totalCargoKg, res.result.maxCarryCapacityKg);
+  }
+
+  // Commit REAL deductions atomically!
+  agriCore = res.state;
+  s.resources.meal = Math.max(0, prevMeal - mealsPacked);
+  if (silverCarried > 0) {
+    s.resources.silver = Math.max(0, prevSilver - silverCarried);
+  }
+  if (cargoGoodId && cargoGoodQty > 0) {
+    if (cargoGoodId === 'food') {
+      s.resources.raw_food = Math.max(0, prevRawFood - cargoGoodQty);
+    } else if (cargoGoodId === 'herbal_medicine') {
+      s.resources.medicine = Math.max(0, prevMedicine - cargoGoodQty);
+    } else if (cargoGoodId === 'devilstrand_cloth' && s.wardrobe) {
+      s.wardrobe.cloth = Math.max(0, prevWardrobeCloth - cargoGoodQty);
+    } else if (
+      cargoGoodId === 'muffalo_wool' ||
+      cargoGoodId === 'milk' ||
+      cargoGoodId === 'thrumbofur'
+    ) {
+      agriCore.stockpile[cargoGoodId] = Math.max(0, agriCore.stockpile[cargoGoodId] - cargoGoodQty);
+    }
+  }
+
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay: decoded.lastEvalDay,
+    lastHazardDay: decoded.lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const dispatchedCv = agriCore.caravans.find((c) => c.id === res.result.caravanId);
+  const animalCount = dispatchedCv?.animalIds.length ?? 0;
+  const headline = toPlainWave63English(
+    `${res.result.summary}${silverCarried > 0 ? ` (${silverCarried} silver provisions allocated)` : ''}`,
+    176
+  );
+
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'caravan-quartermaster',
+    actorName: 'Caravan Quartermaster AI',
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Caravan Dispatched: ${dispatchedCv?.name ?? 'Frontier Caravan'}`,
+    headline,
+    plan: `w63-caravan-dispatch-${res.result.caravanId}-d${day}`,
+    situation: `Packed ${mealsPacked} real trail meals${silverCarried > 0 ? ` and ${silverCarried} silver` : ''} across ${selectedColonists.length} settlers and ${animalCount} pack animals (${res.result.totalCargoKg}/${res.result.maxCarryCapacityKg} kg).`,
+    decision: 'Track daily road progress, trail rations, and ambush exposure until arrival at the quest site',
+    outcome: getAgriTamingCaravanDigest(agriCore).caravanQuestSummary,
+    actorPawn: selectedColonists[0],
+  });
+
+  return {
+    ok: true,
+    caravanId: res.result.caravanId,
+    questId: res.result.questId,
+    colonistCount: selectedColonists.length,
+    animalCount,
+    mealsDeducted: mealsPacked,
+    silverDeducted: silverCarried,
+    cargoGoodId,
+    cargoGoodDeducted: cargoGoodQty,
+    totalCargoKg: res.result.totalCargoKg,
+    maxCarryCapacityKg: res.result.maxCarryCapacityKg,
+    tilesPerDay: res.result.tilesPerDay,
+    estimatedOneWayDays: res.result.estimatedOneWayDays,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Live action wrapper for resolving a arrived caravan's timed World Quest (all 6 quest types).
+ * Enforces zero-arbitrage trade settlement, unnerfed defender combat power, and weight-bounded return loot!
+ */
+export function resolveLiveWorldQuest(
+  s: GameState,
+  questId: string,
+  caravanId?: string
+): LiveResolveWorldQuestResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted) {
+    return {
+      ok: false,
+      success: false,
+      questId,
+      questType: 'item_stash',
+      questTypeLabel: WORLD_QUEST_CATALOG.item_stash.label,
+      caravanId: caravanId ?? '',
+      caravanCombatPower: 0,
+      enemyThreatPower: 0,
+      rewardSilverLoaded: 0,
+      rewardComponentsLoaded: 0,
+      goodwillDelta: 0,
+      prisonerRescued: false,
+      goodsDelivered: 0,
+      summary: `World quests unlock on Day ${LIVE_AGRI_CARAVAN_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  if (!decoded) {
+    return {
+      ok: false,
+      success: false,
+      questId,
+      questType: 'item_stash',
+      questTypeLabel: WORLD_QUEST_CATALOG.item_stash.label,
+      caravanId: caravanId ?? '',
+      caravanCombatPower: 0,
+      enemyThreatPower: 0,
+      rewardSilverLoaded: 0,
+      rewardComponentsLoaded: 0,
+      goodwillDelta: 0,
+      prisonerRescued: false,
+      goodsDelivered: 0,
+      summary: 'No active frontier quest board exists to resolve.',
+      saveBytes: 0,
+    };
+  }
+
+  const prevGriefCount = decoded.state.griefs.length;
+  const res: { state: AgriTamingCaravanState; result: ResolveWorldQuestResult } =
+    resolveWorldQuest(decoded.state, { questId, caravanId });
+
+  const typeLabel = WORLD_QUEST_CATALOG[res.result.questType]?.label ?? 'World Quest';
+  if (!res.result.ok) {
+    return {
+      ok: false,
+      success: false,
+      questId,
+      questType: res.result.questType,
+      questTypeLabel: typeLabel,
+      caravanId: res.result.caravanId,
+      caravanCombatPower: res.result.caravanCombatPower,
+      enemyThreatPower: res.result.enemyThreatPower,
+      rewardSilverLoaded: 0,
+      rewardComponentsLoaded: 0,
+      goodwillDelta: 0,
+      prisonerRescued: false,
+      goodsDelivered: 0,
+      summary: toPlainWave63English(res.result.summary, 160),
+      saveBytes: existingBytes,
+    };
+  }
+
+  const agriCore = res.state;
+  if (res.result.goodwillDelta !== 0) {
+    applyColonyFactionGoodwillDelta(s, res.result.goodwillDelta);
+  }
+  if (agriCore.griefs.length > prevGriefCount) {
+    syncPawnAnimalAndHazardThoughts(s, agriCore, day);
+  }
+
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay: decoded.lastEvalDay,
+    lastHazardDay: decoded.lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave63English(res.result.summary, 176);
+
+  addAlert(
+    s,
+    res.result.success ? `Quest Succeeded: ${typeLabel}` : `Quest Failed: ${typeLabel}`,
+    headline,
+    res.result.success ? 'good' : 'warn'
+  );
+  recordAgriCaravanThoughtAndChronicle(s, {
+    day,
+    actorId: 'caravan-quartermaster',
+    actorName: 'Caravan Quartermaster AI',
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: res.result.success
+      ? `World Quest Completed: ${typeLabel}`
+      : `World Quest Repelled: ${typeLabel}`,
+    headline,
+    plan: `w63-quest-resolve-${questId}-d${day}`,
+    situation: `${typeLabel} resolved at site (${res.result.caravanCombatPower} caravan power vs ${res.result.enemyThreatPower} threat).`,
+    decision: res.result.success
+      ? 'Escort the loaded return caravan safely back to colony stockpiles'
+      : 'Withdraw surviving caravan members home and reinforce combat power before future raids',
+    outcome: getAgriTamingCaravanDigest(agriCore).caravanQuestSummary,
+  });
+
+  return {
+    ok: true,
+    success: res.result.success,
+    questId: res.result.questId,
+    questType: res.result.questType,
+    questTypeLabel: typeLabel,
+    caravanId: res.result.caravanId,
+    caravanCombatPower: res.result.caravanCombatPower,
+    enemyThreatPower: res.result.enemyThreatPower,
+    rewardSilverLoaded: res.result.rewardSilverLoaded,
+    rewardComponentsLoaded: res.result.rewardComponentsLoaded,
+    goodwillDelta: res.result.goodwillDelta,
+    prisonerRescued: res.result.prisonerRescued,
+    goodsDelivered: res.result.goodsDelivered,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Daily deterministic live stepper for Wave 63 Track 1 RimWorld Agriculture, Crop Blight,
+ * Prolonged Climate Hazards, Animal Training/Bonding & Pack-Animal World Caravans/6 Quests.
+ * - Strictly untouched on Days 1-7 (0 bytes written, 0 state mutations).
+ * - First organic periodic Crop Blight or Climate Hazard fires strictly on Day 12+.
+ * - Respects Suite 61 `s.care.active` silence and O(1) per-day idempotency (`30Hz === 60Hz`).
+ * - Zero non-seeded RNG, zero freebies, zero enemy nerfs, 100% plain English.
+ */
+export function stepLiveAgriCaravanDaily(s: GameState): LiveAgriCaravanDailyStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.rimworldAgri;
+
+  // 1. Strict Day 1-7 zero-touch isolation
+  if (day < LIVE_AGRI_CARAVAN_START_DAY && !persisted) {
+    return null;
+  }
+
+  // 2. Suite 61 active care silence guard
+  if (s.care?.active) {
+    return null;
+  }
+
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+
+  // 3. O(1) per-day idempotency guard for exact 30Hz === 60Hz bit-exact parity
+  if (decoded && day <= decoded.lastEvalDay) {
+    return null;
+  }
+
+  const initializedNow = !decoded;
+  const ambientTempC = getDeterministicAmbientTempC(s);
+  let agriCore =
+    decoded?.state ?? createZeroFreebieAgriState(s, Math.max(1, day - 1));
+  let lastHazardDay = decoded?.lastHazardDay ?? 0;
+
+  if (agriCore.day < day - 1) {
+    agriCore = { ...agriCore, day: Math.max(1, day - 1) };
+  }
+
+  // 4. Sync real live colony grow tiles & powered Hydroponics Basins + Sun Lamps
+  const syncRes = syncLiveColonyPlotsIntoAgriState(s, agriCore, ambientTempC);
+  agriCore = syncRes.state;
+
+  // 5. Build outdoor exposure snapshot when Toxic Fallout is active or colonists are recovering
+  const toxicActiveOrLingering =
+    agriCore.activeHazards.some((h) => h.id === 'toxic_fallout') ||
+    agriCore.colonistToxics.some((c) => c.toxicBuildupPct > 0);
+  const livingCamp = getLivingAtCampColonists(s).sort((a, b) => a.id.localeCompare(b.id));
+  const colonistExposure = toxicActiveOrLingering
+    ? livingCamp.slice(0, 8).map((p) => ({
+        id: p.id,
+        name: toPlainWave63English(p.name, 18),
+        outdoorExposed: !isTileEnclosed(s, Math.round(p.x), Math.round(p.y)),
+      }))
+    : undefined;
+
+  // Snapshot pre-step stockpile & goodwill so real harvests/returns deposit exact deltas cleanly
+  const prevStock = { ...agriCore.stockpile };
+  const prevGoodwill = agriCore.factionGoodwill;
+  const prevGriefCount = agriCore.griefs.length;
+
+  // 6. Advance pure RimWorld Agriculture/Hazard/Animal/Caravan engine by 1 day
+  const stepRes: { state: AgriTamingCaravanState; report: StepAgriTamingDailyReport } =
+    stepAgriTamingCaravanDaily(agriCore, {
+      days: 1,
+      baseOutdoorTempC: ambientTempC,
+      colonistExposure,
+      allowSpontaneousBlight: false,
+      allowSpontaneousHazards: false,
+    });
+  agriCore = stepRes.state;
+  const report = stepRes.report;
+
+  // 7. Deposit REAL harvest yields & returning caravan loot into live colony stockpiles
+  const foodStockDelta = Math.max(0, agriCore.stockpile.food - prevStock.food);
+  const herbDelta = Math.max(0, agriCore.stockpile.herbal_medicine - prevStock.herbal_medicine);
+  const devilstrandDelta = Math.max(
+    0,
+    agriCore.stockpile.devilstrand_cloth - prevStock.devilstrand_cloth
+  );
+  const thrumbofurDelta = Math.max(0, agriCore.stockpile.thrumbofur - prevStock.thrumbofur);
+  const woolDelta = Math.max(0, agriCore.stockpile.muffalo_wool - prevStock.muffalo_wool);
+  const milkDelta = Math.max(0, agriCore.stockpile.milk - prevStock.milk);
+  const silverDelta = Math.max(0, agriCore.stockpile.silver - prevStock.silver);
+  const compDelta = Math.max(0, agriCore.stockpile.components - prevStock.components);
+
+  let harvestedFoodUnits = foodStockDelta;
+  let returnedMealsDeposited = 0;
+  if (report.caravansReturned > 0 && foodStockDelta > 0) {
+    let parsedHarvestFood = 0;
+    for (const ev of report.events) {
+      const m = /^Harvested (\d+) Raw /.exec(ev);
+      if (m) parsedHarvestFood += Number(m[1]) || 0;
+    }
+    harvestedFoodUnits = Math.min(foodStockDelta, parsedHarvestFood);
+    returnedMealsDeposited = Math.max(0, foodStockDelta - harvestedFoodUnits);
+  }
+
+  const rawFoodDeposited = harvestedFoodUnits + milkDelta;
+  if (rawFoodDeposited > 0) {
+    s.resources.raw_food = Math.max(0, Math.floor((s.resources.raw_food ?? 0) + rawFoodDeposited));
+  }
+  if (returnedMealsDeposited > 0) {
+    s.resources.meal = Math.max(0, Math.floor((s.resources.meal ?? 0) + returnedMealsDeposited));
+  }
+  if (herbDelta > 0) {
+    s.resources.medicine = Math.max(0, Math.floor((s.resources.medicine ?? 0) + herbDelta));
+  }
+  const clothDeposited = devilstrandDelta + thrumbofurDelta;
+  if (clothDeposited > 0 || woolDelta > 0) {
+    if (!s.wardrobe) {
+      s.wardrobe = { version: 1, fiber: 0, cloth: 0, serial: 0, shelf: [] };
+    }
+    if (clothDeposited > 0) {
+      s.wardrobe.cloth = Math.max(
+        0,
+        Math.floor((Number.isFinite(s.wardrobe.cloth) ? s.wardrobe.cloth : 0) + clothDeposited)
+      );
+    }
+    if (woolDelta > 0) {
+      s.wardrobe.fiber = Math.max(
+        0,
+        Math.floor(
+          (Number.isFinite(s.wardrobe.fiber) ? s.wardrobe.fiber : 0) +
+            Math.max(1, Math.floor(woolDelta / 2))
+        )
+      );
+    }
+  }
+  if (silverDelta > 0) {
+    s.resources.silver = Math.max(0, Math.floor((s.resources.silver ?? 0) + silverDelta));
+  }
+  if (compDelta > 0) {
+    s.resources.component = Math.max(0, Math.floor((s.resources.component ?? 0) + compDelta));
+  }
+  const goodwillDelta = agriCore.factionGoodwill - prevGoodwill;
+  if (goodwillDelta !== 0) {
+    applyColonyFactionGoodwillDelta(s, goodwillDelta);
+  }
+
+  // 8. Sync Bonded (+5), Bonded-Pet Grief (-8), and Toxic Exposure thoughts onto live Pawns
+  syncPawnAnimalAndHazardThoughts(s, agriCore, day);
+
+  // 9. Deterministic World Quest Spawning from Day 10+ (fair 5-day cooldown, max 4 open quests)
+  let questSpawnedId: string | null = null;
+  const openQuestCount = agriCore.quests.filter((q) => q.status === 'available').length;
+  if (day >= LIVE_AGRI_CARAVAN_QUEST_START_DAY && openQuestCount < LIVE_AGRI_CARAVAN_MAX_OPEN_QUESTS) {
+    let latestCreatedDay = 0;
+    for (const q of agriCore.quests) {
+      const defExp = WORLD_QUEST_CATALOG[q.questType]?.defaultExpiryDays ?? 14;
+      const estCreated = q.expiresOnDay - defExp;
+      if (estCreated > latestCreatedDay) latestCreatedDay = estCreated;
+    }
+    const cadenceDue =
+      (day === LIVE_AGRI_CARAVAN_QUEST_START_DAY && openQuestCount === 0) ||
+      (day - latestCreatedDay >= LIVE_AGRI_CARAVAN_QUEST_COOLDOWN_DAYS &&
+        (day - LIVE_AGRI_CARAVAN_QUEST_START_DAY) % LIVE_AGRI_CARAVAN_QUEST_COOLDOWN_DAYS === 0);
+    if (cadenceDue) {
+      const qInput = buildDeterministicWorldQuestInput(agriCore.seed, day, agriCore.quests);
+      const spawned = spawnWorldQuest(agriCore, qInput);
+      if (spawned.ok && spawned.quest) {
+        agriCore = spawned.state;
+        questSpawnedId = spawned.quest.id;
+      }
+    }
+  }
+
+  // 10. Organic Periodic Crop Blight or Climate Hazard (STRICTLY Day 12+ = START_DAY + 4!)
+  let organicHazardTriggered: string | null = null;
+  let organicBlightTriggeredPlotId: string | null = null;
+  const hasAnyBlight = agriCore.plots.some((p) => p.blightedPct > 0);
+  const hazardCooldownElapsed =
+    lastHazardDay === 0
+      ? day >= LIVE_AGRI_CARAVAN_ORGANIC_HAZARD_START_DAY
+      : day - lastHazardDay >= LIVE_AGRI_CARAVAN_HAZARD_COOLDOWN_DAYS;
+
+  if (
+    !initializedNow &&
+    day >= LIVE_AGRI_CARAVAN_ORGANIC_HAZARD_START_DAY &&
+    hazardCooldownElapsed &&
+    agriCore.activeHazards.length === 0 &&
+    !hasAnyBlight &&
+    !hasActiveColonyRaid(s)
+  ) {
+    const roll = deterministicUnitFloat(agriCore.seed, day, 'w63-organic-agri-event', s.biome);
+    const daysSince =
+      lastHazardDay === 0
+        ? day - LIVE_AGRI_CARAVAN_ORGANIC_HAZARD_START_DAY
+        : day - lastHazardDay - LIVE_AGRI_CARAVAN_HAZARD_COOLDOWN_DAYS;
+    const chance = Math.min(0.42, 0.16 + Math.max(0, daysSince) * 0.04);
+
+    if (roll < chance) {
+      const blightablePlots = agriCore.plots.filter(
+        (p) =>
+          p.blightedPct === 0 &&
+          p.growthProgress >= 0.2 &&
+          !CROP_CATALOG[p.cropId].spontaneousBlightImmune
+      );
+      const kindRoll = deterministicUnitFloat(agriCore.seed, day, 'w63-blight-vs-hazard', s.biome);
+
+      if (blightablePlots.length > 0 && kindRoll < 0.48) {
+        const pIdx = Math.floor(
+          deterministicUnitFloat(agriCore.seed, day, 'w63-blight-plot', s.biome) *
+            blightablePlots.length
+        );
+        const chosenPlot = blightablePlots[pIdx % blightablePlots.length];
+        const bRes = triggerCropBlight(agriCore, {
+          plotId: chosenPlot.id,
+          initialBlightedPct: CROP_BLIGHT_INITIAL_PCT,
+        });
+        if (bRes.ok) {
+          agriCore = bRes.state;
+          lastHazardDay = day;
+          organicBlightTriggeredPlotId = chosenPlot.id;
+          const headline = toPlainWave63English(
+            `Crop blight broke out in ${chosenPlot.name} (${CROP_BLIGHT_INITIAL_PCT}% infected; quarantine quickly to halt +${CROP_BLIGHT_DAILY_SPREAD_PCT}%/day spread).`,
+            170
+          );
+          addAlert(s, `Crop Blight: ${toPlainWave63English(chosenPlot.name, 22)}`, headline, 'warn');
+          recordAgriCaravanThoughtAndChronicle(s, {
+            day,
+            actorId: 'frontier-agronomist',
+            actorName: 'Frontier Agronomist AI',
+            aiCategory: 'economy',
+            emitChronicle: true,
+            newsCategory: 'house',
+            title: `Crop Blight: ${toPlainWave63English(chosenPlot.name, 22)}`,
+            headline,
+            plan: `w63-org-blight-${chosenPlot.id}-d${day}`,
+            situation: `Day ${day} field survey detected crop blight in ${toPlainWave63English(chosenPlot.name, 22)}.`,
+            decision: 'Quarantine and destroy infected crop rows immediately before blight spreads further',
+            outcome: getAgriTamingCaravanDigest(agriCore).agricultureSummary,
+          });
+        }
+      } else {
+        const hazardId = pickBiomeWeightedClimateHazard(agriCore.seed, day, s.biome, s.season);
+        const hRes = triggerClimateHazard(agriCore, { hazardId });
+        if (hRes.ok) {
+          agriCore = hRes.state;
+          lastHazardDay = day;
+          organicHazardTriggered = hazardId;
+          const spec = CLIMATE_HAZARD_CATALOG[hazardId];
+          const headline = toPlainWave63English(
+            `${spec.label} descended on the colony (${spec.defaultDurationDays} days forecast).`,
+            170
+          );
+          addAlert(
+            s,
+            `Climate Hazard: ${spec.label}`,
+            headline,
+            hazardId === 'toxic_fallout' ? 'danger' : 'warn'
+          );
+          recordAgriCaravanThoughtAndChronicle(s, {
+            day,
+            actorId: 'frontier-agronomist',
+            actorName: 'Frontier Agronomist AI',
+            aiCategory: 'economy',
+            emitChronicle: true,
+            newsCategory: 'house',
+            title: `Climate Hazard: ${spec.label}`,
+            headline,
+            plan: `w63-org-hazard-${hazardId}-d${day}`,
+            situation: `Day ${day} atmospheric watch recorded ${spec.label}.`,
+            decision: 'Protect colonists indoors and rely on powered Hydroponics Basins and stored meals',
+            outcome: getAgriTamingCaravanDigest(agriCore).climateSummary,
+          });
+        }
+      }
+    }
+  }
+
+  // 11. Emit concise plain-English Chronicle + 2-way AI Mind for major caravan returns/ambushes or grief
+  if (report.caravansReturned > 0) {
+    const headline = toPlainWave63English(
+      `Pack caravan returned home on Day ${day} delivering ${silverDelta} silver, ${compDelta} components, and ${returnedMealsDeposited} leftover trail meals.`,
+      170
+    );
+    addAlert(s, 'Caravan Returned', headline, 'good');
+    recordAgriCaravanThoughtAndChronicle(s, {
+      day,
+      actorId: 'caravan-quartermaster',
+      actorName: 'Caravan Quartermaster AI',
+      aiCategory: 'diplomacy',
+      emitChronicle: true,
+      newsCategory: 'house',
+      title: 'Caravan Returned Safely',
+      headline,
+      plan: `w63-caravan-return-d${day}`,
+      situation: `Returning expedition completed its overland march back to ${toPlainWave63English(s.colonyName || 'New Horizon', 22)}.`,
+      decision: 'Unload silver and components into colony stores and rest returning pack animals',
+      outcome: getAgriTamingCaravanDigest(agriCore).caravanQuestSummary,
+    });
+  } else if (report.caravanAmbushes > 0 || agriCore.griefs.length > prevGriefCount) {
+    const evLine = toPlainWave63English(
+      report.events[report.events.length - 1] ?? 'Road raiders ambushed a colony caravan on the trail.',
+      170
+    );
+    addAlert(s, 'Caravan Road Ambush', evLine, 'warn');
+    recordAgriCaravanThoughtAndChronicle(s, {
+      day,
+      actorId: 'caravan-quartermaster',
+      actorName: 'Caravan Quartermaster AI',
+      aiCategory: 'defense',
+      emitChronicle: true,
+      newsCategory: 'house',
+      title: 'Caravan Road Ambush',
+      headline: evLine,
+      plan: `w63-caravan-ambush-d${day}`,
+      situation: evLine,
+      decision: 'Reinforce future overland escorts with armed settlers and release-trained war animals',
+      outcome: getAgriTamingCaravanDigest(agriCore).caravanQuestSummary,
+    });
+  }
+
+  // 12. Persist compact <= 900 B wire format under state.livingExpansion.rimworldAgri
+  const saved = persistLiveRimworldAgri(s, agriCore, {
+    lastEvalDay: day,
+    lastHazardDay,
+  });
+  const saveBytes = getLivingExpansionByteLength(saved);
+
+  return {
+    day,
+    initializedNow,
+    plotsSynced: syncRes.plotsSynced,
+    hydroponicsPlots: syncRes.hydroponicsPlots,
+    harvestsCompleted: report.harvestsCompleted,
+    rawFoodDeposited,
+    medicineDeposited: herbDelta,
+    clothDeposited,
+    returnedMealsDeposited,
+    returnedSilverDeposited: silverDelta,
+    returnedComponentsDeposited: compDelta,
+    blightSpreadEvents: report.blightSpreadEvents,
+    cropsLostToWeatherOrBlight: report.cropsLostToWeatherOrBlight,
+    trainingDecayStepsLost: report.trainingDecayStepsLost,
+    caravanMealsConsumed: report.caravanMealsConsumed,
+    caravanAmbushes: report.caravanAmbushes,
+    caravansReturned: report.caravansReturned,
+    questsExpired: report.questsExpired,
+    questSpawnedId,
+    organicHazardTriggered,
+    organicBlightTriggeredPlotId,
+    saveBytes,
+  };
+}
+
+/**
+ * Pure zero-mutation read-only UI & Renderer snapshot for Wave 63 Agriculture, Crop Blight,
+ * Prolonged Climate Hazards, Animal Training/Bonding & Pack-Animal World Caravans/6 Quests.
+ * Safe on Days 1-7 and sparse legacy saves without writing to `state`.
+ */
+export function getLiveAgriCaravanUiSnapshot(s: GameState): LiveAgriCaravanUiSnapshot {
+  const day = Math.max(1, Math.floor(s?.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug?.livingExpansion?.rimworldAgri;
+  const decoded = decodeCompactRimworldAgriFromSave(persisted);
+  const initialized = Boolean(decoded);
+
+  const agriCore = decoded?.state ?? createZeroFreebieAgriState(s, day);
+  const env = computeEffectiveOutdoorEnvironment(agriCore.baseOutdoorTempC, agriCore.activeHazards);
+  const digest = getAgriTamingCaravanDigest(agriCore);
+
+  const hazards = agriCore.activeHazards.map((h) => {
+    const spec = CLIMATE_HAZARD_CATALOG[h.id];
+    return {
+      id: h.id,
+      label: spec.label,
+      remainingDays: h.remainingDays,
+      startedDay: h.startedDay,
+      description: spec.description,
+    };
+  });
+
+  const plots = agriCore.plots.map((p) => {
+    const crop = CROP_CATALOG[p.cropId];
+    const soil = SOIL_TIER_CATALOG[p.soilType];
+    const rate = computePlotDailyGrowthRate(p, env);
+    return {
+      id: p.id,
+      name: toPlainWave63English(p.name, 22),
+      cropId: p.cropId,
+      cropLabel: crop.label,
+      soilType: p.soilType,
+      soilLabel: soil.label,
+      fertilityPct: soil.fertilityPct,
+      effectiveFertilityPct: Math.round(computeCropEffectiveFertility(p.cropId, p.soilType) * 100),
+      totalTiles: p.totalTiles,
+      growthPct: Math.round(p.growthProgress * 100),
+      intactPct: Math.round(p.intactRatio * 100),
+      blightedPct: Math.round(p.blightedPct),
+      roofed: p.roofed,
+      powered: p.powered,
+      sunLampActive: p.sunLampActive,
+      indoorWeatherImmune: rate.indoorImmune,
+    };
+  });
+
+  const animals = agriCore.animals.map((a) => {
+    const sp = ANIMAL_SPECIES_CATALOG[a.speciesId];
+    const masteredLabels = ANIMAL_TRAINING_SKILLS.filter(
+      (sk) => a.training[sk] >= ANIMAL_TRAINING_CATALOG[sk].stepsRequired
+    ).map((sk) => ANIMAL_TRAINING_CATALOG[sk].label);
+    return {
+      id: a.id,
+      name: toPlainWave63English(a.name, 18),
+      speciesId: a.speciesId,
+      speciesLabel: sp.label,
+      wildnessPct: Math.round(sp.wildness * 100),
+      packCarryKg: sp.packCarryKg,
+      combatPower: sp.combatPower,
+      training: { ...a.training },
+      masteredLabels,
+      decayPct: Math.round(a.trainingDecayProgress),
+      bondAffinityPct: Math.round(a.bondAffinity),
+      bondedColonistId: a.bondedColonistId,
+      bondedColonistName: a.bondedColonistName ? toPlainWave63English(a.bondedColonistName, 18) : null,
+      moodBonus: a.bondedColonistId ? BONDED_ANIMAL_MOOD_BONUS : 0,
+      healthPct: Math.round(a.healthPct),
+      toxicBuildupPct: Math.round(a.toxicBuildupPct),
+      onCaravanId: a.onCaravanId,
+    };
+  });
+
+  const griefs = agriCore.griefs.map((g) => ({
+    colonistId: g.colonistId,
+    colonistName: toPlainWave63English(g.colonistName, 18),
+    animalName: toPlainWave63English(g.animalName, 18),
+    speciesLabel: ANIMAL_SPECIES_CATALOG[g.speciesId]?.label ?? 'Companion',
+    moodPenalty: g.moodPenalty,
+    remainingDays: g.remainingDays,
+  }));
+
+  const caravans = agriCore.caravans.map((cv) => {
+    const packAnimals = agriCore.animals.filter((a) => cv.animalIds.includes(a.id));
+    const maxCarryCapacityKg = computeCaravanCarryCapacityKg(cv.colonistCount, packAnimals);
+    const remainingTiles = Math.max(0, cv.distanceTiles - cv.progressTiles);
+    const etaDays =
+      cv.status === 'at_site' || cv.status === 'returned' || cv.status === 'lost'
+        ? 0
+        : Math.max(1, Math.ceil(remainingTiles / Math.max(0.5, cv.tilesPerDay)));
+    return {
+      id: cv.id,
+      name: toPlainWave63English(cv.name, 22),
+      questId: cv.questId,
+      status: cv.status,
+      statusLabel: CARAVAN_STATUS_LABELS[cv.status],
+      colonistCount: cv.colonistCount,
+      animalCount: cv.animalIds.length,
+      animalIds: [...cv.animalIds],
+      mealsRemaining: cv.mealsRemaining,
+      cargoKg: computeLiveCaravanCargoWeightKg(cv),
+      maxCarryCapacityKg,
+      progressTiles: cv.progressTiles,
+      distanceTiles: cv.distanceTiles,
+      tilesPerDay: cv.tilesPerDay,
+      etaDays,
+      healthPct: Math.round(cv.healthPct),
+      ambushesEncountered: cv.ambushesEncountered,
+      rewardSilverCarried: cv.rewardSilverCarried,
+      rewardComponentsCarried: cv.rewardComponentsCarried,
+    };
+  });
+
+  const quests = agriCore.quests.map((q) => ({
+    id: q.id,
+    questType: q.questType,
+    typeLabel: WORLD_QUEST_CATALOG[q.questType].label,
+    title: toPlainWave63English(q.title, 28),
+    status: q.status,
+    statusLabel: WORLD_QUEST_STATUS_LABELS[q.status],
+    distanceTiles: q.distanceTiles,
+    expiresOnDay: q.expiresOnDay,
+    daysRemaining: Math.max(0, q.expiresOnDay - day),
+    threatPower: q.threatPower,
+    requiredSkill: q.requiredSkill,
+    requiredGoodId: q.requiredGoodId,
+    requiredGoodLabel: q.requiredGoodId ? TRADE_GOOD_CATALOG[q.requiredGoodId].label : null,
+    requiredGoodQty: q.requiredGoodQty,
+    rewardSilver: q.rewardSilver,
+    rewardComponents: q.rewardComponents,
+    rewardGoodwill: q.rewardGoodwill,
+    assignedCaravanId: q.assignedCaravanId,
+  }));
+
+  const blightedPlots = plots.filter((p) => p.blightedPct > 0).length;
+  const hydroponicsPlots = plots.filter((p) => p.soilType === 'hydroponics_basin').length;
+  const bondedAnimals = animals.filter((a) => a.bondedColonistId !== null).length;
+  const openQuests = quests.filter((q) => q.status === 'available').length;
+  const saveBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const headline = !initialized
+    ? day < LIVE_AGRI_CARAVAN_START_DAY
+      ? `Frontier Agriculture, Livestock & World Caravans unlock on Day ${LIVE_AGRI_CARAVAN_START_DAY} (Day ${day}).`
+      : `Frontier Agriculture, Livestock & World Caravans ready on Day ${day}.`
+    : hazards.length > 0
+      ? `${hazards[0].label} active (${hazards[0].remainingDays}d left); ${plots.length} fields, ${animals.length} animals, ${caravans.length} caravans.`
+      : blightedPlots > 0
+        ? `Urgent: ${blightedPlots} blighted crop field${blightedPlots === 1 ? '' : 's'} need quarantine; ${animals.length} animals, ${openQuests} open quests.`
+        : `${plots.length} fields (${hydroponicsPlots} hydroponics), ${animals.length} tamed animals (${bondedAnimals} bonded), ${caravans.length} caravans, ${openQuests} open quests.`;
+
+  return {
+    initialized,
+    unlocked: initialized || day >= LIVE_AGRI_CARAVAN_START_DAY,
+    unlockDay: LIVE_AGRI_CARAVAN_START_DAY,
+    day,
+    headline: toPlainWave63English(headline, 160),
+    environment: {
+      baseOutdoorTempC: agriCore.baseOutdoorTempC,
+      effectiveOutdoorTempC: env.effectiveOutdoorTempC,
+      effectiveOutdoorLightPct: env.effectiveOutdoorLightPct,
+      toxicFalloutActive: env.toxicFalloutActive,
+      volcanicWinterActive: env.volcanicWinterActive,
+      coldSnapActive: env.coldSnapActive,
+      heatWaveActive: env.heatWaveActive,
+    },
+    hazards,
+    plots,
+    animals,
+    griefs,
+    caravans,
+    quests,
+    counts: {
+      plots: plots.length,
+      blightedPlots,
+      hydroponicsPlots,
+      activeHazards: hazards.length,
+      tamedAnimals: animals.length,
+      bondedAnimals,
+      activeGriefs: griefs.length,
+      activeCaravans: caravans.length,
+      openQuests,
+      totalHarvests: agriCore.totalHarvests,
+      totalBlightQuarantines: agriCore.totalBlightQuarantines,
+      totalTrainings: agriCore.totalTrainings,
+      totalCaravansCompleted: agriCore.totalCaravansCompleted,
+      totalQuestsCompleted: agriCore.totalQuestsCompleted,
+      totalQuestsFailed: agriCore.totalQuestsFailed,
+    },
+    digest,
+    saveBytes,
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -26955,6 +30387,11 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   //     & Mood/Mental Breaks/Joy Variety/Room Impressiveness/Inspirations Bridge
   //     (strictly untouched on Day 1-7; respects Suite 61 s.care.active silence; exact 30Hz === 60Hz)
   stepLiveMedMoodDaily(s);
+
+  // 5v. Wave 63 Track 1: Day-8+ Live RimWorld Agriculture, Crop Blight, Prolonged Climate Hazards,
+  //     Animal Taming/Training/Bonding & Pack-Animal World Caravans/6 Timed Quests Bridge
+  //     (strictly untouched on Day 1-7; organic blight/hazards Day 12+; Suite 61 silence; 30Hz === 60Hz)
+  stepLiveAgriCaravanDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

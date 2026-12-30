@@ -1015,6 +1015,117 @@ function compactRimworldMoodMentalForSave(raw: unknown, aggressivePrune: boolean
   return trimRimworldMoodMentalPayloadObject(obj, aggressivePrune);
 }
 
+function trimRimworldAgriPayloadObject(
+  payload: Record<string, unknown>,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const maxBytes = aggressivePrune ? 460 : 880;
+  const activeCv = Array.isArray(payload.cv)
+    ? payload.cv.filter((row) => Array.isArray(row) && Number(row[3]) < 3)
+    : [];
+  const cvQuestIds = new Set(
+    activeCv
+      .map((row) => (Array.isArray(row) && typeof row[2] === 'string' ? row[2] : ''))
+      .filter((id) => id.length > 0)
+  );
+  const qsArr = Array.isArray(payload.qs) ? payload.qs : [];
+  const inProgQs = qsArr.filter(
+    (row) => Array.isArray(row) && (Number(row[5]) === 1 || cvQuestIds.has(String(row[0] ?? '')))
+  );
+  const openQs = qsArr
+    .filter(
+      (row) =>
+        Array.isArray(row) &&
+        Number(row[5]) === 0 &&
+        !cvQuestIds.has(String(row[0] ?? ''))
+    )
+    .slice(0, aggressivePrune ? 2 : 4);
+  const txArr = Array.isArray(payload.tx)
+    ? payload.tx.filter((row) => Array.isArray(row) && Number(row[2]) > 0).slice(0, aggressivePrune ? 2 : 4)
+    : [];
+  const next: Record<string, unknown> = {
+    ...payload,
+    ...(Array.isArray(payload.cv) ? { cv: activeCv } : {}),
+    ...(Array.isArray(payload.qs) ? { qs: [...inProgQs, ...openQs] } : {}),
+    ...(Array.isArray(payload.tx) ? { tx: txArr } : {}),
+    ...(Array.isArray(payload.ch) ? { ch: tailCap(payload.ch, aggressivePrune ? 1 : 2) } : {}),
+  };
+
+  let bytes = getByteLength(JSON.stringify(next));
+  while (bytes > maxBytes && Array.isArray(next.ch) && next.ch.length > 0) {
+    next.ch = (next.ch as unknown[]).slice(1);
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > maxBytes && Array.isArray(next.qs) && next.qs.length > 1) {
+    const arr = [...(next.qs as unknown[])];
+    const dropIdx = arr.findIndex(
+      (row) => Array.isArray(row) && Number(row[5]) !== 1 && !cvQuestIds.has(String(row[0] ?? ''))
+    );
+    if (dropIdx < 0) break;
+    arr.splice(dropIdx, 1);
+    next.qs = arr;
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > maxBytes && Array.isArray(next.tx) && next.tx.length > 0) {
+    next.tx = (next.tx as unknown[]).slice(0, -1);
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > maxBytes && Array.isArray(next.pl) && next.pl.length > 2) {
+    const arr = [...(next.pl as unknown[])];
+    let dropIdx = -1;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const row = arr[i];
+      if (Array.isArray(row) && Number(row[7]) <= 0 && Number(row[3]) !== 3) {
+        dropIdx = i;
+        break;
+      }
+    }
+    arr.splice(dropIdx >= 0 ? dropIdx : arr.length - 1, 1);
+    next.pl = arr;
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  return next;
+}
+
+function compactRimworldAgriForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p !== undefined) {
+    let innerObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsedInner = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) innerObj = parsedInner;
+      } catch {
+        return undefined;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      innerObj = obj.p as Record<string, unknown>;
+    }
+    if (!innerObj) return undefined;
+    const inner = trimRimworldAgriPayloadObject(innerObj, aggressivePrune);
+    if (typeof obj.d === 'number' && Number.isFinite(obj.d) && inner.ld === undefined) {
+      inner.ld = Math.max(0, Math.floor(obj.d));
+    }
+    if (typeof obj.hd === 'number' && Number.isFinite(obj.hd) && inner.hd === undefined) {
+      inner.hd = Math.max(0, Math.floor(obj.hd));
+    }
+    return inner;
+  }
+  return trimRimworldAgriPayloadObject(obj, aggressivePrune);
+}
+
 function compactRuntimeBridgeMetadata(
   state: GameState,
   aggressivePrune: boolean
@@ -1543,6 +1654,12 @@ function compactRuntimeBridgeMetadata(
         compactedLe.rimworldMoodMental = compactMm;
       }
     }
+    if (le.rimworldAgri !== undefined) {
+      const compactAg = compactRimworldAgriForSave(le.rimworldAgri, aggressivePrune);
+      if (compactAg !== undefined) {
+        compactedLe.rimworldAgri = compactAg;
+      }
+    }
 
     // Wave 56 Track 3 + Wave 62 Track 1: Enforce strict < 9.6 KB (< 10 KB) livingExpansion save budget across all 22+ subsystems
     let leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -1663,6 +1780,9 @@ function compactRuntimeBridgeMetadata(
       }
       if (compactedLe.rimworldMoodMental !== undefined) {
         compactedLe.rimworldMoodMental = compactRimworldMoodMentalForSave(compactedLe.rimworldMoodMental, true);
+      }
+      if (compactedLe.rimworldAgri !== undefined) {
+        compactedLe.rimworldAgri = compactRimworldAgriForSave(compactedLe.rimworldAgri, true);
       }
 
       leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -1794,6 +1914,39 @@ function compactRuntimeBridgeMetadata(
             co: [...notable, ...calm].slice(0, Math.max(notable.length, 4)),
           };
         }
+        if (compactedLe.rimworldAgri && typeof compactedLe.rimworldAgri === 'object' && !Array.isArray(compactedLe.rimworldAgri)) {
+          const ag = compactedLe.rimworldAgri as Record<string, unknown>;
+          const activeCv = Array.isArray(ag.cv)
+            ? ag.cv.filter((row) => Array.isArray(row) && Number(row[3]) < 3)
+            : [];
+          const cvQuestIds = new Set(
+            activeCv
+              .map((row) => (Array.isArray(row) && typeof row[2] === 'string' ? row[2] : ''))
+              .filter((id) => id.length > 0)
+          );
+          const qsArr = Array.isArray(ag.qs) ? ag.qs : [];
+          const inProgQs = qsArr.filter(
+            (row) => Array.isArray(row) && (Number(row[5]) === 1 || cvQuestIds.has(String(row[0] ?? '')))
+          );
+          const openQs = qsArr
+            .filter(
+              (row) =>
+                Array.isArray(row) &&
+                Number(row[5]) === 0 &&
+                !cvQuestIds.has(String(row[0] ?? ''))
+            )
+            .slice(0, 2);
+          const txArr = Array.isArray(ag.tx)
+            ? ag.tx.filter((row) => Array.isArray(row) && Number(row[2]) > 0).slice(0, 2)
+            : [];
+          compactedLe.rimworldAgri = {
+            ...ag,
+            ...(Array.isArray(ag.ch) ? { ch: tailCap(ag.ch, 1) } : {}),
+            ...(Array.isArray(ag.cv) ? { cv: activeCv } : {}),
+            ...(Array.isArray(ag.qs) ? { qs: [...inProgQs, ...openQs] } : {}),
+            ...(Array.isArray(ag.tx) ? { tx: txArr } : {}),
+          };
+        }
         leBytes = getByteLength(JSON.stringify(compactedLe));
       }
 
@@ -1876,6 +2029,48 @@ function compactRuntimeBridgeMetadata(
                 ch: [],
                 ...(Array.isArray(mmObj.rm) ? { rm: mmObj.rm.slice(0, 2) } : {}),
                 co: [...notable, ...calm].slice(0, Math.max(notable.length, 3)),
+              };
+            }
+          },
+          () => {
+            const agObj = compactedLe.rimworldAgri as Record<string, unknown> | undefined;
+            if (agObj && typeof agObj === 'object') {
+              const activeCv = Array.isArray(agObj.cv)
+                ? agObj.cv.filter((row) => Array.isArray(row) && Number(row[3]) < 3)
+                : [];
+              const cvQuestIds = new Set(
+                activeCv
+                  .map((row) => (Array.isArray(row) && typeof row[2] === 'string' ? row[2] : ''))
+                  .filter((id) => id.length > 0)
+              );
+              const qsArr = Array.isArray(agObj.qs) ? agObj.qs : [];
+              const inProgQs = qsArr.filter(
+                (row) => Array.isArray(row) && (Number(row[5]) === 1 || cvQuestIds.has(String(row[0] ?? '')))
+              );
+              const openQs = qsArr
+                .filter(
+                  (row) =>
+                    Array.isArray(row) &&
+                    Number(row[5]) === 0 &&
+                    !cvQuestIds.has(String(row[0] ?? ''))
+                )
+                .slice(0, 1);
+              const plArr = Array.isArray(agObj.pl) ? agObj.pl : [];
+              const urgentPl = plArr.filter(
+                (row) => Array.isArray(row) && (Number(row[7]) > 0 || Number(row[3]) === 3)
+              );
+              const calmPl = plArr.filter(
+                (row) => Array.isArray(row) && Number(row[7]) <= 0 && Number(row[3]) !== 3
+              );
+              compactedLe.rimworldAgri = {
+                ...agObj,
+                ch: [],
+                cv: activeCv,
+                qs: [...inProgQs, ...openQs],
+                pl: [...urgentPl, ...calmPl].slice(0, Math.max(urgentPl.length, 2)),
+                ...(Array.isArray(agObj.tx)
+                  ? { tx: agObj.tx.filter((row) => Array.isArray(row) && Number(row[2]) > 0).slice(0, 1) }
+                  : {}),
               };
             }
           },
@@ -2025,6 +2220,52 @@ function compactRuntimeBridgeMetadata(
             }
           },
           () => {
+            const agObj = compactedLe.rimworldAgri as Record<string, unknown> | undefined;
+            if (agObj && typeof agObj === 'object') {
+              const activeCv = Array.isArray(agObj.cv)
+                ? agObj.cv.filter((row) => Array.isArray(row) && Number(row[3]) < 3)
+                : [];
+              const cvQuestIds = new Set(
+                activeCv
+                  .map((row) => (Array.isArray(row) && typeof row[2] === 'string' ? row[2] : ''))
+                  .filter((id) => id.length > 0)
+              );
+              const cvAnimalIds = new Set<string>();
+              for (const row of activeCv) {
+                if (Array.isArray(row) && Array.isArray(row[9])) {
+                  for (const aid of row[9]) {
+                    if (typeof aid === 'string') cvAnimalIds.add(aid);
+                  }
+                }
+              }
+              const plArr = Array.isArray(agObj.pl) ? agObj.pl : [];
+              const urgentPl = plArr.filter(
+                (row) => Array.isArray(row) && (Number(row[7]) > 0 || Number(row[3]) === 3)
+              );
+              const anArr = Array.isArray(agObj.an) ? agObj.an : [];
+              const keyAn = anArr.filter(
+                (row) =>
+                  Array.isArray(row) &&
+                  (row[7] !== 0 || cvAnimalIds.has(String(row[0] ?? '')))
+              );
+              const qsArr = Array.isArray(agObj.qs) ? agObj.qs : [];
+              const inProgQs = qsArr.filter(
+                (row) => Array.isArray(row) && (Number(row[5]) === 1 || cvQuestIds.has(String(row[0] ?? '')))
+              );
+              compactedLe.rimworldAgri = {
+                ...agObj,
+                ch: [],
+                cv: activeCv,
+                pl: urgentPl.length > 0 ? urgentPl.slice(0, 2) : plArr.slice(0, 1),
+                an: keyAn.length > 0 ? keyAn.slice(0, 3) : anArr.slice(0, 1),
+                qs: inProgQs.length > 0 ? inProgQs : qsArr.slice(0, 1),
+                tx: Array.isArray(agObj.tx)
+                  ? agObj.tx.filter((row) => Array.isArray(row) && Number(row[2]) >= 25).slice(0, 1)
+                  : [],
+              };
+            }
+          },
+          () => {
             const di = compactedLe.dynastyInnov as { m?: unknown[]; c?: Array<{ st?: number; ap?: string; ad?: number }> } | undefined;
             if (di && Array.isArray(di.c) && di.c.length > 1 && (!Array.isArray(di.m) || di.m.length === 0)) {
               const currentDay = Math.max(1, Math.floor(state.day ?? 1));
@@ -2043,11 +2284,36 @@ function compactRuntimeBridgeMetadata(
             const fObj = compactedLe.federation as Record<string, unknown> | undefined;
             if (fObj) compactedLe.federation = { ...fObj, rc: [], vt: [] };
           },
+          () => {
+            const mqObj = compactedLe.rimworldMedQual as Record<string, unknown> | undefined;
+            if (mqObj && typeof mqObj === 'object') {
+              compactedLe.rimworldMedQual = { ...mqObj, aw: [], ev: [], ft: [] };
+            }
+            const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
+            if (tmObj?.p) {
+              compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, lm: [], mh: [] } };
+            }
+            const ncObj = compactedLe.norlandCourt as Record<string, unknown> | undefined;
+            if (ncObj && Array.isArray(ncObj.b) && ncObj.b.length > 0) {
+              compactedLe.norlandCourt = { ...ncObj, b: [] };
+            }
+            const agObj = compactedLe.rimworldAgri as Record<string, unknown> | undefined;
+            if (agObj && typeof agObj === 'object') {
+              compactedLe.rimworldAgri = {
+                ...agObj,
+                ch: [],
+                tx: [],
+                ...(Array.isArray(agObj.pl) ? { pl: agObj.pl.slice(0, 1) } : {}),
+                ...(Array.isArray(agObj.qs) ? { qs: agObj.qs.slice(0, 1) } : {}),
+              };
+            }
+          },
         ];
+        const stopLeBytes = aggressivePrune ? 7900 : 8750;
         for (const step of trimHistorySteps) {
           step();
           leBytes = getByteLength(JSON.stringify(compactedLe));
-          if (leBytes <= 8750) break;
+          if (leBytes <= stopLeBytes) break;
         }
       }
     }
@@ -2080,6 +2346,11 @@ function compactRuntimeBridgeMetadata(
       out.wave61MoodMental = undefined;
       out.wave62RimworldMoodMental = undefined;
       out.rimworldMoodMental = undefined;
+    }
+    if (compactedLe.rimworldAgri) {
+      out.wave62RimworldAgri = undefined;
+      out.wave63RimworldAgri = undefined;
+      out.rimworldAgri = undefined;
     }
   }
 

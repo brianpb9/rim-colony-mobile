@@ -325,6 +325,37 @@ import {
   type BiotechHelperMech,
   type MechGestationJob,
 } from '../game/systems/architecturalEvolution';
+import {
+  ANIMAL_SPECIES_CATALOG,
+  ANIMAL_SPECIES_IDS,
+  ANIMAL_TRAINING_CATALOG,
+  ANIMAL_TRAINING_SKILLS,
+  BONDED_ANIMAL_MOOD_BONUS,
+  BONDED_PET_GRIEF_MOOD_PENALTY,
+  CLIMATE_HAZARD_CATALOG,
+  CROP_BLIGHT_DAILY_SPREAD_PCT,
+  CROP_CATALOG,
+  DEFAULT_OUTDOOR_TEMP_C,
+  MAX_COLONY_ANIMALS,
+  SOIL_TIER_CATALOG,
+  WILDNESS_DAILY_DECAY_SCALE,
+  computeCropEffectiveFertility,
+  computeEffectiveOutdoorEnvironment,
+  createAgriTamingCaravanState,
+  deserializeAgriTamingFromSave,
+  getAgriTamingCaravanDigest,
+  quarantineCropBlight,
+  sanitizePlainEnglishLabel,
+  serializeAgriTamingForSave,
+  tameWildAnimal,
+  trainColonyAnimal,
+  type AgriTamingCaravanState,
+  type AnimalSpeciesId,
+  type AnimalTrainingSkill,
+  type CropId,
+  type CropPlot,
+  type SoilTierId,
+} from '../game/systems/rimworldAgriTamingCaravans';
 
 export type DynastyPhaseId = 'camp' | 'homestead' | 'town' | 'frontier_power';
 
@@ -8794,6 +8825,1168 @@ export function fundWave43ColonyInnovationAction(
   };
 }
 
+// ============================================================================
+// Wave 63 Track 2: Soil Fertility, Crop Blight & 4-Tier Animal Training UI
+// ============================================================================
+
+export const WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES = 900;
+
+type StateWithWave63CivicAgri = GameState & {
+  livingExpansion?: {
+    rimworldAgri?: unknown;
+    [key: string]: unknown;
+  };
+  wave63RimworldAgri?: unknown;
+};
+
+export interface Wave63CropPlotVm {
+  id: string;
+  name: string;
+  cropId: CropId;
+  cropLabel: string;
+  soilType: SoilTierId;
+  soilLabel: string;
+  soilFertilityPct: number;
+  soilBadgeLabel: string;
+  effectiveFertilityPct: number;
+  totalTiles: number;
+  growthPct: number;
+  intactPct: number;
+  blightedPct: number;
+  isBlighted: boolean;
+  blightSpreadWarning: string | null;
+  roofed: boolean;
+  powered: boolean;
+  sunLampActive: boolean;
+  indoorWeatherImmune: boolean;
+  climateThreatLabel: string | null;
+  canQuarantine: boolean;
+  quarantineDisabledReason: string | null;
+}
+
+export interface Wave63TrainingBadgeVm {
+  skill: AnimalTrainingSkill;
+  label: string;
+  level: number;
+  stepsRequired: number;
+  mastered: boolean;
+  prerequisiteLocked: boolean;
+  foodCost: number;
+  canTrain: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave63TamedAnimalVm {
+  id: string;
+  name: string;
+  speciesId: AnimalSpeciesId;
+  speciesLabel: string;
+  wildnessPct: number;
+  dailyDecayPoints: number;
+  decayProgressPct: number;
+  decayUrgent: boolean;
+  packCarryKg: number;
+  caravanSpeedBonusPct: number;
+  combatPower: number;
+  yieldLabel: string | null;
+  bonded: boolean;
+  bondedColonistName: string | null;
+  bondBadgeLabel: string;
+  healthPct: number;
+  toxicBuildupPct: number;
+  onCaravan: boolean;
+  minHandlingSkill: number;
+  trainFoodCost: number;
+  trainingBadges: Wave63TrainingBadgeVm[];
+  nextRecommendedSkill: AnimalTrainingSkill | null;
+}
+
+export interface Wave63BondedGriefVm {
+  colonistId: string;
+  colonistName: string;
+  animalName: string;
+  speciesLabel: string;
+  moodPenalty: number;
+  remainingDays: number;
+  badgeLabel: string;
+}
+
+export interface Wave63TameSpeciesOptionVm {
+  speciesId: AnimalSpeciesId;
+  label: string;
+  wildnessPct: number;
+  minHandlingSkill: number;
+  tameFoodCost: number;
+  packCarryKg: number;
+  combatPower: number;
+  caravanSpeedBonusPct: number;
+  canTame: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave63AgriAnimalsViewModel {
+  day: number;
+  persistedPresent: boolean;
+  availableRawFood: number;
+  bestHandlerId: string;
+  bestHandlerName: string;
+  bestHandlerSkill: number;
+  livingCampAdults: number;
+  effectiveOutdoorTempC: number;
+  effectiveOutdoorLightPct: number;
+  activeHazardLabels: string[];
+  toxicFalloutActive: boolean;
+  plots: Wave63CropPlotVm[];
+  blightedPlotCount: number;
+  hydroponicsPlotCount: number;
+  soilTiersLegend: ReadonlyArray<{
+    id: SoilTierId;
+    label: string;
+    fertilityPct: number;
+    badge: string;
+  }>;
+  animals: Wave63TamedAnimalVm[];
+  animalCount: number;
+  maxAnimals: number;
+  bondedCount: number;
+  griefs: Wave63BondedGriefVm[];
+  tameOptions: Wave63TameSpeciesOptionVm[];
+  totalHarvests: number;
+  totalBlightQuarantines: number;
+  totalTrainings: number;
+  headline: string;
+  alerts: string[];
+}
+
+export interface Wave63QuarantineBlightActionResult {
+  ok: boolean;
+  plotId: string;
+  blightedPctCleared: number;
+  tilesDestroyed: number;
+  remainingIntactRatio: number;
+  freeHarvestYield: 0;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave63TameAnimalOptions {
+  name?: string;
+  handlerId?: string;
+  handlerName?: string;
+  handlerSkill?: number;
+  inspiredTaming?: boolean;
+}
+
+export interface Wave63TameAnimalActionResult {
+  ok: boolean;
+  tamed: boolean;
+  animalId: string | null;
+  speciesId: AnimalSpeciesId;
+  rawFoodSpent: number;
+  successChance: number;
+  revengeTriggered: boolean;
+  bonded: boolean;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave63TrainAnimalOptions {
+  handlerId?: string;
+  handlerName?: string;
+  handlerSkill?: number;
+  inspiredTaming?: boolean;
+}
+
+export interface Wave63TrainAnimalActionResult {
+  ok: boolean;
+  trained: boolean;
+  animalId: string;
+  skill: AnimalTrainingSkill;
+  skillLabel: string;
+  levelBefore: number;
+  levelAfter: number;
+  mastered: boolean;
+  rawFoodSpent: number;
+  bondedNow: boolean;
+  bondedColonistName: string | null;
+  persistedBytes: number;
+  summary: string;
+}
+
+function wave63CivicSafeNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function wave63CivicUtf8Bytes(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function wave63CivicDeriveSeed(state: GameState | null | undefined): number {
+  const base = Math.floor(wave63CivicSafeNum(state?.mapSeed, 6302));
+  const day = Math.max(1, Math.floor(wave63CivicSafeNum(state?.day, 1)));
+  return ((base >>> 0) ^ Math.imul(day, 2654435761)) >>> 0;
+}
+
+function wave63CivicDeriveBaseTemp(state: GameState | null | undefined): number {
+  const biome = state?.biome;
+  const season = state?.season;
+  let temp = biome === 'desert' ? 30 : biome === 'tundra' ? 6 : DEFAULT_OUTDOOR_TEMP_C;
+  if (season === 'winter') temp -= 10;
+  else if (season === 'summer') temp += 6;
+  return temp;
+}
+
+function cloneWave63CivicAgriState(
+  src: Readonly<AgriTamingCaravanState>
+): AgriTamingCaravanState {
+  return {
+    version: src.version,
+    seed: src.seed,
+    day: src.day,
+    baseOutdoorTempC: src.baseOutdoorTempC,
+    stockpile: { ...src.stockpile },
+    factionGoodwill: src.factionGoodwill,
+    totalHarvests: src.totalHarvests,
+    totalBlightQuarantines: src.totalBlightQuarantines,
+    totalTrainings: src.totalTrainings,
+    totalCaravansCompleted: src.totalCaravansCompleted,
+    totalQuestsCompleted: src.totalQuestsCompleted,
+    totalQuestsFailed: src.totalQuestsFailed,
+    totalAmbushesSurvived: src.totalAmbushesSurvived,
+    totalAnimalsLost: src.totalAnimalsLost,
+    rescuedColonists: src.rescuedColonists,
+    seq: src.seq,
+    plots: Array.isArray(src.plots) ? src.plots.map((p) => ({ ...p })) : [],
+    activeHazards: Array.isArray(src.activeHazards)
+      ? src.activeHazards.map((h) => ({ ...h }))
+      : [],
+    colonistToxics: Array.isArray(src.colonistToxics)
+      ? src.colonistToxics.map((c) => ({ ...c }))
+      : [],
+    animals: Array.isArray(src.animals)
+      ? src.animals.map((a) => ({ ...a, training: { ...a.training } }))
+      : [],
+    griefs: Array.isArray(src.griefs) ? src.griefs.map((g) => ({ ...g })) : [],
+    caravans: Array.isArray(src.caravans)
+      ? src.caravans.map((cv) => ({ ...cv, animalIds: [...cv.animalIds] }))
+      : [],
+    quests: Array.isArray(src.quests) ? src.quests.map((q) => ({ ...q })) : [],
+    chronicle: Array.isArray(src.chronicle) ? src.chronicle.map((e) => ({ ...e })) : [],
+  };
+}
+
+function readWave63CivicAgriState(state: GameState | null | undefined): {
+  agri: AgriTamingCaravanState;
+  persistedPresent: boolean;
+  rawMeta: { ld?: number; hd?: number };
+} {
+  const safeDay = Math.max(1, Math.floor(wave63CivicSafeNum(state?.day, 1)));
+  const fallback = (): {
+    agri: AgriTamingCaravanState;
+    persistedPresent: boolean;
+    rawMeta: { ld?: number; hd?: number };
+  } => ({
+    agri: createAgriTamingCaravanState({
+      seed: wave63CivicDeriveSeed(state),
+      day: safeDay,
+      baseOutdoorTempC: wave63CivicDeriveBaseTemp(state),
+    }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  const host = state as StateWithWave63CivicAgri | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.rimworldAgri;
+  if (!candidate) return fallback();
+
+  const rawMeta: { ld?: number; hd?: number } = {};
+  if (typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)) {
+    const rec = candidate as Record<string, unknown>;
+    if (typeof rec.ld === 'number' && Number.isFinite(rec.ld)) {
+      rawMeta.ld = Math.floor(rec.ld);
+    }
+    if (typeof rec.hd === 'number' && Number.isFinite(rec.hd)) {
+      rawMeta.hd = Math.floor(rec.hd);
+    }
+  }
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return fallback();
+    try {
+      return {
+        agri: deserializeAgriTamingFromSave(trimmed),
+        persistedPresent: true,
+        rawMeta,
+      };
+    } catch {
+      return fallback();
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') {
+          return {
+            agri: deserializeAgriTamingFromSave(inner),
+            persistedPresent: true,
+            rawMeta,
+          };
+        }
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const rec = inner as Record<string, unknown>;
+          if (Array.isArray(rec.plots) && Array.isArray(rec.animals)) {
+            return {
+              agri: cloneWave63CivicAgriState(rec as unknown as AgriTamingCaravanState),
+              persistedPresent: true,
+              rawMeta,
+            };
+          }
+          return {
+            agri: deserializeAgriTamingFromSave(rec),
+            persistedPresent: true,
+            rawMeta,
+          };
+        }
+      } catch {
+        return fallback();
+      }
+    }
+    if (Array.isArray(obj.plots) && Array.isArray(obj.animals)) {
+      return {
+        agri: cloneWave63CivicAgriState(obj as unknown as AgriTamingCaravanState),
+        persistedPresent: true,
+        rawMeta,
+      };
+    }
+    if (
+      Array.isArray(obj.st) ||
+      Array.isArray(obj.pl) ||
+      Array.isArray(obj.an) ||
+      Array.isArray(obj.qs) ||
+      Array.isArray(obj.cv) ||
+      Array.isArray(obj.hz)
+    ) {
+      try {
+        return {
+          agri: deserializeAgriTamingFromSave(obj),
+          persistedPresent: true,
+          rawMeta,
+        };
+      } catch {
+        return fallback();
+      }
+    }
+  }
+
+  return fallback();
+}
+
+function persistWave63CivicAgriCompact(
+  state: GameState,
+  next: Readonly<AgriTamingCaravanState>,
+  rawMeta: { ld?: number; hd?: number },
+  opts: { keepPlotId?: string; keepAnimalId?: string } = {}
+): number {
+  const compact = JSON.parse(serializeAgriTamingForSave(next)) as Record<string, unknown>;
+  if (typeof rawMeta.ld === 'number' && Number.isFinite(rawMeta.ld)) {
+    compact.ld = Math.floor(rawMeta.ld);
+  }
+  if (typeof rawMeta.hd === 'number' && Number.isFinite(rawMeta.hd)) {
+    compact.hd = Math.floor(rawMeta.hd);
+  }
+
+  const measure = (): number => wave63CivicUtf8Bytes(JSON.stringify(compact));
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.ch)) {
+    const ch = compact.ch as unknown[];
+    while (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && ch.length > 0) {
+      ch.shift();
+      bytes = measure();
+    }
+  }
+
+  // 2. Drop closed quests not linked to an active caravan
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.qs)) {
+    const qs = compact.qs as unknown[][];
+    const activeQuestIds = new Set<string>();
+    if (Array.isArray(compact.cv)) {
+      for (const row of compact.cv as unknown[][]) {
+        if (typeof row[2] === 'string' && row[2].length > 0) activeQuestIds.add(row[2]);
+      }
+    }
+    for (let i = qs.length - 1; i >= 0 && bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES; i -= 1) {
+      const qid = String(qs[i]?.[0] ?? '');
+      const statusIdx = Number(qs[i]?.[5] ?? 0);
+      if (statusIdx >= 2 && !activeQuestIds.has(qid)) {
+        qs.splice(i, 1);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 3. Drop returned/lost caravans
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.cv)) {
+    const cv = compact.cv as unknown[][];
+    for (let i = cv.length - 1; i >= 0 && bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES; i -= 1) {
+      if (Number(cv[i]?.[3] ?? 0) >= 3) {
+        cv.splice(i, 1);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 4. Trim zero-buildup colonist toxic entries first
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.tx)) {
+    const tx = compact.tx as unknown[][];
+    while (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && tx.length > 0) {
+      let idx = tx.findIndex((r) => Number(r?.[2] ?? 0) <= 0);
+      if (idx < 0) idx = 0;
+      tx.splice(idx, 1);
+      bytes = measure();
+    }
+  }
+
+  // 5. Shorten display strings gently
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES) {
+    if (Array.isArray(compact.pl)) {
+      for (const row of compact.pl as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(compact.an)) {
+      for (const row of compact.an as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+        if (typeof row[8] === 'string') row[8] = row[8].slice(0, 10);
+      }
+    }
+    if (Array.isArray(compact.qs)) {
+      for (const row of compact.qs as unknown[][]) {
+        if (typeof row[2] === 'string') row[2] = row[2].slice(0, 14);
+      }
+    }
+    if (Array.isArray(compact.cv)) {
+      for (const row of compact.cv as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 12);
+      }
+    }
+    bytes = measure();
+  }
+
+  // 6. Drop oldest griefs if still over budget
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.gr)) {
+    const gr = compact.gr as unknown[];
+    while (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && gr.length > 0) {
+      gr.shift();
+      bytes = measure();
+    }
+  }
+
+  // 7. Extreme synthetic stress fallback: trim oldest non-target items while keeping target plot/animal intact
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.qs)) {
+    const qs = compact.qs as unknown[][];
+    while (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && qs.length > 0) {
+      qs.shift();
+      bytes = measure();
+    }
+  }
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.pl)) {
+    const pl = compact.pl as unknown[][];
+    while (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && pl.length > 1) {
+      const idx = pl.findIndex((r) => String(r?.[0] ?? '') !== opts.keepPlotId && Number(r?.[7] ?? 0) <= 0);
+      if (idx < 0) {
+        const fallbackIdx = pl.findIndex((r) => String(r?.[0] ?? '') !== opts.keepPlotId);
+        if (fallbackIdx < 0) break;
+        pl.splice(fallbackIdx, 1);
+      } else {
+        pl.splice(idx, 1);
+      }
+      bytes = measure();
+    }
+  }
+  if (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && Array.isArray(compact.an)) {
+    const an = compact.an as unknown[][];
+    while (bytes > WAVE63_CIVIC_AGRI_MAX_PERSIST_BYTES && an.length > 1) {
+      const idx = an.findIndex(
+        (r) => String(r?.[0] ?? '') !== opts.keepAnimalId && (!r?.[12] || r[12] === 0)
+      );
+      if (idx < 0) break;
+      an.splice(idx, 1);
+      bytes = measure();
+    }
+  }
+
+  const host = state as StateWithWave63CivicAgri;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.rimworldAgri = compact;
+  if ('wave63RimworldAgri' in host) {
+    delete host.wave63RimworldAgri;
+  }
+  return bytes;
+}
+
+function getWave63CivicCampAdults(state: GameState | null | undefined): Pawn[] {
+  const pawns = Array.isArray(state?.pawns) ? state.pawns : [];
+  return pawns.filter(
+    (p) =>
+      p &&
+      p.faction === 'colony' &&
+      !p.dead &&
+      !p.downed &&
+      !p.isYouth &&
+      !p.awayOnExpeditionId
+  );
+}
+
+function selectWave63BestHandler(adults: ReadonlyArray<Pawn>): {
+  id: string;
+  name: string;
+  skill: number;
+  growSkill: number;
+} {
+  if (adults.length === 0) {
+    return { id: 'handler', name: 'Colony Handler', skill: 0, growSkill: 0 };
+  }
+  let best = adults[0];
+  let bestSkill = Math.max(
+    Math.round(best.skills?.growing ?? 0),
+    Math.round(best.skills?.medical ?? 0)
+  );
+  let bestGrow = Math.round(best.skills?.growing ?? 0);
+
+  for (const p of adults) {
+    const sk = Math.max(Math.round(p.skills?.growing ?? 0), Math.round(p.skills?.medical ?? 0));
+    const gr = Math.round(p.skills?.growing ?? 0);
+    if (gr > bestGrow) bestGrow = gr;
+    if (sk > bestSkill) {
+      bestSkill = sk;
+      best = p;
+    }
+  }
+  return {
+    id: best.id,
+    name: sanitizePlainEnglishLabel(best.name, 'Colony Handler', 18),
+    skill: Math.max(0, Math.min(20, bestSkill)),
+    growSkill: Math.max(0, Math.min(20, bestGrow)),
+  };
+}
+
+function deriveReadOnlyLiveTilePlots(state: GameState | null | undefined): CropPlot[] {
+  if (!state || !Array.isArray(state.tiles)) return [];
+  let growNormalTiles = 0;
+  let growRichTiles = 0;
+  let growStonyTiles = 0;
+  let hydroTiles = 0;
+  let hasSunLamp = false;
+
+  for (let y = 0; y < state.tiles.length; y += 1) {
+    const row = state.tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 0; x < row.length; x += 1) {
+      const tile = row[x];
+      if (!tile) continue;
+      if (tile.structure?.type === 'sun_lamp') {
+        hasSunLamp = true;
+      }
+      if (tile.structure?.type === 'hydroponics_basin') {
+        hydroTiles += 1;
+      } else if (tile.zone === 'grow') {
+        if (tile.terrain === 'rich_soil') growRichTiles += 1;
+        else if (tile.terrain === 'sand' || tile.terrain === 'dirt') growStonyTiles += 1;
+        else growNormalTiles += 1;
+      }
+    }
+  }
+
+  const out: CropPlot[] = [];
+  if (growRichTiles > 0) {
+    out.push({
+      id: 'live-rich',
+      name: 'Rich Loam Field',
+      cropId: 'corn',
+      soilType: 'rich_soil',
+      totalTiles: growRichTiles,
+      growthProgress: 0.45,
+      intactRatio: 1,
+      blightedPct: 0,
+      roofed: false,
+      powered: false,
+      sunLampActive: false,
+      indoorTempC: 21,
+    });
+  }
+  if (growNormalTiles > 0) {
+    out.push({
+      id: 'live-normal',
+      name: 'Main Grow Field',
+      cropId: 'rice',
+      soilType: 'normal_soil',
+      totalTiles: growNormalTiles,
+      growthProgress: 0.5,
+      intactRatio: 1,
+      blightedPct: 0,
+      roofed: false,
+      powered: false,
+      sunLampActive: false,
+      indoorTempC: 21,
+    });
+  }
+  if (growStonyTiles > 0) {
+    out.push({
+      id: 'live-stony',
+      name: 'Stony Terrace Patch',
+      cropId: 'potato',
+      soilType: 'stony_soil',
+      totalTiles: growStonyTiles,
+      growthProgress: 0.4,
+      intactRatio: 1,
+      blightedPct: 0,
+      roofed: false,
+      powered: false,
+      sunLampActive: false,
+      indoorTempC: 21,
+    });
+  }
+  if (hydroTiles > 0) {
+    out.push({
+      id: 'live-hydro',
+      name: 'Hydroponics Bay',
+      cropId: 'rice',
+      soilType: 'hydroponics_basin',
+      totalTiles: hydroTiles,
+      growthProgress: 0.6,
+      intactRatio: 1,
+      blightedPct: 0,
+      roofed: true,
+      powered: true,
+      sunLampActive: hasSunLamp,
+      indoorTempC: 21,
+    });
+  }
+  return out;
+}
+
+export function buildWave63AgriAnimalsViewModel(
+  state: GameState
+): Wave63AgriAnimalsViewModel {
+  const { agri, persistedPresent } = readWave63CivicAgriState(state);
+  const day = Math.max(1, Math.floor(wave63CivicSafeNum(state?.day, agri.day)));
+  const availableRawFood = Math.max(0, Math.floor(wave63CivicSafeNum(state?.resources?.raw_food, 0)));
+  const campAdults = getWave63CivicCampAdults(state);
+  const handler = selectWave63BestHandler(campAdults);
+  const env = computeEffectiveOutdoorEnvironment(agri.baseOutdoorTempC, agri.activeHazards);
+  const digest = getAgriTamingCaravanDigest(agri);
+
+  const sourcePlots = agri.plots.length > 0 ? agri.plots : deriveReadOnlyLiveTilePlots(state);
+
+  const plots: Wave63CropPlotVm[] = sourcePlots.map((p) => {
+    const crop = CROP_CATALOG[p.cropId];
+    const soil = SOIL_TIER_CATALOG[p.soilType];
+    const effFert = Math.round(computeCropEffectiveFertility(p.cropId, p.soilType) * 100);
+    const isBlighted = p.blightedPct > 0;
+    const isHydro = p.soilType === 'hydroponics_basin';
+    const indoorWeatherImmune = isHydro && p.roofed && p.powered && p.sunLampActive;
+
+    let climateThreatLabel: string | null = null;
+    if (isHydro && (!p.powered || !p.sunLampActive)) {
+      climateThreatLabel = !p.powered
+        ? 'Unpowered Hydroponics Basin — crops wilting'
+        : 'Sun Lamp offline — indoor growth halted';
+    } else if (env.toxicFalloutActive && !p.roofed) {
+      climateThreatLabel = 'Exposed to Toxic Fallout — outdoor crops dying';
+    } else if (env.volcanicWinterActive && !p.roofed) {
+      climateThreatLabel = 'Volcanic Winter dims outdoor sunlight by 45%';
+    } else if (env.coldSnapActive && !p.roofed) {
+      climateThreatLabel = 'Cold Snap freezing outdoor soil';
+    } else if (env.heatWaveActive && !p.roofed) {
+      climateThreatLabel = 'Heat Wave stressing outdoor stalks';
+    }
+
+    let quarantineDisabledReason: string | null = null;
+    if (state?.gameOver || state?.victory) {
+      quarantineDisabledReason = 'Campaign ended';
+    } else if (!isBlighted) {
+      quarantineDisabledReason = 'Healthy crop bed';
+    } else if (campAdults.length === 0) {
+      quarantineDisabledReason = 'Need a healthy settler';
+    }
+
+    return {
+      id: p.id,
+      name: sanitizePlainEnglishLabel(p.name, `${crop.label} Bed`, 24),
+      cropId: p.cropId,
+      cropLabel: crop.label,
+      soilType: p.soilType,
+      soilLabel: soil.label,
+      soilFertilityPct: soil.fertilityPct,
+      soilBadgeLabel: `${soil.label} ${soil.fertilityPct}%`,
+      effectiveFertilityPct: effFert,
+      totalTiles: p.totalTiles,
+      growthPct: Math.round(Math.max(0, Math.min(1, p.growthProgress)) * 100),
+      intactPct: Math.round(Math.max(0, Math.min(1, p.intactRatio)) * 100),
+      blightedPct: Math.round(p.blightedPct),
+      isBlighted,
+      blightSpreadWarning: isBlighted
+        ? `Blight ${Math.round(p.blightedPct)}% infected (+${CROP_BLIGHT_DAILY_SPREAD_PCT}%/day spread) — cut infected plants immediately (zero free harvest).`
+        : null,
+      roofed: p.roofed,
+      powered: p.powered,
+      sunLampActive: p.sunLampActive,
+      indoorWeatherImmune,
+      climateThreatLabel,
+      canQuarantine: quarantineDisabledReason === null,
+      quarantineDisabledReason,
+    };
+  });
+
+  const animals: Wave63TamedAnimalVm[] = agri.animals.map((a) => {
+    const sp = ANIMAL_SPECIES_CATALOG[a.speciesId];
+    const wildnessPct = Math.round(sp.wildness * 100);
+    const dailyDecayPoints = Math.round(sp.wildness * WILDNESS_DAILY_DECAY_SCALE);
+    const decayProgressPct = Math.round(Math.max(0, Math.min(100, a.trainingDecayProgress)));
+    const decayUrgent = decayProgressPct >= 50 || (sp.wildness >= 0.8 && decayProgressPct >= 30);
+
+    const yieldParts: string[] = [];
+    if (sp.woolPerDay > 0 && sp.woolLabel !== 'None') {
+      yieldParts.push(`${sp.woolPerDay} ${sp.woolLabel}/d`);
+    }
+    if (sp.milkPerDay > 0) {
+      yieldParts.push(`${sp.milkPerDay} Fresh Milk/d`);
+    }
+
+    const obedienceMastered =
+      a.training.obedience >= ANIMAL_TRAINING_CATALOG.obedience.stepsRequired;
+
+    const trainingBadges: Wave63TrainingBadgeVm[] = ANIMAL_TRAINING_SKILLS.map((sk) => {
+      const spec = ANIMAL_TRAINING_CATALOG[sk];
+      const level = a.training[sk] ?? 0;
+      const mastered = level >= spec.stepsRequired;
+      const prerequisiteLocked = spec.prerequisite !== null && !obedienceMastered;
+
+      let disabledReason: string | null = null;
+      if (state?.gameOver || state?.victory) {
+        disabledReason = 'Campaign ended';
+      } else if (a.onCaravanId !== null) {
+        disabledReason = 'Away on caravan';
+      } else if (prerequisiteLocked) {
+        disabledReason = 'Master Obedience first';
+      } else if (mastered && decayProgressPct < 25) {
+        disabledReason = 'Mastered';
+      } else if (campAdults.length === 0) {
+        disabledReason = 'Need a healthy handler';
+      } else if (handler.skill < sp.minHandlingSkill) {
+        disabledReason = `Need Handling ${sp.minHandlingSkill}`;
+      } else if (availableRawFood < sp.trainFoodCost) {
+        disabledReason = `Need ${sp.trainFoodCost} Raw Food`;
+      }
+
+      return {
+        skill: sk,
+        label: spec.label,
+        level,
+        stepsRequired: spec.stepsRequired,
+        mastered,
+        prerequisiteLocked,
+        foodCost: sp.trainFoodCost,
+        canTrain: disabledReason === null,
+        disabledReason,
+      };
+    });
+
+    const nextBadge = trainingBadges.find((b) => !b.mastered && !b.prerequisiteLocked) ?? null;
+
+    return {
+      id: a.id,
+      name: sanitizePlainEnglishLabel(a.name, sp.label, 20),
+      speciesId: a.speciesId,
+      speciesLabel: sp.label,
+      wildnessPct,
+      dailyDecayPoints,
+      decayProgressPct,
+      decayUrgent,
+      packCarryKg: sp.packCarryKg,
+      caravanSpeedBonusPct: sp.caravanSpeedBonusPct,
+      combatPower: sp.combatPower,
+      yieldLabel: yieldParts.length > 0 ? yieldParts.join(' · ') : null,
+      bonded: a.bondedColonistId !== null,
+      bondedColonistName: a.bondedColonistName
+        ? sanitizePlainEnglishLabel(a.bondedColonistName, 'Settler', 20)
+        : null,
+      bondBadgeLabel: a.bondedColonistName
+        ? `Bonded to ${sanitizePlainEnglishLabel(a.bondedColonistName, 'Settler', 18)} (+${BONDED_ANIMAL_MOOD_BONUS} Mood)`
+        : `Unbonded (${Math.round(a.bondAffinity)}% Affinity)`,
+      healthPct: Math.round(a.healthPct),
+      toxicBuildupPct: Math.round(a.toxicBuildupPct),
+      onCaravan: a.onCaravanId !== null,
+      minHandlingSkill: sp.minHandlingSkill,
+      trainFoodCost: sp.trainFoodCost,
+      trainingBadges,
+      nextRecommendedSkill: nextBadge?.skill ?? null,
+    };
+  });
+
+  const griefs: Wave63BondedGriefVm[] = agri.griefs
+    .filter((g) => g.remainingDays > 0)
+    .map((g) => {
+      const sp = ANIMAL_SPECIES_CATALOG[g.speciesId];
+      return {
+        colonistId: g.colonistId,
+        colonistName: sanitizePlainEnglishLabel(g.colonistName, 'Settler', 20),
+        animalName: sanitizePlainEnglishLabel(g.animalName, sp.label, 20),
+        speciesLabel: sp.label,
+        moodPenalty: BONDED_PET_GRIEF_MOOD_PENALTY,
+        remainingDays: g.remainingDays,
+        badgeLabel: `Grief (${BONDED_PET_GRIEF_MOOD_PENALTY} Mood · ${g.remainingDays}d left)`,
+      };
+    });
+
+  const tameOptions: Wave63TameSpeciesOptionVm[] = ANIMAL_SPECIES_IDS.map((speciesId) => {
+    const sp = ANIMAL_SPECIES_CATALOG[speciesId];
+    let disabledReason: string | null = null;
+    if (state?.gameOver || state?.victory) {
+      disabledReason = 'Campaign ended';
+    } else if (agri.animals.length >= MAX_COLONY_ANIMALS) {
+      disabledReason = `Herd full (${MAX_COLONY_ANIMALS}/${MAX_COLONY_ANIMALS})`;
+    } else if (campAdults.length === 0) {
+      disabledReason = 'Need a healthy handler';
+    } else if (handler.skill < sp.minHandlingSkill) {
+      disabledReason = `Need Handling ${sp.minHandlingSkill} (best ${handler.skill})`;
+    } else if (availableRawFood < sp.tameFoodCost) {
+      disabledReason = `Need ${sp.tameFoodCost} Raw Food (${availableRawFood} on hand)`;
+    }
+
+    return {
+      speciesId,
+      label: sp.label,
+      wildnessPct: Math.round(sp.wildness * 100),
+      minHandlingSkill: sp.minHandlingSkill,
+      tameFoodCost: sp.tameFoodCost,
+      packCarryKg: sp.packCarryKg,
+      combatPower: sp.combatPower,
+      caravanSpeedBonusPct: sp.caravanSpeedBonusPct,
+      canTame: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  const soilTiersLegend = (
+    ['stony_soil', 'normal_soil', 'rich_soil', 'hydroponics_basin'] as const
+  ).map((id) => {
+    const spec = SOIL_TIER_CATALOG[id];
+    return {
+      id,
+      label: spec.label,
+      fertilityPct: spec.fertilityPct,
+      badge: `${spec.label} ${spec.fertilityPct}%`,
+    };
+  });
+
+  return {
+    day,
+    persistedPresent,
+    availableRawFood,
+    bestHandlerId: handler.id,
+    bestHandlerName: handler.name,
+    bestHandlerSkill: handler.skill,
+    livingCampAdults: campAdults.length,
+    effectiveOutdoorTempC: env.effectiveOutdoorTempC,
+    effectiveOutdoorLightPct: env.effectiveOutdoorLightPct,
+    activeHazardLabels: agri.activeHazards
+      .filter((h) => h.remainingDays > 0)
+      .map((h) => `${CLIMATE_HAZARD_CATALOG[h.id].label} (${h.remainingDays}d)`),
+    toxicFalloutActive: env.toxicFalloutActive,
+    plots,
+    blightedPlotCount: plots.filter((p) => p.isBlighted).length,
+    hydroponicsPlotCount: plots.filter((p) => p.soilType === 'hydroponics_basin').length,
+    soilTiersLegend,
+    animals,
+    animalCount: animals.length,
+    maxAnimals: MAX_COLONY_ANIMALS,
+    bondedCount: animals.filter((a) => a.bonded).length,
+    griefs,
+    tameOptions,
+    totalHarvests: agri.totalHarvests,
+    totalBlightQuarantines: agri.totalBlightQuarantines,
+    totalTrainings: agri.totalTrainings,
+    headline: sanitizePlainEnglishLabel(digest.headline, 'Soil Fertility, Crop Blight & Animal Training', 120),
+    alerts: digest.alerts.map((a) => sanitizePlainEnglishLabel(a, 'Colony alert.', 140)),
+  };
+}
+
+export function executeWave63QuarantineBlight(
+  state: GameState,
+  plotId: string
+): Wave63QuarantineBlightActionResult {
+  const fail = (summary: string): Wave63QuarantineBlightActionResult => ({
+    ok: false,
+    plotId,
+    blightedPctCleared: 0,
+    tilesDestroyed: 0,
+    remainingIntactRatio: 0,
+    freeHarvestYield: 0,
+    persistedBytes: 0,
+    summary: sanitizePlainEnglishLabel(summary, 'Crop blight quarantine blocked.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('Cannot quarantine crop blight after the campaign has ended.');
+  }
+
+  const adults = getWave63CivicCampAdults(state);
+  if (adults.length === 0) {
+    return fail('Quarantining blighted crops requires at least one healthy settler.');
+  }
+
+  const handler = selectWave63BestHandler(adults);
+  const { agri, rawMeta } = readWave63CivicAgriState(state);
+  const res = quarantineCropBlight(agri, {
+    plotId,
+    workerCount: Math.max(1, Math.min(3, adults.length)),
+    workerSkill: handler.growSkill,
+  });
+
+  if (!res.result.ok) {
+    return fail(res.result.summary);
+  }
+
+  // Strictly zero free harvest: state.resources is NOT increased!
+  const persistedBytes = persistWave63CivicAgriCompact(state, res.state, rawMeta, {
+    keepPlotId: plotId,
+  });
+
+  return {
+    ok: true,
+    plotId: res.result.plotId,
+    blightedPctCleared: res.result.blightedPctCleared,
+    tilesDestroyed: res.result.tilesDestroyed,
+    remainingIntactRatio: res.result.remainingIntactRatio,
+    freeHarvestYield: 0,
+    persistedBytes,
+    summary: sanitizePlainEnglishLabel(
+      `${res.result.summary} Zero harvest recovered from infected plants.`,
+      'Blighted crop tiles cut and quarantined.',
+      180
+    ),
+  };
+}
+
+export function executeWave63TameAnimal(
+  state: GameState,
+  speciesId: AnimalSpeciesId,
+  opts: Wave63TameAnimalOptions = {}
+): Wave63TameAnimalActionResult {
+  const sp = ANIMAL_SPECIES_CATALOG[speciesId];
+  const fail = (summary: string): Wave63TameAnimalActionResult => ({
+    ok: false,
+    tamed: false,
+    animalId: null,
+    speciesId,
+    rawFoodSpent: 0,
+    successChance: 0,
+    revengeTriggered: false,
+    bonded: false,
+    persistedBytes: 0,
+    summary: sanitizePlainEnglishLabel(summary, 'Animal taming blocked.', 160),
+  });
+
+  if (!sp) {
+    return fail('Unknown frontier animal species selected.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('Cannot tame frontier animals after the campaign has ended.');
+  }
+
+  const adults = getWave63CivicCampAdults(state);
+  if (adults.length === 0 && opts.handlerSkill === undefined) {
+    return fail('Taming frontier wildlife requires at least one healthy settler.');
+  }
+
+  const best = selectWave63BestHandler(adults);
+  const handlerId = opts.handlerId ?? best.id;
+  const handlerName = sanitizePlainEnglishLabel(opts.handlerName ?? best.name, 'Handler', 18);
+  const handlerSkill = Math.max(0, Math.min(20, Math.floor(opts.handlerSkill ?? best.skill)));
+
+  const availableRawFood = Math.max(0, Math.floor(wave63CivicSafeNum(state.resources?.raw_food, 0)));
+  if (availableRawFood < sp.tameFoodCost) {
+    return fail(
+      `Taming a wild ${sp.label} requires ${sp.tameFoodCost} Raw Food (only ${availableRawFood} available).`
+    );
+  }
+
+  const { agri, rawMeta } = readWave63CivicAgriState(state);
+  const working = cloneWave63CivicAgriState(agri);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave63CivicSafeNum(state.day, working.day))));
+
+  const animalId = `an-${working.day}-${working.seq + working.animals.length + 1}-${speciesId.slice(0, 3)}`;
+  const res = tameWildAnimal(working, {
+    animalId,
+    name: opts.name ?? sp.label,
+    speciesId,
+    handlerId,
+    handlerName,
+    handlerSkill,
+    foodAvailable: availableRawFood,
+    inspiredTaming: opts.inspiredTaming,
+  });
+
+  if (!res.result.ok) {
+    // Atomic rollback: zero resource deduction on blocked attempt
+    return fail(res.result.summary);
+  }
+
+  // Atomic commit: deduct real raw_food and persist compact <= 900 B wire
+  const spent = Math.max(0, Math.floor(res.result.foodConsumed));
+  state.resources.raw_food = Math.max(0, availableRawFood - spent);
+  res.state.stockpile.food = Math.max(0, Math.floor(state.resources.raw_food));
+
+  const persistedBytes = persistWave63CivicAgriCompact(state, res.state, rawMeta, {
+    keepAnimalId: res.result.tamed ? animalId : undefined,
+  });
+
+  return {
+    ok: true,
+    tamed: res.result.tamed,
+    animalId: res.result.tamed ? animalId : null,
+    speciesId,
+    rawFoodSpent: spent,
+    successChance: res.result.successChance,
+    revengeTriggered: res.result.revengeTriggered,
+    bonded: res.result.bonded,
+    persistedBytes,
+    summary: sanitizePlainEnglishLabel(res.result.summary, `Taming attempt on ${sp.label} finished.`, 180),
+  };
+}
+
+export function executeWave63TrainAnimal(
+  state: GameState,
+  animalId: string,
+  skill: AnimalTrainingSkill,
+  opts: Wave63TrainAnimalOptions = {}
+): Wave63TrainAnimalActionResult {
+  const skillSpec = ANIMAL_TRAINING_CATALOG[skill];
+  const fail = (summary: string, level = 0): Wave63TrainAnimalActionResult => ({
+    ok: false,
+    trained: false,
+    animalId,
+    skill,
+    skillLabel: skillSpec?.label ?? 'Training',
+    levelBefore: level,
+    levelAfter: level,
+    mastered: skillSpec ? level >= skillSpec.stepsRequired : false,
+    rawFoodSpent: 0,
+    bondedNow: false,
+    bondedColonistName: null,
+    persistedBytes: 0,
+    summary: sanitizePlainEnglishLabel(summary, 'Animal training blocked.', 160),
+  });
+
+  if (!skillSpec) {
+    return fail('Unknown animal training skill selected.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('Cannot train colony animals after the campaign has ended.');
+  }
+
+  const adults = getWave63CivicCampAdults(state);
+  if (adults.length === 0 && opts.handlerSkill === undefined) {
+    return fail('Training colony animals requires at least one healthy settler.');
+  }
+
+  const { agri, rawMeta } = readWave63CivicAgriState(state);
+  const working = cloneWave63CivicAgriState(agri);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave63CivicSafeNum(state.day, working.day))));
+
+  const target = working.animals.find((a) => a.id === animalId);
+  if (!target) {
+    return fail('Target colony animal was not found.');
+  }
+
+  const currentLevel = target.training[skill] ?? 0;
+  if (currentLevel >= skillSpec.stepsRequired && target.trainingDecayProgress <= 0) {
+    return fail(
+      `${sanitizePlainEnglishLabel(target.name, 'Animal', 20)} has already mastered ${skillSpec.label}.`,
+      currentLevel
+    );
+  }
+
+  const sp = ANIMAL_SPECIES_CATALOG[target.speciesId];
+  const availableRawFood = Math.max(0, Math.floor(wave63CivicSafeNum(state.resources?.raw_food, 0)));
+  if (availableRawFood < sp.trainFoodCost) {
+    return fail(
+      `Training ${sanitizePlainEnglishLabel(target.name, sp.label, 20)} in ${skillSpec.label} requires ${sp.trainFoodCost} Raw Food (only ${availableRawFood} available).`,
+      currentLevel
+    );
+  }
+
+  const best = selectWave63BestHandler(adults);
+  const handlerId = opts.handlerId ?? best.id;
+  const handlerName = sanitizePlainEnglishLabel(opts.handlerName ?? best.name, 'Handler', 18);
+  const handlerSkill = Math.max(0, Math.min(20, Math.floor(opts.handlerSkill ?? best.skill)));
+
+  const res = trainColonyAnimal(working, {
+    animalId,
+    skill,
+    handlerId,
+    handlerName,
+    handlerSkill,
+    foodAvailable: availableRawFood,
+    inspiredTaming: opts.inspiredTaming,
+  });
+
+  if (!res.result.ok) {
+    // Atomic rollback: zero resource deduction on prerequisite/caravan/skill rejection
+    return fail(res.result.summary, currentLevel);
+  }
+
+  // Atomic commit: deduct real raw_food and persist compact <= 900 B wire
+  const spent = Math.max(0, Math.floor(res.result.foodConsumed));
+  state.resources.raw_food = Math.max(0, availableRawFood - spent);
+  res.state.stockpile.food = Math.max(0, Math.floor(state.resources.raw_food));
+
+  const persistedBytes = persistWave63CivicAgriCompact(state, res.state, rawMeta, {
+    keepAnimalId: animalId,
+  });
+
+  return {
+    ok: true,
+    trained: res.result.trained,
+    animalId: res.result.animalId,
+    skill: res.result.skill,
+    skillLabel: res.result.skillLabel,
+    levelBefore: res.result.levelBefore,
+    levelAfter: res.result.levelAfter,
+    mastered: res.result.mastered,
+    rawFoodSpent: spent,
+    bondedNow: res.result.bondedNow,
+    bondedColonistName: res.result.bondedColonistName,
+    persistedBytes,
+    summary: sanitizePlainEnglishLabel(res.result.summary, `Trained ${skillSpec.label}.`, 180),
+  };
+}
+
 type DynastySubFilter =
   | 'all'
   | 'faith'
@@ -9058,16 +10251,19 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [petsLandmarksOpen, setPetsLandmarksOpen] = useState(true);
   const [courtMechsOpen, setCourtMechsOpen] = useState(true);
   const [dynastyInnovOpen, setDynastyInnovOpen] = useState(true);
+  const [agriAnimalsOpen, setAgriAnimalsOpen] = useState(true);
   const [regimeFeedback, setRegimeFeedback] = useState<string | null>(null);
   const [petsStableFeedback, setPetsStableFeedback] = useState<string | null>(null);
   const [courtMechsFeedback, setCourtMechsFeedback] = useState<string | null>(null);
   const [dynastyInnovFeedback, setDynastyInnovFeedback] = useState<string | null>(null);
+  const [agriAnimalsFeedback, setAgriAnimalsFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const depthVm = useMemo(() => buildCivilizationDepthUiViewModel(s), [s, panelTick]);
   const regimesPetsVm = useMemo(() => buildWave32RegimesAndPetsViewModel(s), [s, panelTick]);
   const courtMechsVm = useMemo(() => buildWave39CourtMechsViewModel(s), [s, panelTick]);
   const dynastyInnovVm = useMemo(() => buildWave43DynastyInnovViewModel(s), [s, panelTick]);
+  const agriAnimalsVm = useMemo(() => buildWave63AgriAnimalsViewModel(s), [s, panelTick]);
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
   const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
@@ -9087,6 +10283,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
 
   const showFaith = filter === 'all' || filter === 'faith' || filter === 'politics';
   const showRegimes = filter === 'all' || filter === 'politics' || filter === 'faith';
+  const showAgriAnimals =
+    filter === 'all' || filter === 'civic' || filter === 'dynasty' || filter === 'stories';
   const showDynastyInnov =
     filter === 'all' || filter === 'dynasty' || filter === 'civic' || filter === 'stories';
   const showCourtMechs =
@@ -9207,6 +10405,12 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     if (ok) save?.();
   };
 
+  const notifyAgriAnimals = (message: string, ok: boolean) => {
+    setAgriAnimalsFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
   return (
     <div className="space-y-3 overflow-x-hidden" data-testid="civic-dynasty-tab">
       {/* Compact mobile section filter (>= 44px touch targets) */}
@@ -9230,6 +10434,425 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
           </button>
         ))}
       </div>
+
+      {/* ================================================================= */}
+      {/* WAVE 63 DECK: SOIL FERTILITY, CROP BLIGHT & ANIMAL TRAINING       */}
+      {/* ================================================================= */}
+      {showAgriAnimals && (
+        <section className={cardCls} data-testid="wave63-agri-animals-panel">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+            <h3 className={`${headingCls} min-w-0 break-words`}>
+              <TreePine size={18} className="shrink-0 text-[#71BD88]" aria-hidden="true" />
+              <span className="min-w-0 break-words">
+                Soil Fertility, Crop Blight &amp; Animal Training
+              </span>
+            </h3>
+            <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto shrink-0">
+              <span
+                data-testid="wave63-agri-summary-badge"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {agriAnimalsVm.plots.length} Plots · {agriAnimalsVm.animalCount}/{agriAnimalsVm.maxAnimals} Animals ·{' '}
+                {agriAnimalsVm.availableRawFood} Raw Food
+              </span>
+              {agriAnimalsVm.blightedPlotCount > 0 && (
+                <span
+                  data-testid="wave63-blight-urgent-pill"
+                  className="px-2 py-0.5 rounded-md text-xs font-extrabold bg-rose-950/90 text-rose-200 border border-rose-400/60 whitespace-nowrap shrink-0"
+                >
+                  Blight Alert ({agriAnimalsVm.blightedPlotCount})
+                </span>
+              )}
+              <button
+                type="button"
+                data-testid="wave63-agri-toggle"
+                aria-expanded={agriAnimalsOpen}
+                aria-label={
+                  agriAnimalsOpen
+                    ? 'Collapse Soil Fertility, Crop Blight and Animal Training panel'
+                    : 'Expand Soil Fertility, Crop Blight and Animal Training panel'
+                }
+                onClick={() => setAgriAnimalsOpen((v) => !v)}
+                className="min-h-[44px] min-w-[44px] px-2 rounded-xl rim-btn-steel text-xs font-bold flex items-center justify-center shrink-0 disabled:opacity-50 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+              >
+                {agriAnimalsOpen ? (
+                  <ChevronUp size={16} aria-hidden="true" />
+                ) : (
+                  <ChevronDown size={16} aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {agriAnimalsFeedback && (
+            <div
+              role="status"
+              data-testid="wave63-agri-animals-feedback"
+              className="rounded-xl bg-[#18282C] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#F1EDE2] flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0"
+            >
+              <span className="min-w-0 break-words">{agriAnimalsFeedback}</span>
+              <button
+                type="button"
+                onClick={() => setAgriAnimalsFeedback(null)}
+                className="min-h-[44px] px-2.5 rounded-lg rim-btn-steel text-xs font-bold whitespace-nowrap shrink-0 disabled:opacity-50 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {agriAnimalsOpen && (
+            <div className="space-y-3 min-w-0">
+              {/* 1. Soil Fertility & Hydroponics Crop Plots */}
+              <div className={subCardCls} data-testid="wave63-soil-crops-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <TreePine size={14} className="text-[#71BD88] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Soil Fertility &amp; Hydroponics Crop Plots</span>
+                  </h4>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                    Outdoor {agriAnimalsVm.effectiveOutdoorTempC} C · {agriAnimalsVm.effectiveOutdoorLightPct}% Sun
+                  </span>
+                </div>
+
+                {/* 4-tier Soil Fertility Legend */}
+                <div
+                  data-testid="wave63-soil-fertility-legend"
+                  className="flex flex-wrap gap-1.5 pt-0.5"
+                >
+                  {agriAnimalsVm.soilTiersLegend.map((tier) => (
+                    <span
+                      key={tier.id}
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                        tier.id === 'hydroponics_basin'
+                          ? 'bg-cyan-950/75 text-cyan-200 border-cyan-400/45'
+                          : tier.id === 'rich_soil'
+                            ? 'bg-emerald-950/75 text-emerald-200 border-emerald-400/45'
+                            : tier.id === 'normal_soil'
+                              ? 'bg-slate-800/80 text-slate-200 border-slate-500/40'
+                              : 'bg-amber-950/75 text-amber-200 border-amber-400/45'
+                      }`}
+                    >
+                      {tier.badge}
+                    </span>
+                  ))}
+                </div>
+
+                {agriAnimalsVm.activeHazardLabels.length > 0 && (
+                  <div
+                    data-testid="wave63-crops-hazard-notice"
+                    className="rounded-lg bg-rose-950/65 border border-rose-400/55 px-2.5 py-2 text-[11px] text-rose-100 font-semibold flex items-start gap-2 min-w-0"
+                  >
+                    <AlertTriangle size={14} className="text-rose-300 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span className="min-w-0 break-words">
+                      Active Climate Hazards: {agriAnimalsVm.activeHazardLabels.join(', ')}. Indoor powered Hydroponics Basins with Sun Lamps stay weather-immune at 280% fertility.
+                    </span>
+                  </div>
+                )}
+
+                {agriAnimalsVm.plots.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                    {agriAnimalsVm.plots.map((plot) => (
+                      <article
+                        key={plot.id}
+                        data-testid={`wave63-plot-${plot.id}`}
+                        className={`rounded-lg p-2.5 space-y-2 border min-w-0 ${
+                          plot.isBlighted
+                            ? 'bg-rose-950/45 border-rose-400/65'
+                            : 'bg-[#162125] border-white/10'
+                        }`}
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                          <strong className="text-xs text-[#F5EFE5] min-w-0 break-words">
+                            {plot.name} · {plot.cropLabel}
+                          </strong>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold self-start sm:self-auto shrink-0 ${
+                              plot.soilType === 'hydroponics_basin'
+                                ? 'bg-cyan-950/85 text-cyan-200 border border-cyan-400/45'
+                                : plot.soilType === 'rich_soil'
+                                  ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-400/45'
+                                  : plot.soilType === 'stony_soil'
+                                    ? 'bg-amber-950/85 text-amber-200 border border-amber-400/45'
+                                    : 'bg-slate-800 text-slate-200 border border-slate-500/40'
+                            }`}
+                          >
+                            {plot.soilBadgeLabel}
+                          </span>
+                        </div>
+
+                        <div className="text-[11px] text-[#B3C7C8] space-y-0.5 rf-nums break-words">
+                          <p className="break-words">
+                            Growth <strong className="text-[#F1EDE2]">{plot.growthPct}%</strong> · Intact{' '}
+                            <strong className="text-[#9BDFAC]">{plot.intactPct}%</strong> · {plot.totalTiles} Tiles · Eff. Fertility{' '}
+                            <strong className="text-[#A1DCEB]">{plot.effectiveFertilityPct}%</strong>
+                          </p>
+                          {plot.indoorWeatherImmune && (
+                            <p className="text-cyan-200 font-semibold break-words">
+                              Indoor Powered Sun Lamp Active (Weather-Immune)
+                            </p>
+                          )}
+                          {plot.climateThreatLabel && (
+                            <p className="text-amber-200 font-semibold break-words">
+                              {plot.climateThreatLabel}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${
+                              plot.isBlighted ? 'bg-rose-400' : 'bg-[#71BD88]'
+                            }`}
+                            style={{ width: `${plot.growthPct}%` }}
+                          />
+                        </div>
+
+                        {plot.isBlighted && (
+                          <div className="space-y-1.5 pt-0.5">
+                            <p className="text-[11px] font-bold text-rose-200 break-words">
+                              {plot.blightSpreadWarning}
+                            </p>
+                            <button
+                              type="button"
+                              data-testid={`wave63-quarantine-blight-${plot.id}`}
+                              disabled={!plot.canQuarantine}
+                              onClick={() => {
+                                const res = executeWave63QuarantineBlight(s, plot.id);
+                                notifyAgriAnimals(res.summary, res.ok);
+                              }}
+                              className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-rose-700 hover:bg-rose-600 border border-rose-300/60 text-xs font-extrabold text-white transition disabled:opacity-50 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              Quarantine Blight ({plot.blightedPct}% Infected · Zero Free Harvest)
+                            </button>
+                          </div>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>
+                    No cultivated crop plots registered yet. Plant Rice, Potato, Corn, Healroot, or Devilstrand across Stony Soil 70%, Normal Soil 100%, Rich Soil 140%, or Hydroponics Basin 280%.
+                  </p>
+                )}
+              </div>
+
+              {/* 2. Bonded Pet Grief Alert Banner (when any colonist mourns a lost companion) */}
+              {agriAnimalsVm.griefs.length > 0 && (
+                <div
+                  data-testid="wave63-bonded-grief-section"
+                  className="rounded-xl bg-rose-950/55 border border-rose-400/55 p-2.5 space-y-1.5 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                    <h4 className="text-xs font-extrabold text-rose-100 flex items-center gap-1.5 min-w-0">
+                      <AlertTriangle size={14} className="text-rose-300 shrink-0" aria-hidden="true" />
+                      <span className="min-w-0 break-words">Bonded Companion Grief</span>
+                    </h4>
+                    <span className="text-[11px] font-bold text-rose-200 rf-nums shrink-0">
+                      {agriAnimalsVm.griefs.length} Mourning Settler{agriAnimalsVm.griefs.length === 1 ? '' : 's'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {agriAnimalsVm.griefs.map((g, idx) => (
+                      <div
+                        key={`${g.colonistId}-${idx}`}
+                        data-testid={`wave63-grief-${g.colonistId}`}
+                        className="rounded-lg bg-[#1A1216] border border-rose-400/35 px-2.5 py-1.5 text-[11px] text-rose-100 flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0"
+                      >
+                        <span className="min-w-0 break-words">
+                          <strong>{g.colonistName}</strong> mourns {g.animalName} ({g.speciesLabel})
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-rose-900/80 text-rose-100 font-bold text-[10px] rf-nums self-start sm:self-auto shrink-0">
+                          {g.badgeLabel}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 3. Tamed Frontier Animals Roster & 4-Tier Training */}
+              <div className={subCardCls} data-testid="wave63-animals-roster-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <PawPrint size={14} className="text-[#E8AD55] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Tamed Frontier Animals &amp; 4-Tier Training</span>
+                  </h4>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                    {agriAnimalsVm.animalCount}/{agriAnimalsVm.maxAnimals} Herd · {agriAnimalsVm.bondedCount} Bonded · Handler{' '}
+                    {agriAnimalsVm.bestHandlerName} (Skill {agriAnimalsVm.bestHandlerSkill})
+                  </span>
+                </div>
+
+                {agriAnimalsVm.animals.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-2.5 min-w-0">
+                    {agriAnimalsVm.animals.map((an) => (
+                      <article
+                        key={an.id}
+                        data-testid={`wave63-animal-${an.id}`}
+                        className="rounded-lg bg-[#162125] border border-white/10 p-2.5 space-y-2 min-w-0"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                          <div className="min-w-0">
+                            <strong className="text-xs sm:text-sm text-[#F5EFE5] break-words">
+                              {an.name} ({an.speciesLabel})
+                            </strong>
+                            <p className="text-[11px] text-[#B3C7C8] rf-nums break-words">
+                              Pack {an.packCarryKg} kg
+                              {an.caravanSpeedBonusPct > 0 ? ` · +${an.caravanSpeedBonusPct}% Speed` : ''} · Combat{' '}
+                              {an.combatPower}
+                              {an.yieldLabel ? ` · ${an.yieldLabel}` : ''}
+                              {an.onCaravan ? ' · Away on Caravan' : ''}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto shrink-0">
+                            <span
+                              data-testid={`wave63-bond-tag-${an.id}`}
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                an.bonded
+                                  ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-400/50'
+                                  : 'bg-slate-800 text-slate-200 border border-slate-600/40'
+                              }`}
+                            >
+                              {an.bondBadgeLabel}
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Wildness Decay Indicator */}
+                        <div
+                          data-testid={`wave63-decay-${an.id}`}
+                          className="space-y-1 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] rf-nums">
+                            <span className="text-[#B3C7C8]">
+                              Wildness {an.wildnessPct}% (+{an.dailyDecayPoints} decay/day)
+                            </span>
+                            <span
+                              className={`font-bold ${
+                                an.decayUrgent ? 'text-amber-300' : 'text-[#A1DCEB]'
+                              }`}
+                            >
+                              Training Decay {an.decayProgressPct}/100
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-white/10 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                an.decayUrgent ? 'bg-amber-400' : 'bg-[#65B5CE]'
+                              }`}
+                              style={{ width: `${an.decayProgressPct}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        {/* 4-Tier Training Badges & 1-Tap Paid Train Buttons */}
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0">
+                          {an.trainingBadges.map((tb) => (
+                            <div
+                              key={`${an.id}-${tb.skill}`}
+                              className="rounded-lg bg-[#11191C] border border-white/10 p-2 flex flex-col justify-between gap-1.5 min-w-0"
+                            >
+                              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                <span className="text-xs font-bold text-[#F5EFE5] min-w-0 break-words">
+                                  {tb.label}
+                                </span>
+                                <span
+                                  data-testid={`wave63-skill-badge-${an.id}-${tb.skill}`}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold rf-nums shrink-0 ${
+                                    tb.mastered
+                                      ? 'bg-[#71BD88]/25 text-[#9BDFAC]'
+                                      : tb.prerequisiteLocked
+                                        ? 'bg-slate-800 text-slate-400'
+                                        : 'bg-[#E8AD55]/20 text-[#FFCA80]'
+                                  }`}
+                                >
+                                  {tb.mastered
+                                    ? `Mastered (${tb.level}/${tb.stepsRequired})`
+                                    : `${tb.level}/${tb.stepsRequired}`}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                data-testid={`wave63-train-${an.id}-${tb.skill}`}
+                                disabled={!tb.canTrain}
+                                title={
+                                  tb.disabledReason ??
+                                  `Train ${an.name} in ${tb.label} (${tb.foodCost} Raw Food)`
+                                }
+                                onClick={() => {
+                                  const res = executeWave63TrainAnimal(s, an.id, tb.skill);
+                                  notifyAgriAnimals(res.summary, res.ok);
+                                }}
+                                className="w-full min-h-[44px] px-2.5 py-1.5 rounded-xl rim-btn-brass text-[11px] font-bold leading-tight text-center transition disabled:opacity-50 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                              >
+                                {tb.canTrain
+                                  ? `Train ${tb.label} (${tb.foodCost} Raw Food)`
+                                  : tb.disabledReason ?? 'Unavailable'}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className={hintCls}>
+                    No frontier animals tamed yet. Spend Raw Food below to tame a Husky, Muffalo, Horse, Warg, or Thrumbo and unlock 4-tier Obedience, Release Attack, Rescue, and Haul training.
+                  </p>
+                )}
+              </div>
+
+              {/* 4. Paid Frontier Wildlife Taming Strip */}
+              <div className={subCardCls} data-testid="wave63-tame-wildlife-section">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <h4 className="text-xs font-bold text-[#F5EFE5] flex items-center gap-1.5 min-w-0">
+                    <HeartHandshake size={14} className="text-[#71BD88] shrink-0" aria-hidden="true" />
+                    <span className="min-w-0 break-words">Tame Frontier Species (Paid Raw Food)</span>
+                  </h4>
+                  <span className="text-[11px] font-bold text-[#9BDFAC] rf-nums whitespace-nowrap shrink-0 self-start sm:self-auto">
+                    Pantry: {agriAnimalsVm.availableRawFood} Raw Food
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                  {agriAnimalsVm.tameOptions.map((opt) => (
+                    <div
+                      key={opt.speciesId}
+                      className="rounded-lg bg-[#162125] border border-white/10 p-2 space-y-1.5 flex flex-col justify-between min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                        <strong className="text-xs text-[#F5EFE5] break-words">{opt.label}</strong>
+                        <span className="text-[10px] font-bold text-[#A1DCEB] rf-nums self-start sm:self-auto shrink-0">
+                          Pack {opt.packCarryKg} kg · Combat {opt.combatPower} · Wild {opt.wildnessPct}%
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`wave63-tame-${opt.speciesId}`}
+                        disabled={!opt.canTame}
+                        title={
+                          opt.disabledReason ??
+                          `Tame wild ${opt.label} (${opt.tameFoodCost} Raw Food, Handling ${opt.minHandlingSkill}+)`
+                        }
+                        onClick={() => {
+                          const res = executeWave63TameAnimal(s, opt.speciesId);
+                          notifyAgriAnimals(res.summary, res.ok);
+                        }}
+                        className="w-full min-h-[44px] px-3 py-1.5 rounded-xl rim-btn-steel text-xs font-bold leading-tight text-center transition disabled:opacity-50 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                      >
+                        {opt.canTame
+                          ? `Tame ${opt.label} (${opt.tameFoodCost} Raw Food)`
+                          : opt.disabledReason ?? 'Unavailable'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* WAVE 43 PANEL: DYNASTY MARRIAGES, SCHOOLING & INNOVATION LAB      */}

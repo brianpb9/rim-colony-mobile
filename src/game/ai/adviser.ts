@@ -292,6 +292,43 @@ import {
   type RimworldMoodMentalState,
 } from '../systems/rimworldMoodMental';
 import {
+  ANIMAL_SPECIES_CATALOG,
+  ANIMAL_SPECIES_IDS,
+  ANIMAL_TRAINING_CATALOG,
+  ANIMAL_TRAINING_SKILLS,
+  BASE_CARAVAN_TILES_PER_DAY,
+  BONDED_ANIMAL_MOOD_BONUS,
+  CLIMATE_HAZARD_IDS,
+  COLONIST_MEALS_PER_DAY,
+  CROP_CATALOG,
+  CROP_IDS,
+  MAX_ACTIVE_CARAVANS,
+  MAX_COLONY_ANIMALS,
+  MAX_CROP_PLOTS,
+  MAX_WORLD_QUESTS,
+  MEAL_WEIGHT_KG,
+  SILVER_WEIGHT_KG,
+  TRADE_GOOD_CATALOG,
+  WORLD_QUEST_CATALOG,
+  WORLD_QUEST_TYPES,
+  computeCaravanCarryCapacityKg,
+  createAgriTamingCaravanState,
+  deserializeAgriTamingFromSave,
+  dispatchWorldCaravan,
+  quarantineCropBlight,
+  serializeAgriTamingForSave,
+  trainColonyAnimal,
+  type AgriTamingCaravanState,
+  type AnimalSpeciesId,
+  type AnimalTrainingSkill,
+  type ClimateHazardId,
+  type ColonyAnimal,
+  type CropId,
+  type TradeGoodId,
+  type WorldQuest,
+  type WorldQuestType,
+} from '../systems/rimworldAgriTamingCaravans';
+import {
   DIPLOMATIC_ENVOY_MEAL_COST,
   DIPLOMATIC_ENVOY_SILVER_COST,
   FEDERATION_RESOURCE_IDS,
@@ -2357,6 +2394,39 @@ export interface LaunchJoyVarietyDriveDirective {
   joyKind?: JoyKind;
 }
 
+export const LEADER_QUARANTINE_BLIGHT_MIN_DAY = 8;
+
+export const LEADER_TRAIN_ANIMAL_MIN_DAY = 8;
+
+export const LEADER_DISPATCH_CARAVAN_MIN_DAY = 10;
+export const LEADER_DISPATCH_CARAVAN_MIN_MEALS = 4;
+export const LEADER_DISPATCH_CARAVAN_DEFAULT_MIN_MEALS = 6;
+export const LEADER_DISPATCH_CARAVAN_MIN_HOME_MEAL_RESERVE = 8;
+
+export interface QuarantineCropBlightDirective {
+  plotId?: string;
+  cropId?: CropId;
+  allBlighted?: boolean;
+}
+
+export interface TrainColonyAnimalDirective {
+  animalId?: string;
+  animalName?: string;
+  speciesId?: AnimalSpeciesId;
+  skill?: AnimalTrainingSkill;
+  handlerName?: string;
+}
+
+export interface DispatchQuestCaravanDirective {
+  questId?: string;
+  questType?: WorldQuestType;
+  colonistCount?: number;
+  animalIds?: string[];
+  mealsPacked?: number;
+  silver?: number;
+  extraCargoKg?: number;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -2414,6 +2484,9 @@ export interface LeaderCivDirectives {
   tend_disease_outbreak?: boolean | DiseaseId | TendDiseaseOutbreakDirective;
   commission_bionic_implant?: boolean | BionicImplantId | CommissionBionicImplantDirective;
   launch_joy_variety_drive?: boolean | JoyKind | LaunchJoyVarietyDriveDirective;
+  quarantine_crop_blight?: boolean | CropId | QuarantineCropBlightDirective;
+  train_colony_animal?: boolean | AnimalTrainingSkill | AnimalSpeciesId | TrainColonyAnimalDirective;
+  dispatch_quest_caravan?: boolean | WorldQuestType | DispatchQuestCaravanDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2638,6 +2711,7 @@ export interface CivilizationContext {
   geopolitics?: CivGeopoliticsSnapshot;
   festival?: CivTownFestivalSnapshot;
   medMood?: CivMedMoodSnapshot;
+  agriCaravan?: CivAgriCaravanSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2686,6 +2760,15 @@ export interface CivMedMoodSnapshot {
   breaks: number;
   inspirations: number;
   avgRoom: number;
+}
+
+export interface CivAgriCaravanSnapshot {
+  blighted: number;
+  hazard: ClimateHazardId | null;
+  tamed: number;
+  bonded: number;
+  caravans: number;
+  quests: number;
 }
 
 export interface CivFrontierTransportSnapshot {
@@ -2778,6 +2861,9 @@ export interface ActiveCivDirectivesView {
   lastDiseaseTendOutcome?: string;
   lastBionicImplantOutcome?: string;
   lastJoyVarietyDriveOutcome?: string;
+  lastCropBlightQuarantineOutcome?: string;
+  lastAnimalTrainingOutcome?: string;
+  lastQuestCaravanOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2842,6 +2928,9 @@ type StoredCivDirector = {
   lastDiseaseTendOutcome?: string;
   lastBionicImplantOutcome?: string;
   lastJoyVarietyDriveOutcome?: string;
+  lastCropBlightQuarantineOutcome?: string;
+  lastAnimalTrainingOutcome?: string;
+  lastQuestCaravanOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -4746,6 +4835,339 @@ function readWave62MedMoodTelemetryReadOnly(s: GameState): CivMedMoodSnapshot | 
   };
 }
 
+// ── Wave 63 Track 3: Pure Read-Only Agri, Taming & World Caravan Helpers (<=900 B compact) ──
+
+const WAVE63_COMPACT_MAX_BYTES = 900;
+
+const WAVE63_HAZARD_PRIORITY: readonly ClimateHazardId[] = [
+  'toxic_fallout',
+  'volcanic_winter',
+  'cold_snap',
+  'heat_wave',
+];
+
+function isValidCropId(value: unknown): value is CropId {
+  return typeof value === 'string' && (CROP_IDS as readonly string[]).includes(value);
+}
+
+function isValidClimateHazardId(value: unknown): value is ClimateHazardId {
+  return typeof value === 'string' && (CLIMATE_HAZARD_IDS as readonly string[]).includes(value);
+}
+
+function isValidAnimalSpeciesId(value: unknown): value is AnimalSpeciesId {
+  return typeof value === 'string' && (ANIMAL_SPECIES_IDS as readonly string[]).includes(value);
+}
+
+function isValidAnimalTrainingSkill(value: unknown): value is AnimalTrainingSkill {
+  return typeof value === 'string' && (ANIMAL_TRAINING_SKILLS as readonly string[]).includes(value);
+}
+
+function isValidWorldQuestType(value: unknown): value is WorldQuestType {
+  return typeof value === 'string' && (WORLD_QUEST_TYPES as readonly string[]).includes(value);
+}
+
+function readWave63AgriReadOnly(s: GameState): {
+  state: AgriTamingCaravanState;
+  persisted: boolean;
+  bridgeMeta: { ld?: number; hd?: number };
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6204));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.rimworldAgri;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeAgriTamingFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta: { ld?: number; hd?: number } = {};
+    if (typeof obj.ld === 'number' && Number.isFinite(obj.ld)) bridgeMeta.ld = Math.floor(obj.ld);
+    if (typeof obj.hd === 'number' && Number.isFinite(obj.hd)) bridgeMeta.hd = Math.floor(obj.hd);
+
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeAgriTamingFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.pl) || Array.isArray(obj.an) || typeof obj.v === 'number')) {
+      return {
+        state: deserializeAgriTamingFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.plots) && Array.isArray(obj.animals)) {
+      const base = createAgriTamingCaravanState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: AgriTamingCaravanState = {
+        ...base,
+        ...(obj as Partial<AgriTamingCaravanState>),
+        stockpile:
+          obj.stockpile && typeof obj.stockpile === 'object'
+            ? { ...base.stockpile, ...(obj.stockpile as Partial<AgriTamingCaravanState['stockpile']>) }
+            : base.stockpile,
+        plots: (obj.plots as AgriTamingCaravanState['plots']).map(p => ({ ...p })),
+        activeHazards: Array.isArray(obj.activeHazards)
+          ? (obj.activeHazards as AgriTamingCaravanState['activeHazards']).map(h => ({ ...h }))
+          : [],
+        colonistToxics: Array.isArray(obj.colonistToxics)
+          ? (obj.colonistToxics as AgriTamingCaravanState['colonistToxics']).map(c => ({ ...c }))
+          : [],
+        animals: (obj.animals as AgriTamingCaravanState['animals']).map(a => ({
+          ...a,
+          training: { ...a.training },
+        })),
+        griefs: Array.isArray(obj.griefs)
+          ? (obj.griefs as AgriTamingCaravanState['griefs']).map(g => ({ ...g }))
+          : [],
+        caravans: Array.isArray(obj.caravans)
+          ? (obj.caravans as AgriTamingCaravanState['caravans']).map(c => ({
+              ...c,
+              animalIds: Array.isArray(c.animalIds) ? [...c.animalIds] : [],
+            }))
+          : [],
+        quests: Array.isArray(obj.quests)
+          ? (obj.quests as AgriTamingCaravanState['quests']).map(q => ({ ...q }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as AgriTamingCaravanState['chronicle']).map(e => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeAgriTamingFromSave(serializeAgriTamingForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createAgriTamingCaravanState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+function persistWave63AgriCompact(
+  s: GameState,
+  nextSt: AgriTamingCaravanState,
+  bridgeMeta?: { ld?: number; hd?: number },
+): void {
+  const payloadObj = JSON.parse(serializeAgriTamingForSave(nextSt)) as Record<string, unknown>;
+  if (bridgeMeta?.ld !== undefined) payloadObj.ld = bridgeMeta.ld;
+  if (bridgeMeta?.hd !== undefined) payloadObj.hd = bridgeMeta.hd;
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  if (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.qs)) {
+    payloadObj.qs = (payloadObj.qs as Array<unknown[]>).filter(row => !Array.isArray(row) || Number(row[5]) < 2);
+    bytes = measure();
+  }
+  if (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cv)) {
+    payloadObj.cv = (payloadObj.cv as Array<unknown[]>).filter(row => !Array.isArray(row) || Number(row[3]) < 3);
+    bytes = measure();
+  }
+  if (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.tx)) {
+    payloadObj.tx = (payloadObj.tx as Array<unknown[]>).filter(row => !Array.isArray(row) || Number(row[2]) > 0);
+    bytes = measure();
+  }
+  if (bytes > WAVE63_COMPACT_MAX_BYTES) {
+    if (Array.isArray(payloadObj.pl)) {
+      for (const row of payloadObj.pl as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(payloadObj.an)) {
+      for (const row of payloadObj.an as Array<unknown[]>) {
+        if (Array.isArray(row)) {
+          if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+          if (typeof row[8] === 'string') row[8] = row[8].slice(0, 10);
+        }
+      }
+    }
+    if (Array.isArray(payloadObj.qs)) {
+      for (const row of payloadObj.qs as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[2] === 'string') row[2] = row[2].slice(0, 14);
+      }
+    }
+    if (Array.isArray(payloadObj.cv)) {
+      for (const row of payloadObj.cv as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 12);
+      }
+    }
+    if (Array.isArray(payloadObj.tx)) {
+      for (const row of payloadObj.tx as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(payloadObj.gr)) {
+      for (const row of payloadObj.gr as Array<unknown[]>) {
+        if (Array.isArray(row)) {
+          if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+          if (typeof row[2] === 'string') row[2] = row[2].slice(0, 10);
+        }
+      }
+    }
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.tx) && payloadObj.tx.length > 0) {
+    payloadObj.tx.pop();
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.gr) && payloadObj.gr.length > 0) {
+    payloadObj.gr.shift();
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.qs)) {
+    const qsArr = payloadObj.qs as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = qsArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(qsArr[i]) && Number(qsArr[i][5]) === 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    qsArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.pl)) {
+    const plArr = payloadObj.pl as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = plArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(plArr[i]) && Number(plArr[i][7]) <= 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    plArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.an)) {
+    const anArr = payloadObj.an as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = anArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(anArr[i]) && anArr[i][12] === 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    anArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.pl) && payloadObj.pl.length > 0) {
+    payloadObj.pl.pop();
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.qs) && payloadObj.qs.length > 0) {
+    payloadObj.qs.pop();
+    bytes = measure();
+  }
+  while (bytes > WAVE63_COMPACT_MAX_BYTES && Array.isArray(payloadObj.an) && payloadObj.an.length > 0) {
+    payloadObj.an.pop();
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.rimworldAgri = payloadObj;
+}
+
+function resolveAdviserHandlingSkill(p: Pawn): number {
+  const grow = Math.max(0, Math.floor(p.skills.growing ?? 0));
+  const social = Math.max(0, Math.floor(p.origin?.socialSkill ?? 0));
+  return Math.max(0, Math.min(20, Math.max(grow, social)));
+}
+
+function resolveAdviserSocialSkill(p: Pawn): number {
+  const originSocial = Math.max(0, Math.floor(p.origin?.socialSkill ?? 0));
+  const intel = Math.max(0, Math.floor(p.skills.intellectual ?? 0));
+  const grow = Math.max(0, Math.floor(p.skills.growing ?? 0));
+  return Math.max(0, Math.min(20, Math.max(originSocial, Math.round((intel + grow) / 2))));
+}
+
+function selectAdviserNextAnimalSkill(animal: ColonyAnimal): AnimalTrainingSkill | null {
+  if (animal.training.obedience < ANIMAL_TRAINING_CATALOG.obedience.stepsRequired) {
+    return 'obedience';
+  }
+  const order: readonly AnimalTrainingSkill[] =
+    animal.speciesId === 'warg' || animal.speciesId === 'thrumbo'
+      ? ['release_attack', 'rescue', 'haul']
+      : ['haul', 'rescue', 'release_attack'];
+  for (const sk of order) {
+    if (animal.training[sk] < ANIMAL_TRAINING_CATALOG[sk].stepsRequired) {
+      return sk;
+    }
+  }
+  if (animal.trainingDecayProgress >= 35) {
+    return 'obedience';
+  }
+  return null;
+}
+
+/** Pure read-only Wave 63 Agriculture, Animal Taming & World Caravan telemetry (omitted Day 1-7 or when all zero/clear; zero PII, zero mutation). */
+function readWave63AgriCaravanTelemetryReadOnly(s: GameState): CivAgriCaravanSnapshot | undefined {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < LEADER_QUARANTINE_BLIGHT_MIN_DAY) return undefined;
+
+  const agriRead = readWave63AgriReadOnly(s);
+  if (!agriRead.persisted) return undefined;
+
+  const st = agriRead.state;
+  const blighted = bounded(st.plots.filter(p => p.blightedPct > 0).length, MAX_CROP_PLOTS, 0);
+  let hazard: ClimateHazardId | null = null;
+  for (const hid of WAVE63_HAZARD_PRIORITY) {
+    if (st.activeHazards.some(h => h.id === hid && h.remainingDays > 0)) {
+      hazard = hid;
+      break;
+    }
+  }
+  const livingAnimals = st.animals.filter(a => a.healthPct > 0);
+  const tamed = bounded(livingAnimals.length, MAX_COLONY_ANIMALS, 0);
+  const bonded = bounded(livingAnimals.filter(a => a.bondedColonistId !== null).length, MAX_COLONY_ANIMALS, 0);
+  const caravans = bounded(
+    st.caravans.filter(c => c.status === 'outbound' || c.status === 'at_site' || c.status === 'returning').length,
+    MAX_ACTIVE_CARAVANS,
+    0,
+  );
+  const quests = bounded(
+    st.quests.filter(q => q.status === 'available' && q.expiresOnDay >= day).length,
+    MAX_WORLD_QUESTS,
+    0,
+  );
+
+  if (blighted === 0 && hazard === null && tamed === 0 && bonded === 0 && caravans === 0 && quests === 0) {
+    return undefined;
+  }
+
+  return {
+    blighted,
+    hazard,
+    tamed,
+    bonded,
+    caravans,
+    quests,
+  };
+}
+
 function buildWave41TacticalSnapshotReadOnly(s: GameState): ColonyTacticalSnapshot {
   const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
   const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
@@ -5121,6 +5543,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastDiseaseTendOutcome ? { lastDiseaseTendOutcome: d.lastDiseaseTendOutcome } : {}),
     ...(d.lastBionicImplantOutcome ? { lastBionicImplantOutcome: d.lastBionicImplantOutcome } : {}),
     ...(d.lastJoyVarietyDriveOutcome ? { lastJoyVarietyDriveOutcome: d.lastJoyVarietyDriveOutcome } : {}),
+    ...(d.lastCropBlightQuarantineOutcome ? { lastCropBlightQuarantineOutcome: d.lastCropBlightQuarantineOutcome } : {}),
+    ...(d.lastAnimalTrainingOutcome ? { lastAnimalTrainingOutcome: d.lastAnimalTrainingOutcome } : {}),
+    ...(d.lastQuestCaravanOutcome ? { lastQuestCaravanOutcome: d.lastQuestCaravanOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -5221,6 +5646,9 @@ export interface CivDirectiveOutcome {
   diseaseOutbreakTended?: string;
   bionicImplantCommissioned?: string;
   joyVarietyDriveLaunched?: string;
+  cropBlightQuarantined?: string;
+  colonyAnimalTrained?: string;
+  questCaravanDispatched?: string;
 }
 
 function applyCallAlliesDirective(
@@ -11602,6 +12030,870 @@ export function applyCivDirectives(
     }
   }
 
+  // Wave 63A: Leader-only quarantine_crop_blight directive (Day >= 8, cuts infected crop tiles immediately with 0 free harvest to halt +18%/day blight spread, atomic rollback & compact <=900 B persistence).
+  let cropBlightQuarantined: string | undefined;
+  let colonyAnimalTrained: string | undefined;
+  let questCaravanDispatched: string | undefined;
+
+  if (directives.quarantine_crop_blight !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Quarantining crop blight requires living colonists.');
+    } else {
+      const rawQ = directives.quarantine_crop_blight;
+      let requestedPlotId: string | undefined;
+      let requestedCropId: CropId | undefined;
+      let quarantineAll = false;
+      let validQPayload = false;
+
+      if (rawQ === true) {
+        validQPayload = true;
+      } else if (isValidCropId(rawQ)) {
+        validQPayload = true;
+        requestedCropId = rawQ;
+      } else if (isPlainObject(rawQ)) {
+        const keysOk = Object.keys(rawQ).every(
+          k => k === 'plotId' || k === 'cropId' || k === 'allBlighted',
+        );
+        const secretBlock = meta?.secrets?.[0];
+        const pidOk = rawQ.plotId === undefined || isSafeCouncilString(rawQ.plotId, 1, 32, secretBlock);
+        const cidOk = rawQ.cropId === undefined || isValidCropId(rawQ.cropId);
+        const allOk = rawQ.allBlighted === undefined || typeof rawQ.allBlighted === 'boolean';
+        if (keysOk && pidOk && cidOk && allOk) {
+          validQPayload = true;
+          if (typeof rawQ.plotId === 'string') requestedPlotId = rawQ.plotId.trim();
+          if (isValidCropId(rawQ.cropId)) requestedCropId = rawQ.cropId;
+          if (rawQ.allBlighted === true) quarantineAll = true;
+        }
+      }
+
+      if (!validQPayload) {
+        rejected.push('Invalid Crop Blight Quarantine payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_QUARANTINE_BLIGHT_MIN_DAY) {
+          rejected.push(
+            `Crop Blight Quarantine directives unlock on Day ${LEADER_QUARANTINE_BLIGHT_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const localCrew63 = s.pawns.filter(local);
+          const capableCrew63 = localCrew63.filter(
+            p => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime,
+          );
+          if (capableCrew63.length === 0) {
+            rejected.push('No capable settler is available to cut blighted crops.');
+          } else {
+            const agriRead = readWave63AgriReadOnly(s);
+            const matchingPlots = agriRead.persisted
+              ? agriRead.state.plots
+                  .filter(p => {
+                    if (p.blightedPct <= 0) return false;
+                    if (requestedPlotId && p.id !== requestedPlotId) return false;
+                    if (requestedCropId && p.cropId !== requestedCropId) return false;
+                    return true;
+                  })
+                  .sort((a, b) => {
+                    if (Math.abs(b.blightedPct - a.blightedPct) > 1e-6) return b.blightedPct - a.blightedPct;
+                    return a.id.localeCompare(b.id);
+                  })
+              : [];
+
+            if (matchingPlots.length === 0) {
+              rejected.push('No matching blighted crop plot requires quarantine.');
+            } else {
+              const growers = [...capableCrew63].sort((a, b) => {
+                const aScore = (a.roles.grower && a.priorities?.grower !== 0 ? 100 : 0) + Math.floor(a.skills.growing ?? 0);
+                const bScore = (b.roles.grower && b.priorities?.grower !== 0 ? 100 : 0) + Math.floor(b.skills.growing ?? 0);
+                if (bScore !== aScore) return bScore - aScore;
+                return a.id.localeCompare(b.id);
+              });
+              const leadGrower = growers[0];
+              const workerCount = Math.min(
+                3,
+                Math.max(1, growers.filter(p => p.roles.grower && p.priorities?.grower !== 0).length || 1),
+              );
+              const workerSkill = Math.max(0, Math.min(20, Math.floor(leadGrower.skills.growing ?? 5)));
+
+              const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+              const prevLivingExisted = Boolean(aug.livingExpansion);
+              const prevAgriEntry = aug.livingExpansion?.rimworldAgri;
+              const rawFoodBefore = Number(s.resources.raw_food ?? 0);
+              const mealBefore = Number(s.resources.meal ?? 0);
+
+              const rollbackQuarantine = () => {
+                s.resources.raw_food = rawFoodBefore;
+                s.resources.meal = mealBefore;
+                try {
+                  if (prevLivingExisted && aug.livingExpansion) {
+                    if (prevAgriEntry === undefined) {
+                      if ('rimworldAgri' in aug.livingExpansion) delete aug.livingExpansion.rimworldAgri;
+                    } else if (aug.livingExpansion.rimworldAgri !== prevAgriEntry) {
+                      aug.livingExpansion.rimworldAgri = prevAgriEntry;
+                    }
+                  } else if (
+                    !prevLivingExisted &&
+                    aug.livingExpansion &&
+                    Object.keys(aug.livingExpansion).length <= 1
+                  ) {
+                    delete aug.livingExpansion;
+                  }
+                } catch {
+                  // Persisted slot already failed to mutate; resources restored above.
+                }
+              };
+
+              try {
+                const targets = quarantineAll ? matchingPlots : [matchingPlots[0]];
+                let workState = agriRead.state;
+                let totalTilesCut = 0;
+                const quarantinedPlotNames: string[] = [];
+
+                for (const plot of targets) {
+                  const qRes = quarantineCropBlight(workState, {
+                    plotId: plot.id,
+                    workerCount,
+                    workerSkill,
+                  });
+                  if (qRes.result.ok) {
+                    workState = qRes.state;
+                    totalTilesCut += qRes.result.tilesDestroyed;
+                    const cleanPlot =
+                      sanitizeCouncilText(plot.name.replace(/_/g, ' '), 22, meta?.secrets) ||
+                      CROP_CATALOG[plot.cropId].label;
+                    quarantinedPlotNames.push(cleanPlot);
+                  }
+                }
+
+                if (quarantinedPlotNames.length === 0) {
+                  rollbackQuarantine();
+                  rejected.push('Crop blight quarantine could not clear any blighted plot.');
+                } else {
+                  workState.day = Math.max(workState.day, currentDay);
+                  persistWave63AgriCompact(s, workState, agriRead.bridgeMeta);
+
+                  const growerClean =
+                    sanitizeCouncilText(leadGrower.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Lead Grower';
+                  const plotList = quarantinedPlotNames.slice(0, 2).join(', ');
+                  const label = `${growerClean} quarantined blight in ${plotList} (cut ${totalTilesCut} infected tiles, 0 free harvest)`;
+                  cropBlightQuarantined = label;
+                  next.lastCropBlightQuarantineOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                  applied.push(`Blight Quarantine: ${label}`);
+                  changed = true;
+                  emitLeaderOrder(
+                    `council-quarantine-blight-d${currentDay}`,
+                    'Leader Crop Blight Quarantine',
+                    `${growerClean} cut blighted plants in ${plotList} to halt spread!`,
+                    label,
+                  );
+                }
+              } catch {
+                rollbackQuarantine();
+                rejected.push('Crop blight quarantine failed and was atomically rolled back.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 63B: Leader-only train_colony_animal directive (Day >= 8, spends real Raw Food to advance tamed animal Obedience/Haul/Rescue/Release Attack training with atomic rollback & compact <=900 B persistence).
+  if (directives.train_colony_animal !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Training a colony animal requires living colonists.');
+    } else {
+      const rawTrain = directives.train_colony_animal;
+      let requestedAnimalId: string | undefined;
+      let requestedAnimalName: string | undefined;
+      let requestedSpeciesId: AnimalSpeciesId | undefined;
+      let requestedSkill: AnimalTrainingSkill | undefined;
+      let requestedHandlerName: string | undefined;
+      let validTrainPayload = false;
+
+      if (rawTrain === true) {
+        validTrainPayload = true;
+      } else if (isValidAnimalTrainingSkill(rawTrain)) {
+        validTrainPayload = true;
+        requestedSkill = rawTrain;
+      } else if (isValidAnimalSpeciesId(rawTrain)) {
+        validTrainPayload = true;
+        requestedSpeciesId = rawTrain;
+      } else if (isPlainObject(rawTrain)) {
+        const keysOk = Object.keys(rawTrain).every(
+          k =>
+            k === 'animalId' ||
+            k === 'animalName' ||
+            k === 'speciesId' ||
+            k === 'skill' ||
+            k === 'handlerName',
+        );
+        const secretBlock = meta?.secrets?.[0];
+        const aidOk = rawTrain.animalId === undefined || isSafeCouncilString(rawTrain.animalId, 1, 32, secretBlock);
+        const anameOk =
+          rawTrain.animalName === undefined || isSafeCouncilString(rawTrain.animalName, 1, 32, secretBlock);
+        const spOk = rawTrain.speciesId === undefined || isValidAnimalSpeciesId(rawTrain.speciesId);
+        const skOk = rawTrain.skill === undefined || isValidAnimalTrainingSkill(rawTrain.skill);
+        const hnameOk =
+          rawTrain.handlerName === undefined || isSafeCouncilString(rawTrain.handlerName, 1, 32, secretBlock);
+        if (keysOk && aidOk && anameOk && spOk && skOk && hnameOk) {
+          validTrainPayload = true;
+          if (typeof rawTrain.animalId === 'string') requestedAnimalId = rawTrain.animalId.trim();
+          if (typeof rawTrain.animalName === 'string') requestedAnimalName = rawTrain.animalName.trim();
+          if (isValidAnimalSpeciesId(rawTrain.speciesId)) requestedSpeciesId = rawTrain.speciesId;
+          if (isValidAnimalTrainingSkill(rawTrain.skill)) requestedSkill = rawTrain.skill;
+          if (typeof rawTrain.handlerName === 'string') requestedHandlerName = rawTrain.handlerName.trim();
+        }
+      }
+
+      if (!validTrainPayload) {
+        rejected.push('Invalid Animal Training payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_TRAIN_ANIMAL_MIN_DAY) {
+          rejected.push(
+            `Animal Training directives unlock on Day ${LEADER_TRAIN_ANIMAL_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const agriRead = readWave63AgriReadOnly(s);
+          const localCrew63 = s.pawns.filter(local);
+          const capableCrew63 = localCrew63.filter(
+            p => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime,
+          );
+          const homeAnimals = agriRead.persisted
+            ? agriRead.state.animals.filter(a => {
+                if (a.onCaravanId !== null || a.healthPct <= 0) return false;
+                if (requestedAnimalId && a.id !== requestedAnimalId) return false;
+                if (requestedAnimalName && a.name.toLowerCase() !== requestedAnimalName.toLowerCase()) return false;
+                if (requestedSpeciesId && a.speciesId !== requestedSpeciesId) return false;
+                return true;
+              })
+            : [];
+
+          if (homeAnimals.length === 0) {
+            rejected.push('No matching tamed colony animal is at camp for training.');
+          } else {
+            let handlerPool = capableCrew63;
+            if (requestedHandlerName) {
+              handlerPool = capableCrew63.filter(
+                p => p.name.toLowerCase() === requestedHandlerName!.toLowerCase(),
+              );
+            }
+            if (handlerPool.length === 0) {
+              rejected.push('No capable animal handler is available at camp.');
+            } else {
+              // Select best animal + target skill
+              const rankedAnimals = [...homeAnimals].sort((a, b) => {
+                const decayDiff = b.trainingDecayProgress - a.trainingDecayProgress;
+                if (Math.abs(decayDiff) > 1e-6) return decayDiff;
+                const aNeedOb = a.training.obedience < ANIMAL_TRAINING_CATALOG.obedience.stepsRequired ? 1 : 0;
+                const bNeedOb = b.training.obedience < ANIMAL_TRAINING_CATALOG.obedience.stepsRequired ? 1 : 0;
+                if (bNeedOb !== aNeedOb) return bNeedOb - aNeedOb;
+                return a.id.localeCompare(b.id);
+              });
+
+              let chosenAnimal: ColonyAnimal | undefined;
+              let chosenSkill: AnimalTrainingSkill | undefined;
+              let prereqError: string | undefined;
+
+              for (const animal of rankedAnimals) {
+                const skill = requestedSkill ?? selectAdviserNextAnimalSkill(animal);
+                if (!skill) continue;
+                const spec = ANIMAL_TRAINING_CATALOG[skill];
+                if (spec.prerequisite) {
+                  const prereq = ANIMAL_TRAINING_CATALOG[spec.prerequisite];
+                  if (animal.training[spec.prerequisite] < prereq.stepsRequired) {
+                    prereqError = `${sanitizeCouncilText(animal.name.replace(/_/g, ' '), 18, meta?.secrets) || 'Animal'} must master ${prereq.label} before training ${spec.label}.`;
+                    continue;
+                  }
+                }
+                chosenAnimal = animal;
+                chosenSkill = skill;
+                break;
+              }
+
+              if (!chosenAnimal || !chosenSkill) {
+                rejected.push(
+                  prereqError ?? 'All matching colony animals are already fully trained with low decay.',
+                );
+              } else {
+                const sp = ANIMAL_SPECIES_CATALOG[chosenAnimal.speciesId];
+                const qualifiedHandlers = handlerPool
+                  .map(p => ({ pawn: p, skill: resolveAdviserHandlingSkill(p) }))
+                  .filter(h => h.skill >= sp.minHandlingSkill)
+                  .sort((a, b) => {
+                    const aBond = chosenAnimal!.bondedColonistId === a.pawn.id ? 1 : 0;
+                    const bBond = chosenAnimal!.bondedColonistId === b.pawn.id ? 1 : 0;
+                    if (bBond !== aBond) return bBond - aBond;
+                    if (b.skill !== a.skill) return b.skill - a.skill;
+                    return a.pawn.id.localeCompare(b.pawn.id);
+                  });
+
+                if (qualifiedHandlers.length === 0) {
+                  rejected.push(
+                    `Training a ${sp.label} requires a capable handler with Handling skill >= ${sp.minHandlingSkill}.`,
+                  );
+                } else {
+                  const rawFoodBefore = Number(s.resources.raw_food ?? 0);
+                  const haveRawFood = Math.max(0, Math.floor(rawFoodBefore));
+                  if (haveRawFood < sp.trainFoodCost) {
+                    rejected.push(
+                      `Insufficient Raw Food to train ${sp.label} (need >= ${sp.trainFoodCost} Raw Food, have ${haveRawFood}).`,
+                    );
+                  } else {
+                    const handler = qualifiedHandlers[0].pawn;
+                    const handlerSkill = qualifiedHandlers[0].skill;
+                    const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+                    const prevLivingExisted = Boolean(aug.livingExpansion);
+                    const prevAgriEntry = aug.livingExpansion?.rimworldAgri;
+                    const handlerMoodBefore = handler.mood;
+                    const handlerThoughtsBefore = handler.thoughts.map(th => ({ ...th }));
+
+                    const rollbackTrain = () => {
+                      s.resources.raw_food = rawFoodBefore;
+                      handler.mood = handlerMoodBefore;
+                      handler.thoughts = handlerThoughtsBefore;
+                      try {
+                        if (prevLivingExisted && aug.livingExpansion) {
+                          if (prevAgriEntry === undefined) {
+                            if ('rimworldAgri' in aug.livingExpansion) delete aug.livingExpansion.rimworldAgri;
+                          } else if (aug.livingExpansion.rimworldAgri !== prevAgriEntry) {
+                            aug.livingExpansion.rimworldAgri = prevAgriEntry;
+                          }
+                        } else if (
+                          !prevLivingExisted &&
+                          aug.livingExpansion &&
+                          Object.keys(aug.livingExpansion).length <= 1
+                        ) {
+                          delete aug.livingExpansion;
+                        }
+                      } catch {
+                        // Persisted slot already failed to mutate; resources & handler state restored above.
+                      }
+                    };
+
+                    try {
+                      const handlerClean =
+                        sanitizeCouncilText(handler.name.replace(/_/g, ' '), 18, meta?.secrets) || 'Handler';
+                      const trainRes = trainColonyAnimal(agriRead.state, {
+                        animalId: chosenAnimal.id,
+                        skill: chosenSkill,
+                        handlerId: handler.id,
+                        handlerName: handlerClean,
+                        handlerSkill,
+                        foodAvailable: haveRawFood,
+                      });
+                      if (!trainRes.result.ok || trainRes.result.foodConsumed <= 0) {
+                        rollbackTrain();
+                        rejected.push(
+                          sanitizeCouncilText(trainRes.result.summary.replace(/_/g, ' '), 96, meta?.secrets) ||
+                            'Animal training directive rejected.',
+                        );
+                      } else {
+                        s.resources.raw_food = Math.max(
+                          0,
+                          Math.round((rawFoodBefore - trainRes.result.foodConsumed) * 100) / 100,
+                        );
+                        trainRes.state.day = Math.max(trainRes.state.day, currentDay);
+                        persistWave63AgriCompact(s, trainRes.state, agriRead.bridgeMeta);
+
+                        if (trainRes.result.bondedNow) {
+                          handler.mood = Math.max(
+                            0,
+                            Math.min(100, Math.round((handler.mood ?? 65) + BONDED_ANIMAL_MOOD_BONUS)),
+                          );
+                          addThought(
+                            handler,
+                            'bonded_animal_companion',
+                            'Bonded Animal Companion',
+                            BONDED_ANIMAL_MOOD_BONUS,
+                            SECONDS_PER_DAY * 2.0,
+                            s.gameTime,
+                          );
+                        }
+
+                        const animalClean =
+                          sanitizeCouncilText(chosenAnimal.name.replace(/_/g, ' '), 18, meta?.secrets) || sp.label;
+                        const skillLabel = ANIMAL_TRAINING_CATALOG[chosenSkill].label;
+                        const reqSteps = ANIMAL_TRAINING_CATALOG[chosenSkill].stepsRequired;
+                        const label = trainRes.result.bondedNow
+                          ? `${handlerClean} trained ${animalClean} in ${skillLabel} (${trainRes.result.levelAfter}/${reqSteps}) and bonded (-${trainRes.result.foodConsumed} Raw Food)`
+                          : trainRes.result.trained
+                            ? `${handlerClean} trained ${animalClean} in ${skillLabel} (${trainRes.result.levelAfter}/${reqSteps}, -${trainRes.result.foodConsumed} Raw Food)`
+                            : `${handlerClean} drilled ${animalClean} in ${skillLabel} (-${trainRes.result.foodConsumed} Raw Food; stayed distracted)`;
+                        colonyAnimalTrained = label;
+                        next.lastAnimalTrainingOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                        applied.push(`Animal Training: ${label}`);
+                        changed = true;
+                        emitLeaderOrder(
+                          `council-train-animal-${chosenAnimal.id.replace(/_/g, '-')}-d${currentDay}`,
+                          `Leader Animal Training: ${skillLabel}`,
+                          trainRes.result.trained
+                            ? `${handlerClean} trained ${animalClean} in ${skillLabel}!`
+                            : `${handlerClean} drilled ${animalClean} in ${skillLabel}!`,
+                          label,
+                        );
+                      }
+                    } catch {
+                      rollbackTrain();
+                      rejected.push('Animal training directive failed and was atomically rolled back.');
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 63C: Leader-only dispatch_quest_caravan directive (Day >= 10, spends real trail Meals & optional Silver enforcing real pack-animal kg carry capacity to send a caravan to an available timed World Quest, atomic rollback & compact <=900 B persistence).
+  if (directives.dispatch_quest_caravan !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Dispatching a world quest caravan requires living colonists.');
+    } else {
+      const rawCv = directives.dispatch_quest_caravan;
+      let requestedQuestId: string | undefined;
+      let requestedQuestType: WorldQuestType | undefined;
+      let requestedColonistCount: number | undefined;
+      let requestedAnimalIds: string[] | undefined;
+      let requestedMealsPacked: number | undefined;
+      let requestedSilver = 0;
+      let requestedExtraCargoKg = 0;
+      let validCvPayload = false;
+
+      if (rawCv === true) {
+        validCvPayload = true;
+      } else if (isValidWorldQuestType(rawCv)) {
+        validCvPayload = true;
+        requestedQuestType = rawCv;
+      } else if (isPlainObject(rawCv)) {
+        const keysOk = Object.keys(rawCv).every(
+          k =>
+            k === 'questId' ||
+            k === 'questType' ||
+            k === 'colonistCount' ||
+            k === 'animalIds' ||
+            k === 'mealsPacked' ||
+            k === 'silver' ||
+            k === 'extraCargoKg',
+        );
+        const secretBlock = meta?.secrets?.[0];
+        const qidOk = rawCv.questId === undefined || isSafeCouncilString(rawCv.questId, 1, 32, secretBlock);
+        const qtOk = rawCv.questType === undefined || isValidWorldQuestType(rawCv.questType);
+        const ccOk =
+          rawCv.colonistCount === undefined ||
+          (typeof rawCv.colonistCount === 'number' &&
+            Number.isInteger(rawCv.colonistCount) &&
+            rawCv.colonistCount >= 1 &&
+            rawCv.colonistCount <= 8);
+        const aidsOk =
+          rawCv.animalIds === undefined ||
+          (Array.isArray(rawCv.animalIds) &&
+            rawCv.animalIds.length <= 6 &&
+            rawCv.animalIds.every(id => isSafeCouncilString(id, 1, 32, secretBlock)));
+        const mealsOk =
+          rawCv.mealsPacked === undefined ||
+          (typeof rawCv.mealsPacked === 'number' &&
+            Number.isInteger(rawCv.mealsPacked) &&
+            rawCv.mealsPacked >= 1 &&
+            rawCv.mealsPacked <= 200);
+        const silvOk =
+          rawCv.silver === undefined ||
+          (typeof rawCv.silver === 'number' &&
+            Number.isFinite(rawCv.silver) &&
+            rawCv.silver >= 0 &&
+            rawCv.silver <= 50000);
+        const extraKgOk =
+          rawCv.extraCargoKg === undefined ||
+          (typeof rawCv.extraCargoKg === 'number' &&
+            Number.isFinite(rawCv.extraCargoKg) &&
+            rawCv.extraCargoKg >= 0 &&
+            rawCv.extraCargoKg <= 2000);
+
+        if (keysOk && qidOk && qtOk && ccOk && aidsOk && mealsOk && silvOk && extraKgOk) {
+          validCvPayload = true;
+          if (typeof rawCv.questId === 'string') requestedQuestId = rawCv.questId.trim();
+          if (isValidWorldQuestType(rawCv.questType)) requestedQuestType = rawCv.questType;
+          if (typeof rawCv.colonistCount === 'number') requestedColonistCount = Math.floor(rawCv.colonistCount);
+          if (Array.isArray(rawCv.animalIds)) {
+            requestedAnimalIds = rawCv.animalIds.map(id => String(id).trim());
+          }
+          if (typeof rawCv.mealsPacked === 'number') requestedMealsPacked = Math.floor(rawCv.mealsPacked);
+          if (typeof rawCv.silver === 'number') requestedSilver = Math.floor(rawCv.silver);
+          if (typeof rawCv.extraCargoKg === 'number') {
+            requestedExtraCargoKg = Math.round(rawCv.extraCargoKg * 100) / 100;
+          }
+        }
+      }
+
+      if (!validCvPayload) {
+        rejected.push('Invalid World Quest Caravan payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_DISPATCH_CARAVAN_MIN_DAY) {
+          rejected.push(
+            `World Quest Caravan directives unlock on Day ${LEADER_DISPATCH_CARAVAN_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const activeHomeRaid = Boolean(
+            s.defense ||
+              s.pendingRaidNegotiation ||
+              s.pawns.some(p => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && p.faction === 'raider'),
+          );
+          if (activeHomeRaid) {
+            rejected.push('Cannot dispatch a world quest caravan while the colony is under active raid.');
+          } else {
+            const agriRead = readWave63AgriReadOnly(s);
+            const localCrew63 = s.pawns.filter(local);
+            const capableAdults63 = localCrew63.filter(
+              p => !p.isYouth && (p.age ?? 18) >= 18 && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime,
+            );
+            const activeCaravans63 = agriRead.persisted
+              ? agriRead.state.caravans.filter(
+                  c => c.status === 'outbound' || c.status === 'at_site' || c.status === 'returning',
+                )
+              : [];
+
+            if (!agriRead.persisted) {
+              rejected.push('No active frontier world quest ledger is available for caravan dispatch.');
+            } else if (activeCaravans63.length >= MAX_ACTIVE_CARAVANS) {
+              rejected.push(`Maximum active world caravans reached (${MAX_ACTIVE_CARAVANS}).`);
+            } else if (capableAdults63.length < 2) {
+              rejected.push('Dispatching a caravan requires at least 2 capable adults so the camp stays guarded.');
+            } else {
+              const colCount =
+                requestedColonistCount ?? Math.min(2, Math.max(1, capableAdults63.length - 1));
+              if (colCount < 1 || colCount > capableAdults63.length - 1) {
+                rejected.push(
+                  `Cannot send ${colCount} settlers on caravan while keeping at least 1 capable adult defending camp.`,
+                );
+              } else {
+                const openQuests = agriRead.state.quests
+                  .filter(q => {
+                    if (q.status !== 'available' || q.expiresOnDay < currentDay) return false;
+                    if (requestedQuestId && q.id !== requestedQuestId) return false;
+                    if (requestedQuestType && q.questType !== requestedQuestType) return false;
+                    return true;
+                  })
+                  .sort((a, b) => a.expiresOnDay - b.expiresOnDay || a.id.localeCompare(b.id));
+
+                if (openQuests.length === 0) {
+                  rejected.push('No matching available timed world quest is open for caravan dispatch.');
+                } else {
+                  const targetQuest: WorldQuest = openQuests[0];
+                  // Resolve pack animals
+                  let selectedAnimals: ColonyAnimal[] = [];
+                  let animalSelectionErr: string | undefined;
+                  if (requestedAnimalIds !== undefined) {
+                    const seenIds = new Set<string>();
+                    for (const aid of requestedAnimalIds) {
+                      if (seenIds.has(aid)) continue;
+                      seenIds.add(aid);
+                      const found = agriRead.state.animals.find(a => a.id === aid);
+                      if (!found || found.healthPct <= 0) {
+                        animalSelectionErr = 'Requested caravan pack animal was not found in colony herd.';
+                        break;
+                      }
+                      if (found.onCaravanId !== null) {
+                        animalSelectionErr = `${sanitizeCouncilText(found.name.replace(/_/g, ' '), 18, meta?.secrets) || 'Pack animal'} is already away on another caravan.`;
+                        break;
+                      }
+                      selectedAnimals.push(found);
+                    }
+                  } else {
+                    selectedAnimals = agriRead.state.animals
+                      .filter(
+                        a =>
+                          a.onCaravanId === null &&
+                          a.healthPct >= 50 &&
+                          (a.speciesId === 'horse' || a.speciesId === 'muffalo'),
+                      )
+                      .sort((a, b) => {
+                        const aH = a.speciesId === 'horse' ? 1 : 0;
+                        const bH = b.speciesId === 'horse' ? 1 : 0;
+                        if (bH !== aH) return bH - aH;
+                        return b.healthPct - a.healthPct || a.id.localeCompare(b.id);
+                      })
+                      .slice(0, 2);
+                  }
+
+                  if (animalSelectionErr) {
+                    rejected.push(animalSelectionErr);
+                  } else {
+                    const mealBefore = Number(s.resources.meal ?? 0);
+                    const silverBefore = Number(s.resources.silver ?? 0);
+                    const rawFoodBefore = Number(s.resources.raw_food ?? 0);
+                    const medBefore = Number(s.resources.medicine ?? 0);
+                    const clothBefore = s.wardrobe?.cloth ?? 0;
+                    const haveMeal = Math.max(0, Math.floor(mealBefore));
+                    const haveSilver = Math.max(0, Math.floor(silverBefore));
+                    const haveRawFood = Math.max(0, Math.floor(rawFoodBefore));
+                    const haveMed = Math.max(0, Math.floor(medBefore));
+                    const haveCloth = Math.max(0, Math.floor(clothBefore));
+
+                    const speedBonusPct = selectedAnimals.reduce((sum, a, idx) => {
+                      if (idx >= colCount) return sum;
+                      return sum + ANIMAL_SPECIES_CATALOG[a.speciesId].caravanSpeedBonusPct / colCount;
+                    }, 0);
+                    const estTilesPerDay = BASE_CARAVAN_TILES_PER_DAY * (1 + speedBonusPct / 100);
+                    const estOneWayDays = Math.max(1, Math.ceil(targetQuest.distanceTiles / estTilesPerDay));
+
+                    const maxSpendableMeals = Math.max(
+                      0,
+                      haveMeal - LEADER_DISPATCH_CARAVAN_MIN_HOME_MEAL_RESERVE,
+                    );
+                    const mealsToPack =
+                      requestedMealsPacked !== undefined
+                        ? requestedMealsPacked
+                        : Math.min(
+                            Math.max(
+                              LEADER_DISPATCH_CARAVAN_DEFAULT_MIN_MEALS,
+                              Math.min(20, Math.ceil(colCount * COLONIST_MEALS_PER_DAY * estOneWayDays * 1.15)),
+                            ),
+                            maxSpendableMeals,
+                          );
+
+                    // Resolve trade_request goods if required
+                    let cargoGoodId: TradeGoodId | null = null;
+                    let cargoGoodQty = 0;
+                    let cargoSource: 'none' | 'agri_stockpile' | 'raw_food' | 'medicine' | 'cloth' = 'none';
+                    let tradeGoodsShortfall: string | undefined;
+
+                    if (
+                      targetQuest.questType === 'trade_request' &&
+                      targetQuest.requiredGoodId &&
+                      targetQuest.requiredGoodQty > 0
+                    ) {
+                      const gid = targetQuest.requiredGoodId;
+                      const qty = targetQuest.requiredGoodQty;
+                      if ((agriRead.state.stockpile[gid] ?? 0) >= qty) {
+                        cargoGoodId = gid;
+                        cargoGoodQty = qty;
+                        cargoSource = 'agri_stockpile';
+                      } else if (gid === 'food' && haveRawFood >= qty) {
+                        cargoGoodId = gid;
+                        cargoGoodQty = qty;
+                        cargoSource = 'raw_food';
+                      } else if (gid === 'herbal_medicine' && haveMed >= qty) {
+                        cargoGoodId = gid;
+                        cargoGoodQty = qty;
+                        cargoSource = 'medicine';
+                      } else if (gid === 'devilstrand_cloth' && haveCloth >= qty) {
+                        cargoGoodId = gid;
+                        cargoGoodQty = qty;
+                        cargoSource = 'cloth';
+                      } else {
+                        tradeGoodsShortfall = `Colony lacks ${qty} ${TRADE_GOOD_CATALOG[gid].label} for this Trade Request caravan.`;
+                      }
+                    }
+
+                    if (mealsToPack < LEADER_DISPATCH_CARAVAN_MIN_MEALS) {
+                      rejected.push(
+                        `World caravan requires at least ${LEADER_DISPATCH_CARAVAN_MIN_MEALS} real trail Meals while preserving ${LEADER_DISPATCH_CARAVAN_MIN_HOME_MEAL_RESERVE} Meals at home.`,
+                      );
+                    } else if (haveMeal < mealsToPack + LEADER_DISPATCH_CARAVAN_MIN_HOME_MEAL_RESERVE) {
+                      rejected.push(
+                        `Insufficient Meals for caravan (need ${mealsToPack} trail Meals plus ${LEADER_DISPATCH_CARAVAN_MIN_HOME_MEAL_RESERVE} home reserve, have ${haveMeal}).`,
+                      );
+                    } else if (haveSilver < requestedSilver) {
+                      rejected.push(
+                        `Insufficient Silver for caravan stipend (need ${requestedSilver} Silver, have ${haveSilver}).`,
+                      );
+                    } else if (tradeGoodsShortfall) {
+                      rejected.push(tradeGoodsShortfall);
+                    } else {
+                      const maxCarryKg = computeCaravanCarryCapacityKg(colCount, selectedAnimals);
+                      const silverKg = Math.round(requestedSilver * SILVER_WEIGHT_KG * 100) / 100;
+                      const cargoGoodKg =
+                        cargoGoodId && cargoGoodQty > 0
+                          ? cargoGoodQty * TRADE_GOOD_CATALOG[cargoGoodId].weightKg
+                          : 0;
+                      const combinedExtraKg = Math.round((silverKg + requestedExtraCargoKg) * 100) / 100;
+                      const totalCargoKg =
+                        Math.round((mealsToPack * MEAL_WEIGHT_KG + cargoGoodKg + combinedExtraKg) * 100) / 100;
+
+                      if (totalCargoKg > maxCarryKg) {
+                        rejected.push(
+                          `Caravan cargo (${totalCargoKg} kg) exceeds pack-animal and settler capacity (${maxCarryKg} kg).`,
+                        );
+                      } else {
+                        const rankedSettlers = [...capableAdults63].sort((a, b) => {
+                          const aP = (a.skills.shooting ?? 0) + (a.skills.melee ?? 0) + resolveAdviserSocialSkill(a);
+                          const bP = (b.skills.shooting ?? 0) + (b.skills.melee ?? 0) + resolveAdviserSocialSkill(b);
+                          if (bP !== aP) return bP - aP;
+                          return a.id.localeCompare(b.id);
+                        });
+                        const party = rankedSettlers.slice(0, colCount);
+                        const colonistCombatPower = Math.max(
+                          25,
+                          Math.round(
+                            party.reduce((sum, p) => {
+                              const cs = Math.max(p.skills.shooting ?? 0, p.skills.melee ?? 0);
+                              const wb =
+                                p.weapon === 'charge_rifle'
+                                  ? 24
+                                  : p.weapon === 'rifle' || p.weapon === 'smg'
+                                    ? 18
+                                    : p.weapon === 'pistol' || p.weapon === 'bow'
+                                      ? 10
+                                      : 4;
+                              return sum + 28 + cs * 3.5 + wb;
+                            }, 0),
+                          ),
+                        );
+                        const socialSkill = party.reduce((mx, p) => Math.max(mx, resolveAdviserSocialSkill(p)), 4);
+                        const breachSkill = party.reduce(
+                          (mx, p) => Math.max(mx, Math.floor(p.skills.intellectual ?? p.skills.construction ?? 4)),
+                          4,
+                        );
+                        const plantsSkill = party.reduce(
+                          (mx, p) => Math.max(mx, Math.floor(p.skills.growing ?? 4)),
+                          4,
+                        );
+
+                        const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+                        const prevLivingExisted = Boolean(aug.livingExpansion);
+                        const prevAgriEntry = aug.livingExpansion?.rimworldAgri;
+
+                        const rollbackCaravan = () => {
+                          s.resources.meal = mealBefore;
+                          s.resources.silver = silverBefore;
+                          s.resources.raw_food = rawFoodBefore;
+                          s.resources.medicine = medBefore;
+                          if (s.wardrobe) s.wardrobe.cloth = clothBefore;
+                          try {
+                            if (prevLivingExisted && aug.livingExpansion) {
+                              if (prevAgriEntry === undefined) {
+                                if ('rimworldAgri' in aug.livingExpansion) delete aug.livingExpansion.rimworldAgri;
+                              } else if (aug.livingExpansion.rimworldAgri !== prevAgriEntry) {
+                                aug.livingExpansion.rimworldAgri = prevAgriEntry;
+                              }
+                            } else if (
+                              !prevLivingExisted &&
+                              aug.livingExpansion &&
+                              Object.keys(aug.livingExpansion).length <= 1
+                            ) {
+                              delete aug.livingExpansion;
+                            }
+                          } catch {
+                            // Persisted slot already failed to mutate; all resources restored above.
+                          }
+                        };
+
+                        try {
+                          const workingAgri: AgriTamingCaravanState = {
+                            ...agriRead.state,
+                            day: Math.max(agriRead.state.day, currentDay),
+                            caravans: agriRead.state.caravans.filter(
+                              c => c.status === 'outbound' || c.status === 'at_site' || c.status === 'returning',
+                            ),
+                          };
+                          let caravanSuffix =
+                            (workingAgri.caravans.length + workingAgri.totalCaravansCompleted + workingAgri.seq + 1) % 999;
+                          let caravanId = `lcv-d${currentDay}-${caravanSuffix}`;
+                          while (workingAgri.caravans.some(c => c.id === caravanId)) {
+                            caravanSuffix = (caravanSuffix + 1) % 999;
+                            caravanId = `lcv-d${currentDay}-${caravanSuffix}`;
+                          }
+                          const questTitleClean =
+                            sanitizeCouncilText(targetQuest.title.replace(/_/g, ' '), 22, meta?.secrets) ||
+                            WORLD_QUEST_CATALOG[targetQuest.questType].label;
+                          const biomeForage =
+                            s.biome === 'temperate' ? 0.55 : s.biome === 'desert' ? 0.25 : s.biome === 'tundra' ? 0.20 : 0.45;
+
+                          const dispRes = dispatchWorldCaravan(workingAgri, {
+                            id: caravanId,
+                            name: `${questTitleClean.slice(0, 14)} Convoy`,
+                            questId: targetQuest.id,
+                            colonistCount: colCount,
+                            colonistCombatPower,
+                            socialSkill,
+                            breachSkill,
+                            plantsSkill,
+                            animalIds: selectedAnimals.map(a => a.id),
+                            mealsPacked: mealsToPack,
+                            cargoGoodId,
+                            cargoGoodQty,
+                            extraCargoKg: combinedExtraKg,
+                            biomeForageEfficiency: biomeForage,
+                            useColonyStockpile: false,
+                          });
+
+                          if (!dispRes.result.ok) {
+                            rollbackCaravan();
+                            rejected.push(
+                              sanitizeCouncilText(dispRes.result.summary.replace(/_/g, ' '), 110, meta?.secrets) ||
+                                'World quest caravan dispatch rejected.',
+                            );
+                          } else {
+                            s.resources.meal = Math.max(
+                              0,
+                              Math.round((mealBefore - mealsToPack) * 100) / 100,
+                            );
+                            if (requestedSilver > 0) {
+                              s.resources.silver = Math.max(
+                                0,
+                                Math.round((silverBefore - requestedSilver) * 100) / 100,
+                              );
+                            }
+                            if (cargoGoodId && cargoGoodQty > 0) {
+                              if (cargoSource === 'agri_stockpile') {
+                                dispRes.state.stockpile[cargoGoodId] = Math.max(
+                                  0,
+                                  dispRes.state.stockpile[cargoGoodId] - cargoGoodQty,
+                                );
+                              } else if (cargoSource === 'raw_food') {
+                                s.resources.raw_food = Math.max(
+                                  0,
+                                  Math.round((rawFoodBefore - cargoGoodQty) * 100) / 100,
+                                );
+                              } else if (cargoSource === 'medicine') {
+                                s.resources.medicine = Math.max(
+                                  0,
+                                  Math.round((medBefore - cargoGoodQty) * 100) / 100,
+                                );
+                              } else if (cargoSource === 'cloth' && s.wardrobe) {
+                                s.wardrobe.cloth = Math.max(0, clothBefore - cargoGoodQty);
+                              }
+                            }
+
+                            dispRes.state.day = Math.max(dispRes.state.day, currentDay);
+                            persistWave63AgriCompact(s, dispRes.state, agriRead.bridgeMeta);
+
+                            const qLabel = WORLD_QUEST_CATALOG[targetQuest.questType].label;
+                            const silverSuffix = requestedSilver > 0 ? `, -${requestedSilver} Silver` : '';
+                            const packSuffix =
+                              selectedAnimals.length > 0
+                                ? `, ${selectedAnimals.length} pack beast${selectedAnimals.length === 1 ? '' : 's'}`
+                                : '';
+                            const label = `Dispatched ${qLabel} caravan to ${questTitleClean} (${colCount} settlers${packSuffix}, ${dispRes.result.totalCargoKg}/${dispRes.result.maxCarryCapacityKg} kg, -${mealsToPack} Meals${silverSuffix})`;
+                            questCaravanDispatched = label;
+                            next.lastQuestCaravanOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                            applied.push(`World Caravan: ${label}`);
+                            changed = true;
+                            emitLeaderOrder(
+                              `council-quest-caravan-${targetQuest.id.replace(/_/g, '-')}-d${currentDay}`,
+                              `Leader World Caravan: ${qLabel}`,
+                              `Caravan departed for ${questTitleClean} (${dispRes.result.totalCargoKg}/${dispRes.result.maxCarryCapacityKg} kg)!`,
+                              label,
+                            );
+                          }
+                        } catch {
+                          rollbackCaravan();
+                          rejected.push('World quest caravan dispatch failed and was atomically rolled back.');
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -11664,6 +12956,9 @@ export function applyCivDirectives(
     ...(diseaseOutbreakTended ? { diseaseOutbreakTended } : {}),
     ...(bionicImplantCommissioned ? { bionicImplantCommissioned } : {}),
     ...(joyVarietyDriveLaunched ? { joyVarietyDriveLaunched } : {}),
+    ...(cropBlightQuarantined ? { cropBlightQuarantined } : {}),
+    ...(colonyAnimalTrained ? { colonyAnimalTrained } : {}),
+    ...(questCaravanDispatched ? { questCaravanDispatched } : {}),
   };
 }
 
@@ -12501,6 +13796,9 @@ export function adviserContext(s: GameState): CivilizationContext {
   // 22. Wave 62 Medical/Quality & Mood/Rooms Telemetry (strictly read-only, omitted Day 1-7 or when all zero, zero PII)
   const w62MedMood = readWave62MedMoodTelemetryReadOnly(s);
 
+  // 23. Wave 63 Agriculture, Animal Taming & World Caravans Telemetry (strictly read-only, omitted Day 1-7 or when all zero/clear, zero PII)
+  const w63AgriCaravan = readWave63AgriCaravanTelemetryReadOnly(s);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -12591,6 +13889,7 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(w53Geopolitics ? { geopolitics: w53Geopolitics } : {}),
     ...(w53Festival ? { festival: w53Festival } : {}),
     ...(w62MedMood ? { medMood: w62MedMood } : {}),
+    ...(w63AgriCaravan ? { agriCaravan: w63AgriCaravan } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -12661,7 +13960,8 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.expansion) ||
     Boolean(brief.civ.geopolitics) ||
     Boolean(brief.civ.festival) ||
-    Boolean(brief.civ.medMood)
+    Boolean(brief.civ.medMood) ||
+    Boolean(brief.civ.agriCaravan)
       ? 1650
       : 1600;
 
@@ -13218,6 +14518,9 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     }
     if (JSON.stringify(brief).length > budget && brief.civ.medMood !== undefined) {
       delete brief.civ.medMood;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.agriCaravan !== undefined) {
+      delete brief.civ.agriCaravan;
     }
   }
 
@@ -13777,6 +15080,51 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     }
   }
 
+  const rawAgriCaravan = civ.agriCaravan;
+  let safeAgriCaravan: CivAgriCaravanSnapshot | undefined;
+  if (rawAgriCaravan && typeof rawAgriCaravan === 'object') {
+    const safeBlighted =
+      typeof rawAgriCaravan.blighted === 'number' && Number.isFinite(rawAgriCaravan.blighted)
+        ? bounded(rawAgriCaravan.blighted, MAX_CROP_PLOTS, 0)
+        : 0;
+    const safeHazard: ClimateHazardId | null = isValidClimateHazardId(rawAgriCaravan.hazard)
+      ? rawAgriCaravan.hazard
+      : null;
+    const safeTamed =
+      typeof rawAgriCaravan.tamed === 'number' && Number.isFinite(rawAgriCaravan.tamed)
+        ? bounded(rawAgriCaravan.tamed, MAX_COLONY_ANIMALS, 0)
+        : 0;
+    const safeBonded =
+      typeof rawAgriCaravan.bonded === 'number' && Number.isFinite(rawAgriCaravan.bonded)
+        ? bounded(rawAgriCaravan.bonded, MAX_COLONY_ANIMALS, 0)
+        : 0;
+    const safeCaravans =
+      typeof rawAgriCaravan.caravans === 'number' && Number.isFinite(rawAgriCaravan.caravans)
+        ? bounded(rawAgriCaravan.caravans, MAX_ACTIVE_CARAVANS, 0)
+        : 0;
+    const safeQuests =
+      typeof rawAgriCaravan.quests === 'number' && Number.isFinite(rawAgriCaravan.quests)
+        ? bounded(rawAgriCaravan.quests, MAX_WORLD_QUESTS, 0)
+        : 0;
+    if (
+      safeBlighted > 0 ||
+      safeHazard !== null ||
+      safeTamed > 0 ||
+      safeBonded > 0 ||
+      safeCaravans > 0 ||
+      safeQuests > 0
+    ) {
+      safeAgriCaravan = {
+        blighted: safeBlighted,
+        hazard: safeHazard,
+        tamed: safeTamed,
+        bonded: safeBonded,
+        caravans: safeCaravans,
+        quests: safeQuests,
+      };
+    }
+  }
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -13921,6 +15269,7 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeGeopolitics ? { geopolitics: safeGeopolitics } : {}),
     ...(safeTownFestival ? { festival: safeTownFestival } : {}),
     ...(safeMedMood ? { medMood: safeMedMood } : {}),
+    ...(safeAgriCaravan ? { agriCaravan: safeAgriCaravan } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -14046,6 +15395,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'tend_disease_outbreak',
   'commission_bionic_implant',
   'launch_joy_variety_drive',
+  'quarantine_crop_blight',
+  'train_colony_animal',
+  'dispatch_quest_caravan',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -15391,6 +16743,140 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 63 strictly validated Leader-only Crop Blight Quarantine, Animal Training & World Quest Caravan directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.quarantine_crop_blight !== undefined && parsed.quarantine_crop_blight !== null) {
+    const qcb = parsed.quarantine_crop_blight;
+    if (qcb === true) {
+      directives.quarantine_crop_blight = true;
+      hasAny = true;
+    } else if (isValidCropId(qcb)) {
+      directives.quarantine_crop_blight = qcb;
+      hasAny = true;
+    } else if (isPlainObject(qcb)) {
+      const validKeysOnly = Object.keys(qcb).every(
+        k => k === 'plotId' || k === 'cropId' || k === 'allBlighted',
+      );
+      const validPid = qcb.plotId === undefined || isSafeCouncilString(qcb.plotId, 1, 32, secretToBlock);
+      const validCid = qcb.cropId === undefined || isValidCropId(qcb.cropId);
+      const validAll = qcb.allBlighted === undefined || typeof qcb.allBlighted === 'boolean';
+      if (validKeysOnly && validPid && validCid && validAll) {
+        directives.quarantine_crop_blight = {
+          ...(typeof qcb.plotId === 'string' ? { plotId: qcb.plotId.trim() } : {}),
+          ...(isValidCropId(qcb.cropId) ? { cropId: qcb.cropId } : {}),
+          ...(typeof qcb.allBlighted === 'boolean' ? { allBlighted: qcb.allBlighted } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.train_colony_animal !== undefined && parsed.train_colony_animal !== null) {
+    const tca = parsed.train_colony_animal;
+    if (tca === true) {
+      directives.train_colony_animal = true;
+      hasAny = true;
+    } else if (isValidAnimalTrainingSkill(tca)) {
+      directives.train_colony_animal = tca;
+      hasAny = true;
+    } else if (isValidAnimalSpeciesId(tca)) {
+      directives.train_colony_animal = tca;
+      hasAny = true;
+    } else if (isPlainObject(tca)) {
+      const validKeysOnly = Object.keys(tca).every(
+        k =>
+          k === 'animalId' ||
+          k === 'animalName' ||
+          k === 'speciesId' ||
+          k === 'skill' ||
+          k === 'handlerName',
+      );
+      const validAid = tca.animalId === undefined || isSafeCouncilString(tca.animalId, 1, 32, secretToBlock);
+      const validAname =
+        tca.animalName === undefined || isSafeCouncilString(tca.animalName, 1, 32, secretToBlock);
+      const validSp = tca.speciesId === undefined || isValidAnimalSpeciesId(tca.speciesId);
+      const validSk = tca.skill === undefined || isValidAnimalTrainingSkill(tca.skill);
+      const validHname =
+        tca.handlerName === undefined || isSafeCouncilString(tca.handlerName, 1, 32, secretToBlock);
+      if (validKeysOnly && validAid && validAname && validSp && validSk && validHname) {
+        directives.train_colony_animal = {
+          ...(typeof tca.animalId === 'string' ? { animalId: tca.animalId.trim() } : {}),
+          ...(typeof tca.animalName === 'string' ? { animalName: tca.animalName.trim() } : {}),
+          ...(isValidAnimalSpeciesId(tca.speciesId) ? { speciesId: tca.speciesId } : {}),
+          ...(isValidAnimalTrainingSkill(tca.skill) ? { skill: tca.skill } : {}),
+          ...(typeof tca.handlerName === 'string' ? { handlerName: tca.handlerName.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.dispatch_quest_caravan !== undefined && parsed.dispatch_quest_caravan !== null) {
+    const dqc = parsed.dispatch_quest_caravan;
+    if (dqc === true) {
+      directives.dispatch_quest_caravan = true;
+      hasAny = true;
+    } else if (isValidWorldQuestType(dqc)) {
+      directives.dispatch_quest_caravan = dqc;
+      hasAny = true;
+    } else if (isPlainObject(dqc)) {
+      const validKeysOnly = Object.keys(dqc).every(
+        k =>
+          k === 'questId' ||
+          k === 'questType' ||
+          k === 'colonistCount' ||
+          k === 'animalIds' ||
+          k === 'mealsPacked' ||
+          k === 'silver' ||
+          k === 'extraCargoKg',
+      );
+      const validQid = dqc.questId === undefined || isSafeCouncilString(dqc.questId, 1, 32, secretToBlock);
+      const validQt = dqc.questType === undefined || isValidWorldQuestType(dqc.questType);
+      const validCc =
+        dqc.colonistCount === undefined ||
+        (typeof dqc.colonistCount === 'number' &&
+          Number.isInteger(dqc.colonistCount) &&
+          dqc.colonistCount >= 1 &&
+          dqc.colonistCount <= 8);
+      const validAids =
+        dqc.animalIds === undefined ||
+        (Array.isArray(dqc.animalIds) &&
+          dqc.animalIds.length <= 6 &&
+          dqc.animalIds.every(id => isSafeCouncilString(id, 1, 32, secretToBlock)));
+      const validMeals =
+        dqc.mealsPacked === undefined ||
+        (typeof dqc.mealsPacked === 'number' &&
+          Number.isInteger(dqc.mealsPacked) &&
+          dqc.mealsPacked >= 1 &&
+          dqc.mealsPacked <= 200);
+      const validSilv =
+        dqc.silver === undefined ||
+        (typeof dqc.silver === 'number' &&
+          Number.isFinite(dqc.silver) &&
+          dqc.silver >= 0 &&
+          dqc.silver <= 50000);
+      const validExtraKg =
+        dqc.extraCargoKg === undefined ||
+        (typeof dqc.extraCargoKg === 'number' &&
+          Number.isFinite(dqc.extraCargoKg) &&
+          dqc.extraCargoKg >= 0 &&
+          dqc.extraCargoKg <= 2000);
+      if (validKeysOnly && validQid && validQt && validCc && validAids && validMeals && validSilv && validExtraKg) {
+        directives.dispatch_quest_caravan = {
+          ...(typeof dqc.questId === 'string' ? { questId: dqc.questId.trim() } : {}),
+          ...(isValidWorldQuestType(dqc.questType) ? { questType: dqc.questType } : {}),
+          ...(typeof dqc.colonistCount === 'number' ? { colonistCount: Math.floor(dqc.colonistCount) } : {}),
+          ...(Array.isArray(dqc.animalIds) ? { animalIds: dqc.animalIds.map(id => String(id).trim()) } : {}),
+          ...(typeof dqc.mealsPacked === 'number' ? { mealsPacked: Math.floor(dqc.mealsPacked) } : {}),
+          ...(typeof dqc.silver === 'number' ? { silver: Math.floor(dqc.silver) } : {}),
+          ...(typeof dqc.extraCargoKg === 'number'
+            ? { extraCargoKg: Math.round(dqc.extraCargoKg * 100) / 100 }
+            : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -15582,6 +17068,9 @@ export async function requestCouncilAdvice(
     '"tend_disease_outbreak":true (or DiseaseId on Day>=8 when civ.medMood.diseases>0 & medicine>=1; spends 1 real Medicine with best doctor & Hospital boost), ' +
     '"commission_bionic_implant":{"implantId":"bionic_heart|bionic_spine|bionic_eyes|bionic_arm|bionic_leg|archotech_neural_core","colonistName":"<name>"} (Day>=12 with Hospital Bed & doctor>=6; spends exact real Steel/Components/Medicine/Silver), ' +
     '"launch_joy_variety_drive":true (or JoyKind on Day>=8 with silver>=35, meal>=10; spends 35 Silver & 4 Meals to rotate venues, reduce boredom tolerance & calm Minor break risk), ' +
+    '"quarantine_crop_blight":true (or CropId on Day>=8 when civ.agriCaravan.blighted>0; cuts infected crop tiles immediately with 0 free harvest to halt +18%/day blight spread), ' +
+    '"train_colony_animal":{"animalName":"<name>","skill":"obedience|release_attack|rescue|haul"} (or true on Day>=8; spends real Raw Food to train tamed colony animals & halt wildness decay), ' +
+    '"dispatch_quest_caravan":{"questType":"item_stash|peace_talks|trade_request|prisoner_rescue|bandit_camp|ancient_vault","mealsPacked":10,"silver":20} (or true on Day>=10; spends real trail Meals & optional Silver enforcing real pack-animal kg carry cap), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

@@ -325,6 +325,10 @@ import { runWave62LiveMedMoodBridgeTests } from './wave62LiveMedMoodBridge.test'
 import { runWave62UiMedMoodQualTests } from './wave62UiMedMoodQual.test';
 import { runWave62AutoLlmMedMoodTests } from './wave62AutoLlmMedMood.test';
 import { runWave62RimworldAgriTamingTests } from './wave62RimworldAgriTaming.test';
+import { runWave63LiveAgriCaravanBridgeTests } from './wave63LiveAgriCaravanBridge.test';
+import { runWave63UiAgriCaravansTests } from './wave63UiAgriCaravans.test';
+import { runWave63AutoLlmAgriCaravanTests } from './wave63AutoLlmAgriCaravan.test';
+import { runWave63RendererAgriCaravanFxTests } from './wave63RendererAgriCaravanFx.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6238,6 +6242,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 373 (Wave 62 Mobile Clinic/Disease/Bionics/Joy/Mental/Inspirations UI in CharacterProfileModal & Room Impressiveness/Quality Card in TileContextCard — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave62UiMedMoodQualTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 374 (Wave 62 Autopilot Outbreak Tending, Inspired Masterwork Crafting, Bionic Surgery & Leader LLM Medical/Mood Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave62AutoLlmMedMoodTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 375 (Wave 62 Deep RimWorld Soil Fertility, Crop Blight, Toxic Fallout/Volcanic Winter, 4-Tier Animal Training/Bonding & Pack-Animal World Caravans/Quests Core — <2.5KB Save)',fn:async()=>{const r=await runWave62RimworldAgriTamingTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 376 (Wave 63 Live RimWorld Soil Fertility, Crop Blight, Prolonged Hazards, Animal Training/Bonding & Pack-Animal Caravans/6 Quests Bridge + <9.6KB Diet — 30Hz===60Hz & <115KB Save)',fn:async()=>{const r=await runWave63LiveAgriCaravanBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 377 (Wave 63 Mobile Pack-Animal World Caravans/6 Quests UI in WorldModal & Soil Fertility/Crop Blight/4-Tier Animal Training UI in CivicDynastyTab — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave63UiAgriCaravansTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 378 (Wave 63 Autopilot Crop Blight Quarantine, Animal Training & Autonomous Pack-Animal Quest Caravans + Leader LLM Agri Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave63AutoLlmAgriCaravanTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 379 (Wave 63 2.5D Volumetric Crop Blight Spores, Climate Hazard Atmospheres, Trained Companion Pack-Saddles/Collars & Pack-Animal Caravan Silhouettes in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave63RendererAgriCaravanFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

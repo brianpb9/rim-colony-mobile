@@ -19,6 +19,12 @@ import {
 } from './engine';
 import { isColonyFestivalDay } from './social/civicPolitics16';
 import type { AnimalPen, AnimalRecord, AnimalSpecies } from './ai/animalHusbandry';
+import type {
+  AnimalSpeciesId as Wave63AnimalSpeciesId,
+  CaravanStatus as Wave63CaravanStatus,
+  ClimateHazardId as Wave63ClimateHazardId,
+  CropId as Wave63CropId,
+} from './systems/rimworldAgriTamingCaravans';
 import { ActiveTool, FirstLightState, GameState, HelmetItem, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
@@ -10256,6 +10262,18 @@ export function renderGame(
 
   // Wave 61: Passive 2.5D Volumetric Medical Immunity Arcs, Masterwork/Legendary & Inspiration Auras, and Multiverse Rift Beacon + Sky Constellation Crest (0 draw calls on Day 1 empty worlds)
   drawLiveWave61MedQualMultiverseFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
+  // Wave 63: Passive 2.5D Volumetric Crop Blight Spores, Prolonged Climate Hazard Atmospheres,
+  // Trained Companion Animal Pack Saddles / Training Collars / Bond Hearts & Pack-Animal World
+  // Caravan Trail Silhouettes (0 draw calls when livingExpansion.rimworldAgri is absent or inactive)
+  drawLiveWave63AgriCaravanFx(
     ctx,
     state,
     { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
@@ -44888,4 +44906,2015 @@ export function drawLiveWave61MedQualMultiverseFx(
     }
   }
 }
+
+// ============================================================================
+// Wave 63 Track 4: 2.5D Volumetric Agriculture, Climate Hazards, Trained
+// Companion Animals & Pack-Animal World Caravan FX Pack
+//
+// Strictly pure, deterministic (zero non-seeded RNG), zero NaN/Infinity,
+// strictly balanced ctx.save()/ctx.restore(), zero state mutation, Day-1
+// zero-op (0 draw calls when livingExpansion.rimworldAgri is absent/inactive),
+// full camera frustum culling, lowPerf & reducedMotion aware, Suite 203 &
+// Suite 371 hex-safe, zero bridge imports.
+// ============================================================================
+
+const WAVE63_CROP_IDS: readonly Wave63CropId[] = [
+  'rice',
+  'potato',
+  'corn',
+  'healroot',
+  'devilstrand',
+] as const;
+
+const WAVE63_CLIMATE_HAZARD_IDS: readonly Wave63ClimateHazardId[] = [
+  'toxic_fallout',
+  'volcanic_winter',
+  'cold_snap',
+  'heat_wave',
+] as const;
+
+const WAVE63_ANIMAL_SPECIES_IDS: readonly Wave63AnimalSpeciesId[] = [
+  'husky',
+  'muffalo',
+  'horse',
+  'warg',
+  'thrumbo',
+] as const;
+
+const WAVE63_CARAVAN_STATUSES: readonly Wave63CaravanStatus[] = [
+  'outbound',
+  'at_site',
+  'returning',
+  'returned',
+  'lost',
+] as const;
+
+export type Wave63ActiveCaravanStatus = 'outbound' | 'at_site' | 'returning';
+
+export interface Wave63CropBlightSporeOptions {
+  blightedPct?: number;
+  cropId?: Wave63CropId;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave63ClimateHazardAtmosphereOptions {
+  hazardId: Wave63ClimateHazardId;
+  remainingDays?: number;
+  timeSec?: number;
+  seedHash?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave63CompanionAnimalBadgeOptions {
+  speciesId: Wave63AnimalSpeciesId;
+  obedience?: number;
+  releaseAttack?: number;
+  rescue?: number;
+  haul?: number;
+  bonded?: boolean;
+  drawSilhouette?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave63PackCaravanTrailOptions {
+  status: Wave63ActiveCaravanStatus;
+  animalSpecies?: readonly Wave63AnimalSpeciesId[];
+  colonistCount?: number;
+  hasCargo?: boolean;
+  name?: string;
+  progressRatio?: number;
+  showLabel?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave63BlightedCropOverlay {
+  plotId: string;
+  cropId: Wave63CropId;
+  tileX: number;
+  tileY: number;
+  blightedPct: number;
+  phase: number;
+}
+
+export interface Wave63ClimateHazardOverlay {
+  hazardId: Wave63ClimateHazardId;
+  remainingDays: number;
+  seedHash: number;
+}
+
+export interface Wave63TrainedAnimalOverlay {
+  animalId: string;
+  speciesId: Wave63AnimalSpeciesId;
+  tileX: number;
+  tileY: number;
+  obedience: number;
+  releaseAttack: number;
+  rescue: number;
+  haul: number;
+  bonded: boolean;
+  drawSilhouette: boolean;
+  phase: number;
+}
+
+export interface Wave63ActiveCaravanOverlay {
+  caravanId: string;
+  name: string;
+  status: Wave63ActiveCaravanStatus;
+  animalSpecies: Wave63AnimalSpeciesId[];
+  colonistCount: number;
+  hasCargo: boolean;
+  progressRatio: number;
+  roadStartX: number;
+  roadEndX: number;
+  roadY: number;
+  phase: number;
+}
+
+export interface Wave63ResolvedAgriCaravanVisualState {
+  blightedCrops: Wave63BlightedCropOverlay[];
+  activeHazards: Wave63ClimateHazardOverlay[];
+  tamedAnimals: Wave63TrainedAnimalOverlay[];
+  activeCaravans: Wave63ActiveCaravanOverlay[];
+}
+
+function hashStringW63(s: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+function hashUnitW63(seed: number, saltA: number, saltB: number): number {
+  let x = ((seed ^ Math.imul(saltA + 1, 374761393) ^ Math.imul(saltB + 1, 668265263)) >>> 0);
+  x = Math.imul(x ^ (x >>> 13), 1274126177) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return (x & 0xffffff) / 0x1000000;
+}
+
+function clampW63(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function normalizeCropIdW63(raw: unknown): Wave63CropId {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return WAVE63_CROP_IDS[Math.floor(raw)] ?? 'rice';
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE63_CROP_IDS.length; i++) {
+      if (WAVE63_CROP_IDS[i] === clean) return WAVE63_CROP_IDS[i];
+    }
+  }
+  return 'rice';
+}
+
+function normalizeClimateHazardIdW63(raw: unknown): Wave63ClimateHazardId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE63_CLIMATE_HAZARD_IDS.length
+      ? WAVE63_CLIMATE_HAZARD_IDS[idx]
+      : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE63_CLIMATE_HAZARD_IDS.length; i++) {
+      if (WAVE63_CLIMATE_HAZARD_IDS[i] === clean) return WAVE63_CLIMATE_HAZARD_IDS[i];
+    }
+  }
+  return null;
+}
+
+function normalizeAnimalSpeciesIdW63(raw: unknown): Wave63AnimalSpeciesId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE63_ANIMAL_SPECIES_IDS.length
+      ? WAVE63_ANIMAL_SPECIES_IDS[idx]
+      : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE63_ANIMAL_SPECIES_IDS.length; i++) {
+      if (WAVE63_ANIMAL_SPECIES_IDS[i] === clean) return WAVE63_ANIMAL_SPECIES_IDS[i];
+    }
+  }
+  return null;
+}
+
+function normalizeActiveCaravanStatusW63(raw: unknown): Wave63ActiveCaravanStatus | null {
+  let status: Wave63CaravanStatus | null = null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    status = idx >= 0 && idx < WAVE63_CARAVAN_STATUSES.length ? WAVE63_CARAVAN_STATUSES[idx] : null;
+  } else if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE63_CARAVAN_STATUSES.length; i++) {
+      if (WAVE63_CARAVAN_STATUSES[i] === clean) {
+        status = WAVE63_CARAVAN_STATUSES[i];
+        break;
+      }
+    }
+  }
+  if (status === 'outbound' || status === 'at_site' || status === 'returning') {
+    return status;
+  }
+  return null;
+}
+
+function sanitizePlainLabelW63(raw: unknown, fallback: string, maxLen = 24): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw
+    .replace(/_/g, ' ')
+    .replace(/[^\x20-\x7e]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return fallback;
+  return cleaned.slice(0, maxLen);
+}
+
+/**
+ * Pure read-only payload unwrapper for `state.livingExpansion?.rimworldAgri`.
+ * Accepts direct objects (full runtime or compact save), JSON strings, or
+ * `{ p }` / `{ data }` / `{ state }` / `{ snapshot }` / `{ serialized }` wrappers.
+ */
+function unwrapAgriPayloadW63(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (
+      typeof obj.serialized === 'string' &&
+      obj.serialized.length >= 2 &&
+      obj.serialized.indexOf('{') >= 0
+    ) {
+      current = obj.serialized;
+      continue;
+    }
+    if (obj.state !== undefined && (typeof obj.state === 'object' || typeof obj.state === 'string')) {
+      current = obj.state;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    if (
+      obj.snapshot !== undefined &&
+      (typeof obj.snapshot === 'object' || typeof obj.snapshot === 'string')
+    ) {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Pure deterministic continuous world-tile position solver for Pack-Animal World
+ * Caravans moving smoothly along the colony's map-edge frontier road.
+ * Guarantees smooth continuous motion with strictly zero teleportation across frames.
+ */
+export function computeWave63CaravanTrailPosition(
+  roadStartX: number,
+  roadEndX: number,
+  roadY: number,
+  status: Wave63ActiveCaravanStatus,
+  progressRatio: number,
+  timeSec: number,
+  phaseOffset = 0,
+  reducedMotion = false
+): { tileX: number; tileY: number; facing: 1 | -1 } {
+  const sx = finiteOr(roadStartX, 14);
+  const ex = finiteOr(roadEndX, 26);
+  const ry = finiteOr(roadY, 26);
+  const span = Math.max(2, ex - sx);
+  const prog = clampW63(finiteOr(progressRatio, 0.25), 0, 1);
+  const t = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const phase = finiteOr(phaseOffset, 0);
+
+  let baseFrac: number;
+  let facing: 1 | -1;
+  let strideAmp: number;
+  let strideSpeed: number;
+
+  if (status === 'returning') {
+    baseFrac = 0.86 - prog * 0.7;
+    facing = -1;
+    strideAmp = 0.045;
+    strideSpeed = 0.34;
+  } else if (status === 'at_site') {
+    baseFrac = 0.85;
+    facing = 1;
+    strideAmp = 0.015;
+    strideSpeed = 0.26;
+  } else {
+    baseFrac = 0.14 + prog * 0.7;
+    facing = 1;
+    strideAmp = 0.045;
+    strideSpeed = 0.34;
+  }
+
+  const smoothDrift = reducedMotion ? 0 : Math.sin(t * strideSpeed + phase) * strideAmp;
+  const frac = clampW63(baseFrac + smoothDrift, 0.06, 0.94);
+  const bobY = reducedMotion ? 0 : Math.sin(t * 1.4 + phase) * 0.05;
+
+  return {
+    tileX: sx + frac * span,
+    tileY: ry + bobY,
+    facing,
+  };
+}
+
+/**
+ * 1. Volumetric 2.5D Crop Blight Spores rendered over affected colony crop beds:
+ *    - Subtle dark wilt rings on soil furrows
+ *    - Pulsing chartreuse-amber sickly spore motes rising cleanly above crop beds
+ *    - Tiny biohazard leaf crest so players immediately spot Crop Blight before
+ *      +18%/day spread ruins the harvest!
+ */
+export function drawCropBlightSpores25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave63CropBlightSporeOptions = {}
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const blightedPct = clampW63(finiteOr(Number(opts.blightedPct ?? 25), 25), 0, 100);
+  if (blightedPct <= 0.01) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW63(finiteOr(Number(opts.scale ?? 1), 1), 0.5, 2.5);
+  const severity = clampW63(blightedPct / 100, 0.14, 1.0);
+  const pulse = reducedMotion ? 1.0 : 0.88 + 0.12 * Math.sin(safeTime * 2.8 + phase);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // 1a. Subtle dark wilt rings hugging soil furrows
+  const ringRx = 10.5 + severity * 3.5;
+  const ringRy = 4.2 + severity * 1.5;
+  ctx.fillStyle = 'rgba(36, 46, 18, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(0, 5.5, ringRx, ringRy, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#4d5e24';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.ellipse(0, 5.5, ringRx, ringRy, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(101, 133, 28, 0.55)';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.ellipse(0, 5.2, ringRx * 0.62, ringRy * 0.6, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 1b. Volumetric chartreuse-amber blight haze (culled to flat glow in lowPerf)
+  if (!lowPerf) {
+    const hazeGrad = ctx.createRadialGradient(0, -1, 1.5, 0, -1, 14.5 * pulse);
+    hazeGrad.addColorStop(0, 'rgba(190, 242, 100, 0.30)');
+    hazeGrad.addColorStop(0.55, 'rgba(217, 119, 6, 0.15)');
+    hazeGrad.addColorStop(1, 'rgba(190, 242, 100, 0)');
+    ctx.fillStyle = hazeGrad;
+    ctx.beginPath();
+    ctx.arc(0, -1, 14.5 * pulse, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 1c. Pulsing chartreuse-amber sickly spore motes rising cleanly above affected crop bed
+  const moteCount = lowPerf ? 3 : 5;
+  for (let i = 0; i < moteCount; i++) {
+    const frac = reducedMotion
+      ? 0.16 + i * (0.7 / moteCount)
+      : (((safeTime * 0.36 + phase * 0.18 + i / moteCount) % 1) + 1) % 1;
+    const envelope = Math.sin(frac * Math.PI);
+    const sway = Math.sin(frac * Math.PI * 2 + phase + i * 1.45) * 5.2;
+    const baseOffX = (i - (moteCount - 1) * 0.5) * 3.1;
+    const mx = baseOffX + sway * 0.65;
+    const my = 4.2 - frac * (18.5 + severity * 5.5);
+    const r = (1.35 + (i % 2) * 0.45) * (0.75 + 0.35 * envelope) * pulse;
+
+    ctx.globalAlpha = clampW63(0.32 + envelope * 0.62, 0.15, 0.95);
+    if (!lowPerf) {
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(190, 242, 100, 0.34)' : 'rgba(245, 158, 11, 0.30)';
+      ctx.beginPath();
+      ctx.arc(mx, my, r * 1.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = i % 3 === 0 ? '#bef264' : i % 3 === 1 ? '#f59e0b' : '#a3e635';
+    ctx.beginPath();
+    ctx.arc(mx, my, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#ecfccb';
+    ctx.beginPath();
+    ctx.arc(mx - r * 0.25, my - r * 0.25, r * 0.38, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // 1d. Tiny biohazard leaf crest perched at upper-right of blighted crop bed
+  const crestX = 8.5;
+  const crestY = -9.5 - (reducedMotion ? 0 : Math.sin(safeTime * 2.2 + phase) * 1.1);
+  ctx.save();
+  ctx.translate(crestX, crestY);
+
+  // Sculpted dark badge disc for immediate visibility against bright grass/soil
+  ctx.fillStyle = 'rgba(26, 46, 5, 0.84)';
+  ctx.strokeStyle = '#bef264';
+  ctx.lineWidth = 0.95;
+  ctx.beginPath();
+  ctx.arc(0, 0, 5.4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Drooping blighted leaf body
+  ctx.fillStyle = '#65a30d';
+  ctx.strokeStyle = '#365314';
+  ctx.lineWidth = 0.7;
+  ctx.beginPath();
+  ctx.moveTo(-3.1, 2.2);
+  ctx.quadraticCurveTo(-1.2, -3.4, 3.2, -2.1);
+  ctx.quadraticCurveTo(1.8, 2.8, -3.1, 2.2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // 3-lobe biohazard spore triad accent
+  for (let b = 0; b < 3; b++) {
+    const ba = -Math.PI * 0.5 + (b * Math.PI * 2) / 3;
+    const bx = Math.cos(ba) * 1.75;
+    const by = Math.sin(ba) * 1.75;
+    ctx.fillStyle = b === 0 ? '#f59e0b' : '#bef264';
+    ctx.beginPath();
+    ctx.arc(bx, by, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#1a2e05';
+  ctx.beginPath();
+  ctx.arc(0, 0, 0.65, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  ctx.restore();
+}
+
+/**
+ * 2. Prolonged RimWorld Climate Hazard Atmosphere Overlays rendered smoothly
+ *    across the viewport while preserving 100% legibility of colony structures & HUD:
+ *    - `toxic_fallout`: eerie olive-amber drifting radioactive ash motes + soft perimeter hazard tint
+ *    - `volcanic_winter`: dim slate-indigo drifting volcanic ash veil + faint ash flakes
+ *    - `cold_snap`: crisp crystalline pale-cyan frost vignette rim
+ *    - `heat_wave`: warm golden shimmer bands along the upper horizon
+ */
+export function drawClimateHazardAtmosphere25d(
+  ctx: CanvasRenderingContext2D,
+  viewLeft: number,
+  viewTop: number,
+  viewW: number,
+  viewH: number,
+  opts: Wave63ClimateHazardAtmosphereOptions
+): void {
+  if (
+    !Number.isFinite(viewLeft) ||
+    !Number.isFinite(viewTop) ||
+    !Number.isFinite(viewW) ||
+    !Number.isFinite(viewH) ||
+    viewW <= 0 ||
+    viewH <= 0
+  ) {
+    return;
+  }
+  const hazardId = normalizeClimateHazardIdW63(opts?.hazardId);
+  if (!hazardId) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const seedHash = (finiteOr(Number(opts.seedHash ?? 6304), 6304) >>> 0) || 6304;
+  const edgeThick = Math.max(18, Math.min(viewW, viewH) * 0.14);
+
+  ctx.save();
+
+  if (hazardId === 'toxic_fallout') {
+    // Soft eerie olive-amber perimeter hazard tint (center stays 100% crisp & legible)
+    if (!lowPerf) {
+      const cx = viewLeft + viewW * 0.5;
+      const cy = viewTop + viewH * 0.5;
+      const rInner = Math.max(24, Math.min(viewW, viewH) * 0.34);
+      const rOuter = Math.max(rInner + 16, Math.hypot(viewW * 0.55, viewH * 0.55));
+      const vig = ctx.createRadialGradient(cx, cy, rInner, cx, cy, rOuter);
+      vig.addColorStop(0, 'rgba(113, 128, 32, 0)');
+      vig.addColorStop(0.68, 'rgba(113, 128, 32, 0.11)');
+      vig.addColorStop(1, 'rgba(180, 145, 24, 0.22)');
+      ctx.fillStyle = vig;
+      ctx.fillRect(viewLeft, viewTop, viewW, viewH);
+    } else {
+      ctx.fillStyle = 'rgba(113, 128, 32, 0.12)';
+      ctx.fillRect(viewLeft, viewTop, viewW, edgeThick * 0.7);
+      ctx.fillRect(viewLeft, viewTop + viewH - edgeThick * 0.7, viewW, edgeThick * 0.7);
+      ctx.fillRect(viewLeft, viewTop, edgeThick * 0.55, viewH);
+      ctx.fillRect(viewLeft + viewW - edgeThick * 0.55, viewTop, edgeThick * 0.55, viewH);
+    }
+
+    // Eerie olive-amber drifting radioactive ash motes
+    const count = lowPerf ? 6 : 14;
+    for (let i = 0; i < count; i++) {
+      const u0 = hashUnitW63(seedHash, i, 11);
+      const v0 = hashUnitW63(seedHash, i, 23);
+      const spd = 0.65 + hashUnitW63(seedHash, i, 37) * 0.85;
+      const sz = 1.45 + hashUnitW63(seedHash, i, 53) * 1.65;
+      const ph = hashUnitW63(seedHash, i, 71) * Math.PI * 2;
+      const rawX = u0 * viewW + safeTime * 16 * spd + Math.sin(safeTime * 0.9 + ph) * 14;
+      const rawY = v0 * viewH + safeTime * 12 * spd;
+      const mx = viewLeft + (((rawX % viewW) + viewW) % viewW);
+      const my = viewTop + (((rawY % viewH) + viewH) % viewH);
+
+      if (!lowPerf) {
+        ctx.fillStyle = 'rgba(163, 230, 53, 0.20)';
+        ctx.beginPath();
+        ctx.arc(mx, my, sz * 2.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = i % 3 === 0 ? '#a3b829' : i % 3 === 1 ? '#ca8a04' : '#bef264';
+      ctx.beginPath();
+      ctx.arc(mx, my, sz, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (hazardId === 'volcanic_winter') {
+    // Dim slate-indigo drifting volcanic ash veil
+    if (!lowPerf) {
+      const veil = ctx.createLinearGradient(viewLeft, viewTop, viewLeft, viewTop + viewH);
+      veil.addColorStop(0, 'rgba(51, 65, 85, 0.20)');
+      veil.addColorStop(0.55, 'rgba(30, 41, 59, 0.11)');
+      veil.addColorStop(1, 'rgba(71, 85, 105, 0.16)');
+      ctx.fillStyle = veil;
+      ctx.fillRect(viewLeft, viewTop, viewW, viewH);
+    } else {
+      ctx.fillStyle = 'rgba(51, 65, 85, 0.13)';
+      ctx.fillRect(viewLeft, viewTop, viewW, viewH);
+    }
+
+    // Soft drifting volcanic ash cloud bands
+    const bandCount = lowPerf ? 2 : 3;
+    for (let b = 0; b < bandCount; b++) {
+      const by = viewTop + viewH * (0.16 + b * 0.28);
+      const drift = reducedMotion ? 0 : Math.sin(safeTime * (0.35 + b * 0.12) + b * 1.9) * 18;
+      ctx.strokeStyle = b % 2 === 0 ? 'rgba(71, 85, 105, 0.15)' : 'rgba(99, 102, 241, 0.09)';
+      ctx.lineWidth = 11 - b * 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(viewLeft - 12, by + drift * 0.4);
+      ctx.bezierCurveTo(
+        viewLeft + viewW * 0.33,
+        by - 14 - drift * 0.5,
+        viewLeft + viewW * 0.67,
+        by + 16 + drift * 0.5,
+        viewLeft + viewW + 12,
+        by - 4
+      );
+      ctx.stroke();
+    }
+
+    // Faint drifting volcanic ash flakes
+    const flakeCount = lowPerf ? 6 : 14;
+    for (let i = 0; i < flakeCount; i++) {
+      const u0 = hashUnitW63(seedHash, i, 109);
+      const v0 = hashUnitW63(seedHash, i, 131);
+      const spd = 0.6 + hashUnitW63(seedHash, i, 151) * 0.9;
+      const sz = 1.5 + hashUnitW63(seedHash, i, 173) * 1.8;
+      const ph = hashUnitW63(seedHash, i, 197) * Math.PI * 2;
+      const rawX = u0 * viewW - safeTime * 10 * spd + Math.sin(safeTime * 0.8 + ph) * 16;
+      const rawY = v0 * viewH + safeTime * 14 * spd;
+      const fx = viewLeft + (((rawX % viewW) + viewW) % viewW);
+      const fy = viewTop + (((rawY % viewH) + viewH) % viewH);
+
+      ctx.fillStyle = i % 3 === 0 ? '#94a3b8' : i % 3 === 1 ? '#cbd5e1' : '#64748b';
+      ctx.beginPath();
+      ctx.ellipse(fx, fy, sz * 1.15, sz * 0.55, ph + safeTime * 0.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (hazardId === 'cold_snap') {
+    // Crisp crystalline pale-cyan frost vignette rim (Suite 203 & Wave 21 hex-safe!)
+    if (!lowPerf) {
+      const cx = viewLeft + viewW * 0.5;
+      const cy = viewTop + viewH * 0.5;
+      const rInner = Math.max(24, Math.min(viewW, viewH) * 0.36);
+      const rOuter = Math.max(rInner + 16, Math.hypot(viewW * 0.56, viewH * 0.56));
+      const frost = ctx.createRadialGradient(cx, cy, rInner, cx, cy, rOuter);
+      frost.addColorStop(0, 'rgba(186, 230, 253, 0)');
+      frost.addColorStop(0.72, 'rgba(125, 211, 252, 0.13)');
+      frost.addColorStop(1, 'rgba(186, 230, 253, 0.28)');
+      ctx.fillStyle = frost;
+      ctx.fillRect(viewLeft, viewTop, viewW, viewH);
+    } else {
+      ctx.fillStyle = 'rgba(186, 230, 253, 0.18)';
+      ctx.fillRect(viewLeft, viewTop, viewW, edgeThick * 0.65);
+      ctx.fillRect(viewLeft, viewTop + viewH - edgeThick * 0.65, viewW, edgeThick * 0.65);
+      ctx.fillRect(viewLeft, viewTop, edgeThick * 0.55, viewH);
+      ctx.fillRect(viewLeft + viewW - edgeThick * 0.55, viewTop, edgeThick * 0.55, viewH);
+    }
+
+    // Crystalline perimeter rim accent stroke
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.lineWidth = 2.0;
+    ctx.globalAlpha = 0.45;
+    ctx.strokeRect(viewLeft + 3, viewTop + 3, Math.max(2, viewW - 6), Math.max(2, viewH - 6));
+    ctx.globalAlpha = 1;
+
+    // 4 corner crystalline ice-needle filigree stars + perimeter frost glints
+    const corners: ReadonlyArray<readonly [number, number]> = [
+      [viewLeft + 22, viewTop + 22],
+      [viewLeft + viewW - 22, viewTop + 22],
+      [viewLeft + 22, viewTop + viewH - 22],
+      [viewLeft + viewW - 22, viewTop + viewH - 22],
+    ];
+    const shimmer = reducedMotion ? 1.0 : 0.86 + 0.14 * Math.sin(safeTime * 2.0);
+    for (let c = 0; c < corners.length; c++) {
+      const [cx, cy] = corners[c];
+      const arm = (lowPerf ? 7.5 : 10.5) * shimmer;
+      ctx.strokeStyle = c % 2 === 0 ? '#bae6fd' : '#a5f3fc';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      for (let k = 0; k < 3; k++) {
+        const a = (k * Math.PI) / 3 + 0.25;
+        ctx.moveTo(cx - Math.cos(a) * arm, cy - Math.sin(a) * arm);
+        ctx.lineTo(cx + Math.cos(a) * arm, cy + Math.sin(a) * arm);
+      }
+      ctx.stroke();
+      ctx.fillStyle = '#cffafe';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Perimeter drifting frost glints
+    const glintCount = lowPerf ? 4 : 10;
+    for (let i = 0; i < glintCount; i++) {
+      const edgeSide = i % 4;
+      const u = hashUnitW63(seedHash, i, 211);
+      const depth = 6 + hashUnitW63(seedHash, i, 229) * edgeThick * 0.85;
+      const drift = reducedMotion ? 0 : Math.sin(safeTime * 1.1 + i * 1.3) * 6;
+      let gx = viewLeft + u * viewW;
+      let gy = viewTop + depth;
+      if (edgeSide === 1) {
+        gy = viewTop + viewH - depth;
+      } else if (edgeSide === 2) {
+        gx = viewLeft + depth;
+        gy = viewTop + u * viewH;
+      } else if (edgeSide === 3) {
+        gx = viewLeft + viewW - depth;
+        gy = viewTop + u * viewH;
+      }
+      ctx.fillStyle = i % 2 === 0 ? '#bae6fd' : '#a5f3fc';
+      ctx.beginPath();
+      ctx.arc(gx + drift * 0.4, gy + drift * 0.3, 1.45, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // heat_wave: warm golden shimmer bands along the upper horizon
+    const horizonH = Math.max(28, viewH * 0.28);
+    if (!lowPerf) {
+      const heatGrad = ctx.createLinearGradient(viewLeft, viewTop, viewLeft, viewTop + horizonH);
+      heatGrad.addColorStop(0, 'rgba(251, 191, 36, 0.20)');
+      heatGrad.addColorStop(0.55, 'rgba(245, 158, 11, 0.10)');
+      heatGrad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = heatGrad;
+      ctx.fillRect(viewLeft, viewTop, viewW, horizonH);
+    } else {
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.12)';
+      ctx.fillRect(viewLeft, viewTop, viewW, horizonH * 0.72);
+    }
+
+    // Undulating golden mirage shimmer waves along the upper horizon
+    const waveCount = lowPerf ? 2 : 4;
+    for (let wIdx = 0; wIdx < waveCount; wIdx++) {
+      const wy = viewTop + horizonH * (0.18 + wIdx * 0.22);
+      const ph = safeTime * (1.8 + wIdx * 0.35) + wIdx * 1.4;
+      const amp = reducedMotion ? 3.5 : 5.5 + Math.sin(ph * 0.7) * 2.2;
+      ctx.strokeStyle = wIdx % 2 === 0 ? 'rgba(253, 224, 71, 0.22)' : 'rgba(251, 146, 60, 0.16)';
+      ctx.lineWidth = 4.2 - wIdx * 0.6;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(viewLeft, wy + Math.sin(ph) * amp * 0.4);
+      ctx.bezierCurveTo(
+        viewLeft + viewW * 0.32,
+        wy - amp,
+        viewLeft + viewW * 0.68,
+        wy + amp,
+        viewLeft + viewW,
+        wy - Math.cos(ph) * amp * 0.4
+      );
+      ctx.stroke();
+    }
+
+    // Subtle rising golden thermal motes in the upper horizon band
+    const moteCount = lowPerf ? 4 : 10;
+    for (let i = 0; i < moteCount; i++) {
+      const u0 = hashUnitW63(seedHash, i, 251);
+      const v0 = hashUnitW63(seedHash, i, 277);
+      const spd = 0.7 + hashUnitW63(seedHash, i, 293) * 0.8;
+      const ph = hashUnitW63(seedHash, i, 311) * Math.PI * 2;
+      const rawX = u0 * viewW + Math.sin(safeTime * 1.4 + ph) * 10;
+      const rawY = v0 * horizonH - safeTime * 9 * spd;
+      const mx = viewLeft + (((rawX % viewW) + viewW) % viewW);
+      const my = viewTop + (((rawY % horizonH) + horizonH) % horizonH);
+
+      ctx.fillStyle = i % 2 === 0 ? '#fde047' : '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 3. 2.5D Trained Companion Animal Pack Saddles, Training Collars & Bond Heart Glints:
+ *    - Layered 2.5D volumetric leather pack-saddle bags on pack beasts (`muffalo`/`horse`)
+ *    - Golden obedience / rescue / haul / release-attack collar tags on trained animals
+ *      (`husky`/`warg`/`thrumbo` and any trained beast)
+ *    - Subtle warm amber Bond Heart crest for bonded companions!
+ */
+export function drawTrainedCompanionAnimalBadge25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave63CompanionAnimalBadgeOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const speciesId = normalizeAnimalSpeciesIdW63(opts?.speciesId);
+  if (!speciesId) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW63(finiteOr(Number(opts.scale ?? 1), 1), 0.5, 2.5);
+
+  const obedience = Math.max(0, Math.floor(finiteOr(Number(opts.obedience ?? 0), 0)));
+  const releaseAttack = Math.max(0, Math.floor(finiteOr(Number(opts.releaseAttack ?? 0), 0)));
+  const rescue = Math.max(0, Math.floor(finiteOr(Number(opts.rescue ?? 0), 0)));
+  const haul = Math.max(0, Math.floor(finiteOr(Number(opts.haul ?? 0), 0)));
+  const bonded = Boolean(opts.bonded);
+  const isPackBeast = speciesId === 'muffalo' || speciesId === 'horse';
+  const isTrained = obedience > 0 || releaseAttack > 0 || rescue > 0 || haul > 0;
+  const drawSilhouette = opts.drawSilhouette !== false;
+  const breath = reducedMotion ? 0 : Math.sin(safeTime * 2.4 + phase) * 0.9;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // 3a. Optional grounded 2.5D companion silhouette (when anchored in courtyard/ranch slot)
+  if (drawSilhouette) {
+    // Contact shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(0, 6.2, speciesId === 'thrumbo' ? 11.5 : 8.5, 3.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (speciesId === 'muffalo') {
+      // Shaggy blue-slate Muffalo torso + head + curved horns
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.ellipse(0, 0.5 + breath * 0.3, 9.2, 6.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.ellipse(-1.2, -1.0 + breath * 0.3, 6.8, 4.1, -0.1, 0, Math.PI * 2);
+      ctx.fill();
+      // Woolly head & pale horns
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.arc(8.2, -0.8 + breath * 0.35, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(8.5, -3.5 + breath * 0.35);
+      ctx.quadraticCurveTo(11.4, -6.2 + breath * 0.35, 9.8, -7.2 + breath * 0.35);
+      ctx.stroke();
+    } else if (speciesId === 'horse') {
+      // Chestnut-bay Horse torso + arched neck + flowing mane
+      ctx.fillStyle = '#92400e';
+      ctx.beginPath();
+      ctx.ellipse(-0.5, 0.6 + breath * 0.3, 8.8, 4.6, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#b45309';
+      ctx.beginPath();
+      ctx.ellipse(-1.2, -0.7 + breath * 0.3, 6.5, 2.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Neck & head
+      ctx.fillStyle = '#92400e';
+      ctx.beginPath();
+      ctx.moveTo(5.2, -0.5 + breath * 0.3);
+      ctx.lineTo(9.4, -6.5 + breath * 0.4);
+      ctx.lineTo(12.2, -4.8 + breath * 0.4);
+      ctx.lineTo(8.0, 1.4 + breath * 0.3);
+      ctx.closePath();
+      ctx.fill();
+      // Dark mane
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(5.2, -1.5 + breath * 0.3);
+      ctx.lineTo(8.6, -6.4 + breath * 0.4);
+      ctx.stroke();
+    } else if (speciesId === 'thrumbo') {
+      // Majestic ivory-white Thrumbo torso + tall neck + gilded ivory horn
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.ellipse(-0.5, 0.2 + breath * 0.25, 10.6, 6.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.ellipse(-1.2, -1.6 + breath * 0.25, 8.4, 4.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.moveTo(6.2, -1.2 + breath * 0.25);
+      ctx.lineTo(9.4, -9.8 + breath * 0.4);
+      ctx.lineTo(12.8, -8.6 + breath * 0.4);
+      ctx.lineTo(9.2, 0.8 + breath * 0.25);
+      ctx.closePath();
+      ctx.fill();
+      // Iconic curved ivory-gold horn
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(11.6, -9.8 + breath * 0.4);
+      ctx.quadraticCurveTo(15.2, -14.0 + breath * 0.4, 13.8, -16.2 + breath * 0.4);
+      ctx.stroke();
+    } else if (speciesId === 'warg') {
+      // Muscular iron-charcoal Warg hound
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.ellipse(-0.5, 1.0 + breath * 0.3, 7.6, 4.3, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.arc(6.6, -1.0 + breath * 0.35, 3.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(7.8, -1.6 + breath * 0.35, 0.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      // Silver-slate & snow-white Husky
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.ellipse(-0.5, 1.2 + breath * 0.3, 6.8, 3.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f1f5f9';
+      ctx.beginPath();
+      ctx.ellipse(-0.2, 2.1 + breath * 0.3, 5.2, 2.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.arc(5.8, -0.8 + breath * 0.35, 3.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 3b. Layered 2.5D volumetric leather pack-saddle bags on pack beasts (muffalo / horse)
+  if (isPackBeast) {
+    const sy = -1.6 + breath * 0.3;
+    // Saddle blanket trim
+    ctx.fillStyle = '#b45309';
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(-6.4, sy - 3.6, 11.4, 6.8, 2.2);
+    } else {
+      ctx.rect(-6.4, sy - 3.6, 11.4, 6.8);
+    }
+    ctx.fill();
+    ctx.stroke();
+
+    // Left & right volumetric leather saddlebag pouches
+    ctx.fillStyle = '#78350f';
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(-5.6, sy - 1.2, 4.6, 5.6, 1.6);
+      ctx.roundRect(0.1, sy - 1.2, 4.6, 5.6, 1.6);
+    } else {
+      ctx.rect(-5.6, sy - 1.2, 4.6, 5.6);
+      ctx.rect(0.1, sy - 1.2, 4.6, 5.6);
+    }
+    ctx.fill();
+
+    // Upper leather flap highlight bevel
+    ctx.fillStyle = '#92400e';
+    ctx.fillRect(-5.3, sy - 1.0, 4.0, 2.1);
+    ctx.fillRect(0.4, sy - 1.0, 4.0, 2.1);
+
+    // Girth strap + twin brass saddle buckles
+    ctx.strokeStyle = '#451a03';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(-0.7, sy - 3.6);
+    ctx.lineTo(-0.7, sy + 4.4);
+    ctx.stroke();
+
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(-4.1, sy + 0.5, 1.6, 1.4);
+    ctx.fillRect(1.6, sy + 0.5, 1.6, 1.4);
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(-3.8, sy + 0.7, 0.9, 0.7);
+    ctx.fillRect(1.9, sy + 0.7, 0.9, 0.7);
+  }
+
+  // 3c. Golden obedience / rescue / haul / release-attack collar tags on trained animals
+  if (isTrained) {
+    const neckX = speciesId === 'thrumbo' ? 7.6 : speciesId === 'horse' ? 6.8 : 4.8;
+    const neckY = speciesId === 'thrumbo' ? -4.4 : speciesId === 'horse' ? -2.8 : -0.4;
+    const cy = neckY + breath * 0.35;
+
+    // Stitched leather/gold collar band
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 2.1;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(neckX - 1.4, cy - 2.3);
+    ctx.lineTo(neckX + 1.4, cy + 2.3);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.moveTo(neckX - 1.1, cy - 1.9);
+    ctx.lineTo(neckX + 1.1, cy + 1.9);
+    ctx.stroke();
+
+    // Hanging golden training medallion tag
+    const tagX = neckX + 1.6;
+    const tagY = cy + 3.2;
+    ctx.fillStyle = '#fbbf24';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.arc(tagX, tagY, 2.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(tagX - 0.55, tagY - 0.55, 0.75, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Compact specialty pips along top-left rim (obedience=gold, rescue=emerald, haul=amber, attack=orange)
+    const pips: string[] = [];
+    if (obedience > 0) pips.push('#fde047');
+    if (rescue > 0) pips.push('#10b981');
+    if (haul > 0) pips.push('#f59e0b');
+    if (releaseAttack > 0) pips.push('#fb923c');
+    const pipStartX = -((pips.length - 1) * 3.4) * 0.5;
+    const pipY = speciesId === 'thrumbo' ? -11.5 : -8.8;
+    for (let p = 0; p < pips.length; p++) {
+      const px = pipStartX + p * 3.4;
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.arc(px, pipY, 1.85, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = pips[p];
+      ctx.beginPath();
+      ctx.arc(px, pipY, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 3d. Subtle warm amber Bond Heart crest for bonded companions
+  if (bonded) {
+    const heartBob = reducedMotion ? 0 : Math.sin(safeTime * 2.6 + phase) * 1.4;
+    const hy = (speciesId === 'thrumbo' ? -19.5 : -15.8) + heartBob;
+
+    if (!lowPerf) {
+      const glow = ctx.createRadialGradient(0, hy, 1.0, 0, hy, 9.2);
+      glow.addColorStop(0, 'rgba(251, 191, 36, 0.36)');
+      glow.addColorStop(0.6, 'rgba(245, 158, 11, 0.14)');
+      glow.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(0, hy, 9.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Sculpted 2.5D warm amber heart silhouette (zero Suite 203 guarded hexes)
+    ctx.fillStyle = '#f59e0b';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(0, hy + 4.0);
+    ctx.bezierCurveTo(-5.4, hy + 0.6, -5.2, hy - 4.2, -2.1, hy - 4.2);
+    ctx.bezierCurveTo(-0.7, hy - 4.2, 0, hy - 2.9, 0, hy - 2.2);
+    ctx.bezierCurveTo(0, hy - 2.9, 0.7, hy - 4.2, 2.1, hy - 4.2);
+    ctx.bezierCurveTo(5.2, hy - 4.2, 5.4, hy + 0.6, 0, hy + 4.0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Specular warm ivory glint
+    ctx.fillStyle = '#fef3c7';
+    ctx.beginPath();
+    ctx.ellipse(-1.8, hy - 2.1, 1.15, 0.7, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Twin subtle orbiting amber bond glints (culled in lowPerf)
+    if (!lowPerf) {
+      for (let g = 0; g < 2; g++) {
+        const ga = (reducedMotion ? 0.6 : safeTime * 1.9 + phase) + g * Math.PI;
+        const gx = Math.cos(ga) * 6.8;
+        const gy = hy + Math.sin(ga) * 2.6;
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.arc(gx, gy, 1.05, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 4. 2.5D Departing / Returning Pack-Animal World Caravan Trail Silhouette:
+ *    - Volumetric 2.5D pack-muffalo / horse silhouettes with lashed cargo bundles
+ *    - Wooden trail signpost with fluttering directional pennant
+ *    - Subtle trailing frontier dust motes moving smoothly along the road edge
+ */
+export function drawPackAnimalCaravanTrail25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave63PackCaravanTrailOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const status = normalizeActiveCaravanStatusW63(opts?.status);
+  if (!status) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW63(finiteOr(Number(opts.scale ?? 1), 1), 0.5, 2.5);
+  const facing: 1 | -1 = status === 'returning' ? -1 : 1;
+  const hasCargo = opts.hasCargo !== false;
+
+  const rawSpecies = Array.isArray(opts.animalSpecies) ? opts.animalSpecies : [];
+  const beastList: Wave63AnimalSpeciesId[] = [];
+  for (let i = 0; i < rawSpecies.length && beastList.length < (lowPerf ? 2 : 3); i++) {
+    const sp = normalizeAnimalSpeciesIdW63(rawSpecies[i]);
+    if (sp) beastList.push(sp);
+  }
+  if (beastList.length === 0) {
+    beastList.push('muffalo', 'horse');
+  }
+
+  const stride = reducedMotion || status === 'at_site' ? 0 : Math.sin(safeTime * 4.4 + phase);
+  const flagWave = reducedMotion ? 0 : Math.sin(safeTime * 3.4 + phase) * 2.1;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // 4a. Compacted frontier caravan trail band under hooves
+  ctx.fillStyle = 'rgba(120, 82, 42, 0.26)';
+  ctx.beginPath();
+  ctx.ellipse(0, 7.2, 34, 6.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 4b. Wooden frontier trail signpost + directional pennant
+  const postX = facing > 0 ? 25 : -25;
+  ctx.fillStyle = '#78350f';
+  ctx.strokeStyle = '#451a03';
+  ctx.lineWidth = 0.85;
+  ctx.fillRect(postX - 1.5, -14, 3.0, 21);
+  ctx.strokeRect(postX - 1.5, -14, 3.0, 21);
+
+  // Directional wooden arrow board
+  ctx.fillStyle = '#92400e';
+  ctx.beginPath();
+  ctx.moveTo(postX - 6 * facing, -9.5);
+  ctx.lineTo(postX + 6 * facing, -9.5);
+  ctx.lineTo(postX + 9.5 * facing, -7.2);
+  ctx.lineTo(postX + 6 * facing, -4.9);
+  ctx.lineTo(postX - 6 * facing, -4.9);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Fluttering status pennant (amber=outbound, sky=at_site, emerald=returning)
+  const pennantColor =
+    status === 'returning' ? '#10b981' : status === 'at_site' ? '#38bdf8' : '#f59e0b';
+  ctx.fillStyle = pennantColor;
+  ctx.beginPath();
+  ctx.moveTo(postX, -14);
+  ctx.quadraticCurveTo(
+    postX + 6.5 * facing,
+    -15.5 + flagWave * 0.4,
+    postX + 12.5 * facing,
+    -12.0 + flagWave
+  );
+  ctx.lineTo(postX, -9.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // 4c. Subtle trailing frontier dust motes behind hooves
+  const dustCount = lowPerf ? 2 : 5;
+  for (let d = 0; d < dustCount; d++) {
+    const frac = reducedMotion
+      ? 0.2 + d * 0.16
+      : (((safeTime * 0.55 + phase * 0.2 + d / dustCount) % 1) + 1) % 1;
+    const dx = -facing * (14 + frac * 22);
+    const dy = 5.5 - frac * 6.5 + Math.sin(frac * Math.PI * 2 + d) * 1.3;
+    const dr = (1.6 + d * 0.35) * (1 - frac * 0.4);
+    ctx.globalAlpha = clampW63((1 - frac) * 0.52, 0.1, 0.52);
+    ctx.fillStyle = d % 2 === 0 ? '#d6b480' : '#e7d3b0';
+    ctx.beginPath();
+    ctx.arc(dx, dy, dr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // 4d. Volumetric 2.5D pack-muffalo / horse silhouettes with lashed cargo bundles
+  ctx.save();
+  ctx.scale(facing, 1);
+
+  for (let i = 0; i < beastList.length; i++) {
+    const sp = beastList[i];
+    const bx = 6 - i * 16.5;
+    const by = (i % 2 === 0 ? 0 : 1.8) + (reducedMotion ? 0 : Math.abs(stride) * -0.9);
+    const legSwing = stride * (i % 2 === 0 ? 2.1 : -2.1);
+
+    // Ground contact shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(bx, by + 6.4, 8.2, 2.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Articulated walking legs
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.65;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(bx - 4.2, by + 2.2);
+    ctx.lineTo(bx - 4.2 - legSwing, by + 6.4);
+    ctx.moveTo(bx - 1.6, by + 2.4);
+    ctx.lineTo(bx - 1.6 + legSwing, by + 6.4);
+    ctx.moveTo(bx + 2.6, by + 2.4);
+    ctx.lineTo(bx + 2.6 + legSwing, by + 6.4);
+    ctx.moveTo(bx + 4.8, by + 2.2);
+    ctx.lineTo(bx + 4.8 - legSwing, by + 6.4);
+    ctx.stroke();
+
+    // Species-authentic 2.5D volumetric pack-animal body
+    if (sp === 'horse') {
+      ctx.fillStyle = '#92400e';
+      ctx.beginPath();
+      ctx.ellipse(bx, by, 7.6, 3.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#b45309';
+      ctx.beginPath();
+      ctx.ellipse(bx - 0.8, by - 1.0, 5.5, 2.1, 0, 0, Math.PI * 2);
+      ctx.fill();
+      // Neck & head
+      ctx.fillStyle = '#92400e';
+      ctx.beginPath();
+      ctx.moveTo(bx + 4.8, by - 0.5);
+      ctx.lineTo(bx + 8.6, by - 5.8);
+      ctx.lineTo(bx + 11.2, by - 4.2);
+      ctx.lineTo(bx + 7.2, by + 1.0);
+      ctx.closePath();
+      ctx.fill();
+    } else if (sp === 'thrumbo') {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.beginPath();
+      ctx.ellipse(bx, by - 0.4, 8.6, 4.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.moveTo(bx + 5.0, by - 1.4);
+      ctx.lineTo(bx + 8.0, by - 8.4);
+      ctx.lineTo(bx + 10.6, by - 7.4);
+      ctx.lineTo(bx + 7.6, by + 0.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(bx + 9.8, by - 8.2);
+      ctx.lineTo(bx + 12.6, by - 12.2);
+      ctx.stroke();
+    } else {
+      // Muffalo (default classic RimWorld pack beast)
+      ctx.fillStyle = '#475569';
+      ctx.beginPath();
+      ctx.ellipse(bx, by - 0.2, 8.0, 4.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.ellipse(bx - 1.0, by - 1.5, 5.8, 3.0, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.arc(bx + 7.0, by - 1.0, 3.1, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(bx + 7.4, by - 3.4);
+      ctx.quadraticCurveTo(bx + 9.8, by - 5.2, bx + 8.6, by - 6.0);
+      ctx.stroke();
+    }
+
+    // Stacked volumetric cargo bundles lashed to pack animal's back
+    if (hasCargo) {
+      ctx.fillStyle = '#a16207';
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') {
+        ctx.roundRect(bx - 4.8, by - 6.2, 8.6, 5.0, 1.8);
+      } else {
+        ctx.rect(bx - 4.8, by - 6.2, 8.6, 5.0);
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      // Top canvas bedroll + supply crate highlight
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.ellipse(bx - 0.5, by - 6.4, 3.6, 1.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Rope lashings
+      ctx.strokeStyle = '#451a03';
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(bx - 2.2, by - 7.4);
+      ctx.lineTo(bx - 2.2, by + 2.2);
+      ctx.moveTo(bx + 1.4, by - 7.4);
+      ctx.lineTo(bx + 1.4, by + 2.2);
+      ctx.stroke();
+    }
+  }
+
+  // Miniature cloaked frontier caravan scout leading the pack train
+  const scoutX = 16.5;
+  ctx.fillStyle = '#334155';
+  ctx.beginPath();
+  ctx.moveTo(scoutX - 2.4, 5.2);
+  ctx.lineTo(scoutX, -4.5);
+  ctx.lineTo(scoutX + 2.6, 5.2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#d97706';
+  ctx.beginPath();
+  ctx.arc(scoutX, -5.8, 2.1, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 4e. Optional compact plain-English caravan status tag (height=15, r=5 to stay distinct from speech pills)
+  if (opts.showLabel !== false) {
+    const statusLabel =
+      status === 'returning' ? 'Returning' : status === 'at_site' ? 'At Site' : 'Outbound';
+    const label = `Caravan · ${statusLabel}`;
+    ctx.font = 'bold 9.5px sans-serif';
+    const tw =
+      typeof ctx.measureText === 'function'
+        ? finiteOr(ctx.measureText(label).width, label.length * 5.6)
+        : label.length * 5.6;
+    const pw = Math.max(66, Math.min(132, tw + 14));
+    const ph = 15;
+    const lx = -pw * 0.5;
+    const ly = -25.5;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.52)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(lx, ly, pw, ph, 5);
+    } else {
+      ctx.rect(lx, ly, pw, ph);
+    }
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#fef3c7';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 0, ly + ph * 0.5 + 0.3);
+  }
+
+  ctx.restore();
+}
+
+function resolveColonyAnchorW63(state: GameState): { x: number; y: number } {
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const landX = clampW63(finiteOr(Number(state.landing?.x), Math.floor(mapW * 0.5)), 4, mapW - 5);
+  const landY = clampW63(finiteOr(Number(state.landing?.y), Math.floor(mapH * 0.5)), 4, mapH - 5);
+
+  const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  for (let i = 0; i < pawns.length; i++) {
+    const p = pawns[i];
+    if (!p || p.dead || p.faction !== 'colony' || !isAtCamp(p)) continue;
+    if (Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      sumX += p.x;
+      sumY += p.y;
+      count++;
+    }
+  }
+  if (count > 0) {
+    const cx = clampW63(sumX / count, 4, mapW - 5);
+    const cy = clampW63(sumY / count, 4, mapH - 5);
+    if (Math.hypot(cx - landX, cy - landY) > 7.5) {
+      return { x: Math.round(cx), y: Math.round(cy) };
+    }
+  }
+  return { x: Math.round(landX), y: Math.round(landY) };
+}
+
+/**
+ * Pure Read-Only Zero-Mutation Visual State Extractor for Wave 63 Track 4.
+ *
+ * Reads `state.livingExpansion?.rimworldAgri` (accepting full runtime objects,
+ * compact `CompactAgriTamingSave` objects with optional `ld`/`hd`, JSON strings,
+ * or `{ p }` wrappers).
+ *
+ * STRICT DAY-1 ZERO-OP: returns `null` immediately when `rimworldAgri` is absent,
+ * empty, or has zero blighted plots, zero active climate hazards, zero at-camp
+ * tamed animals, and zero active (`outbound`/`at_site`/`returning`) caravans.
+ */
+export function resolveLiveWave63AgriCaravanVisualState(
+  state: GameState
+): Wave63ResolvedAgriCaravanVisualState | null {
+  if (!state) return null;
+
+  const stateRec = state as unknown as {
+    livingExpansion?: { rimworldAgri?: unknown; mayorPetsCiv?: { pets?: Array<Record<string, unknown>> } };
+    wave63RimworldAgri?: unknown;
+    rimworldAgri?: unknown;
+  };
+  const rawAgri =
+    stateRec.livingExpansion?.rimworldAgri ??
+    stateRec.wave63RimworldAgri ??
+    stateRec.rimworldAgri;
+  if (!rawAgri) return null;
+
+  const obj = unwrapAgriPayloadW63(rawAgri);
+  if (!obj) return null;
+
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+
+  // 1. Parse blighted crop plots (compact `pl` tuples OR full `plots` objects)
+  interface RawBlightedPlot {
+    id: string;
+    cropId: Wave63CropId;
+    blightedPct: number;
+  }
+  const rawBlightedPlots: RawBlightedPlot[] = [];
+  const rawPlots = obj.plots ?? obj.pl;
+  if (Array.isArray(rawPlots)) {
+    for (let i = 0; i < rawPlots.length && rawBlightedPlots.length < 8; i++) {
+      const entry = rawPlots[i];
+      if (Array.isArray(entry) && entry.length >= 8) {
+        const intact = finiteOr(Number(entry[6]), 1);
+        const blightedPct = clampW63(finiteOr(Number(entry[7]), 0), 0, 100);
+        if (blightedPct > 0.01 && intact > 0.01) {
+          rawBlightedPlots.push({
+            id: String(entry[0] ?? `plot_${i}`),
+            cropId: normalizeCropIdW63(entry[2]),
+            blightedPct,
+          });
+        }
+      } else if (entry && typeof entry === 'object') {
+        const pObj = entry as Record<string, unknown>;
+        const intact = pObj.intactRatio !== undefined ? finiteOr(Number(pObj.intactRatio), 1) : 1;
+        const pct = clampW63(
+          finiteOr(
+            Number(
+              pObj.blightedPct ??
+                (pObj.blighted === true
+                  ? 28
+                  : Number(pObj.blightedTiles ?? 0) > 0
+                    ? 25
+                    : 0)
+            ),
+            0
+          ),
+          0,
+          100
+        );
+        if (pct > 0.01 && intact > 0.01) {
+          rawBlightedPlots.push({
+            id: String(pObj.id ?? `plot_${i}`),
+            cropId: normalizeCropIdW63(pObj.cropId ?? pObj.crop),
+            blightedPct: pct,
+          });
+        }
+      }
+    }
+  }
+
+  // 2. Parse active prolonged climate hazards (compact `hz` OR full `activeHazards`/`hazards`)
+  const activeHazards: Wave63ClimateHazardOverlay[] = [];
+  const seenHazards = new Set<Wave63ClimateHazardId>();
+  const rawHazards = obj.activeHazards ?? obj.hazards ?? obj.climateHazards ?? obj.hz;
+  if (Array.isArray(rawHazards)) {
+    for (let i = 0; i < rawHazards.length && activeHazards.length < 4; i++) {
+      const entry = rawHazards[i];
+      let hid: Wave63ClimateHazardId | null = null;
+      let remDays = 1;
+      if (Array.isArray(entry) && entry.length >= 2) {
+        hid = normalizeClimateHazardIdW63(entry[0]);
+        remDays = Math.floor(finiteOr(Number(entry[1]), 0));
+      } else if (typeof entry === 'string' || typeof entry === 'number') {
+        hid = normalizeClimateHazardIdW63(entry);
+        remDays = 1;
+      } else if (entry && typeof entry === 'object') {
+        const hObj = entry as Record<string, unknown>;
+        if (hObj.active === false) continue;
+        hid = normalizeClimateHazardIdW63(hObj.id ?? hObj.hazardId ?? hObj.type);
+        remDays =
+          hObj.remainingDays !== undefined
+            ? Math.floor(finiteOr(Number(hObj.remainingDays), 0))
+            : 1;
+      }
+      if (hid && remDays > 0 && !seenHazards.has(hid)) {
+        seenHazards.add(hid);
+        activeHazards.push({
+          hazardId: hid,
+          remainingDays: remDays,
+          seedHash: hashStringW63(`${hid}:${String(obj.s ?? obj.seed ?? state.colonyName ?? 63)}`),
+        });
+      }
+    }
+  }
+
+  // 3. Parse colony tamed animals (compact `an` OR full `animals`/`tamedAnimals`)
+  interface ParsedAnimal {
+    id: string;
+    speciesId: Wave63AnimalSpeciesId;
+    obedience: number;
+    releaseAttack: number;
+    rescue: number;
+    haul: number;
+    bondedColonistId: string | null;
+    onCaravanId: string | null;
+    explicitX: number;
+    explicitY: number;
+  }
+  const parsedAnimals: ParsedAnimal[] = [];
+  const speciesByAnimalId = new Map<string, Wave63AnimalSpeciesId>();
+  const rawAnimals = obj.animals ?? obj.tamedAnimals ?? obj.an;
+  if (Array.isArray(rawAnimals)) {
+    for (let i = 0; i < rawAnimals.length && parsedAnimals.length < 10; i++) {
+      const entry = rawAnimals[i];
+      if (Array.isArray(entry) && entry.length >= 13) {
+        const id = String(entry[0] ?? `an_${i}`);
+        const sp = normalizeAnimalSpeciesIdW63(entry[2]);
+        if (!sp) continue;
+        const hp = finiteOr(Number(entry[11]), 100);
+        if (hp <= 0) continue;
+        speciesByAnimalId.set(id, sp);
+        const tr = Array.isArray(entry[3]) ? entry[3] : [0, 0, 0, 0];
+        const bondedId =
+          typeof entry[7] === 'string' && entry[7].length > 0 ? entry[7] : null;
+        const onCaravanId =
+          typeof entry[12] === 'string' && entry[12].length > 0 ? entry[12] : null;
+        parsedAnimals.push({
+          id,
+          speciesId: sp,
+          obedience: Math.max(0, Math.floor(finiteOr(Number(tr[0]), 0))),
+          releaseAttack: Math.max(0, Math.floor(finiteOr(Number(tr[1]), 0))),
+          rescue: Math.max(0, Math.floor(finiteOr(Number(tr[2]), 0))),
+          haul: Math.max(0, Math.floor(finiteOr(Number(tr[3]), 0))),
+          bondedColonistId: bondedId,
+          onCaravanId,
+          explicitX: Number.NaN,
+          explicitY: Number.NaN,
+        });
+      } else if (entry && typeof entry === 'object') {
+        const aObj = entry as Record<string, unknown>;
+        if (aObj.dead === true || aObj.alive === false) continue;
+        const hp = aObj.healthPct !== undefined ? finiteOr(Number(aObj.healthPct), 100) : 100;
+        if (hp <= 0) continue;
+        const id = String(aObj.id ?? `an_${i}`);
+        const sp = normalizeAnimalSpeciesIdW63(aObj.speciesId ?? aObj.species);
+        if (!sp) continue;
+        speciesByAnimalId.set(id, sp);
+        const trObj =
+          aObj.training && typeof aObj.training === 'object'
+            ? (aObj.training as Record<string, unknown>)
+            : null;
+        const bondedId =
+          typeof aObj.bondedColonistId === 'string' && aObj.bondedColonistId.length > 0
+            ? aObj.bondedColonistId
+            : aObj.bonded === true
+              ? '__bonded__'
+              : null;
+        const onCaravanId =
+          typeof aObj.onCaravanId === 'string' && aObj.onCaravanId.length > 0
+            ? aObj.onCaravanId
+            : null;
+        parsedAnimals.push({
+          id,
+          speciesId: sp,
+          obedience: Math.max(0, Math.floor(finiteOr(Number(trObj?.obedience ?? aObj.obedience ?? 0), 0))),
+          releaseAttack: Math.max(
+            0,
+            Math.floor(finiteOr(Number(trObj?.release_attack ?? aObj.releaseAttack ?? 0), 0))
+          ),
+          rescue: Math.max(0, Math.floor(finiteOr(Number(trObj?.rescue ?? aObj.rescue ?? 0), 0))),
+          haul: Math.max(0, Math.floor(finiteOr(Number(trObj?.haul ?? aObj.haul ?? 0), 0))),
+          bondedColonistId: bondedId,
+          onCaravanId,
+          explicitX: typeof aObj.x === 'number' && Number.isFinite(aObj.x) ? aObj.x : Number.NaN,
+          explicitY: typeof aObj.y === 'number' && Number.isFinite(aObj.y) ? aObj.y : Number.NaN,
+        });
+      }
+    }
+  }
+
+  // 4. Parse active world caravans (compact `cv` OR full `activeCaravans`/`caravans`)
+  interface ParsedCaravan {
+    id: string;
+    name: string;
+    status: Wave63ActiveCaravanStatus;
+    animalSpecies: Wave63AnimalSpeciesId[];
+    colonistCount: number;
+    hasCargo: boolean;
+    progressRatio: number;
+  }
+  const parsedCaravans: ParsedCaravan[] = [];
+  const rawCaravans = obj.activeCaravans ?? obj.caravans ?? obj.cv;
+  if (Array.isArray(rawCaravans)) {
+    for (let i = 0; i < rawCaravans.length && parsedCaravans.length < 3; i++) {
+      const entry = rawCaravans[i];
+      if (Array.isArray(entry) && entry.length >= 20) {
+        const status = normalizeActiveCaravanStatusW63(entry[3]);
+        if (!status) continue;
+        const id = String(entry[0] ?? `cv_${i}`);
+        const animalIds = Array.isArray(entry[9]) ? entry[9] : [];
+        const spList: Wave63AnimalSpeciesId[] = [];
+        for (let a = 0; a < animalIds.length && spList.length < 3; a++) {
+          const mapped = speciesByAnimalId.get(String(animalIds[a] ?? ''));
+          if (mapped) spList.push(mapped);
+        }
+        const dist = Math.max(1, finiteOr(Number(entry[17]), 6));
+        const prog = Math.max(0, finiteOr(Number(entry[18]), 0));
+        parsedCaravans.push({
+          id,
+          name: sanitizePlainLabelW63(entry[1], 'Frontier Caravan', 22),
+          status,
+          animalSpecies: spList.length > 0 ? spList : ['muffalo', 'horse'],
+          colonistCount: Math.max(1, Math.floor(finiteOr(Number(entry[4]), 1))),
+          hasCargo:
+            finiteOr(Number(entry[11]), 0) > 0 ||
+            finiteOr(Number(entry[12]), 0) > 0 ||
+            finiteOr(Number(entry[14]), 0) > 0 ||
+            finiteOr(Number(entry[16]), 0) > 0,
+          progressRatio: clampW63(prog / dist, 0, 1),
+        });
+      } else if (entry && typeof entry === 'object') {
+        const cObj = entry as Record<string, unknown>;
+        const status = normalizeActiveCaravanStatusW63(cObj.status);
+        if (!status) continue;
+        const id = String(cObj.id ?? `cv_${i}`);
+        const spList: Wave63AnimalSpeciesId[] = [];
+        if (Array.isArray(cObj.animalSpecies)) {
+          for (let a = 0; a < cObj.animalSpecies.length && spList.length < 3; a++) {
+            const sp = normalizeAnimalSpeciesIdW63(cObj.animalSpecies[a]);
+            if (sp) spList.push(sp);
+          }
+        }
+        if (spList.length === 0 && Array.isArray(cObj.animalIds)) {
+          for (let a = 0; a < cObj.animalIds.length && spList.length < 3; a++) {
+            const mapped = speciesByAnimalId.get(String(cObj.animalIds[a] ?? ''));
+            if (mapped) spList.push(mapped);
+          }
+        }
+        const dist = Math.max(1, finiteOr(Number(cObj.distanceTiles ?? 6), 6));
+        const prog = Math.max(0, finiteOr(Number(cObj.progressTiles ?? 0), 0));
+        parsedCaravans.push({
+          id,
+          name: sanitizePlainLabelW63(cObj.name, 'Frontier Caravan', 22),
+          status,
+          animalSpecies: spList.length > 0 ? spList : ['muffalo', 'horse'],
+          colonistCount: Math.max(1, Math.floor(finiteOr(Number(cObj.colonistCount ?? 1), 1))),
+          hasCargo:
+            cObj.hasCargo !== false &&
+            (finiteOr(Number(cObj.cargoGoodQty ?? 0), 0) > 0 ||
+              finiteOr(Number(cObj.mealsRemaining ?? 1), 1) > 0 ||
+              finiteOr(Number(cObj.rewardSilverCarried ?? 0), 0) > 0),
+          progressRatio: clampW63(prog / dist, 0, 1),
+        });
+      }
+    }
+  }
+
+  const campAnimals = parsedAnimals.filter((a) => !a.onCaravanId);
+
+  // Strict zero-op exit when rimworldAgri is present but completely inactive
+  if (
+    rawBlightedPlots.length === 0 &&
+    activeHazards.length === 0 &&
+    campAnimals.length === 0 &&
+    parsedCaravans.length === 0
+  ) {
+    return null;
+  }
+
+  const anchor = resolveColonyAnchorW63(state);
+
+  // Anchor blighted crop spores onto real colony grow zones / crop tiles / hydroponics
+  const blightedCrops: Wave63BlightedCropOverlay[] = [];
+  if (rawBlightedPlots.length > 0) {
+    const growTiles: Array<{ x: number; y: number }> = [];
+    const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+    for (let ty = 0; ty < tiles.length; ty++) {
+      const row = tiles[ty];
+      if (!Array.isArray(row)) continue;
+      for (let tx = 0; tx < row.length; tx++) {
+        const t = row[tx];
+        if (!t) continue;
+        if (
+          t.zone === 'grow' ||
+          (typeof t.cropGrowth === 'number' && t.cropGrowth > 0.01) ||
+          t.structure?.type === 'hydroponics_basin'
+        ) {
+          growTiles.push({ x: tx, y: ty });
+        }
+      }
+    }
+
+    if (growTiles.length > 0) {
+      const targetCount = Math.min(growTiles.length, Math.max(2, rawBlightedPlots.length * 3), 8);
+      const stride = growTiles.length / targetCount;
+      for (let i = 0; i < targetCount; i++) {
+        const tile = growTiles[Math.min(growTiles.length - 1, Math.floor(i * stride))];
+        const plot = rawBlightedPlots[i % rawBlightedPlots.length];
+        blightedCrops.push({
+          plotId: plot.id,
+          cropId: plot.cropId,
+          tileX: tile.x,
+          tileY: tile.y,
+          blightedPct: plot.blightedPct,
+          phase: ((tile.x * 17 + tile.y * 31 + i * 11) & 255) * 0.025,
+        });
+      }
+    } else {
+      // Deterministic colony garden fallback when grow tiles haven't been zoned yet
+      for (let i = 0; i < Math.min(rawBlightedPlots.length, 4); i++) {
+        const plot = rawBlightedPlots[i];
+        const tx = clampW63(anchor.x - 2 + (i % 2) * 2, 2, mapW - 3);
+        const ty = clampW63(anchor.y + 2 + Math.floor(i / 2) * 1.4, 2, mapH - 3);
+        blightedCrops.push({
+          plotId: plot.id,
+          cropId: plot.cropId,
+          tileX: tx,
+          tileY: ty,
+          blightedPct: plot.blightedPct,
+          phase: (hashStringW63(plot.id) & 255) * 0.025,
+        });
+      }
+    }
+  }
+
+  // Anchor trained companion animals onto colony ranch pens, live ranch animals, bonded owners, or courtyard companion anchor
+  const tamedAnimals: Wave63TrainedAnimalOverlay[] = [];
+  if (campAnimals.length > 0) {
+    const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+    const ranchPens = Array.isArray(state.animalHusbandry?.pens) ? state.animalHusbandry!.pens : [];
+    const ranchAnimals = Array.isArray(state.animalHusbandry?.animals)
+      ? state.animalHusbandry!.animals.filter((a) => a && !a.dead && (a.health ?? 100) > 0)
+      : [];
+    const firstPen = ranchPens[0];
+
+    const usedAnimalPawnIds = new Set<string>();
+    const animalPawns = pawns.filter(
+      (p) => p && !p.dead && (p.faction === 'animal' || p.faction === 'pet') && isAtCamp(p)
+    );
+
+    for (let i = 0; i < Math.min(campAnimals.length, 6); i++) {
+      const an = campAnimals[i];
+      let tileX = an.explicitX;
+      let tileY = an.explicitY;
+      let drawSilhouette = true;
+
+      if (!Number.isFinite(tileX) || !Number.isFinite(tileY)) {
+        // Prefer matching live animal/pet pawn if present
+        const matchedPawn = animalPawns.find((p) => !usedAnimalPawnIds.has(p.id));
+        if (matchedPawn && Number.isFinite(matchedPawn.x) && Number.isFinite(matchedPawn.y)) {
+          usedAnimalPawnIds.add(matchedPawn.id);
+          tileX = matchedPawn.x;
+          tileY = matchedPawn.y;
+          drawSilhouette = false;
+        }
+      }
+
+      if (!Number.isFinite(tileX) || !Number.isFinite(tileY)) {
+        // Next prefer bonded colonist sidekick placement if owner is at camp
+        if (an.bondedColonistId && an.bondedColonistId !== '__bonded__') {
+          const owner = pawns.find(
+            (p) => p && !p.dead && p.id === an.bondedColonistId && isAtCamp(p)
+          );
+          if (owner && Number.isFinite(owner.x) && Number.isFinite(owner.y)) {
+            tileX = clampW63(owner.x + 0.85 + (i % 2) * 0.25, 1.5, mapW - 2.5);
+            tileY = clampW63(owner.y + 0.42, 1.5, mapH - 2.5);
+          }
+        }
+      }
+
+      if (!Number.isFinite(tileX) || !Number.isFinite(tileY)) {
+        // Next prefer colony ranch pen if present
+        if (
+          firstPen &&
+          Number.isFinite(firstPen.x) &&
+          Number.isFinite(firstPen.y) &&
+          Number.isFinite(firstPen.width) &&
+          Number.isFinite(firstPen.height)
+        ) {
+          const pw = Math.max(2, firstPen.width);
+          const ph = Math.max(2, firstPen.height);
+          tileX = clampW63(firstPen.x + 0.8 + ((i * 1.15) % Math.max(1, pw - 1.2)), 1.5, mapW - 2.5);
+          tileY = clampW63(
+            firstPen.y + 0.8 + (Math.floor(i / 2) * 0.95) % Math.max(1, ph - 1.2),
+            1.5,
+            mapH - 2.5
+          );
+          if (ranchAnimals.some((ra) => ra.species === an.speciesId)) {
+            drawSilhouette = false;
+          }
+        } else {
+          // Deterministic colony courtyard companion anchor
+          const col = i % 3;
+          const row = Math.floor(i / 3);
+          tileX = clampW63(anchor.x + 1.8 + col * 1.45, 2, mapW - 3);
+          tileY = clampW63(anchor.y + 1.4 + row * 1.25, 2, mapH - 3);
+        }
+      }
+
+      tamedAnimals.push({
+        animalId: an.id,
+        speciesId: an.speciesId,
+        tileX,
+        tileY,
+        obedience: an.obedience,
+        releaseAttack: an.releaseAttack,
+        rescue: an.rescue,
+        haul: an.haul,
+        bonded: Boolean(an.bondedColonistId),
+        drawSilhouette,
+        phase: (hashStringW63(an.id) & 255) * 0.025,
+      });
+    }
+  }
+
+  // Anchor active departing/returning pack-animal world caravans along the colony's map-edge caravan road
+  const activeCaravans: Wave63ActiveCaravanOverlay[] = [];
+  if (parsedCaravans.length > 0) {
+    const roadStartX = clampW63(anchor.x - 5.5, 3, Math.max(3, mapW - 11));
+    const roadEndX = clampW63(anchor.x + 5.5, roadStartX + 4, mapW - 3);
+    const baseRoadY = clampW63(anchor.y + 5.4, 4, mapH - 3);
+    for (let i = 0; i < parsedCaravans.length; i++) {
+      const cv = parsedCaravans[i];
+      activeCaravans.push({
+        caravanId: cv.id,
+        name: cv.name,
+        status: cv.status,
+        animalSpecies: cv.animalSpecies,
+        colonistCount: cv.colonistCount,
+        hasCargo: cv.hasCargo,
+        progressRatio: cv.progressRatio,
+        roadStartX,
+        roadEndX,
+        roadY: clampW63(baseRoadY + i * 1.25, 3, mapH - 2.5),
+        phase: (hashStringW63(cv.id) & 255) * 0.025,
+      });
+    }
+  }
+
+  return {
+    blightedCrops,
+    activeHazards,
+    tamedAnimals,
+    activeCaravans,
+  };
+}
+
+/**
+ * Passive Wave 63 Track 4 2.5D Volumetric Agriculture, Climate Hazards, Trained
+ * Companion Animals & Pack-Animal World Caravan FX renderer wired into `renderGame`.
+ *
+ * ZERO-COST NO-OP ON DAY 1 EMPTY WORLDS: when `resolveLiveWave63AgriCaravanVisualState(state)`
+ * returns `null`, emits strictly 0 canvas operations and 0 `save()`/`restore()` calls.
+ */
+export function drawLiveWave63AgriCaravanFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = resolveLiveWave63AgriCaravanVisualState(state);
+  if (!visual) return;
+
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const cropMargin = 1.6;
+  const animalMargin = 1.8;
+  const caravanMargin = 2.8;
+
+  // 1. Volumetric 2.5D Crop Blight Spores over affected colony grow zones / crop tiles
+  const cropCap = lowPerf ? Math.min(4, visual.blightedCrops.length) : visual.blightedCrops.length;
+  for (let i = 0; i < cropCap; i++) {
+    const bc = visual.blightedCrops[i];
+    if (
+      bc.tileX < view.minX - cropMargin ||
+      bc.tileX > view.maxX + cropMargin ||
+      bc.tileY < view.minY - cropMargin ||
+      bc.tileY > view.maxY + cropMargin
+    ) {
+      continue;
+    }
+    drawCropBlightSpores25d(ctx, (bc.tileX + 0.5) * TILE_SIZE, (bc.tileY + 0.5) * TILE_SIZE, {
+      blightedPct: bc.blightedPct,
+      cropId: bc.cropId,
+      timeSec: safeTime,
+      phaseOffset: bc.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 2. 2.5D Trained Companion Animal Pack Saddles, Training Collars & Bond Heart Glints
+  const animalCap = lowPerf ? Math.min(4, visual.tamedAnimals.length) : visual.tamedAnimals.length;
+  const liveRanchPlacements =
+    animalCap > 0 &&
+    Array.isArray(state.animalHusbandry?.animals) &&
+    state.animalHusbandry!.animals.length > 0
+      ? computeLivestockVisualPlacements(state, safeTime, {
+          minX: view.minX - animalMargin,
+          maxX: view.maxX + animalMargin,
+          minY: view.minY - animalMargin,
+          maxY: view.maxY + animalMargin,
+          lowPerf,
+          reducedMotion,
+        })
+      : [];
+  const usedRanchIds = new Set<string>();
+
+  for (let i = 0; i < animalCap; i++) {
+    const an = visual.tamedAnimals[i];
+    let ax = an.tileX * TILE_SIZE;
+    let ay = an.tileY * TILE_SIZE;
+    let tx = an.tileX;
+    let ty = an.tileY;
+    let drawSil = an.drawSilhouette;
+
+    if (liveRanchPlacements.length > 0) {
+      const matchedRanch = liveRanchPlacements.find(
+        (rp) =>
+          !usedRanchIds.has(rp.id) &&
+          (rp.species === (an.speciesId as string) ||
+            (an.speciesId === 'muffalo' && rp.species === 'muffalo'))
+      );
+      if (matchedRanch && Number.isFinite(matchedRanch.wx) && Number.isFinite(matchedRanch.wy)) {
+        usedRanchIds.add(matchedRanch.id);
+        ax = matchedRanch.wx;
+        ay = matchedRanch.wy;
+        tx = matchedRanch.tileX;
+        ty = matchedRanch.tileY;
+        drawSil = false;
+      }
+    }
+
+    if (
+      tx < view.minX - animalMargin ||
+      tx > view.maxX + animalMargin ||
+      ty < view.minY - animalMargin ||
+      ty > view.maxY + animalMargin
+    ) {
+      continue;
+    }
+    drawTrainedCompanionAnimalBadge25d(ctx, ax, ay, {
+      speciesId: an.speciesId,
+      obedience: an.obedience,
+      releaseAttack: an.releaseAttack,
+      rescue: an.rescue,
+      haul: an.haul,
+      bonded: an.bonded,
+      drawSilhouette: drawSil,
+      timeSec: safeTime,
+      phaseOffset: an.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 3. 2.5D Departing / Returning Pack-Animal World Caravan Trail Silhouettes (zero teleportation)
+  for (let i = 0; i < visual.activeCaravans.length; i++) {
+    const cv = visual.activeCaravans[i];
+    const pos = computeWave63CaravanTrailPosition(
+      cv.roadStartX,
+      cv.roadEndX,
+      cv.roadY,
+      cv.status,
+      cv.progressRatio,
+      safeTime,
+      cv.phase,
+      reducedMotion
+    );
+    if (
+      pos.tileX < view.minX - caravanMargin ||
+      pos.tileX > view.maxX + caravanMargin ||
+      pos.tileY < view.minY - caravanMargin ||
+      pos.tileY > view.maxY + caravanMargin
+    ) {
+      continue;
+    }
+    drawPackAnimalCaravanTrail25d(ctx, pos.tileX * TILE_SIZE, pos.tileY * TILE_SIZE, {
+      status: cv.status,
+      animalSpecies: cv.animalSpecies,
+      colonistCount: cv.colonistCount,
+      hasCargo: cv.hasCargo,
+      name: cv.name,
+      progressRatio: cv.progressRatio,
+      timeSec: safeTime,
+      phaseOffset: cv.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 4. Prolonged RimWorld Climate Hazard Atmosphere Overlays across viewport
+  for (let i = 0; i < visual.activeHazards.length; i++) {
+    const hz = visual.activeHazards[i];
+    drawClimateHazardAtmosphere25d(
+      ctx,
+      view.viewLeft,
+      view.viewTop,
+      view.viewW,
+      view.viewH,
+      {
+        hazardId: hz.hazardId,
+        remainingDays: hz.remainingDays,
+        timeSec: safeTime,
+        seedHash: hz.seedHash,
+        lowPerf,
+        reducedMotion,
+      }
+    );
+  }
+}
+
 

@@ -1793,7 +1793,7 @@ export function createAgriTamingCaravanState(
     const seen = new Set<string>();
     for (let i = 0; i < input.colonistToxics.length && colonistToxics.length < MAX_TOXIC_COLONISTS; i += 1) {
       const raw = input.colonistToxics[i];
-      const id = sanitizeId(raw.id, `col-${i + 1}`, 16);
+      const id = sanitizeId(raw.id, `col-${i + 1}`, 32);
       if (seen.has(id)) continue;
       seen.add(id);
       colonistToxics.push({
@@ -2051,7 +2051,7 @@ export function tameWildAnimal(
   const next = cloneState(state);
   const sp = ANIMAL_SPECIES_CATALOG[input.speciesId];
   const handlerSkill = clamp(Math.floor(input.handlerSkill), 0, 20);
-  const handlerId = sanitizeId(input.handlerId, 'handler', 16);
+  const handlerId = sanitizeId(input.handlerId, 'handler', 32);
   const handlerName = sanitizePlainEnglishLabel(input.handlerName ?? 'Handler', 'Handler', 18);
 
   if (next.animals.length >= MAX_COLONY_ANIMALS) {
@@ -2209,7 +2209,7 @@ export function trainColonyAnimal(
 
   const sp = ANIMAL_SPECIES_CATALOG[animal.speciesId];
   const handlerSkill = clamp(Math.floor(input.handlerSkill), 0, 20);
-  const handlerId = sanitizeId(input.handlerId, 'handler', 16);
+  const handlerId = sanitizeId(input.handlerId, 'handler', 32);
   const handlerName = sanitizePlainEnglishLabel(input.handlerName ?? 'Handler', 'Handler', 18);
 
   if (animal.onCaravanId !== null) {
@@ -3036,7 +3036,7 @@ function stepSingleDay(
   // Sync colonist outdoor exposure inputs if provided
   if (Array.isArray(input.colonistExposure)) {
     for (const exp of input.colonistExposure) {
-      const id = sanitizeId(exp.id, '', 16);
+      const id = sanitizeId(exp.id, '', 32);
       if (!id) continue;
       const existing = state.colonistToxics.find((c) => c.id === id);
       if (existing) {
@@ -3717,14 +3717,14 @@ function buildCompactSaveObject(
   ]);
 
   const tx: CompactToxicTuple[] = state.colonistToxics.slice(0, MAX_TOXIC_COLONISTS).map((c) => [
-    c.id.slice(0, 16),
+    c.id.slice(0, 32),
     c.name.slice(0, 18),
     round2(c.toxicBuildupPct),
     c.outdoorExposed ? 1 : 0,
   ]);
 
   const an: CompactAnimalTuple[] = state.animals.slice(0, MAX_COLONY_ANIMALS).map((a) => [
-    a.id.slice(0, 16),
+    a.id.slice(0, 24),
     a.name.slice(0, 18),
     ANIMAL_SPECIES_CATALOG[a.speciesId].index,
     [
@@ -3736,16 +3736,16 @@ function buildCompactSaveObject(
     round2(a.trainingDecayProgress),
     Math.max(1, Math.floor(a.lastTrainedDay)),
     round2(a.bondAffinity),
-    a.bondedColonistId ? a.bondedColonistId.slice(0, 16) : 0,
+    a.bondedColonistId ? a.bondedColonistId.slice(0, 32) : 0,
     a.bondedColonistName ? a.bondedColonistName.slice(0, 18) : 0,
     round2(a.toxicBuildupPct),
     a.outdoorExposed ? 1 : 0,
     round2(a.healthPct),
-    a.onCaravanId ? a.onCaravanId.slice(0, 16) : 0,
+    a.onCaravanId ? a.onCaravanId.slice(0, 24) : 0,
   ]);
 
   const gr: CompactGriefTuple[] = state.griefs.slice(0, MAX_BONDED_GRIEFS).map((g) => [
-    g.colonistId.slice(0, 16),
+    g.colonistId.slice(0, 32),
     g.colonistName.slice(0, 18),
     g.animalName.slice(0, 18),
     ANIMAL_SPECIES_CATALOG[g.speciesId].index,
@@ -3972,7 +3972,7 @@ export function deserializeAgriTamingFromSave(
       const seen = new Set<string>();
       for (const row of parsed.tx.slice(0, MAX_TOXIC_COLONISTS)) {
         if (!Array.isArray(row) || row.length < 4) continue;
-        const id = sanitizeId(String(row[0] ?? ''), '', 16);
+        const id = sanitizeId(String(row[0] ?? ''), '', 32);
         if (!id || seen.has(id)) continue;
         seen.add(id);
         state.colonistToxics.push({
@@ -3988,7 +3988,7 @@ export function deserializeAgriTamingFromSave(
       const seen = new Set<string>();
       for (const row of parsed.an.slice(0, MAX_COLONY_ANIMALS)) {
         if (!Array.isArray(row) || row.length < 13) continue;
-        const id = sanitizeId(String(row[0] ?? ''), '', 16);
+        const id = sanitizeId(String(row[0] ?? ''), '', 24);
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const speciesId = ANIMAL_SPECIES_IDS[Number(row[2])] ?? 'husky';
@@ -4001,7 +4001,7 @@ export function deserializeAgriTamingFromSave(
         };
         const bondedColId =
           typeof row[7] === 'string' && row[7].length > 0
-            ? sanitizeId(row[7], '', 16) || null
+            ? sanitizeId(row[7], '', 32) || null
             : null;
         const bondedColName =
           bondedColId && typeof row[8] === 'string' && row[8].length > 0
@@ -4009,7 +4009,7 @@ export function deserializeAgriTamingFromSave(
             : null;
         const onCaravanId =
           typeof row[12] === 'string' && row[12].length > 0
-            ? sanitizeId(row[12], '', 16) || null
+            ? sanitizeId(row[12], '', 24) || null
             : null;
         state.animals.push({
           id,
@@ -4032,7 +4032,7 @@ export function deserializeAgriTamingFromSave(
     if (Array.isArray(parsed.gr)) {
       for (const row of parsed.gr.slice(0, MAX_BONDED_GRIEFS)) {
         if (!Array.isArray(row) || row.length < 6) continue;
-        const colonistId = sanitizeId(String(row[0] ?? ''), '', 16);
+        const colonistId = sanitizeId(String(row[0] ?? ''), '', 32);
         if (!colonistId) continue;
         const speciesId = ANIMAL_SPECIES_IDS[Number(row[3])] ?? 'husky';
         const rem = Math.max(0, Math.floor(Number(row[4]) || 0));
