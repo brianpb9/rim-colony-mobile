@@ -349,6 +349,10 @@ import { runWave68LiveSynergySimMindsBridgeTests } from './wave68LiveSynergySimM
 import { runWave68UiBossSimMindsTests } from './wave68UiBossSimMinds.test';
 import { runWave68AutoLlmSynergyMindsTests } from './wave68AutoLlmSynergyMinds.test';
 import { runWave68MultiEraArchitecturalEvolutionTests } from './wave68MultiEraArchitecturalEvolution.test';
+import { runWave69LiveMultiEraArchBridgeTests } from './wave69LiveMultiEraArchBridge.test';
+import { runWave69UiMultiEraArchTests } from './wave69UiMultiEraArch.test';
+import { runWave69AutoLlmMultiEraArchTests } from './wave69AutoLlmMultiEraArch.test';
+import { runWave69RendererMultiEraArchFxTests } from './wave69RendererMultiEraArchFx.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6286,6 +6290,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 397 (Wave 68 Mobile Mechanoid Boss Command & Cross-DLC Synergy Deck in WorldModal & Free-Thinking Sim Ambitions / 4 Civic Factions / Multi-Sim Debate UI in AiMindFeedPanel — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave68UiBossSimMindsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 398 (Wave 68 Autopilot Mechanoid Boss Counterplay / Hands-Free Sim Proposal Governance & Leader LLM Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave68AutoLlmSynergyMindsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 399 (Wave 68 Multi-Era Autonomous Architectural Evolution — 5 Material Tiers Wood->Stone->Steel->Bio-Alloy->Crystal-Alloy, 5 Megastructure Wings & Day 1->330 Biome-Aware Zero-Stall Planner — Zero Arbitrage & <2KB Save)',fn:async()=>{const r=await runWave68MultiEraArchitecturalEvolutionTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 400 (Wave 69 Live Multi-Era 5-Tier Architectural Evolution & 5 Megastructure Wings Bridge + Wall Self-Repair & Biome Insulation + <9.6KB Diet — 30Hz===60Hz & <115KB Save)',fn:async()=>{const r=await runWave69LiveMultiEraArchBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 401 (Wave 69 Mobile Multi-Era 5-Tier Architecture Ladder & 5 Megastructure Wings UI in EraForgeRoadmapModal & TileContextCard — SSR, >=44px, Zero Mutation & Zero Bridge Imports)',fn:async()=>{const r=await runWave69UiMultiEraArchTests();if(!r.passed||r.passed!==r.assertions)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 402 (Wave 69 Autopilot Biome-Aware Multi-Era Architectural Progression & 3 Paid Leader LLM Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave69AutoLlmMultiEraArchTests();if(!r.passed||r.passed!==r.assertions)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 403 (Wave 69 2.5D Volumetric Bio-Alloy / Photonic Crystal-Alloy Citadels, 5 Megastructure Wing Landmarks/Scaffolding & Tundra/Desert Thermal FX in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave69RendererMultiEraArchFxTests();if(!r.passed||r.passed!==r.assertions)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests(opts?: { shardIndex?: number; shardTotal?: number; soloOnly?: boolean }) {

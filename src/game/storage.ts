@@ -1937,6 +1937,159 @@ function compactFreeSimMindsForSave(raw: unknown, aggressivePrune: boolean): unk
   return trimFreeSimMindsPayloadObject(obj, aggressivePrune);
 }
 
+function isStorageMultiEraArchPristine(obj: Record<string, unknown>): boolean {
+  if (Number(obj.m) !== 1 && !Array.isArray(obj.h) && !obj.tier && !Array.isArray(obj.wings)) {
+    return true;
+  }
+  if (Number(obj.m) === 1 && Array.isArray(obj.h)) {
+    const h = obj.h as unknown[];
+    if (Math.floor(Number(h[3]) || 0) > 0 || Math.floor(Number(h[5]) || 0) > 0) return false;
+    const k = Array.isArray(obj.k) ? (obj.k as unknown[]) : [];
+    if (
+      Math.floor(Number(k[0]) || 0) > 0 ||
+      Math.floor(Number(k[2]) || 0) > 0 ||
+      Math.floor(Number(k[3]) || 0) > 0 ||
+      Math.floor(Number(k[4]) || 0) > 0
+    ) {
+      return false;
+    }
+    if (Array.isArray(obj.w)) {
+      for (const row of obj.w) {
+        if (!Array.isArray(row)) continue;
+        if (
+          Math.floor(Number(row[0]) || 0) > 0 ||
+          Math.floor(Number(row[1]) || 0) > 0 ||
+          Math.floor(Number(row[3]) || 0) > 0
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (typeof obj.tier === 'string' && obj.tier !== 'wood') return false;
+  if (typeof obj.insulated === 'number' && obj.insulated > 0) return false;
+  if (Array.isArray(obj.wings)) {
+    for (const row of obj.wings) {
+      if (!Array.isArray(row)) continue;
+      if (
+        Math.floor(Number(row[0]) || 0) > 0 ||
+        Math.floor(Number(row[1]) || 0) > 0 ||
+        Math.floor(Number(row[3]) || 0) > 0
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function trimMultiEraArchPayloadObject(
+  obj: Record<string, unknown>,
+  aggressivePrune: boolean,
+  omitIfPristine: boolean
+): Record<string, unknown> | undefined {
+  if (isStorageMultiEraArchPristine(obj)) {
+    if (omitIfPristine) return undefined;
+    const d =
+      typeof obj.d === 'number' && Number.isFinite(obj.d)
+        ? Math.max(1, Math.floor(obj.d))
+        : Array.isArray(obj.h)
+          ? Math.max(1, Math.floor(Number(obj.h[1]) || 1))
+          : typeof obj.day === 'number' && Number.isFinite(obj.day)
+            ? Math.max(1, Math.floor(obj.day))
+            : undefined;
+    return d !== undefined ? { v: 1, d } : { v: 1 };
+  }
+
+  const byteLimit = aggressivePrune ? 320 : 550;
+  const next: Record<string, unknown> = { ...obj };
+  if (aggressivePrune) {
+    delete next.ch;
+    delete next.chronicle;
+    delete next.tx;
+    delete next.extraTech;
+    if (Array.isArray(next.r)) next.r = [0, 0, 0, 0, 0];
+  } else {
+    if (Array.isArray(next.ch) && next.ch.length > 2) {
+      next.ch = next.ch.slice(-2);
+    }
+    if (Array.isArray(next.chronicle) && next.chronicle.length > 2) {
+      next.chronicle = next.chronicle.slice(-2);
+    }
+  }
+  if (Array.isArray(next.h) && typeof next.ld === 'number' && next.ld === Number(next.h[1])) {
+    delete next.ld;
+  }
+
+  let bytes = getByteLength(JSON.stringify(next));
+  while (bytes > byteLimit && Array.isArray(next.ch) && next.ch.length > 0) {
+    next.ch = next.ch.slice(1);
+    if ((next.ch as unknown[]).length === 0) delete next.ch;
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && Array.isArray(next.chronicle) && next.chronicle.length > 0) {
+    next.chronicle = next.chronicle.slice(1);
+    if ((next.chronicle as unknown[]).length === 0) delete next.chronicle;
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && Array.isArray(next.tx) && next.tx.length > 0) {
+    next.tx = next.tx.slice(0, -1);
+    if ((next.tx as unknown[]).length === 0) delete next.tx;
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (bytes > byteLimit && Array.isArray(next.r)) {
+    next.r = [0, 0, 0, 0, 0];
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (bytes > 850) {
+    delete next.ch;
+    delete next.chronicle;
+    delete next.tx;
+    delete next.extraTech;
+    if (Array.isArray(next.r)) next.r = [0, 0, 0, 0, 0];
+  }
+  return next;
+}
+
+function compactMultiEraArchForSave(
+  raw: unknown,
+  aggressivePrune: boolean,
+  omitIfPristine = false
+): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p !== undefined) {
+    let innerObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsedInner = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) {
+          innerObj = parsedInner;
+        }
+      } catch {
+        return undefined;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      innerObj = obj.p as Record<string, unknown>;
+    }
+    if (!innerObj) return undefined;
+    return trimMultiEraArchPayloadObject(innerObj, aggressivePrune, omitIfPristine);
+  }
+  return trimMultiEraArchPayloadObject(obj, aggressivePrune, omitIfPristine);
+}
+
 function compactRuntimeBridgeMetadata(
   state: GameState,
   aggressivePrune: boolean
@@ -2530,6 +2683,12 @@ function compactRuntimeBridgeMetadata(
         compactedLe.freeSimMinds = compactSm;
       }
     }
+    if (le.multiEraArch !== undefined) {
+      const compactMa = compactMultiEraArchForSave(le.multiEraArch, aggressivePrune, false);
+      if (compactMa !== undefined) {
+        compactedLe.multiEraArch = compactMa;
+      }
+    }
 
     // Wave 56 Track 3 + Wave 62 Track 1: Enforce strict < 9.6 KB (< 10 KB) livingExpansion save budget across all 22+ subsystems
     let leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -2671,6 +2830,11 @@ function compactRuntimeBridgeMetadata(
       }
       if (compactedLe.freeSimMinds !== undefined) {
         compactedLe.freeSimMinds = compactFreeSimMindsForSave(compactedLe.freeSimMinds, true);
+      }
+      if (compactedLe.multiEraArch !== undefined) {
+        const nextMa = compactMultiEraArchForSave(compactedLe.multiEraArch, true, false);
+        if (nextMa !== undefined) compactedLe.multiEraArch = nextMa;
+        else delete compactedLe.multiEraArch;
       }
 
       leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -2889,6 +3053,11 @@ function compactRuntimeBridgeMetadata(
           stripStorageDefaultFreeSimMindsFields(nextSm);
           compactedLe.freeSimMinds = nextSm;
         }
+        if (compactedLe.multiEraArch !== undefined) {
+          const nextMa = compactMultiEraArchForSave(compactedLe.multiEraArch, true, true);
+          if (nextMa !== undefined) compactedLe.multiEraArch = nextMa;
+          else delete compactedLe.multiEraArch;
+        }
         leBytes = getByteLength(JSON.stringify(compactedLe));
       }
 
@@ -3090,6 +3259,13 @@ function compactRuntimeBridgeMetadata(
               }
               stripStorageDefaultFreeSimMindsFields(nextSm);
               compactedLe.freeSimMinds = nextSm;
+            }
+          },
+          () => {
+            if (compactedLe.multiEraArch !== undefined) {
+              const nextMa = compactMultiEraArchForSave(compactedLe.multiEraArch, true, true);
+              if (nextMa !== undefined) compactedLe.multiEraArch = nextMa;
+              else delete compactedLe.multiEraArch;
             }
           },
           () => {
@@ -3396,6 +3572,13 @@ function compactRuntimeBridgeMetadata(
             }
           },
           () => {
+            if (compactedLe.multiEraArch !== undefined) {
+              const nextMa = compactMultiEraArchForSave(compactedLe.multiEraArch, true, true);
+              if (nextMa !== undefined) compactedLe.multiEraArch = nextMa;
+              else delete compactedLe.multiEraArch;
+            }
+          },
+          () => {
             const di = compactedLe.dynastyInnov as { m?: unknown[]; c?: Array<{ st?: number; ap?: string; ad?: number }> } | undefined;
             if (di && Array.isArray(di.c) && di.c.length > 1 && (!Array.isArray(di.m) || di.m.length === 0)) {
               const currentDay = Math.max(1, Math.floor(state.day ?? 1));
@@ -3521,6 +3704,11 @@ function compactRuntimeBridgeMetadata(
               delete nextSm.ch;
               stripStorageDefaultFreeSimMindsFields(nextSm);
               compactedLe.freeSimMinds = nextSm;
+            }
+            if (compactedLe.multiEraArch !== undefined) {
+              const nextMa = compactMultiEraArchForSave(compactedLe.multiEraArch, true, true);
+              if (nextMa !== undefined) compactedLe.multiEraArch = nextMa;
+              else delete compactedLe.multiEraArch;
             }
             const rgObj = compactedLe.rivalGeopolitics as { p?: Record<string, unknown> } | undefined;
             if (rgObj?.p && typeof rgObj.p === 'object') {
@@ -3650,6 +3838,11 @@ function compactRuntimeBridgeMetadata(
       out.wave67FreeSimMinds = undefined;
       out.wave68FreeSimMinds = undefined;
       out.freeSimMinds = undefined;
+    }
+    if (compactedLe.multiEraArch !== undefined || le.multiEraArch !== undefined) {
+      out.wave68MultiEraArch = undefined;
+      out.wave69MultiEraArch = undefined;
+      out.multiEraArch = undefined;
     }
   }
 

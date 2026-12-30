@@ -382,6 +382,27 @@ import {
   type SimLeaderDecision,
   type SimProposalKind,
 } from './systems/freeThinkingSimMinds';
+import {
+  CIVILIZATION_WING_CATALOG,
+  CIVILIZATION_WING_IDS,
+  MULTI_ERA_BIOME_PROFILES,
+  MULTI_ERA_COMPACT_SAVE_MAX_BYTES,
+  MULTI_ERA_MATERIAL_TIERS,
+  MULTI_ERA_MATERIAL_TIER_ORDER,
+  commissionWingConstruction,
+  createMultiEraArchitectureState,
+  deserializeMultiEraArchitectureFromSave,
+  evaluateArchitecturalUpgradeCost,
+  retrofitBiomeThermalInsulation,
+  serializeMultiEraArchitectureForSave,
+  upgradeColonyArchitecturalTier,
+  type CivilizationWingId,
+  type MultiEraArchitectureState,
+  type MultiEraBiome,
+  type MultiEraBossChipInventory,
+  type MultiEraMaterialTierId,
+  type MultiEraResourceStockpile,
+} from './systems/architecturalEvolution';
 import type { GameState, Pawn, Tile, RoleType, StructureType, TechId, WeaponType } from './types';
 
 type Tool=KitKind;
@@ -487,6 +508,7 @@ const bossSalvageCooldown=new WeakMap<GameState,number>();
 const courtSchismCooldown=new WeakMap<GameState,number>();
 const voidWardCooldown=new WeakMap<GameState,number>();
 const simProposalCooldown=new WeakMap<GameState,number>();
+const multiEraArchLastDay=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -600,6 +622,7 @@ export function releaseIndustry(s:GameState) {
   courtSchismCooldown.delete(s);
   voidWardCooldown.delete(s);
   simProposalCooldown.delete(s);
+  multiEraArchLastDay.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -13967,6 +13990,720 @@ export function stepAutopilotCrossDlcAndSimMinds(s: GameState): AutoCrossDlcSimM
   return { acted: false, reason: blockedByCooldown ? 'cooldown' : (skipReason ?? 'no_synergy_minds_action') };
 }
 
+// ── Wave 69 Track 3: Biome-Aware Multi-Era Architectural Autopilot (Day 10+, 1 Action/Day Cooldown, Strict Safety & Reserve Shields) ──
+
+export const AUTO_MULTI_ERA_ARCH_MIN_DAY = 10;
+export const AUTO_MULTI_ERA_ARCH_MIN_MEALS = 12;
+export const AUTO_MULTI_ERA_ARCH_FREEZING_TEMP_C = 2;
+export const AUTO_MULTI_ERA_ARCH_COMPACT_MAX_BYTES = MULTI_ERA_COMPACT_SAVE_MAX_BYTES;
+
+export const AUTO_MULTI_ERA_ARCH_RESERVE_FLOORS: Readonly<MultiEraResourceStockpile> = Object.freeze({
+  wood: 30,
+  stone: 25,
+  steel: 25,
+  component: 2,
+  silver: 40,
+});
+
+export type AutoMultiEraArchActionKind =
+  | 'insulate_biome_rooms'
+  | 'upgrade_material_tier'
+  | 'commission_wing';
+
+export interface AutoMultiEraArchitectureResult {
+  acted: boolean;
+  kind?: AutoMultiEraArchActionKind;
+  reason?: string;
+  biome?: MultiEraBiome;
+  roomsInsulated?: number;
+  fromTier?: MultiEraMaterialTierId;
+  toTier?: MultiEraMaterialTierId;
+  tileCount?: number;
+  wingId?: CivilizationWingId;
+  wingLabel?: string;
+  powerDrawW?: number;
+  woodSpent?: number;
+  stoneSpent?: number;
+  steelSpent?: number;
+  componentsSpent?: number;
+  silverSpent?: number;
+  note?: string;
+}
+
+function normalizeAutoMultiEraBiome(raw: unknown): MultiEraBiome {
+  return raw === 'tundra' || raw === 'desert' ? raw : 'temperate';
+}
+
+/** Pure read-only decoder for `livingExpansion.multiEraArch` (supports JSON string, `{ p }` wrapper, compact wire, rich save, full state, or idle `{ v: 1 }` marker). */
+function readAutoMultiEraArchState(
+  s: GameState,
+  effectiveDay: number,
+): {
+  state: MultiEraArchitectureState;
+  persisted: boolean;
+  idle: boolean;
+  bridgeMeta: AutoWave65BridgeMeta;
+} {
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6901));
+  const liveBiome = normalizeAutoMultiEraBiome(s.biome);
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+  };
+  const raw = aug.livingExpansion?.multiEraArch;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        Number(parsed.m) !== 1 &&
+        !Array.isArray(parsed.h) &&
+        parsed.mode !== 'rich' &&
+        typeof parsed.tier !== 'string' &&
+        typeof parsed.currentMaterialTier !== 'string' &&
+        Number(parsed.v) === 1
+      ) {
+        return {
+          state: createMultiEraArchitectureState({
+            seed: fallbackSeed,
+            day: effectiveDay,
+            biome: liveBiome,
+          }),
+          persisted: true,
+          idle: true,
+          bridgeMeta: extractAutoWave65BridgeMeta(parsed),
+        };
+      }
+    } catch {
+      // Fall through to core deserializer fallback
+    }
+    return {
+      state: deserializeMultiEraArchitectureFromSave(raw),
+      persisted: true,
+      idle: false,
+      bridgeMeta: {},
+    };
+  }
+
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAutoWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeMultiEraArchitectureFromSave(obj.p),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (Number(obj.m) === 1 && Array.isArray(obj.h)) {
+      return {
+        state: deserializeMultiEraArchitectureFromSave(obj),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (obj.mode === 'rich' || typeof obj.tier === 'string') {
+      return {
+        state: deserializeMultiEraArchitectureFromSave(obj),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (typeof obj.currentMaterialTier === 'string' && obj.wings && typeof obj.wings === 'object') {
+      const partial = obj as Partial<MultiEraArchitectureState>;
+      const base = createMultiEraArchitectureState({
+        seed: typeof partial.seed === 'number' && Number.isFinite(partial.seed) ? partial.seed >>> 0 : fallbackSeed,
+        day: typeof partial.day === 'number' && Number.isFinite(partial.day) ? Math.max(1, Math.floor(partial.day)) : effectiveDay,
+        biome: normalizeAutoMultiEraBiome(partial.biome ?? liveBiome),
+        currentMaterialTier: partial.currentMaterialTier,
+        upgradedTileCount: partial.upgradedTileCount,
+        insulatedRoomCount: partial.insulatedRoomCount,
+        totalRoomCount: partial.totalRoomCount,
+        resources: partial.resources,
+        unlockedTech: partial.unlockedTech,
+        bossChips: partial.bossChips,
+      });
+      const merged: MultiEraArchitectureState = {
+        ...base,
+        ...partial,
+        resources: { ...base.resources, ...(partial.resources ?? {}) },
+        bossChips: { ...base.bossChips, ...(partial.bossChips ?? {}) },
+        unlockedTech: Array.isArray(partial.unlockedTech) ? [...partial.unlockedTech] : base.unlockedTech,
+        wings: {
+          hospital_wing: { ...base.wings.hospital_wing, ...(partial.wings?.hospital_wing ?? {}) },
+          throne_sanctuary: { ...base.wings.throne_sanctuary, ...(partial.wings?.throne_sanctuary ?? {}) },
+          academy_university: { ...base.wings.academy_university, ...(partial.wings?.academy_university ?? {}) },
+          biotech_gene_lab: { ...base.wings.biotech_gene_lab, ...(partial.wings?.biotech_gene_lab ?? {}) },
+          orbital_spaceport: { ...base.wings.orbital_spaceport, ...(partial.wings?.orbital_spaceport ?? {}) },
+        },
+        counters: { ...base.counters, ...(partial.counters ?? {}) },
+        chronicle: Array.isArray(partial.chronicle) ? partial.chronicle.map((c) => ({ ...c })) : base.chronicle,
+      };
+      return {
+        state: deserializeMultiEraArchitectureFromSave(serializeMultiEraArchitectureForSave(merged, { compact: false })),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (Number(obj.v) === 1) {
+      return {
+        state: createMultiEraArchitectureState({
+          seed: fallbackSeed,
+          day: effectiveDay,
+          biome: liveBiome,
+        }),
+        persisted: true,
+        idle: true,
+        bridgeMeta,
+      };
+    }
+  }
+
+  return {
+    state: createMultiEraArchitectureState({
+      seed: fallbackSeed,
+      day: effectiveDay,
+      biome: liveBiome,
+    }),
+    persisted: false,
+    idle: true,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 850 B` UTF-8) under `livingExpansion.multiEraArch`, preserving bridge metadata. */
+function persistAutoMultiEraArchState(
+  s: GameState,
+  nextSt: MultiEraArchitectureState,
+  bridgeMeta?: AutoWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(
+    serializeMultiEraArchitectureForSave(nextSt, { compact: true }),
+  ) as Record<string, unknown>;
+  attachAutoWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  while (bytes > AUTO_MULTI_ERA_ARCH_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    if (payloadObj.ch.length === 0) delete payloadObj.ch;
+    bytes = measure();
+  }
+  while (bytes > AUTO_MULTI_ERA_ARCH_COMPACT_MAX_BYTES && Array.isArray(payloadObj.tx) && payloadObj.tx.length > 0) {
+    payloadObj.tx.pop();
+    if (payloadObj.tx.length === 0) delete payloadObj.tx;
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.multiEraArch = payloadObj;
+}
+
+function collectAutoMultiEraUnlockedTech(
+  s: GameState,
+  baseTechs: readonly string[],
+): string[] {
+  const set = new Set<string>();
+  for (const t of baseTechs) {
+    const clean = String(t ?? '').trim().toLowerCase();
+    if (clean) set.add(clean);
+  }
+  const unlockedRec = (s.research?.unlocked ?? {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(unlockedRec)) {
+    if (v === true) set.add(k.trim().toLowerCase());
+  }
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const rawDeep = aug.livingExpansion?.deepTech;
+  if (rawDeep && typeof rawDeep === 'object' && !Array.isArray(rawDeep)) {
+    const dObj = rawDeep as Record<string, unknown>;
+    const list = Array.isArray(dObj.u) ? dObj.u : Array.isArray(dObj.unlocked) ? dObj.unlocked : [];
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim()) set.add(item.trim().toLowerCase());
+    }
+  }
+  const alienRead = readAutoAlienAscensionState(s);
+  if (alienRead.persisted) {
+    for (const t of alienRead.state.unlockedTechs) {
+      if (typeof t === 'string' && t.trim()) set.add(t.trim().toLowerCase());
+    }
+  }
+  return Array.from(set).sort();
+}
+
+function collectAutoMultiEraBossChips(
+  s: GameState,
+  baseChips: Readonly<MultiEraBossChipInventory>,
+): MultiEraBossChipInventory {
+  const synRead = readAutoCrossDlcSynergyState(s);
+  return {
+    signal_chip: Math.max(baseChips.signal_chip, synRead.persisted ? synRead.state.chips.signal_chip : 0),
+    nano_structuring_chip: Math.max(
+      baseChips.nano_structuring_chip,
+      synRead.persisted ? synRead.state.chips.nano_structuring_chip : 0,
+    ),
+  };
+}
+
+function computeAutoMultiEraSpendable(avail: Readonly<MultiEraResourceStockpile>): MultiEraResourceStockpile {
+  return {
+    wood: Math.max(0, avail.wood - AUTO_MULTI_ERA_ARCH_RESERVE_FLOORS.wood),
+    stone: Math.max(0, avail.stone - AUTO_MULTI_ERA_ARCH_RESERVE_FLOORS.stone),
+    steel: Math.max(0, avail.steel - AUTO_MULTI_ERA_ARCH_RESERVE_FLOORS.steel),
+    component: Math.max(0, avail.component - AUTO_MULTI_ERA_ARCH_RESERVE_FLOORS.component),
+    silver: Math.max(0, avail.silver - AUTO_MULTI_ERA_ARCH_RESERVE_FLOORS.silver),
+  };
+}
+
+function canAffordAutoMultiEraAboveReserves(
+  spendable: Readonly<MultiEraResourceStockpile>,
+  cost: Readonly<MultiEraResourceStockpile>,
+): boolean {
+  return (
+    spendable.wood >= cost.wood &&
+    spendable.stone >= cost.stone &&
+    spendable.steel >= cost.steel &&
+    spendable.component >= cost.component &&
+    spendable.silver >= cost.silver
+  );
+}
+
+function formatAutoMultiEraDebitClause(cost: Readonly<MultiEraResourceStockpile>): string {
+  const parts: string[] = [];
+  if (cost.wood > 0) parts.push(`-${cost.wood} Wood`);
+  if (cost.stone > 0) parts.push(`-${cost.stone} Stone`);
+  if (cost.steel > 0) parts.push(`-${cost.steel} Steel`);
+  if (cost.component > 0) parts.push(`-${cost.component} ${cost.component === 1 ? 'Component' : 'Components'}`);
+  if (cost.silver > 0) parts.push(`-${cost.silver} Silver`);
+  return parts.length > 0 ? parts.join(', ') : '0 spent';
+}
+
+/**
+ * Wave 69 Track 3 — Biome-Aware Multi-Era Architectural Autopilot.
+ * Strictly Day 1-9 untouched (`AUTO_MULTI_ERA_ARCH_MIN_DAY = 10`), enforces 1 action per colony day cooldown
+ * (cleared in `releaseIndustry(s)`), strict safety shields (raids, fires, severe food shortage `< 12` meals,
+ * active `weaponQueue`, missing winter coats in freezing temps, `s.care.active`, pending modals, injured crew),
+ * and strict reserve shields (retaining Wood >= 30, Stone >= 25, Steel >= 25, Component >= 2, Silver >= 40
+ * after any paid debit) with 100% atomic deduction & rollback and compact `<= 850 B` persistence:
+ *
+ * - Priority 1: Harsh biome (`tundra` / `desert`) thermal room insulation via `retrofitBiomeThermalInsulation`.
+ * - Priority 2: Sequential material tier upgrade (`wood -> stone -> steel -> bio_alloy -> crystal_alloy`)
+ *   via `upgradeColonyArchitecturalTier` when prerequisites + boss chips are unlocked.
+ * - Priority 3: Commission next eligible Megastructure Wing (`hospital_wing` -> `throne_sanctuary` ->
+ *   `academy_university` -> `biotech_gene_lab` -> `orbital_spaceport`) via `commissionWingConstruction`
+ *   when no wing is currently under construction and live grid power surplus >= `wing.powerDrawW`.
+ */
+export function stepAutopilotMultiEraArchitecture(
+  s: GameState,
+  day?: number,
+): AutoMultiEraArchitectureResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  const dayInt =
+    typeof day === 'number' && Number.isFinite(day) && day >= 1
+      ? Math.floor(day)
+      : Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_MULTI_ERA_ARCH_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (s.care?.active) {
+    return { acted: false, reason: 'care_active' };
+  }
+  if (s.pendingEvent || s.pendingRaidNegotiation || s.shipLaunch?.active) {
+    return { acted: false, reason: 'pending_modal' };
+  }
+
+  const readArch = readAutoMultiEraArchState(s, dayInt);
+  if (!readArch.persisted) {
+    return { acted: false, reason: 'no_multi_era_arch_state' };
+  }
+
+  const idx = getColonyIndex(s);
+  const activeHostileRaiders = s.pawns.filter(
+    (p) => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && p.faction === 'raider',
+  );
+  if (Boolean(s.defense) || activeHostileRaiders.length > 0) {
+    return { acted: false, reason: 'active_raid' };
+  }
+  const activeFireTiles = idx.fireTiles.filter((t) => (t.fire ?? 0) > 0.05);
+  if (activeFireTiles.length > 0) {
+    return { acted: false, reason: 'active_fire' };
+  }
+  const availMeals = Math.max(0, Math.floor(Number(s.resources.meal ?? 0)));
+  if (availMeals < AUTO_MULTI_ERA_ARCH_MIN_MEALS) {
+    return { acted: false, reason: 'food_shortage' };
+  }
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  const localCrew = s.pawns.filter(local);
+  const air = getAmbientTemperature(s);
+  const missingWinterCoatsInFreeze =
+    air <= AUTO_MULTI_ERA_ARCH_FREEZING_TEMP_C &&
+    localCrew.some(
+      (p) => !p.layerLocked && (!p.worn || p.worn.pattern === 'wrap' || p.worn.condition <= 25),
+    );
+  if (missingWinterCoatsInFreeze) {
+    return { acted: false, reason: 'winter_coat_shield' };
+  }
+
+  const crewDanger = s.pawns.some(
+    (p) =>
+      !p.dead &&
+      isAtCamp(p) &&
+      (p.faction === 'colony'
+        ? p.downed || p.bleeding > 0.05 || p.food < 22 || p.hp < 35
+        : p.faction === 'animal' && !p.downed && !p.fleeing),
+  );
+  if (crewDanger) {
+    return { acted: false, reason: 'unsafe' };
+  }
+
+  const capableCrew = localCrew.filter(
+    (p) => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime,
+  );
+  if (capableCrew.length === 0) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const lastActedDay = multiEraArchLastDay.get(s);
+  if (lastActedDay !== undefined && dayInt <= lastActedDay) {
+    return { acted: false, reason: 'cooldown' };
+  }
+
+  const woodBefore = Number(s.resources.wood ?? 0);
+  const stoneBefore = Number(s.resources.stone ?? 0);
+  const steelBefore = Number(s.resources.steel ?? 0);
+  const compBefore = Number(s.resources.component ?? 0);
+  const silverBefore = Number(s.resources.silver ?? 0);
+  const avail: MultiEraResourceStockpile = {
+    wood: Math.max(0, Math.floor(woodBefore)),
+    stone: Math.max(0, Math.floor(stoneBefore)),
+    steel: Math.max(0, Math.floor(steelBefore)),
+    component: Math.max(0, Math.floor(compBefore)),
+    silver: Math.max(0, Math.floor(silverBefore)),
+  };
+  const spendable = computeAutoMultiEraSpendable(avail);
+
+  const biome = normalizeAutoMultiEraBiome(s.biome);
+  const unlockedTech = collectAutoMultiEraUnlockedTech(s, readArch.state.unlockedTech);
+  const bossChips = collectAutoMultiEraBossChips(s, readArch.state.bossChips);
+  const totalRoomCount = Math.max(1, readArch.state.totalRoomCount, idx.rooms.size);
+  const workingArch: MultiEraArchitectureState = {
+    ...readArch.state,
+    day: Math.max(readArch.state.day, dayInt),
+    biome,
+    totalRoomCount,
+    insulatedRoomCount: Math.min(totalRoomCount, readArch.state.insulatedRoomCount),
+    resources: { ...avail },
+    unlockedTech,
+    bossChips,
+  };
+
+  const leadArchitect = [...capableCrew].sort(
+    (a, b) => (b.skills.construction ?? 0) - (a.skills.construction ?? 0) || a.id.localeCompare(b.id),
+  )[0];
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const prevLivingExisted = Boolean(aug.livingExpansion);
+  const prevArchEntry = aug.livingExpansion?.multiEraArch;
+
+  const rollbackArch = () => {
+    s.resources.wood = woodBefore;
+    s.resources.stone = stoneBefore;
+    s.resources.steel = steelBefore;
+    s.resources.component = compBefore;
+    s.resources.silver = silverBefore;
+    try {
+      if (prevLivingExisted && aug.livingExpansion) {
+        if (prevArchEntry === undefined) {
+          if ('multiEraArch' in aug.livingExpansion) delete aug.livingExpansion.multiEraArch;
+        } else if (aug.livingExpansion.multiEraArch !== prevArchEntry) {
+          aug.livingExpansion.multiEraArch = prevArchEntry;
+        }
+      } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+        delete aug.livingExpansion;
+      }
+    } catch {
+      // Persisted slot already threw; colony resources restored above.
+    }
+  };
+
+  const applyDebitAndPersist = (
+    debited: Readonly<MultiEraResourceStockpile>,
+    nextArchState: MultiEraArchitectureState,
+  ): boolean => {
+    if (!canAffordAutoMultiEraAboveReserves(spendable, debited)) {
+      return false;
+    }
+    if (
+      woodBefore < debited.wood ||
+      stoneBefore < debited.stone ||
+      steelBefore < debited.steel ||
+      compBefore < debited.component ||
+      silverBefore < debited.silver
+    ) {
+      return false;
+    }
+    s.resources.wood = Math.max(0, Math.round((woodBefore - debited.wood) * 100) / 100);
+    s.resources.stone = Math.max(0, Math.round((stoneBefore - debited.stone) * 100) / 100);
+    s.resources.steel = Math.max(0, Math.round((steelBefore - debited.steel) * 100) / 100);
+    s.resources.component = Math.max(0, Math.round((compBefore - debited.component) * 100) / 100);
+    s.resources.silver = Math.max(0, Math.round((silverBefore - debited.silver) * 100) / 100);
+    nextArchState.resources = {
+      wood: Math.max(0, Math.floor(s.resources.wood)),
+      stone: Math.max(0, Math.floor(s.resources.stone)),
+      steel: Math.max(0, Math.floor(s.resources.steel)),
+      component: Math.max(0, Math.floor(s.resources.component ?? 0)),
+      silver: Math.max(0, Math.floor(s.resources.silver)),
+    };
+    persistAutoMultiEraArchState(s, nextArchState, readArch.bridgeMeta);
+    multiEraArchLastDay.set(s, dayInt);
+    return true;
+  };
+
+  let skipReason: string | undefined;
+
+  // ── Priority 1: Harsh Biome (Tundra / Desert) Thermal Room Insulation ──
+  const biomeProfile = MULTI_ERA_BIOME_PROFILES[biome];
+  const uninsulatedRooms = Math.max(0, workingArch.totalRoomCount - workingArch.insulatedRoomCount);
+  if (biomeProfile.requiresThermalInsulation && uninsulatedRooms > 0) {
+    const perRoom = biomeProfile.perRoomInsulationCost;
+    let maxRooms = uninsulatedRooms;
+    if (perRoom.wood > 0) maxRooms = Math.min(maxRooms, Math.floor(spendable.wood / perRoom.wood));
+    if (perRoom.stone > 0) maxRooms = Math.min(maxRooms, Math.floor(spendable.stone / perRoom.stone));
+    if (perRoom.steel > 0) maxRooms = Math.min(maxRooms, Math.floor(spendable.steel / perRoom.steel));
+    if (perRoom.component > 0) maxRooms = Math.min(maxRooms, Math.floor(spendable.component / perRoom.component));
+    if (perRoom.silver > 0) maxRooms = Math.min(maxRooms, Math.floor(spendable.silver / perRoom.silver));
+
+    if (maxRooms >= 1) {
+      try {
+        const insRes = retrofitBiomeThermalInsulation(workingArch, {
+          roomCount: maxRooms,
+          day: dayInt,
+        });
+        if (!insRes.result.ok || insRes.result.rolledBack) {
+          rollbackArch();
+          skipReason = insRes.result.reasonCode ?? 'insulation_failed';
+        } else {
+          if (!applyDebitAndPersist(insRes.result.debited, insRes.state)) {
+            rollbackArch();
+            return { acted: false, reason: 'insufficient_reserves' };
+          }
+          const deb = insRes.result.debited;
+          const note = `Insulated ${insRes.result.roomsInsulated} ${insRes.result.roomsInsulated === 1 ? 'room' : 'rooms'} for ${biomeProfile.label} climate resilience (${formatAutoMultiEraDebitClause(deb)}).`;
+          if (s.living) {
+            emitLiving(s, {
+              kind: 'effect',
+              actor: leadArchitect.id,
+              plan: `auto-arch-insulate-${biome}-d${dayInt}`,
+              decision: `Thermal Retrofit: ${biomeProfile.label}`,
+              action: 'insulate_biome_rooms',
+              text: note,
+              before: `${workingArch.insulatedRoomCount}/${workingArch.totalRoomCount} rooms insulated`,
+              after: `${insRes.state.insulatedRoomCount}/${insRes.state.totalRoomCount} rooms insulated`,
+              x: Math.floor(leadArchitect.x),
+              y: Math.floor(leadArchitect.y),
+            });
+          }
+          return {
+            acted: true,
+            kind: 'insulate_biome_rooms',
+            biome,
+            roomsInsulated: insRes.result.roomsInsulated,
+            woodSpent: deb.wood,
+            stoneSpent: deb.stone,
+            steelSpent: deb.steel,
+            componentsSpent: deb.component,
+            silverSpent: deb.silver,
+            note,
+          };
+        }
+      } catch {
+        rollbackArch();
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+    } else {
+      return { acted: false, reason: 'insufficient_reserves' };
+    }
+  }
+
+  // ── Priority 2: Sequential 5-Tier Material Evolution (wood -> stone -> steel -> bio_alloy -> crystal_alloy) ──
+  const currentTierIdx = MULTI_ERA_MATERIAL_TIER_ORDER.indexOf(workingArch.currentMaterialTier);
+  const nextTier: MultiEraMaterialTierId | null =
+    currentTierIdx >= 0 && currentTierIdx + 1 < MULTI_ERA_MATERIAL_TIER_ORDER.length
+      ? MULTI_ERA_MATERIAL_TIER_ORDER[currentTierIdx + 1]
+      : null;
+
+  if (nextTier) {
+    const tileCount = Math.max(1, workingArch.upgradedTileCount);
+    const costEval = evaluateArchitecturalUpgradeCost(workingArch.currentMaterialTier, nextTier, tileCount);
+    if (!costEval.valid || !canAffordAutoMultiEraAboveReserves(spendable, costEval.totalCost)) {
+      skipReason = 'insufficient_reserves';
+    } else {
+      try {
+        const upRes = upgradeColonyArchitecturalTier(workingArch, nextTier, {
+          tileCount,
+          unlockedTech,
+          bossChips,
+          day: dayInt,
+        });
+        if (!upRes.result.ok || upRes.result.rolledBack) {
+          rollbackArch();
+          skipReason = upRes.result.reasonCode ?? 'tier_upgrade_blocked';
+        } else {
+          if (!applyDebitAndPersist(upRes.result.debited, upRes.state)) {
+            rollbackArch();
+            return { acted: false, reason: 'insufficient_reserves' };
+          }
+          const deb = upRes.result.debited;
+          const fromSpec = MULTI_ERA_MATERIAL_TIERS[upRes.result.fromTier];
+          const toSpec = MULTI_ERA_MATERIAL_TIERS[upRes.result.toTier];
+          const note = `Upgraded ${upRes.result.tileCount} wall tiles from ${fromSpec.label} to ${toSpec.label} (${toSpec.wallHp} HP; ${formatAutoMultiEraDebitClause(deb)}).`;
+          if (s.living) {
+            emitLiving(s, {
+              kind: 'effect',
+              actor: leadArchitect.id,
+              plan: `auto-arch-tier-${nextTier.replace(/_/g, '-')}-d${dayInt}`,
+              decision: `Material Evolution: ${toSpec.label}`,
+              action: 'upgrade_material_tier',
+              text: note,
+              before: `${fromSpec.label} (${fromSpec.wallHp} HP)`,
+              after: `${toSpec.label} (${toSpec.wallHp} HP)`,
+              x: Math.floor(leadArchitect.x),
+              y: Math.floor(leadArchitect.y),
+            });
+          }
+          return {
+            acted: true,
+            kind: 'upgrade_material_tier',
+            biome,
+            fromTier: upRes.result.fromTier,
+            toTier: upRes.result.toTier,
+            tileCount: upRes.result.tileCount,
+            woodSpent: deb.wood,
+            stoneSpent: deb.stone,
+            steelSpent: deb.steel,
+            componentsSpent: deb.component,
+            silverSpent: deb.silver,
+            note,
+          };
+        }
+      } catch {
+        rollbackArch();
+        return { acted: false, reason: 'persist_failed_rollback' };
+      }
+    }
+  }
+
+  // ── Priority 3: Commission Next Eligible Megastructure Wing (hospital -> throne -> academy -> gene lab -> spaceport) ──
+  const anyWingBuilding = CIVILIZATION_WING_IDS.some(
+    (wid) => workingArch.wings[wid].status === 'under_construction',
+  );
+  if (anyWingBuilding) {
+    return { acted: false, reason: skipReason ?? 'wing_under_construction' };
+  }
+
+  const powerSnap = getColonyPower(s);
+  const powerBreak = getColonyPowerBreakdown(s);
+  const powerSurplusW =
+    s.weather?.type === 'solar_flare' || !powerSnap.powered
+      ? 0
+      : Math.max(0, Math.floor(powerBreak.netW));
+
+  for (const wingId of CIVILIZATION_WING_IDS) {
+    const progress = workingArch.wings[wingId];
+    if (progress.completedCount > 0 || progress.status !== 'not_started') continue;
+    const spec = CIVILIZATION_WING_CATALOG[wingId];
+
+    // Check tier & tech eligibility via pure dry-run before gating power/reserves
+    const dryProbe = commissionWingConstruction(
+      { ...workingArch, resources: { ...spec.cost } },
+      wingId,
+      { unlockedTech, day: dayInt },
+    );
+    if (!dryProbe.result.ok) {
+      if (!skipReason) skipReason = dryProbe.result.reasonCode ?? 'missing_prerequisites';
+      continue;
+    }
+
+    if (spec.powerDrawW > 0 && powerSurplusW < spec.powerDrawW) {
+      skipReason = 'insufficient_power';
+      continue;
+    }
+
+    if (!canAffordAutoMultiEraAboveReserves(spendable, spec.cost)) {
+      skipReason = 'insufficient_reserves';
+      continue;
+    }
+
+    try {
+      const comRes = commissionWingConstruction(workingArch, wingId, {
+        unlockedTech,
+        day: dayInt,
+      });
+      if (!comRes.result.ok || comRes.result.rolledBack) {
+        rollbackArch();
+        skipReason = comRes.result.reasonCode ?? 'wing_commission_blocked';
+        continue;
+      }
+      if (!applyDebitAndPersist(comRes.result.debited, comRes.state)) {
+        rollbackArch();
+        return { acted: false, reason: 'insufficient_reserves' };
+      }
+      const deb = comRes.result.debited;
+      const note = `Commissioned ${spec.label} (${spec.powerDrawW}W draw, ${spec.constructionSteps} steps; ${formatAutoMultiEraDebitClause(deb)}).`;
+      if (s.living) {
+        emitLiving(s, {
+          kind: 'effect',
+          actor: leadArchitect.id,
+          plan: `auto-arch-wing-${wingId.replace(/_/g, '-')}-d${dayInt}`,
+          decision: `Megastructure Wing: ${spec.shortLabel}`,
+          action: 'commission_wing',
+          text: note,
+          before: `${spec.shortLabel} not started`,
+          after: `${spec.shortLabel} under construction`,
+          x: Math.floor(leadArchitect.x),
+          y: Math.floor(leadArchitect.y),
+        });
+      }
+      return {
+        acted: true,
+        kind: 'commission_wing',
+        biome,
+        wingId,
+        wingLabel: spec.label,
+        powerDrawW: spec.powerDrawW,
+        woodSpent: deb.wood,
+        stoneSpent: deb.stone,
+        steelSpent: deb.steel,
+        componentsSpent: deb.component,
+        silverSpent: deb.silver,
+        note,
+      };
+    } catch {
+      rollbackArch();
+      return { acted: false, reason: 'persist_failed_rollback' };
+    }
+  }
+
+  return { acted: false, reason: skipReason ?? 'no_multi_era_arch_action' };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafeForBiomeResilience);
@@ -14117,6 +14854,10 @@ export function stepAutoIndustry(s:GameState) {
   const crossDlcSimMinds=stepAutopilotCrossDlcAndSimMinds(s);
   if(crossDlcSimMinds.acted && crossDlcSimMinds.note){
     r.note=crossDlcSimMinds.note;
+  }
+  const multiEraArch=stepAutopilotMultiEraArchitecture(s);
+  if(multiEraArch.acted && multiEraArch.note){
+    r.note=multiEraArch.note;
   }
   const civMission=stepAutonomousCivilizationMission(s);
   if(civMission.acted && civMission.note){

@@ -518,6 +518,28 @@ import {
   type FreeThinkingSimMindsState,
   type SimColonyTreasury,
 } from '../systems/freeThinkingSimMinds';
+import {
+  CIVILIZATION_WING_CATALOG,
+  CIVILIZATION_WING_IDS,
+  MULTI_ERA_BIOME_PROFILES,
+  MULTI_ERA_COMPACT_SAVE_MAX_BYTES,
+  MULTI_ERA_MATERIAL_TIERS,
+  MULTI_ERA_MATERIAL_TIER_ORDER,
+  commissionWingConstruction,
+  createMultiEraArchitectureState,
+  deserializeMultiEraArchitectureFromSave,
+  evaluateMultiEraCityEvolutionPlan,
+  retrofitBiomeThermalInsulation,
+  serializeMultiEraArchitectureForSave,
+  upgradeColonyArchitecturalTier,
+  type CivilizationWingId,
+  type MultiEraArchitectureState,
+  type MultiEraBiome,
+  type MultiEraBossChipInventory,
+  type MultiEraMaterialTierId,
+  type MultiEraPlanActionKind,
+  type MultiEraResourceStockpile,
+} from '../systems/architecturalEvolution';
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
 import { projectOnHold } from './projectWork';
@@ -2546,6 +2568,11 @@ export const WAVE68_COMPACT_MAX_BYTES = Math.min(
   FREE_SIM_MINDS_COMPACT_MAX_BYTES,
 );
 
+export const LEADER_UPGRADE_ARCH_TIER_MIN_DAY = 10;
+export const LEADER_COMMISSION_WING_MIN_DAY = 10;
+export const LEADER_INSULATE_BIOME_ROOMS_MIN_DAY = 10;
+export const WAVE69_COMPACT_MAX_BYTES = MULTI_ERA_COMPACT_SAVE_MAX_BYTES;
+
 export type LeaderSimProposalDecision = 'approve' | 'defer' | 'veto';
 
 export interface EmpStrikeMechClusterDirective {
@@ -2600,6 +2627,19 @@ export interface ConsecratePsychicWardDirective {
 export interface ResolveSimProposalDirective {
   decision: LeaderSimProposalDecision;
   proposalId?: string;
+}
+
+export interface UpgradeArchitecturalTierDirective {
+  targetTier?: MultiEraMaterialTierId;
+  tileCount?: number;
+}
+
+export interface CommissionMegastructureWingDirective {
+  wingId?: CivilizationWingId;
+}
+
+export interface InsulateBiomeRoomsDirective {
+  roomCount?: number;
 }
 
 export interface LeaderCivDirectives {
@@ -2671,6 +2711,9 @@ export interface LeaderCivDirectives {
   summon_mechanoid_boss?: boolean | MechanoidBossId | SummonMechanoidBossDirective;
   consecrate_psychic_ward?: boolean | ConsecratePsychicWardDirective;
   resolve_sim_proposal?: LeaderSimProposalDecision | ResolveSimProposalDirective;
+  upgrade_architectural_tier?: boolean | MultiEraMaterialTierId | UpgradeArchitecturalTierDirective;
+  commission_megastructure_wing?: boolean | CivilizationWingId | CommissionMegastructureWingDirective;
+  insulate_biome_rooms?: boolean | number | InsulateBiomeRoomsDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2899,6 +2942,7 @@ export interface CivilizationContext {
   mechRoyalty?: CivMechRoyaltySnapshot;
   biotechIdeo?: CivBiotechIdeoSnapshot;
   synMinds?: CivSynMindsSnapshot;
+  multiEraArch?: CivMultiEraArchSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2990,6 +3034,15 @@ export interface CivSynMindsSnapshot {
   minds: number;
   proposals: number;
   tension: number;
+}
+
+export interface CivMultiEraArchSnapshot {
+  tier: MultiEraMaterialTierId;
+  wings: number;
+  building?: CivilizationWingId;
+  next: MultiEraPlanActionKind;
+  unins?: number;
+  stall?: 1;
 }
 
 export interface CivFrontierTransportSnapshot {
@@ -3094,6 +3147,9 @@ export interface ActiveCivDirectivesView {
   lastMechanoidBossOutcome?: string;
   lastPsychicWardOutcome?: string;
   lastSimProposalOutcome?: string;
+  lastArchTierUpgradeOutcome?: string;
+  lastMegastructureWingOutcome?: string;
+  lastBiomeInsulationOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -3170,6 +3226,9 @@ type StoredCivDirector = {
   lastMechanoidBossOutcome?: string;
   lastPsychicWardOutcome?: string;
   lastSimProposalOutcome?: string;
+  lastArchTierUpgradeOutcome?: string;
+  lastMegastructureWingOutcome?: string;
+  lastBiomeInsulationOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -6836,6 +6895,344 @@ function readWave68SynMindsTelemetryReadOnly(s: GameState): CivSynMindsSnapshot 
   };
 }
 
+// ── Wave 69 Track 3: Multi-Era Architectural Evolution Read-Only Decoders, <=850 B Persistence & Telemetry ──
+
+const WAVE69_WING_ALIASES: Readonly<Record<string, CivilizationWingId>> = Object.freeze({
+  hospital_wing: 'hospital_wing',
+  throne_sanctuary: 'throne_sanctuary',
+  throne_wing: 'throne_sanctuary',
+  academy_university: 'academy_university',
+  university_wing: 'academy_university',
+  biotech_gene_lab: 'biotech_gene_lab',
+  gene_lab_wing: 'biotech_gene_lab',
+  orbital_spaceport: 'orbital_spaceport',
+  spaceport_wing: 'orbital_spaceport',
+});
+
+const VALID_MULTI_ERA_PLAN_ACTION_KINDS = new Set<string>([
+  'insulate_biome_rooms',
+  'upgrade_material_tier',
+  'commission_wing',
+  'continue_wing_construction',
+  'unlock_prerequisite',
+  'expand_power_grid',
+  'expand_citadel_district',
+]);
+
+function isValidMultiEraMaterialTierId(v: unknown): v is MultiEraMaterialTierId {
+  return typeof v === 'string' && (MULTI_ERA_MATERIAL_TIER_ORDER as readonly string[]).includes(v);
+}
+
+function normalizeLeaderCivilizationWingId(v: unknown): CivilizationWingId | null {
+  if (typeof v !== 'string') return null;
+  return WAVE69_WING_ALIASES[v] ?? null;
+}
+
+function normalizeAdviserMultiEraBiome(raw: unknown): MultiEraBiome {
+  return raw === 'tundra' || raw === 'desert' ? raw : 'temperate';
+}
+
+function readWave69MultiEraArchReadOnly(s: GameState): {
+  state: MultiEraArchitectureState;
+  persisted: boolean;
+  idle: boolean;
+  bridgeMeta: AdviserWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6901));
+  const liveBiome = normalizeAdviserMultiEraBiome(s.biome);
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+  };
+  const raw = aug.livingExpansion?.multiEraArch;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        Number(parsed.m) !== 1 &&
+        !Array.isArray(parsed.h) &&
+        parsed.mode !== 'rich' &&
+        typeof parsed.tier !== 'string' &&
+        typeof parsed.currentMaterialTier !== 'string' &&
+        Number(parsed.v) === 1
+      ) {
+        return {
+          state: createMultiEraArchitectureState({
+            seed: fallbackSeed,
+            day: fallbackDay,
+            biome: liveBiome,
+          }),
+          persisted: true,
+          idle: true,
+          bridgeMeta: extractAdviserWave65BridgeMeta(parsed),
+        };
+      }
+    } catch {
+      // Fall through to core deserializer fallback
+    }
+    return {
+      state: deserializeMultiEraArchitectureFromSave(raw),
+      persisted: true,
+      idle: false,
+      bridgeMeta: {},
+    };
+  }
+
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAdviserWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeMultiEraArchitectureFromSave(obj.p),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (Number(obj.m) === 1 && Array.isArray(obj.h)) {
+      return {
+        state: deserializeMultiEraArchitectureFromSave(obj),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (obj.mode === 'rich' || typeof obj.tier === 'string') {
+      return {
+        state: deserializeMultiEraArchitectureFromSave(obj),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (typeof obj.currentMaterialTier === 'string' && obj.wings && typeof obj.wings === 'object') {
+      const partial = obj as Partial<MultiEraArchitectureState>;
+      const base = createMultiEraArchitectureState({
+        seed: typeof partial.seed === 'number' && Number.isFinite(partial.seed) ? partial.seed >>> 0 : fallbackSeed,
+        day: typeof partial.day === 'number' && Number.isFinite(partial.day) ? Math.max(1, Math.floor(partial.day)) : fallbackDay,
+        biome: normalizeAdviserMultiEraBiome(partial.biome ?? liveBiome),
+        currentMaterialTier: partial.currentMaterialTier,
+        upgradedTileCount: partial.upgradedTileCount,
+        insulatedRoomCount: partial.insulatedRoomCount,
+        totalRoomCount: partial.totalRoomCount,
+        resources: partial.resources,
+        unlockedTech: partial.unlockedTech,
+        bossChips: partial.bossChips,
+      });
+      const merged: MultiEraArchitectureState = {
+        ...base,
+        ...partial,
+        resources: { ...base.resources, ...(partial.resources ?? {}) },
+        bossChips: { ...base.bossChips, ...(partial.bossChips ?? {}) },
+        unlockedTech: Array.isArray(partial.unlockedTech) ? [...partial.unlockedTech] : base.unlockedTech,
+        wings: {
+          hospital_wing: { ...base.wings.hospital_wing, ...(partial.wings?.hospital_wing ?? {}) },
+          throne_sanctuary: { ...base.wings.throne_sanctuary, ...(partial.wings?.throne_sanctuary ?? {}) },
+          academy_university: { ...base.wings.academy_university, ...(partial.wings?.academy_university ?? {}) },
+          biotech_gene_lab: { ...base.wings.biotech_gene_lab, ...(partial.wings?.biotech_gene_lab ?? {}) },
+          orbital_spaceport: { ...base.wings.orbital_spaceport, ...(partial.wings?.orbital_spaceport ?? {}) },
+        },
+        counters: { ...base.counters, ...(partial.counters ?? {}) },
+        chronicle: Array.isArray(partial.chronicle) ? partial.chronicle.map((c) => ({ ...c })) : base.chronicle,
+      };
+      return {
+        state: deserializeMultiEraArchitectureFromSave(serializeMultiEraArchitectureForSave(merged, { compact: false })),
+        persisted: true,
+        idle: false,
+        bridgeMeta,
+      };
+    }
+    if (Number(obj.v) === 1) {
+      return {
+        state: createMultiEraArchitectureState({
+          seed: fallbackSeed,
+          day: fallbackDay,
+          biome: liveBiome,
+        }),
+        persisted: true,
+        idle: true,
+        bridgeMeta,
+      };
+    }
+  }
+
+  return {
+    state: createMultiEraArchitectureState({
+      seed: fallbackSeed,
+      day: fallbackDay,
+      biome: liveBiome,
+    }),
+    persisted: false,
+    idle: true,
+    bridgeMeta: {},
+  };
+}
+
+function persistWave69MultiEraArchCompact(
+  s: GameState,
+  nextSt: MultiEraArchitectureState,
+  bridgeMeta?: AdviserWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(
+    serializeMultiEraArchitectureForSave(nextSt, { compact: true }),
+  ) as Record<string, unknown>;
+  attachAdviserWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  while (bytes > WAVE69_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    if (payloadObj.ch.length === 0) delete payloadObj.ch;
+    bytes = measure();
+  }
+  while (bytes > WAVE69_COMPACT_MAX_BYTES && Array.isArray(payloadObj.tx) && payloadObj.tx.length > 0) {
+    payloadObj.tx.pop();
+    if (payloadObj.tx.length === 0) delete payloadObj.tx;
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.multiEraArch = payloadObj;
+}
+
+function collectAdviserMultiEraUnlockedTech(
+  s: GameState,
+  baseTechs: readonly string[],
+): string[] {
+  const set = new Set<string>();
+  for (const t of baseTechs) {
+    const clean = String(t ?? '').trim().toLowerCase();
+    if (clean) set.add(clean);
+  }
+  const unlockedRec = (s.research?.unlocked ?? {}) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(unlockedRec)) {
+    if (v === true) set.add(k.trim().toLowerCase());
+  }
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const rawDeep = aug.livingExpansion?.deepTech;
+  if (rawDeep && typeof rawDeep === 'object' && !Array.isArray(rawDeep)) {
+    const dObj = rawDeep as Record<string, unknown>;
+    const list = Array.isArray(dObj.u) ? dObj.u : Array.isArray(dObj.unlocked) ? dObj.unlocked : [];
+    for (const item of list) {
+      if (typeof item === 'string' && item.trim()) set.add(item.trim().toLowerCase());
+    }
+  }
+  const alien = readWave49AlienAscensionReadOnly(s);
+  if (Array.isArray(alien.unlockedTechs)) {
+    for (const t of alien.unlockedTechs) {
+      if (typeof t === 'string' && t.trim()) set.add(t.trim().toLowerCase());
+    }
+  }
+  return Array.from(set).sort();
+}
+
+function collectAdviserMultiEraBossChips(
+  s: GameState,
+  baseChips: Readonly<MultiEraBossChipInventory>,
+): MultiEraBossChipInventory {
+  const synRead = readWave68CrossDlcSynergyReadOnly(s);
+  return {
+    signal_chip: Math.max(baseChips.signal_chip, synRead.persisted ? synRead.state.chips.signal_chip : 0),
+    nano_structuring_chip: Math.max(
+      baseChips.nano_structuring_chip,
+      synRead.persisted ? synRead.state.chips.nano_structuring_chip : 0,
+    ),
+  };
+}
+
+function formatAdviserMultiEraDebitClause(cost: Readonly<MultiEraResourceStockpile>): string {
+  const parts: string[] = [];
+  if (cost.wood > 0) parts.push(`-${cost.wood} Wood`);
+  if (cost.stone > 0) parts.push(`-${cost.stone} Stone`);
+  if (cost.steel > 0) parts.push(`-${cost.steel} Steel`);
+  if (cost.component > 0) parts.push(`-${cost.component} ${cost.component === 1 ? 'Component' : 'Components'}`);
+  if (cost.silver > 0) parts.push(`-${cost.silver} Silver`);
+  return parts.length > 0 ? parts.join(', ') : '0 spent';
+}
+
+/** Pure read-only Wave 69 Multi-Era Architectural telemetry (strictly omitted Day 1-9 or when absent/pristine idle; zero PII, zero mutation). */
+function readWave69MultiEraArchTelemetryReadOnly(s: GameState): CivMultiEraArchSnapshot | undefined {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < LEADER_UPGRADE_ARCH_TIER_MIN_DAY) return undefined;
+
+  const archRead = readWave69MultiEraArchReadOnly(s);
+  if (!archRead.persisted) return undefined;
+
+  const arch = archRead.state;
+  const biome = normalizeAdviserMultiEraBiome(s.biome);
+  const idx = getColonyIndex(s);
+  const totalRoomCount = Math.max(1, arch.totalRoomCount, idx.rooms.size);
+  const uninsulatedRooms = Math.max(0, totalRoomCount - arch.insulatedRoomCount);
+  const biomeProfile = MULTI_ERA_BIOME_PROFILES[biome];
+
+  let wingsCompleted = 0;
+  let buildingWing: CivilizationWingId | undefined;
+  for (const wid of CIVILIZATION_WING_IDS) {
+    const progress = arch.wings[wid];
+    wingsCompleted += progress.completedCount;
+    if (!buildingWing && progress.status === 'under_construction') {
+      buildingWing = wid;
+    }
+  }
+
+  const unlockedTech = collectAdviserMultiEraUnlockedTech(s, arch.unlockedTech);
+  const bossChips = collectAdviserMultiEraBossChips(s, arch.bossChips);
+  const powerSnap = getColonyPower(s);
+  const powerBreak = getColonyPowerBreakdown(s);
+  const powerSurplusW =
+    s.weather?.type === 'solar_flare' || !powerSnap.powered
+      ? 0
+      : Math.max(0, Math.floor(powerBreak.netW));
+
+  const plan = evaluateMultiEraCityEvolutionPlan(arch, {
+    day,
+    biome,
+    unlockedTech,
+    bossChips,
+    resources: {
+      wood: Math.max(0, Math.floor(Number(s.resources.wood ?? 0))),
+      stone: Math.max(0, Math.floor(Number(s.resources.stone ?? 0))),
+      steel: Math.max(0, Math.floor(Number(s.resources.steel ?? 0))),
+      component: Math.max(0, Math.floor(Number(s.resources.component ?? 0))),
+      silver: Math.max(0, Math.floor(Number(s.resources.silver ?? 0))),
+    },
+    powerSurplusW,
+    totalRoomCount,
+    uninsulatedRoomCount: uninsulatedRooms,
+  });
+
+  const needsHarshInsulation = biomeProfile.requiresThermalInsulation && uninsulatedRooms > 0;
+  if (
+    archRead.idle &&
+    arch.currentMaterialTier === 'wood' &&
+    wingsCompleted === 0 &&
+    !buildingWing &&
+    arch.insulatedRoomCount === 0 &&
+    !needsHarshInsulation &&
+    !plan.stallDetected
+  ) {
+    return undefined;
+  }
+
+  return {
+    tier: arch.currentMaterialTier,
+    wings: bounded(wingsCompleted, 15, 0),
+    ...(buildingWing ? { building: buildingWing } : {}),
+    next: plan.actionKind,
+    ...(needsHarshInsulation ? { unins: bounded(uninsulatedRooms, 99, 1) } : {}),
+    ...(plan.stallDetected ? { stall: 1 as const } : {}),
+  };
+}
+
 function buildWave41TacticalSnapshotReadOnly(s: GameState): ColonyTacticalSnapshot {
   const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
   const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
@@ -7223,6 +7620,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastMechanoidBossOutcome ? { lastMechanoidBossOutcome: d.lastMechanoidBossOutcome } : {}),
     ...(d.lastPsychicWardOutcome ? { lastPsychicWardOutcome: d.lastPsychicWardOutcome } : {}),
     ...(d.lastSimProposalOutcome ? { lastSimProposalOutcome: d.lastSimProposalOutcome } : {}),
+    ...(d.lastArchTierUpgradeOutcome ? { lastArchTierUpgradeOutcome: d.lastArchTierUpgradeOutcome } : {}),
+    ...(d.lastMegastructureWingOutcome ? { lastMegastructureWingOutcome: d.lastMegastructureWingOutcome } : {}),
+    ...(d.lastBiomeInsulationOutcome ? { lastBiomeInsulationOutcome: d.lastBiomeInsulationOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -7335,6 +7735,9 @@ export interface CivDirectiveOutcome {
   mechanoidBossSummoned?: string;
   psychicWardConsecrated?: string;
   simProposalResolved?: string;
+  archTierUpgraded?: string;
+  megastructureWingCommissioned?: string;
+  biomeRoomsInsulated?: string;
 }
 
 function applyCallAlliesDirective(
@@ -16866,6 +17269,578 @@ export function applyCivDirectives(
     }
   }
 
+  // Wave 69A/69B/69C: Leader-only Multi-Era Architectural Evolution directives (Day >= 10, zero freebies, 100% atomic deduction & rollback, compact <=850 B persistence).
+  let archTierUpgraded: string | undefined;
+  let megastructureWingCommissioned: string | undefined;
+  let biomeRoomsInsulated: string | undefined;
+
+  if (directives.upgrade_architectural_tier !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Upgrading colony architectural tier requires living colonists.');
+    } else {
+      const rawTier = directives.upgrade_architectural_tier;
+      let requestedTargetTier: MultiEraMaterialTierId | undefined;
+      let requestedTileCount: number | undefined;
+      let validTierPayload = false;
+
+      if (rawTier === true) {
+        validTierPayload = true;
+      } else if (isValidMultiEraMaterialTierId(rawTier)) {
+        validTierPayload = true;
+        requestedTargetTier = rawTier;
+      } else if (isPlainObject(rawTier)) {
+        const keysOk = Object.keys(rawTier).every(k => k === 'targetTier' || k === 'tileCount');
+        const tierOk = rawTier.targetTier === undefined || isValidMultiEraMaterialTierId(rawTier.targetTier);
+        const tilesOk =
+          rawTier.tileCount === undefined ||
+          (typeof rawTier.tileCount === 'number' &&
+            Number.isSafeInteger(rawTier.tileCount) &&
+            rawTier.tileCount >= 1 &&
+            rawTier.tileCount <= 200);
+        if (keysOk && tierOk && tilesOk) {
+          validTierPayload = true;
+          if (isValidMultiEraMaterialTierId(rawTier.targetTier)) requestedTargetTier = rawTier.targetTier;
+          if (typeof rawTier.tileCount === 'number') requestedTileCount = rawTier.tileCount;
+        }
+      }
+
+      if (!validTierPayload) {
+        rejected.push('Invalid architectural tier upgrade payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_UPGRADE_ARCH_TIER_MIN_DAY) {
+          rejected.push(
+            `Multi-era architectural tier upgrades unlock on Day ${LEADER_UPGRADE_ARCH_TIER_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const capableCrew69 = s.pawns.filter(
+            p => local(p) && !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          if (capableCrew69.length === 0) {
+            rejected.push('No capable settler is available to oversee the architectural tier upgrade.');
+          } else {
+            const archRead = readWave69MultiEraArchReadOnly(s);
+            const biome = normalizeAdviserMultiEraBiome(s.biome);
+            const idx = getColonyIndex(s);
+            const totalRoomCount = Math.max(1, archRead.state.totalRoomCount, idx.rooms.size);
+            const unlockedTech = collectAdviserMultiEraUnlockedTech(s, archRead.state.unlockedTech);
+            const bossChips = collectAdviserMultiEraBossChips(s, archRead.state.bossChips);
+
+            const woodBefore = Number(s.resources.wood ?? 0);
+            const stoneBefore = Number(s.resources.stone ?? 0);
+            const steelBefore = Number(s.resources.steel ?? 0);
+            const compBefore = Number(s.resources.component ?? 0);
+            const silverBefore = Number(s.resources.silver ?? 0);
+            const avail: MultiEraResourceStockpile = {
+              wood: Math.max(0, Math.floor(woodBefore)),
+              stone: Math.max(0, Math.floor(stoneBefore)),
+              steel: Math.max(0, Math.floor(steelBefore)),
+              component: Math.max(0, Math.floor(compBefore)),
+              silver: Math.max(0, Math.floor(silverBefore)),
+            };
+
+            const currentTierIdx = MULTI_ERA_MATERIAL_TIER_ORDER.indexOf(archRead.state.currentMaterialTier);
+            const targetTier: MultiEraMaterialTierId | null =
+              requestedTargetTier ??
+              (currentTierIdx >= 0 && currentTierIdx + 1 < MULTI_ERA_MATERIAL_TIER_ORDER.length
+                ? MULTI_ERA_MATERIAL_TIER_ORDER[currentTierIdx + 1]
+                : null);
+
+            if (!targetTier) {
+              rejected.push('Colony is already at Photonic Crystal-Alloy Bastion, the highest architectural tier.');
+            } else {
+              const tileCount = requestedTileCount ?? Math.max(1, archRead.state.upgradedTileCount);
+              const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+              const prevLivingExisted = Boolean(aug.livingExpansion);
+              const prevArchEntry = aug.livingExpansion?.multiEraArch;
+
+              const rollbackTier = () => {
+                s.resources.wood = woodBefore;
+                s.resources.stone = stoneBefore;
+                s.resources.steel = steelBefore;
+                s.resources.component = compBefore;
+                s.resources.silver = silverBefore;
+                try {
+                  if (prevLivingExisted && aug.livingExpansion) {
+                    if (prevArchEntry === undefined) {
+                      if ('multiEraArch' in aug.livingExpansion) delete aug.livingExpansion.multiEraArch;
+                    } else if (aug.livingExpansion.multiEraArch !== prevArchEntry) {
+                      aug.livingExpansion.multiEraArch = prevArchEntry;
+                    }
+                  } else if (
+                    !prevLivingExisted &&
+                    aug.livingExpansion &&
+                    Object.keys(aug.livingExpansion).length <= 1
+                  ) {
+                    delete aug.livingExpansion;
+                  }
+                } catch {
+                  // Persisted slot already threw; colony resources restored above.
+                }
+              };
+
+              try {
+                const workingArch: MultiEraArchitectureState = {
+                  ...archRead.state,
+                  day: Math.max(archRead.state.day, currentDay),
+                  biome,
+                  totalRoomCount,
+                  insulatedRoomCount: Math.min(totalRoomCount, archRead.state.insulatedRoomCount),
+                  resources: { ...avail },
+                  unlockedTech,
+                  bossChips,
+                };
+                const upRes = upgradeColonyArchitecturalTier(workingArch, targetTier, {
+                  tileCount,
+                  unlockedTech,
+                  bossChips,
+                  day: currentDay,
+                });
+                if (!upRes.result.ok || upRes.result.rolledBack) {
+                  rollbackTier();
+                  rejected.push(upRes.result.summary || 'Architectural tier upgrade rejected.');
+                } else {
+                  const deb = upRes.result.debited;
+                  if (
+                    woodBefore < deb.wood ||
+                    stoneBefore < deb.stone ||
+                    steelBefore < deb.steel ||
+                    compBefore < deb.component ||
+                    silverBefore < deb.silver
+                  ) {
+                    rollbackTier();
+                    rejected.push('Architectural tier upgrade rolled back due to insufficient colony reserves.');
+                  } else {
+                    s.resources.wood = Math.max(0, Math.round((woodBefore - deb.wood) * 100) / 100);
+                    s.resources.stone = Math.max(0, Math.round((stoneBefore - deb.stone) * 100) / 100);
+                    s.resources.steel = Math.max(0, Math.round((steelBefore - deb.steel) * 100) / 100);
+                    s.resources.component = Math.max(0, Math.round((compBefore - deb.component) * 100) / 100);
+                    s.resources.silver = Math.max(0, Math.round((silverBefore - deb.silver) * 100) / 100);
+                    upRes.state.resources = {
+                      wood: Math.max(0, Math.floor(s.resources.wood)),
+                      stone: Math.max(0, Math.floor(s.resources.stone)),
+                      steel: Math.max(0, Math.floor(s.resources.steel)),
+                      component: Math.max(0, Math.floor(s.resources.component ?? 0)),
+                      silver: Math.max(0, Math.floor(s.resources.silver)),
+                    };
+
+                    persistWave69MultiEraArchCompact(s, upRes.state, archRead.bridgeMeta);
+
+                    const toSpec = MULTI_ERA_MATERIAL_TIERS[upRes.result.toTier];
+                    const label = `Upgraded ${upRes.result.tileCount} wall tiles to ${toSpec.label} (${toSpec.wallHp} HP; ${formatAdviserMultiEraDebitClause(deb)})`;
+                    archTierUpgraded = label;
+                    next.lastArchTierUpgradeOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                    applied.push(`Architectural Tier Upgraded: ${label}`);
+                    changed = true;
+                    emitLeaderOrder(
+                      `council-arch-tier-${targetTier.replace(/_/g, '-')}-d${currentDay}`,
+                      `Leader Architectural Upgrade: ${toSpec.label}`,
+                      `Colony walls ascended to ${toSpec.label} (${toSpec.wallHp} HP)!`,
+                      label,
+                    );
+                  }
+                }
+              } catch {
+                rollbackTier();
+                rejected.push('Architectural tier upgrade failed and was atomically rolled back.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (directives.commission_megastructure_wing !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Commissioning a megastructure wing requires living colonists.');
+    } else {
+      const rawWing = directives.commission_megastructure_wing;
+      let requestedWingId: CivilizationWingId | undefined;
+      let validWingPayload = false;
+
+      if (rawWing === true) {
+        validWingPayload = true;
+      } else {
+        const normDirect = normalizeLeaderCivilizationWingId(rawWing);
+        if (normDirect) {
+          validWingPayload = true;
+          requestedWingId = normDirect;
+        } else if (isPlainObject(rawWing)) {
+          const keysOk = Object.keys(rawWing).every(k => k === 'wingId');
+          const normObj = rawWing.wingId === undefined ? null : normalizeLeaderCivilizationWingId(rawWing.wingId);
+          const widOk = rawWing.wingId === undefined || normObj !== null;
+          if (keysOk && widOk) {
+            validWingPayload = true;
+            if (normObj) requestedWingId = normObj;
+          }
+        }
+      }
+
+      if (!validWingPayload) {
+        rejected.push('Invalid megastructure wing commission payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_COMMISSION_WING_MIN_DAY) {
+          rejected.push(
+            `Megastructure wing commissions unlock on Day ${LEADER_COMMISSION_WING_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const capableCrew69 = s.pawns.filter(
+            p => local(p) && !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          if (capableCrew69.length === 0) {
+            rejected.push('No capable settler is available to commission a megastructure wing.');
+          } else {
+            const archRead = readWave69MultiEraArchReadOnly(s);
+            const biome = normalizeAdviserMultiEraBiome(s.biome);
+            const idx = getColonyIndex(s);
+            const totalRoomCount = Math.max(1, archRead.state.totalRoomCount, idx.rooms.size);
+            const unlockedTech = collectAdviserMultiEraUnlockedTech(s, archRead.state.unlockedTech);
+            const bossChips = collectAdviserMultiEraBossChips(s, archRead.state.bossChips);
+
+            const woodBefore = Number(s.resources.wood ?? 0);
+            const stoneBefore = Number(s.resources.stone ?? 0);
+            const steelBefore = Number(s.resources.steel ?? 0);
+            const compBefore = Number(s.resources.component ?? 0);
+            const silverBefore = Number(s.resources.silver ?? 0);
+            const avail: MultiEraResourceStockpile = {
+              wood: Math.max(0, Math.floor(woodBefore)),
+              stone: Math.max(0, Math.floor(stoneBefore)),
+              steel: Math.max(0, Math.floor(steelBefore)),
+              component: Math.max(0, Math.floor(compBefore)),
+              silver: Math.max(0, Math.floor(silverBefore)),
+            };
+
+            const powerSnap = getColonyPower(s);
+            const powerBreak = getColonyPowerBreakdown(s);
+            const powerSurplusW =
+              s.weather?.type === 'solar_flare' || !powerSnap.powered
+                ? 0
+                : Math.max(0, Math.floor(powerBreak.netW));
+
+            const workingArch: MultiEraArchitectureState = {
+              ...archRead.state,
+              day: Math.max(archRead.state.day, currentDay),
+              biome,
+              totalRoomCount,
+              insulatedRoomCount: Math.min(totalRoomCount, archRead.state.insulatedRoomCount),
+              resources: { ...avail },
+              unlockedTech,
+              bossChips,
+            };
+
+            const activeBuildingWing = CIVILIZATION_WING_IDS.find(
+              wid => workingArch.wings[wid].status === 'under_construction',
+            );
+
+            let targetWingId: CivilizationWingId | undefined = requestedWingId;
+            if (!targetWingId) {
+              if (activeBuildingWing) {
+                rejected.push(
+                  `${CIVILIZATION_WING_CATALOG[activeBuildingWing].label} is already under construction.`,
+                );
+              } else {
+                const plan = evaluateMultiEraCityEvolutionPlan(workingArch, {
+                  day: currentDay,
+                  biome,
+                  unlockedTech,
+                  bossChips,
+                  resources: avail,
+                  powerSurplusW,
+                  totalRoomCount,
+                });
+                if (plan.actionKind === 'commission_wing' && plan.targetWingId) {
+                  targetWingId = plan.targetWingId;
+                } else {
+                  for (const wid of CIVILIZATION_WING_IDS) {
+                    const prog = workingArch.wings[wid];
+                    if (prog.status === 'under_construction' || prog.completedCount > 0) continue;
+                    const specProbe = CIVILIZATION_WING_CATALOG[wid];
+                    const probe = commissionWingConstruction(
+                      { ...workingArch, resources: { ...specProbe.cost } },
+                      wid,
+                      { unlockedTech, day: currentDay },
+                    );
+                    if (probe.result.ok) {
+                      targetWingId = wid;
+                      break;
+                    }
+                  }
+                  if (!targetWingId) {
+                    targetWingId = CIVILIZATION_WING_IDS.find(
+                      wid => workingArch.wings[wid].status !== 'under_construction' && workingArch.wings[wid].completedCount === 0,
+                    );
+                  }
+                }
+                if (!targetWingId) {
+                  rejected.push('All five specialized megastructure wings are already built or under construction.');
+                }
+              }
+            }
+
+            if (targetWingId) {
+              const spec = CIVILIZATION_WING_CATALOG[targetWingId];
+              if (spec.powerDrawW > 0 && powerSurplusW < spec.powerDrawW) {
+                rejected.push(
+                  `Cannot commission ${spec.label}: requires ${spec.powerDrawW}W surplus grid power (currently ${powerSurplusW}W).`,
+                );
+              } else {
+                const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+                const prevLivingExisted = Boolean(aug.livingExpansion);
+                const prevArchEntry = aug.livingExpansion?.multiEraArch;
+
+                const rollbackWing = () => {
+                  s.resources.wood = woodBefore;
+                  s.resources.stone = stoneBefore;
+                  s.resources.steel = steelBefore;
+                  s.resources.component = compBefore;
+                  s.resources.silver = silverBefore;
+                  try {
+                    if (prevLivingExisted && aug.livingExpansion) {
+                      if (prevArchEntry === undefined) {
+                        if ('multiEraArch' in aug.livingExpansion) delete aug.livingExpansion.multiEraArch;
+                      } else if (aug.livingExpansion.multiEraArch !== prevArchEntry) {
+                        aug.livingExpansion.multiEraArch = prevArchEntry;
+                      }
+                    } else if (
+                      !prevLivingExisted &&
+                      aug.livingExpansion &&
+                      Object.keys(aug.livingExpansion).length <= 1
+                    ) {
+                      delete aug.livingExpansion;
+                    }
+                  } catch {
+                    // Persisted slot already threw; colony resources restored above.
+                  }
+                };
+
+                try {
+                  const comRes = commissionWingConstruction(workingArch, targetWingId, {
+                    unlockedTech,
+                    day: currentDay,
+                  });
+                  if (!comRes.result.ok || comRes.result.rolledBack) {
+                    rollbackWing();
+                    rejected.push(comRes.result.summary || `Failed to commission ${spec.label}.`);
+                  } else {
+                    const deb = comRes.result.debited;
+                    if (
+                      woodBefore < deb.wood ||
+                      stoneBefore < deb.stone ||
+                      steelBefore < deb.steel ||
+                      compBefore < deb.component ||
+                      silverBefore < deb.silver
+                    ) {
+                      rollbackWing();
+                      rejected.push(`Commission of ${spec.label} rolled back due to insufficient colony reserves.`);
+                    } else {
+                      s.resources.wood = Math.max(0, Math.round((woodBefore - deb.wood) * 100) / 100);
+                      s.resources.stone = Math.max(0, Math.round((stoneBefore - deb.stone) * 100) / 100);
+                      s.resources.steel = Math.max(0, Math.round((steelBefore - deb.steel) * 100) / 100);
+                      s.resources.component = Math.max(0, Math.round((compBefore - deb.component) * 100) / 100);
+                      s.resources.silver = Math.max(0, Math.round((silverBefore - deb.silver) * 100) / 100);
+                      comRes.state.resources = {
+                        wood: Math.max(0, Math.floor(s.resources.wood)),
+                        stone: Math.max(0, Math.floor(s.resources.stone)),
+                        steel: Math.max(0, Math.floor(s.resources.steel)),
+                        component: Math.max(0, Math.floor(s.resources.component ?? 0)),
+                        silver: Math.max(0, Math.floor(s.resources.silver)),
+                      };
+
+                      persistWave69MultiEraArchCompact(s, comRes.state, archRead.bridgeMeta);
+
+                      const label = `Commissioned ${spec.label} (${spec.powerDrawW}W, ${spec.constructionSteps} steps; ${formatAdviserMultiEraDebitClause(deb)})`;
+                      megastructureWingCommissioned = label;
+                      next.lastMegastructureWingOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                      applied.push(`Megastructure Wing Commissioned: ${label}`);
+                      changed = true;
+                      emitLeaderOrder(
+                        `council-arch-wing-${targetWingId.replace(/_/g, '-')}-d${currentDay}`,
+                        `Leader Wing Commission: ${spec.shortLabel}`,
+                        `Ground broken on ${spec.label} (${spec.bonusSummary})!`,
+                        label,
+                      );
+                    }
+                  }
+                } catch {
+                  rollbackWing();
+                  rejected.push('Megastructure wing commission failed and was atomically rolled back.');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (directives.insulate_biome_rooms !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Insulating colony rooms requires living colonists.');
+    } else {
+      const rawInsul = directives.insulate_biome_rooms;
+      let requestedRoomCount: number | undefined;
+      let validInsulPayload = false;
+
+      if (rawInsul === true) {
+        validInsulPayload = true;
+      } else if (typeof rawInsul === 'number' && Number.isSafeInteger(rawInsul) && rawInsul >= 1 && rawInsul <= 50) {
+        validInsulPayload = true;
+        requestedRoomCount = rawInsul;
+      } else if (isPlainObject(rawInsul)) {
+        const keysOk = Object.keys(rawInsul).every(k => k === 'roomCount');
+        const rcOk =
+          rawInsul.roomCount === undefined ||
+          (typeof rawInsul.roomCount === 'number' &&
+            Number.isSafeInteger(rawInsul.roomCount) &&
+            rawInsul.roomCount >= 1 &&
+            rawInsul.roomCount <= 50);
+        if (keysOk && rcOk) {
+          validInsulPayload = true;
+          if (typeof rawInsul.roomCount === 'number') requestedRoomCount = rawInsul.roomCount;
+        }
+      }
+
+      if (!validInsulPayload) {
+        rejected.push('Invalid biome thermal insulation payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_INSULATE_BIOME_ROOMS_MIN_DAY) {
+          rejected.push(
+            `Biome thermal insulation directives unlock on Day ${LEADER_INSULATE_BIOME_ROOMS_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const capableCrew69 = s.pawns.filter(
+            p => local(p) && !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          if (capableCrew69.length === 0) {
+            rejected.push('No capable settler is available to install biome thermal insulation.');
+          } else {
+            const biome = normalizeAdviserMultiEraBiome(s.biome);
+            const biomeProfile = MULTI_ERA_BIOME_PROFILES[biome];
+            if (!biomeProfile.requiresThermalInsulation) {
+              rejected.push(
+                'Biome thermal insulation retrofits are only required in Frozen Tundra or Scorching Desert climates.',
+              );
+            } else {
+              const archRead = readWave69MultiEraArchReadOnly(s);
+              const idx = getColonyIndex(s);
+              const totalRoomCount = Math.max(1, archRead.state.totalRoomCount, idx.rooms.size);
+              const unlockedTech = collectAdviserMultiEraUnlockedTech(s, archRead.state.unlockedTech);
+              const bossChips = collectAdviserMultiEraBossChips(s, archRead.state.bossChips);
+
+              const woodBefore = Number(s.resources.wood ?? 0);
+              const stoneBefore = Number(s.resources.stone ?? 0);
+              const steelBefore = Number(s.resources.steel ?? 0);
+              const compBefore = Number(s.resources.component ?? 0);
+              const silverBefore = Number(s.resources.silver ?? 0);
+              const avail: MultiEraResourceStockpile = {
+                wood: Math.max(0, Math.floor(woodBefore)),
+                stone: Math.max(0, Math.floor(stoneBefore)),
+                steel: Math.max(0, Math.floor(steelBefore)),
+                component: Math.max(0, Math.floor(compBefore)),
+                silver: Math.max(0, Math.floor(silverBefore)),
+              };
+
+              const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+              const prevLivingExisted = Boolean(aug.livingExpansion);
+              const prevArchEntry = aug.livingExpansion?.multiEraArch;
+
+              const rollbackInsul = () => {
+                s.resources.wood = woodBefore;
+                s.resources.stone = stoneBefore;
+                s.resources.steel = steelBefore;
+                s.resources.component = compBefore;
+                s.resources.silver = silverBefore;
+                try {
+                  if (prevLivingExisted && aug.livingExpansion) {
+                    if (prevArchEntry === undefined) {
+                      if ('multiEraArch' in aug.livingExpansion) delete aug.livingExpansion.multiEraArch;
+                    } else if (aug.livingExpansion.multiEraArch !== prevArchEntry) {
+                      aug.livingExpansion.multiEraArch = prevArchEntry;
+                    }
+                  } else if (
+                    !prevLivingExisted &&
+                    aug.livingExpansion &&
+                    Object.keys(aug.livingExpansion).length <= 1
+                  ) {
+                    delete aug.livingExpansion;
+                  }
+                } catch {
+                  // Persisted slot already threw; colony resources restored above.
+                }
+              };
+
+              try {
+                const workingArch: MultiEraArchitectureState = {
+                  ...archRead.state,
+                  day: Math.max(archRead.state.day, currentDay),
+                  biome,
+                  totalRoomCount,
+                  insulatedRoomCount: Math.min(totalRoomCount, archRead.state.insulatedRoomCount),
+                  resources: { ...avail },
+                  unlockedTech,
+                  bossChips,
+                };
+                const insRes = retrofitBiomeThermalInsulation(workingArch, {
+                  ...(requestedRoomCount !== undefined ? { roomCount: requestedRoomCount } : {}),
+                  day: currentDay,
+                });
+                if (!insRes.result.ok || insRes.result.rolledBack) {
+                  rollbackInsul();
+                  rejected.push(insRes.result.summary || 'Biome thermal insulation retrofit rejected.');
+                } else {
+                  const deb = insRes.result.debited;
+                  if (
+                    woodBefore < deb.wood ||
+                    stoneBefore < deb.stone ||
+                    steelBefore < deb.steel ||
+                    compBefore < deb.component ||
+                    silverBefore < deb.silver
+                  ) {
+                    rollbackInsul();
+                    rejected.push('Biome thermal insulation retrofit rolled back due to insufficient colony reserves.');
+                  } else {
+                    s.resources.wood = Math.max(0, Math.round((woodBefore - deb.wood) * 100) / 100);
+                    s.resources.stone = Math.max(0, Math.round((stoneBefore - deb.stone) * 100) / 100);
+                    s.resources.steel = Math.max(0, Math.round((steelBefore - deb.steel) * 100) / 100);
+                    s.resources.component = Math.max(0, Math.round((compBefore - deb.component) * 100) / 100);
+                    s.resources.silver = Math.max(0, Math.round((silverBefore - deb.silver) * 100) / 100);
+                    insRes.state.resources = {
+                      wood: Math.max(0, Math.floor(s.resources.wood)),
+                      stone: Math.max(0, Math.floor(s.resources.stone)),
+                      steel: Math.max(0, Math.floor(s.resources.steel)),
+                      component: Math.max(0, Math.floor(s.resources.component ?? 0)),
+                      silver: Math.max(0, Math.floor(s.resources.silver)),
+                    };
+
+                    persistWave69MultiEraArchCompact(s, insRes.state, archRead.bridgeMeta);
+
+                    const label = `Insulated ${insRes.result.roomsInsulated} ${insRes.result.roomsInsulated === 1 ? 'room' : 'rooms'} in ${biomeProfile.label} (${formatAdviserMultiEraDebitClause(deb)})`;
+                    biomeRoomsInsulated = label;
+                    next.lastBiomeInsulationOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                    applied.push(`Biome Rooms Insulated: ${label}`);
+                    changed = true;
+                    emitLeaderOrder(
+                      `council-arch-insulate-${biome}-d${currentDay}`,
+                      `Leader Thermal Insulation: ${biomeProfile.label}`,
+                      `Sealed ${insRes.result.roomsInsulated} ${insRes.result.roomsInsulated === 1 ? 'room' : 'rooms'} for ${biomeProfile.label} climate resilience!`,
+                      label,
+                    );
+                  }
+                }
+              } catch {
+                rollbackInsul();
+                rejected.push('Biome thermal insulation retrofit failed and was atomically rolled back.');
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -16940,6 +17915,9 @@ export function applyCivDirectives(
     ...(mechanoidBossSummoned ? { mechanoidBossSummoned } : {}),
     ...(psychicWardConsecrated ? { psychicWardConsecrated } : {}),
     ...(simProposalResolved ? { simProposalResolved } : {}),
+    ...(archTierUpgraded ? { archTierUpgraded } : {}),
+    ...(megastructureWingCommissioned ? { megastructureWingCommissioned } : {}),
+    ...(biomeRoomsInsulated ? { biomeRoomsInsulated } : {}),
   };
 }
 
@@ -17789,6 +18767,9 @@ export function adviserContext(s: GameState): CivilizationContext {
   // 26. Wave 68 Cross-DLC Synergy & Free-Thinking Sim Minds Telemetry (strictly read-only, omitted Day 1-9 or when all zero, zero PII)
   const w68SynMinds = readWave68SynMindsTelemetryReadOnly(s);
 
+  // 27. Wave 69 Multi-Era Architectural Evolution Telemetry (strictly read-only, omitted Day 1-9 or when absent/pristine idle, zero PII)
+  const w69MultiEraArch = readWave69MultiEraArchTelemetryReadOnly(s);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -17883,6 +18864,7 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(w65MechRoyalty ? { mechRoyalty: w65MechRoyalty } : {}),
     ...(w66BiotechIdeo ? { biotechIdeo: w66BiotechIdeo } : {}),
     ...(w68SynMinds ? { synMinds: w68SynMinds } : {}),
+    ...(w69MultiEraArch ? { multiEraArch: w69MultiEraArch } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -17957,7 +18939,8 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.agriCaravan) ||
     Boolean(brief.civ.mechRoyalty) ||
     Boolean(brief.civ.biotechIdeo) ||
-    Boolean(brief.civ.synMinds)
+    Boolean(brief.civ.synMinds) ||
+    Boolean(brief.civ.multiEraArch)
       ? 1650
       : 1600;
 
@@ -18526,6 +19509,16 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     }
     if (JSON.stringify(brief).length > budget && brief.civ.synMinds !== undefined) {
       delete brief.civ.synMinds;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.multiEraArch !== undefined) {
+      brief.civ.multiEraArch = {
+        tier: brief.civ.multiEraArch.tier,
+        wings: brief.civ.multiEraArch.wings,
+        next: brief.civ.multiEraArch.next,
+      };
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.multiEraArch !== undefined) {
+      delete brief.civ.multiEraArch;
     }
   }
 
@@ -19307,6 +20300,39 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     }
   }
 
+  const rawMultiEraArch = civ.multiEraArch;
+  let safeMultiEraArch: CivMultiEraArchSnapshot | undefined;
+  if (rawMultiEraArch && typeof rawMultiEraArch === 'object') {
+    const safeTier = isValidMultiEraMaterialTierId(rawMultiEraArch.tier) ? rawMultiEraArch.tier : undefined;
+    const safeNext =
+      typeof rawMultiEraArch.next === 'string' && VALID_MULTI_ERA_PLAN_ACTION_KINDS.has(rawMultiEraArch.next)
+        ? (rawMultiEraArch.next as MultiEraPlanActionKind)
+        : undefined;
+    if (safeTier && safeNext) {
+      const safeWings =
+        typeof rawMultiEraArch.wings === 'number' && Number.isFinite(rawMultiEraArch.wings)
+          ? bounded(rawMultiEraArch.wings, 15, 0)
+          : 0;
+      const safeBuilding =
+        rawMultiEraArch.building !== undefined
+          ? normalizeLeaderCivilizationWingId(rawMultiEraArch.building) ?? undefined
+          : undefined;
+      const safeUnins =
+        typeof rawMultiEraArch.unins === 'number' && Number.isFinite(rawMultiEraArch.unins) && rawMultiEraArch.unins > 0
+          ? bounded(rawMultiEraArch.unins, 99, 1)
+          : undefined;
+      const safeStall = rawMultiEraArch.stall === 1 ? (1 as const) : undefined;
+      safeMultiEraArch = {
+        tier: safeTier,
+        wings: safeWings,
+        ...(safeBuilding ? { building: safeBuilding } : {}),
+        next: safeNext,
+        ...(safeUnins !== undefined ? { unins: safeUnins } : {}),
+        ...(safeStall ? { stall: safeStall } : {}),
+      };
+    }
+  }
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -19455,6 +20481,7 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeMechRoyalty ? { mechRoyalty: safeMechRoyalty } : {}),
     ...(safeBiotechIdeo ? { biotechIdeo: safeBiotechIdeo } : {}),
     ...(safeSynMinds ? { synMinds: safeSynMinds } : {}),
+    ...(safeMultiEraArch ? { multiEraArch: safeMultiEraArch } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -19592,6 +20619,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'summon_mechanoid_boss',
   'consecrate_psychic_ward',
   'resolve_sim_proposal',
+  'upgrade_architectural_tier',
+  'commission_megastructure_wing',
+  'insulate_biome_rooms',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -21329,6 +22359,83 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 69 strictly validated Leader-only Multi-Era Architectural Evolution directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.upgrade_architectural_tier !== undefined && parsed.upgrade_architectural_tier !== null) {
+    const uat = parsed.upgrade_architectural_tier;
+    if (uat === true) {
+      directives.upgrade_architectural_tier = true;
+      hasAny = true;
+    } else if (isValidMultiEraMaterialTierId(uat)) {
+      directives.upgrade_architectural_tier = uat;
+      hasAny = true;
+    } else if (isPlainObject(uat)) {
+      const validKeysOnly = Object.keys(uat).every(k => k === 'targetTier' || k === 'tileCount');
+      const validTier = uat.targetTier === undefined || isValidMultiEraMaterialTierId(uat.targetTier);
+      const validTiles =
+        uat.tileCount === undefined ||
+        (typeof uat.tileCount === 'number' &&
+          Number.isSafeInteger(uat.tileCount) &&
+          uat.tileCount >= 1 &&
+          uat.tileCount <= 200);
+      if (validKeysOnly && validTier && validTiles) {
+        directives.upgrade_architectural_tier = {
+          ...(isValidMultiEraMaterialTierId(uat.targetTier) ? { targetTier: uat.targetTier } : {}),
+          ...(typeof uat.tileCount === 'number' ? { tileCount: uat.tileCount } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.commission_megastructure_wing !== undefined && parsed.commission_megastructure_wing !== null) {
+    const cmw = parsed.commission_megastructure_wing;
+    if (cmw === true) {
+      directives.commission_megastructure_wing = true;
+      hasAny = true;
+    } else {
+      const normDirect = normalizeLeaderCivilizationWingId(cmw);
+      if (normDirect) {
+        directives.commission_megastructure_wing = normDirect;
+        hasAny = true;
+      } else if (isPlainObject(cmw)) {
+        const validKeysOnly = Object.keys(cmw).every(k => k === 'wingId');
+        const normObj = cmw.wingId === undefined ? null : normalizeLeaderCivilizationWingId(cmw.wingId);
+        const validWid = cmw.wingId === undefined || normObj !== null;
+        if (validKeysOnly && validWid) {
+          directives.commission_megastructure_wing = {
+            ...(normObj ? { wingId: normObj } : {}),
+          };
+          hasAny = true;
+        }
+      }
+    }
+  }
+
+  if (parsed.insulate_biome_rooms !== undefined && parsed.insulate_biome_rooms !== null) {
+    const ibr = parsed.insulate_biome_rooms;
+    if (ibr === true) {
+      directives.insulate_biome_rooms = true;
+      hasAny = true;
+    } else if (typeof ibr === 'number' && Number.isSafeInteger(ibr) && ibr >= 1 && ibr <= 50) {
+      directives.insulate_biome_rooms = ibr;
+      hasAny = true;
+    } else if (isPlainObject(ibr)) {
+      const validKeysOnly = Object.keys(ibr).every(k => k === 'roomCount');
+      const validRc =
+        ibr.roomCount === undefined ||
+        (typeof ibr.roomCount === 'number' &&
+          Number.isSafeInteger(ibr.roomCount) &&
+          ibr.roomCount >= 1 &&
+          ibr.roomCount <= 50);
+      if (validKeysOnly && validRc) {
+        directives.insulate_biome_rooms = {
+          ...(typeof ibr.roomCount === 'number' ? { roomCount: ibr.roomCount } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -21532,6 +22639,9 @@ export async function requestCouncilAdvice(
     '"summon_mechanoid_boss":"diabolus_boss|warqueen_boss|apocriton_boss" (or true on Day>=10 with Comms Console or Xeno Lab; spends real Steel, Components, Silver & prior Boss Chip), ' +
     '"consecrate_psychic_ward":true (Day>=10 with Moral Guide & Enshrined Relic; spends real 75 Silver & 12 Bioferrite for 4d Psychic Ward calming Void Dread), ' +
     '"resolve_sim_proposal":"approve|defer|veto" (or {"decision":"approve|defer|veto","proposalId":"<id>"} on Day>=10 when civ.synMinds.proposals>0; atomic cost deduction & rollback), ' +
+    '"upgrade_architectural_tier":"stone|steel|bio_alloy|crystal_alloy" (or true on Day>=10; sequentially upgrades colony walls spending real Stone/Steel/Components/Silver & unlocked tech/boss chips), ' +
+    '"commission_megastructure_wing":"hospital_wing|throne_sanctuary|academy_university|biotech_gene_lab|orbital_spaceport" (or true on Day>=10; requires tier/tech/grid power surplus & spends real materials), ' +
+    '"insulate_biome_rooms":true (or roomCount on Day>=10 in Tundra/Desert; spends real Wood/Stone/Steel/Silver to thermally insulate uninsulated rooms), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

@@ -5,6 +5,7 @@ import {
   ArrowUpCircle,
   BatteryCharging,
   BookOpen,
+  Building2,
   CheckCircle2,
   Cog,
   Droplets,
@@ -17,6 +18,7 @@ import {
   Power,
   Rocket,
   Shield,
+  Snowflake,
   Sparkles,
   Sun,
   Trash2,
@@ -87,9 +89,27 @@ import {
 } from '../game/systems/alienTechAscension';
 import {
   ARCHITECTURE_EPOCHS,
+  CIVILIZATION_WING_CATALOG,
+  CIVILIZATION_WING_IDS,
+  MAX_COPIES_PER_CIVILIZATION_WING,
+  MULTI_ERA_BIOME_PROFILES,
+  MULTI_ERA_MATERIAL_TIERS,
+  MULTI_ERA_MATERIAL_TIER_ORDER,
   UPGRADE_COSTS,
   computeWallUpgradeBatch,
+  createMultiEraArchitectureState,
+  deserializeMultiEraArchitectureFromSave,
+  evaluateArchitecturalUpgradeCost,
+  formatArchitecturalPlainEnglishLabel,
+  type CivilizationWingId,
+  type CivilizationWingProgress,
+  type CivilizationWingStatus,
   type MaterialCost,
+  type MultiEraArchitectureState,
+  type MultiEraBiome,
+  type MultiEraBossChipInventory,
+  type MultiEraMaterialTierId,
+  type MultiEraResourceStockpile,
 } from '../game/systems/architecturalEvolution';
 import {
   FISHING_PIER_BUILD_COST,
@@ -7675,6 +7695,638 @@ export function buildWave62TileRoomQualityViewModel(
   };
 }
 
+export type TileMultiEraContextKind = 'wall' | 'room' | 'wing';
+
+export type TileMultiEraPersistedFormat =
+  | 'absent'
+  | 'idle'
+  | 'compact'
+  | 'rich'
+  | 'hydrated';
+
+export interface TileMultiEraArchInfo {
+  tx: number;
+  ty: number;
+  contextKind: TileMultiEraContextKind;
+  hasExplicitMultiEraArch: boolean;
+  persistedFormat: TileMultiEraPersistedFormat;
+  currentTier: MultiEraMaterialTierId;
+  currentTierRank: 1 | 2 | 3 | 4 | 5;
+  currentTierLabel: string;
+  currentEraLabel: string;
+  wallHp: number;
+  wallHpLabel: string;
+  selfRepairHpPerSec: number;
+  selfRepairLabel: string;
+  thermalInsulationBonusPct: number;
+  biome: MultiEraBiome;
+  biomeLabel: string;
+  insulatedRoomCount: number;
+  totalRoomCount: number;
+  uninsulatedRoomCount: number;
+  needsInsulation: boolean;
+  thermalStatusBadge: 'Insulated' | 'Needs Insulation';
+  coverageLabel: string;
+  operationalWingTypesCount: number;
+  totalOperationalWings: number;
+  underConstructionWingsCount: number;
+  wingsSummaryLabel: string;
+  nextTier: MultiEraMaterialTierId | null;
+  nextTierLabel: string | null;
+  upgradeCostLabel: string | null;
+  canUpgradeTier: boolean;
+  upgradeDisabledReason: string | null;
+  upgradeButtonLabel: string | null;
+  insulateCostLabel: string | null;
+  canInsulateRooms: boolean;
+  insulateDisabledReason: string | null;
+  insulateButtonLabel: string;
+}
+
+interface Wave69TileAugmentedState {
+  livingExpansion?: {
+    multiEraArch?: unknown;
+    crossDlcSynergy?: unknown;
+    structuresTemp?: {
+      placements?: Array<{ x?: number; y?: number; id?: string }>;
+    };
+    [key: string]: unknown;
+  };
+}
+
+const WAVE69_TILE_WALL_TYPES: ReadonlySet<string> = new Set([
+  'wood_wall',
+  'stone_wall',
+  'bio_alloy_wall',
+  'door',
+]);
+
+const WAVE69_TILE_WING_TYPES: ReadonlySet<string> = new Set([
+  'med_bed',
+  'school_desk',
+  'research_bench',
+  'multi_analyzer',
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
+  'grav_pad',
+  'phase_gate',
+  'dream_dome',
+  'drug_lab',
+  'tavern_bar',
+  'hearth_cafe',
+  'ship_reactor',
+  'ship_beam',
+  'ship_engine',
+  'ship_ai_core',
+  'ship_casket',
+]);
+
+const WAVE69_TILE_THERMAL_ROOM_TYPES: ReadonlySet<string> = new Set([
+  'heater',
+  'cooler',
+]);
+
+function wave69TileSafeInt(value: unknown, fallback = 0): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function wave69TileFormatCommaInt(value: number): string {
+  const safe = Number.isFinite(value) ? Math.round(value) : 0;
+  return safe.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function wave69TileFormatCost(cost: Readonly<MultiEraResourceStockpile>): string {
+  const parts: string[] = [];
+  if (cost.wood > 0) parts.push(`${wave69TileFormatCommaInt(cost.wood)} Wood`);
+  if (cost.stone > 0) parts.push(`${wave69TileFormatCommaInt(cost.stone)} Stone`);
+  if (cost.steel > 0) parts.push(`${wave69TileFormatCommaInt(cost.steel)} Steel`);
+  if (cost.component > 0) {
+    parts.push(
+      `${wave69TileFormatCommaInt(cost.component)} ${cost.component === 1 ? 'Component' : 'Components'}`
+    );
+  }
+  if (cost.silver > 0) parts.push(`${wave69TileFormatCommaInt(cost.silver)} Silver`);
+  return parts.length > 0 ? parts.join(', ') : 'No material cost';
+}
+
+function wave69TileZeroResources(): MultiEraResourceStockpile {
+  return { wood: 0, stone: 0, steel: 0, component: 0, silver: 0 };
+}
+
+function wave69TileScaleResources(
+  cost: Readonly<MultiEraResourceStockpile>,
+  count: number
+): MultiEraResourceStockpile {
+  const n = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0));
+  return {
+    wood: cost.wood * n,
+    stone: cost.stone * n,
+    steel: cost.steel * n,
+    component: cost.component * n,
+    silver: cost.silver * n,
+  };
+}
+
+function wave69TileCanAfford(
+  pool: Readonly<MultiEraResourceStockpile>,
+  cost: Readonly<MultiEraResourceStockpile>
+): boolean {
+  return (
+    pool.wood >= cost.wood &&
+    pool.stone >= cost.stone &&
+    pool.steel >= cost.steel &&
+    pool.component >= cost.component &&
+    pool.silver >= cost.silver
+  );
+}
+
+function wave69TileShortfall(
+  pool: Readonly<MultiEraResourceStockpile>,
+  cost: Readonly<MultiEraResourceStockpile>
+): MultiEraResourceStockpile {
+  return {
+    wood: Math.max(0, cost.wood - pool.wood),
+    stone: Math.max(0, cost.stone - pool.stone),
+    steel: Math.max(0, cost.steel - pool.steel),
+    component: Math.max(0, cost.component - pool.component),
+    silver: Math.max(0, cost.silver - pool.silver),
+  };
+}
+
+function wave69TileNormalizeHydrated(
+  rawObj: Record<string, unknown>,
+  fallbackDay: number,
+  fallbackBiome: MultiEraBiome
+): MultiEraArchitectureState {
+  const tierRaw = String(rawObj.currentMaterialTier ?? 'wood') as MultiEraMaterialTierId;
+  const currentMaterialTier: MultiEraMaterialTierId = MULTI_ERA_MATERIAL_TIER_ORDER.includes(
+    tierRaw
+  )
+    ? tierRaw
+    : 'wood';
+  const biomeRaw = String(rawObj.biome ?? fallbackBiome);
+  const biome: MultiEraBiome =
+    biomeRaw === 'tundra' || biomeRaw === 'desert' ? biomeRaw : 'temperate';
+  const totalRoomCount = Math.max(1, wave69TileSafeInt(rawObj.totalRoomCount, 4));
+  const insulatedRoomCount = Math.min(totalRoomCount, wave69TileSafeInt(rawObj.insulatedRoomCount, 0));
+  const upgradedTileCount = Math.max(1, wave69TileSafeInt(rawObj.upgradedTileCount, 24));
+  const day = Math.max(1, wave69TileSafeInt(rawObj.day, fallbackDay));
+
+  const resRaw =
+    rawObj.resources && typeof rawObj.resources === 'object'
+      ? (rawObj.resources as Partial<MultiEraResourceStockpile>)
+      : undefined;
+  const chipsRaw =
+    rawObj.bossChips && typeof rawObj.bossChips === 'object'
+      ? (rawObj.bossChips as Partial<MultiEraBossChipInventory>)
+      : undefined;
+  const unlockedTech = Array.isArray(rawObj.unlockedTech)
+    ? rawObj.unlockedTech.map((t) => String(t ?? '').trim().toLowerCase()).filter(Boolean)
+    : [];
+
+  const base = createMultiEraArchitectureState({
+    seed: wave69TileSafeInt(rawObj.seed, 6801),
+    day,
+    biome,
+    currentMaterialTier,
+    upgradedTileCount,
+    insulatedRoomCount,
+    totalRoomCount,
+    resources: resRaw,
+    unlockedTech,
+    bossChips: chipsRaw,
+  });
+
+  const rawWings =
+    rawObj.wings && typeof rawObj.wings === 'object' && !Array.isArray(rawObj.wings)
+      ? (rawObj.wings as Record<string, Partial<CivilizationWingProgress>>)
+      : null;
+  if (rawWings) {
+    for (const wingId of CIVILIZATION_WING_IDS) {
+      const rw = rawWings[wingId];
+      if (!rw || typeof rw !== 'object') continue;
+      const spec = CIVILIZATION_WING_CATALOG[wingId];
+      const status: CivilizationWingStatus =
+        rw.status === 'under_construction' || rw.status === 'operational'
+          ? rw.status
+          : 'not_started';
+      const stepsRequired = Math.max(1, wave69TileSafeInt(rw.stepsRequired, spec.constructionSteps));
+      const stepsCompleted = Math.min(
+        stepsRequired,
+        Math.max(
+          0,
+          typeof rw.stepsCompleted === 'number' && Number.isFinite(rw.stepsCompleted)
+            ? Math.round(rw.stepsCompleted * 100) / 100
+            : 0
+        )
+      );
+      const completedCount = Math.min(
+        MAX_COPIES_PER_CIVILIZATION_WING,
+        wave69TileSafeInt(rw.completedCount, status === 'operational' ? 1 : 0)
+      );
+      const builtRaw = String(rw.materialTierBuilt ?? '') as MultiEraMaterialTierId;
+      base.wings[wingId] = {
+        wingId,
+        status,
+        stepsCompleted,
+        stepsRequired,
+        completedCount,
+        startedDay:
+          typeof rw.startedDay === 'number' && rw.startedDay > 0 ? Math.floor(rw.startedDay) : null,
+        completedDay:
+          typeof rw.completedDay === 'number' && rw.completedDay > 0
+            ? Math.floor(rw.completedDay)
+            : null,
+        materialTierBuilt: MULTI_ERA_MATERIAL_TIER_ORDER.includes(builtRaw) ? builtRaw : null,
+      };
+    }
+  }
+  return base;
+}
+
+function wave69TileDecodeMultiEraArch(state: GameState): {
+  arch: MultiEraArchitectureState;
+  persistedFormat: TileMultiEraPersistedFormat;
+  hasExplicitMultiEraArch: boolean;
+} {
+  const safeDay = Math.max(1, wave69TileSafeInt(state?.day, 1));
+  const stateBiome: MultiEraBiome =
+    state?.biome === 'tundra' || state?.biome === 'desert' ? state.biome : 'temperate';
+  const liveResources: MultiEraResourceStockpile =
+    state?.resources && typeof state.resources === 'object'
+      ? {
+          wood: wave69TileSafeInt(state.resources.wood, 0),
+          stone: wave69TileSafeInt(state.resources.stone, 0),
+          steel: wave69TileSafeInt(state.resources.steel, 0),
+          component: wave69TileSafeInt(state.resources.component, 0),
+          silver: wave69TileSafeInt(state.resources.silver, 0),
+        }
+      : wave69TileZeroResources();
+  const liveTech: string[] = [];
+  if (state?.research?.unlocked && typeof state.research.unlocked === 'object') {
+    for (const [k, v] of Object.entries(state.research.unlocked)) {
+      if (v) liveTech.push(k.trim().toLowerCase());
+    }
+  }
+
+  const makeFresh = (
+    persistedFormat: 'absent' | 'idle'
+  ): {
+    arch: MultiEraArchitectureState;
+    persistedFormat: TileMultiEraPersistedFormat;
+    hasExplicitMultiEraArch: boolean;
+  } => ({
+    arch: createMultiEraArchitectureState({
+      day: safeDay,
+      biome: stateBiome,
+      resources: liveResources,
+      unlockedTech: liveTech,
+    }),
+    persistedFormat,
+    hasExplicitMultiEraArch: false,
+  });
+
+  const rawTop = (state as unknown as Wave69TileAugmentedState)?.livingExpansion?.multiEraArch;
+  if (rawTop === undefined || rawTop === null || rawTop === '') {
+    return makeFresh('absent');
+  }
+
+  let candidate: unknown = rawTop;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return makeFresh('absent');
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return makeFresh('absent');
+    }
+  }
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    return makeFresh('absent');
+  }
+
+  let obj = candidate as Record<string, unknown>;
+  if ('p' in obj && obj.p !== undefined && !('h' in obj) && !('tier' in obj) && !('currentMaterialTier' in obj)) {
+    const inner = obj.p;
+    if (typeof inner === 'string') {
+      try {
+        const parsed = JSON.parse(inner);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          obj = parsed as Record<string, unknown>;
+        } else {
+          return makeFresh('idle');
+        }
+      } catch {
+        return makeFresh('idle');
+      }
+    } else if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      obj = inner as Record<string, unknown>;
+    } else {
+      return makeFresh('idle');
+    }
+  }
+
+  const isCompact = Number(obj.m) === 1 && Array.isArray(obj.h);
+  const isHydrated =
+    typeof obj.currentMaterialTier === 'string' &&
+    Boolean(obj.wings) &&
+    typeof obj.wings === 'object' &&
+    !Array.isArray(obj.wings);
+  const isRich =
+    !isCompact &&
+    !isHydrated &&
+    (obj.mode === 'rich' ||
+      typeof obj.tier === 'string' ||
+      Array.isArray(obj.wings) ||
+      typeof obj.biome === 'string' ||
+      typeof obj.rooms === 'number');
+
+  if (!isCompact && !isHydrated && !isRich) {
+    return makeFresh('idle');
+  }
+  if (isCompact) {
+    return {
+      arch: deserializeMultiEraArchitectureFromSave(obj),
+      persistedFormat: 'compact',
+      hasExplicitMultiEraArch: true,
+    };
+  }
+  if (isHydrated) {
+    return {
+      arch: wave69TileNormalizeHydrated(obj, safeDay, stateBiome),
+      persistedFormat: 'hydrated',
+      hasExplicitMultiEraArch: true,
+    };
+  }
+  return {
+    arch: deserializeMultiEraArchitectureFromSave(obj),
+    persistedFormat: 'rich',
+    hasExplicitMultiEraArch: true,
+  };
+}
+
+function wave69TileMissingTierPrereqs(
+  targetTier: MultiEraMaterialTierId,
+  techSet: ReadonlySet<string>,
+  chips: Readonly<MultiEraBossChipInventory>
+): string[] {
+  const missing: string[] = [];
+  if (targetTier === 'stone') {
+    if (!techSet.has('stonecutting')) missing.push('Stonecutting');
+  } else if (targetTier === 'steel') {
+    if (!techSet.has('electricity')) missing.push('Electricity');
+    if (!techSet.has('metallurgy') && !techSet.has('fabrication')) missing.push('Metallurgy');
+  } else if (targetTier === 'bio_alloy') {
+    if (
+      !techSet.has('xeno_decoding') &&
+      !techSet.has('alien_xeno_decoding') &&
+      !techSet.has('bio_alloy_wall')
+    ) {
+      missing.push('Alien Xeno-Decoding');
+    }
+  } else if (targetTier === 'crystal_alloy') {
+    if (
+      !techSet.has('zero_point') &&
+      !techSet.has('zero_point_generator') &&
+      !techSet.has('alien_tech')
+    ) {
+      missing.push('Zero-Point Alien Tech');
+    }
+    if (
+      chips.nano_structuring_chip < 1 &&
+      chips.signal_chip < 1 &&
+      !techSet.has('nano_structuring_chip') &&
+      !techSet.has('signal_chip')
+    ) {
+      missing.push('Nano Structuring Chip or Signal Chip');
+    }
+  }
+  return missing;
+}
+
+/**
+ * Pure zero-mutation Wave 69 contextual Citadel Material Era & Thermal Status
+ * view model for colony walls, enclosed rooms, and specialized wing structures.
+ */
+export function buildTileMultiEraArchInfo(
+  state: GameState,
+  x: number,
+  y: number
+): TileMultiEraArchInfo | null {
+  if (!state || !Array.isArray(state.tiles) || !Number.isInteger(x) || !Number.isInteger(y)) {
+    return null;
+  }
+  if (y < 0 || y >= state.height || x < 0 || x >= state.width) return null;
+  const tile = state.tiles[y]?.[x];
+  if (!tile) return null;
+
+  const stType = tile.structure?.type ?? null;
+  const host = state as unknown as Wave69TileAugmentedState;
+  const placements = host?.livingExpansion?.structuresTemp?.placements;
+  const matchingPlacement = Array.isArray(placements)
+    ? placements.find((p) => p && p.x === x && p.y === y)
+    : undefined;
+
+  let isIndoorTile = false;
+  try {
+    isIndoorTile = isTileIndoors(state, x, y);
+  } catch {
+    isIndoorTile = false;
+  }
+
+  let contextKind: TileMultiEraContextKind | null = null;
+  if (stType && WAVE69_TILE_WALL_TYPES.has(stType)) {
+    contextKind = 'wall';
+  } else if (
+    matchingPlacement?.id &&
+    (matchingPlacement.id === 'autodoor' ||
+      matchingPlacement.id === 'door' ||
+      matchingPlacement.id.includes('wall'))
+  ) {
+    contextKind = 'wall';
+  } else if (stType && WAVE69_TILE_WING_TYPES.has(stType)) {
+    contextKind = 'wing';
+  } else if (isIndoorTile) {
+    contextKind = 'room';
+  } else if (stType && WAVE69_TILE_THERMAL_ROOM_TYPES.has(stType)) {
+    contextKind = 'room';
+  } else if (matchingPlacement) {
+    contextKind = 'room';
+  }
+
+  if (!contextKind) return null;
+
+  const decoded = wave69TileDecodeMultiEraArch(state);
+  const arch = decoded.arch;
+  const stateBiome: MultiEraBiome =
+    state?.biome === 'tundra' || state?.biome === 'desert' ? state.biome : 'temperate';
+  const effectiveBiome: MultiEraBiome = !decoded.hasExplicitMultiEraArch
+    ? stateBiome
+    : arch.biome !== 'temperate'
+      ? arch.biome
+      : stateBiome;
+
+  const effectiveResources: MultiEraResourceStockpile =
+    state?.resources && typeof state.resources === 'object'
+      ? {
+          wood: wave69TileSafeInt(state.resources.wood, 0),
+          stone: wave69TileSafeInt(state.resources.stone, 0),
+          steel: wave69TileSafeInt(state.resources.steel, 0),
+          component: wave69TileSafeInt(state.resources.component, 0),
+          silver: wave69TileSafeInt(state.resources.silver, 0),
+        }
+      : { ...arch.resources };
+
+  const techSet = new Set<string>(
+    arch.unlockedTech.map((t) => String(t ?? '').trim().toLowerCase()).filter(Boolean)
+  );
+  if (state?.research?.unlocked && typeof state.research.unlocked === 'object') {
+    for (const [k, v] of Object.entries(state.research.unlocked)) {
+      if (v) techSet.add(k.trim().toLowerCase());
+    }
+  }
+
+  let signalChip = wave69TileSafeInt(arch.bossChips.signal_chip, 0);
+  let nanoChip = wave69TileSafeInt(arch.bossChips.nano_structuring_chip, 0);
+  const syn = host?.livingExpansion?.crossDlcSynergy;
+  if (syn && typeof syn === 'object' && !Array.isArray(syn)) {
+    const sObj = syn as Record<string, unknown>;
+    const chipsObj =
+      sObj.chips && typeof sObj.chips === 'object' && !Array.isArray(sObj.chips)
+        ? (sObj.chips as Record<string, unknown>)
+        : sObj.cp && typeof sObj.cp === 'object' && !Array.isArray(sObj.cp)
+          ? (sObj.cp as Record<string, unknown>)
+          : null;
+    if (chipsObj) {
+      signalChip = Math.max(signalChip, wave69TileSafeInt(chipsObj.signal_chip, 0));
+      nanoChip = Math.max(nanoChip, wave69TileSafeInt(chipsObj.nano_structuring_chip, 0));
+    }
+  }
+  const effectiveChips: MultiEraBossChipInventory = {
+    signal_chip: signalChip,
+    nano_structuring_chip: nanoChip,
+  };
+
+  const currentTier = arch.currentMaterialTier;
+  const currentSpec = MULTI_ERA_MATERIAL_TIERS[currentTier];
+  const currentIdx = MULTI_ERA_MATERIAL_TIER_ORDER.indexOf(currentTier);
+  const nextTier: MultiEraMaterialTierId | null =
+    currentIdx >= 0 && currentIdx + 1 < MULTI_ERA_MATERIAL_TIER_ORDER.length
+      ? MULTI_ERA_MATERIAL_TIER_ORDER[currentIdx + 1]
+      : null;
+
+  const tileCount = Math.max(1, arch.upgradedTileCount);
+  const totalRoomCount = Math.max(1, arch.totalRoomCount);
+  const insulatedRoomCount = Math.min(totalRoomCount, Math.max(0, arch.insulatedRoomCount));
+  const uninsulatedRoomCount = Math.max(0, totalRoomCount - insulatedRoomCount);
+
+  const biomeProfile = MULTI_ERA_BIOME_PROFILES[effectiveBiome];
+  const needsInsulation = biomeProfile.requiresThermalInsulation && uninsulatedRoomCount > 0;
+  const thermalStatusBadge: 'Insulated' | 'Needs Insulation' = needsInsulation
+    ? 'Needs Insulation'
+    : 'Insulated';
+
+  let operationalWingTypesCount = 0;
+  let totalOperationalWings = 0;
+  let underConstructionWingsCount = 0;
+  for (const wingId of CIVILIZATION_WING_IDS) {
+    const w = arch.wings[wingId];
+    if (w.completedCount > 0) operationalWingTypesCount += 1;
+    totalOperationalWings += w.completedCount;
+    if (w.status === 'under_construction') underConstructionWingsCount += 1;
+  }
+
+  let nextTierLabel: string | null = null;
+  let upgradeCostLabel: string | null = null;
+  let canUpgradeTier = false;
+  let upgradeDisabledReason: string | null = null;
+  let upgradeButtonLabel: string | null = null;
+
+  if (nextTier) {
+    const nextSpec = MULTI_ERA_MATERIAL_TIERS[nextTier];
+    nextTierLabel = nextSpec.label;
+    const costEval = evaluateArchitecturalUpgradeCost(currentTier, nextTier, tileCount);
+    upgradeCostLabel = wave69TileFormatCost(costEval.totalCost);
+    const missing = wave69TileMissingTierPrereqs(nextTier, techSet, effectiveChips);
+    const affordable = wave69TileCanAfford(effectiveResources, costEval.totalCost);
+    const shortfall = wave69TileShortfall(effectiveResources, costEval.totalCost);
+    canUpgradeTier = missing.length === 0 && affordable;
+    upgradeDisabledReason =
+      missing.length > 0
+        ? `Requires ${missing.map((m) => formatArchitecturalPlainEnglishLabel(m, m)).join(' & ')}.`
+        : !affordable
+          ? `Short by ${wave69TileFormatCost(shortfall)}.`
+          : null;
+    upgradeButtonLabel = `Upgrade to ${nextSpec.label}`;
+  }
+
+  const insulCost =
+    uninsulatedRoomCount > 0
+      ? wave69TileScaleResources(biomeProfile.perRoomInsulationCost, uninsulatedRoomCount)
+      : wave69TileZeroResources();
+  const insulAffordable = wave69TileCanAfford(effectiveResources, insulCost);
+  const insulShortfall = wave69TileShortfall(effectiveResources, insulCost);
+  const canInsulateRooms = uninsulatedRoomCount > 0 && insulAffordable;
+  const insulateDisabledReason =
+    uninsulatedRoomCount <= 0
+      ? 'All colony rooms are thermally insulated.'
+      : !insulAffordable
+        ? `Short by ${wave69TileFormatCost(insulShortfall)}.`
+        : null;
+
+  const wallHpLabel = `${wave69TileFormatCommaInt(currentSpec.wallHp)} HP`;
+  const selfRepairLabel =
+    currentSpec.selfRepairHpPerSec > 0
+      ? `+${currentSpec.selfRepairHpPerSec} HP/s Self-Repair`
+      : 'Manual Repair';
+  const wingsSummaryLabel =
+    underConstructionWingsCount > 0
+      ? `${operationalWingTypesCount}/5 Wings Operational · ${underConstructionWingsCount} Building`
+      : `${operationalWingTypesCount}/5 Wings Operational`;
+
+  return {
+    tx: x,
+    ty: y,
+    contextKind,
+    hasExplicitMultiEraArch: decoded.hasExplicitMultiEraArch,
+    persistedFormat: decoded.persistedFormat,
+    currentTier,
+    currentTierRank: currentSpec.tierRank,
+    currentTierLabel: currentSpec.label,
+    currentEraLabel: currentSpec.eraLabel,
+    wallHp: currentSpec.wallHp,
+    wallHpLabel,
+    selfRepairHpPerSec: currentSpec.selfRepairHpPerSec,
+    selfRepairLabel,
+    thermalInsulationBonusPct: currentSpec.thermalInsulationBonusPct,
+    biome: effectiveBiome,
+    biomeLabel: biomeProfile.label,
+    insulatedRoomCount,
+    totalRoomCount,
+    uninsulatedRoomCount,
+    needsInsulation,
+    thermalStatusBadge,
+    coverageLabel: `Insulated ${insulatedRoomCount}/${totalRoomCount} Rooms`,
+    operationalWingTypesCount,
+    totalOperationalWings,
+    underConstructionWingsCount,
+    wingsSummaryLabel,
+    nextTier,
+    nextTierLabel,
+    upgradeCostLabel,
+    canUpgradeTier,
+    upgradeDisabledReason,
+    upgradeButtonLabel,
+    insulateCostLabel: uninsulatedRoomCount > 0 ? wave69TileFormatCost(insulCost) : null,
+    canInsulateRooms,
+    insulateDisabledReason,
+    insulateButtonLabel: 'Insulate Rooms',
+  };
+}
+
 export interface TileContextCardProps {
   state: GameState;
   tx: number;
@@ -7686,6 +8338,8 @@ export interface TileContextCardProps {
   onLaunchStarship: () => void;
   onOpenLaunchStatus?: () => void;
   onMutate?: () => void;
+  onUpgradeMaterialTier?: (tier: MultiEraMaterialTierId) => void;
+  onInsulateBiomeRooms?: () => void;
 }
 
 export function TileContextCard({
@@ -7699,6 +8353,8 @@ export function TileContextCard({
   onLaunchStarship,
   onOpenLaunchStatus,
   onMutate,
+  onUpgradeMaterialTier,
+  onInsulateBiomeRooms,
 }: TileContextCardProps) {
   const [actionTick, setActionTick] = useState(0);
   const [machineFeedback, setMachineFeedback] = useState<{ ok: boolean; text: string } | null>(null);
@@ -8099,6 +8755,129 @@ export function TileContextCard({
     );
   };
 
+  const livingExpansionWave69 = (state as unknown as Wave69TileAugmentedState)?.livingExpansion;
+
+  const wave69ArchInfo = useMemo(
+    () => buildTileMultiEraArchInfo(state, tx, ty),
+    [
+      state,
+      tx,
+      ty,
+      actionTick,
+      state.gridVersion,
+      state.day,
+      state.biome,
+      inspectedStruct?.type,
+      state.resources.wood,
+      state.resources.stone,
+      state.resources.steel,
+      state.resources.component,
+      state.resources.silver,
+      livingExpansionWave69?.multiEraArch,
+      livingExpansionWave69?.crossDlcSynergy,
+      livingExpansionWave69?.structuresTemp,
+    ]
+  );
+
+  const renderWave69TileArchStrip = () => {
+    if (!wave69ArchInfo) return null;
+    return (
+      <div
+        data-testid="wave69-tile-arch-strip"
+        className="rounded-lg bg-[#101C23]/95 border border-[#38BDF8]/45 px-2.5 py-2 space-y-1.5 text-[11px] min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+          <span className="flex items-center gap-1.5 font-semibold text-[#E0F2FE] min-w-0">
+            <Building2 className="w-3.5 h-3.5 text-[#7DD3FC] shrink-0" aria-hidden />
+            <span className="break-words">Citadel Material Era &amp; Thermal Status</span>
+          </span>
+          <span
+            data-testid="wave69-tile-arch-thermal-badge"
+            className={`inline-flex items-center self-start sm:self-auto gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold leading-none shrink-0 ${
+              wave69ArchInfo.needsInsulation
+                ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                : 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+            }`}
+          >
+            {wave69ArchInfo.biome === 'desert' ? (
+              <Flame className="w-3 h-3 shrink-0" aria-hidden />
+            ) : (
+              <Snowflake className="w-3 h-3 shrink-0" aria-hidden />
+            )}
+            <span>{wave69ArchInfo.thermalStatusBadge}</span>
+          </span>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[#C9D6D9] min-w-0">
+          <span data-testid="wave69-tile-arch-tier-badge" className="font-bold text-[#F5EFE2] break-words">
+            Tier {wave69ArchInfo.currentTierRank}/5 · {wave69ArchInfo.currentTierLabel}
+          </span>
+          <span className="rf-nums font-semibold text-[#BAE6FD] shrink-0">
+            {wave69ArchInfo.wallHpLabel} · {wave69ArchInfo.selfRepairLabel}
+          </span>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[10px] text-[#AEC0C1] min-w-0">
+          <span className="break-words">
+            {wave69ArchInfo.biomeLabel} · {wave69ArchInfo.coverageLabel}
+            {wave69ArchInfo.thermalInsulationBonusPct > 0
+              ? ` · +${wave69ArchInfo.thermalInsulationBonusPct}% Crystal Insulation`
+              : ''}
+          </span>
+          <span
+            data-testid="wave69-tile-arch-wings-badge"
+            className="rf-nums font-bold text-[#A7F3D0] shrink-0"
+          >
+            {wave69ArchInfo.wingsSummaryLabel}
+          </span>
+        </div>
+
+        {(wave69ArchInfo.nextTier || wave69ArchInfo.needsInsulation) && (
+          <div className="flex flex-col sm:flex-row gap-1.5 pt-0.5 min-w-0">
+            {wave69ArchInfo.nextTier && wave69ArchInfo.upgradeButtonLabel && (
+              <button
+                type="button"
+                data-testid="wave69-tile-upgrade-tier-btn"
+                disabled={!wave69ArchInfo.canUpgradeTier}
+                title={
+                  wave69ArchInfo.upgradeDisabledReason ??
+                  `${wave69ArchInfo.upgradeButtonLabel} (${wave69ArchInfo.upgradeCostLabel ?? ''})`
+                }
+                onClick={() => onUpgradeMaterialTier?.(wave69ArchInfo.nextTier!)}
+                className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <ArrowUpCircle className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                <span>{wave69ArchInfo.upgradeButtonLabel}</span>
+              </button>
+            )}
+            {wave69ArchInfo.needsInsulation && (
+              <button
+                type="button"
+                data-testid="wave69-tile-insulate-rooms-btn"
+                disabled={!wave69ArchInfo.canInsulateRooms}
+                title={
+                  wave69ArchInfo.insulateDisabledReason ??
+                  `${wave69ArchInfo.insulateButtonLabel} (${wave69ArchInfo.insulateCostLabel ?? ''})`
+                }
+                onClick={() => onInsulateBiomeRooms?.()}
+                className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-steel border border-[#38BDF8]/55 disabled:bg-slate-800/80 disabled:text-slate-400 disabled:border-slate-600/70 disabled:cursor-not-allowed text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Snowflake className="w-3.5 h-3.5 shrink-0" aria-hidden />
+                <span>{wave69ArchInfo.insulateButtonLabel}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {wave69ArchInfo.upgradeDisabledReason && wave69ArchInfo.nextTier && (
+          <p className="text-[10px] font-semibold text-[#FFD08A] leading-snug break-words">
+            {wave69ArchInfo.upgradeDisabledReason}
+          </p>
+        )}
+      </div>
+    );
+  };
+
   if (!vm) {
     if (
       wave54Clarity &&
@@ -8181,6 +8960,46 @@ export function TileContextCard({
           </div>
           {renderWave54ClarityPill()}
           {renderWave62RoomQualityCard()}
+          {renderWave69TileArchStrip()}
+        </section>
+      );
+    }
+
+    if (wave69ArchInfo && wave69ArchInfo.hasExplicitMultiEraArch) {
+      return (
+        <section
+          data-testid="tile-context-card"
+          data-tile-context-kind="multi_era_arch"
+          aria-label={`${wave69ArchInfo.currentTierLabel} architecture inspector`}
+          style={{
+            maxHeight: 'min(58dvh, calc(100dvh - 148px - var(--sat) - var(--sab)))',
+            overflowY: 'auto',
+            overscrollBehavior: 'contain',
+          }}
+          className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#38BDF8]/65 px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
+            compactLandscape
+              ? 'max-w-[min(560px,calc(100vw-84px))] self-start mr-[68px]'
+              : 'max-w-[min(374px,calc(100vw-16px))] sm:max-w-xl'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2 min-w-0">
+            <div className="min-w-0 flex-1 flex items-center gap-1.5 flex-wrap">
+              <Building2 className="w-4 h-4 text-[#7DD3FC] shrink-0" aria-hidden />
+              <span className="rim-display text-sm font-bold text-[#F1EDE2] leading-tight break-words">
+                {wave69ArchInfo.currentTierLabel}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="tile-context-close-btn"
+              onClick={onClose}
+              aria-label="Close tile inspector"
+              className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {renderWave69TileArchStrip()}
         </section>
       );
     }
@@ -9912,6 +10731,9 @@ export function TileContextCard({
 
       {/* Wave 62: 1-Tap Room Impressiveness (7-Tier) & Masterwork Engraving Card */}
       {renderWave62RoomQualityCard()}
+
+      {/* Wave 69: Citadel Material Era & Thermal Status Strip */}
+      {renderWave69TileArchStrip()}
 
       {/* Wave 42: District Quarter & Siege Fortification Tile Inspector */}
       {wave42Vm && (

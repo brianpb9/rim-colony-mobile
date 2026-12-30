@@ -683,13 +683,45 @@ import {
 } from './systems/norlandCourtCombat';
 import {
   BIOTECH_MECH_SPECS,
+  CIVILIZATION_WING_CATALOG,
+  CIVILIZATION_WING_IDS,
   MAX_COLONY_HELPER_MECHS,
+  MAX_COPIES_PER_CIVILIZATION_WING,
+  MULTI_ERA_BIOME_PROFILES,
+  MULTI_ERA_COMPACT_SAVE_MAX_BYTES,
+  MULTI_ERA_MATERIAL_TIERS,
+  MULTI_ERA_MATERIAL_TIER_ORDER,
+  commissionWingConstruction,
+  createMultiEraArchitectureState,
+  deserializeMultiEraArchitectureFromSave,
+  evaluateMultiEraCityEvolutionPlan,
+  formatArchitecturalPlainEnglishLabel,
   getMechanizedFarmingOutput,
+  getMultiEraArchitectureDigest,
+  retrofitBiomeThermalInsulation,
+  serializeMultiEraArchitectureForSave,
   startMechGestation,
   stepMechGestation,
+  stepMultiEraArchitectureDaily,
+  upgradeColonyArchitecturalTier,
   type ActiveHelperMech,
   type BiotechHelperMech,
+  type CivilizationWingId,
+  type CommissionWingOptions,
+  type CommissionWingResult,
   type MechGestationJob,
+  type MultiEraArchitectureDigest,
+  type MultiEraArchitectureState,
+  type MultiEraBiome,
+  type MultiEraBossChipInventory,
+  type MultiEraCityEvolutionPlan,
+  type MultiEraEvolutionPlanContext,
+  type MultiEraFailureReasonCode,
+  type MultiEraMaterialTierId,
+  type MultiEraResourceStockpile,
+  type RetrofitBiomeInsulationResult,
+  type UpgradeArchitecturalTierOptions,
+  type UpgradeArchitecturalTierResult,
 } from './systems/architecturalEvolution';
 import {
   ENEMY_MORTAR_SHELL_INTERVAL_SEC,
@@ -1499,6 +1531,8 @@ export interface LivingExpansionStorage {
   crossDlcSynergy?: CompactLiveCrossDlcSynergySave;
   /** Compact Live Free-Thinking Individual Sim Minds, 8 Ambitions & 4 Civic Factions save (strictly Day 10+, <= 850 B). */
   freeSimMinds?: CompactLiveFreeSimMindsSave;
+  /** Compact Live Multi-Era 5-Tier Architectural Evolution & 5 Megastructure Wings save (strictly Day 10+, idle <= 60 B, active <= 550 B / <= 850 B max). */
+  multiEraArch?: CompactLiveMultiEraArchSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -5114,6 +5148,16 @@ function applyLivingExpansionBudgetDiet(
         );
       }
     }
+    if (target.multiEraArch) {
+      const decoded = decodeCompactMultiEraArchFromSave(target.multiEraArch, deriveMultiEraArchSeed(s));
+      if (decoded) {
+        target.multiEraArch = encodeCompactMultiEraArchForSave(
+          decoded.state,
+          { lastEvalDay: decoded.lastEvalDay },
+          true
+        );
+      }
+    }
     bytes = getLivingExpansionByteLength(target);
   }
 
@@ -5344,6 +5388,11 @@ function applyLivingExpansionBudgetDiet(
     if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
       target.freeSimMinds = trimCompactFreeSimMindsStage2(target.freeSimMinds, false);
     }
+    if (target.multiEraArch) {
+      const trimmedArch = trimCompactMultiEraArchStage2(target.multiEraArch, false);
+      if (trimmedArch) target.multiEraArch = trimmedArch;
+      else delete target.multiEraArch;
+    }
     bytes = getLivingExpansionByteLength(target);
   }
 
@@ -5472,6 +5521,13 @@ function applyLivingExpansionBudgetDiet(
       () => {
         if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
           target.freeSimMinds = trimCompactFreeSimMindsStage2(target.freeSimMinds, true);
+        }
+      },
+      () => {
+        if (target.multiEraArch) {
+          const trimmedArch = trimCompactMultiEraArchStage2(target.multiEraArch, true);
+          if (trimmedArch) target.multiEraArch = trimmedArch;
+          else delete target.multiEraArch;
         }
       },
       () => {
@@ -5731,6 +5787,14 @@ function applyLivingExpansionBudgetDiet(
         }
       },
       () => {
+        // Trim multi-era architecture chronicle/extra tech and omit pristine idle marker before touching dynasty/townMemoirs/Comms/Federation
+        if (target.multiEraArch) {
+          const trimmedArch = trimCompactMultiEraArchExtreme(target.multiEraArch);
+          if (trimmedArch) target.multiEraArch = trimmedArch;
+          else delete target.multiEraArch;
+        }
+      },
+      () => {
         // Only if still over budget after all prose chronicles & calm mood entries are cleared AND marriage list is empty
         // (so pruning graduated records cannot trigger extra re-births): prune old already-graduated adult
         // history entries (graduated >= 3 days ago) while preserving 100% of active non-graduated children,
@@ -5813,6 +5877,11 @@ function applyLivingExpansionBudgetDiet(
         }
         if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
           target.freeSimMinds = trimCompactFreeSimMindsExtreme(target.freeSimMinds);
+        }
+        if (target.multiEraArch) {
+          const trimmedArch = trimCompactMultiEraArchExtreme(target.multiEraArch);
+          if (trimmedArch) target.multiEraArch = trimmedArch;
+          else delete target.multiEraArch;
         }
         if (target.rivalGeopolitics?.p && typeof target.rivalGeopolitics.p === 'object') {
           const rgP = { ...target.rivalGeopolitics.p } as Record<string, unknown>;
@@ -5922,6 +5991,11 @@ function applyLivingExpansionBudgetDiet(
           delete cd.ch;
           if (Array.isArray(cd.bw) && cd.bw.length > 1) cd.bw = cd.bw.slice(-1);
           target.crossDlcSynergy = cd as unknown as CompactLiveCrossDlcSynergySave;
+        }
+        if (target.multiEraArch) {
+          const trimmedArch = trimCompactMultiEraArchExtreme(target.multiEraArch);
+          if (trimmedArch) target.multiEraArch = trimmedArch;
+          else delete target.multiEraArch;
         }
         if (target.townMemoirs?.p && Array.isArray(target.townMemoirs.p.bg) && target.townMemoirs.p.bg.length > 2) {
           target.townMemoirs = {
@@ -6213,6 +6287,16 @@ export function compactLivingExpansionMetadata(
     const decoded = decodeCompactFreeSimMindsFromSave(exp.freeSimMinds);
     if (decoded) {
       out.freeSimMinds = encodeCompactFreeSimMindsForSave(
+        decoded.state,
+        { lastEvalDay: decoded.lastEvalDay },
+        aggressivePrune
+      );
+    }
+  }
+  if (exp.multiEraArch) {
+    const decoded = decodeCompactMultiEraArchFromSave(exp.multiEraArch, deriveMultiEraArchSeed(s));
+    if (decoded) {
+      out.multiEraArch = encodeCompactMultiEraArchForSave(
         decoded.state,
         { lastEvalDay: decoded.lastEvalDay },
         aggressivePrune
@@ -43544,6 +43628,1764 @@ export function getLiveFreeThinkingSimMindsSnapshot(s: GameState): LiveFreeSimMi
 }
 
 // ============================================================================
+// Wave 69 Track 1 — Live Multi-Era 5-Tier Architectural Evolution &
+// 5 Megastructure Wings Bridge (Day 1-9 Zero-Touch, Idle <= 60 B,
+// Active <= 550 B / <= 850 B Max, Zero Freebies, 30Hz === 60Hz)
+// ============================================================================
+
+export const LIVE_MULTI_ERA_ARCH_START_DAY = 10;
+export const LIVE_MULTI_ERA_ARCH_IDLE_MAX_SAVE_BYTES = 60;
+export const LIVE_MULTI_ERA_ARCH_TARGET_SAVE_BYTES = 550;
+export const LIVE_MULTI_ERA_ARCH_MAX_SAVE_BYTES = MULTI_ERA_COMPACT_SAVE_MAX_BYTES;
+
+export type LiveCivilizationWingInputId =
+  | CivilizationWingId
+  | 'throne_wing'
+  | 'university_wing'
+  | 'gene_lab_wing'
+  | 'spaceport_wing';
+
+export interface CompactLiveMultiEraArchSave {
+  v: 1;
+  /** Compact mode flag (1 = active compact wire from serializeMultiEraArchitectureForSave; absent on pristine idle marker). */
+  m?: 1;
+  /** Last evaluated integer day on ultra-compact idle marker. */
+  d?: number;
+  /** Last evaluated integer day on active wire (omitted when === h[1]). */
+  ld?: number;
+  /** Positional header [seed, day, biomeIdx, tierIdx, tiles, insulated, rooms, lastActionDay, lastActionIdx]. */
+  h?: number[];
+  /** Resource snapshot [wood, stone, steel, component, silver]. */
+  r?: number[];
+  /** Boss chip snapshot [signal_chip, nano_structuring_chip]. */
+  c?: number[];
+  /** Canonical unlocked tech bitmask. */
+  t?: number;
+  /** Extra unlocked tech IDs beyond bitmask. */
+  tx?: string[];
+  /** 5 megastructure wing rows [statusIdx, steps*100, stepsReq, completedCount, startedDay, completedDay, tierIdx]. */
+  w?: number[][];
+  /** 8 lifetime counters. */
+  k?: number[];
+  /** Optional recent plain-English chronicle tuples [day, text]. */
+  ch?: Array<[number, string]>;
+}
+
+export interface LiveMultiEraArchitectureSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  pristine: boolean;
+  day: number;
+  biome: MultiEraBiome;
+  powerSurplusW: number;
+  builderWorkSpeed: number;
+  state: MultiEraArchitectureState;
+  plan: MultiEraCityEvolutionPlan;
+  digest: MultiEraArchitectureDigest;
+  saveBytes: number;
+}
+
+export interface LiveUpgradeMaterialTierOptions extends UpgradeArchitecturalTierOptions {
+  /** Optional explicit extra unlocked tech IDs beyond live colony state. */
+  unlockedTech?: readonly string[];
+  /** Optional explicit boss chip counts merged with live cross-DLC boss chips. */
+  bossChips?: Partial<MultiEraBossChipInventory>;
+}
+
+export interface LiveUpgradeMaterialTierResult {
+  ok: boolean;
+  rolledBack: boolean;
+  reasonCode: MultiEraFailureReasonCode | 'locked_early_days' | null;
+  fromTier: MultiEraMaterialTierId;
+  toTier: MultiEraMaterialTierId;
+  tileCount: number;
+  wallTilesReinforced: number;
+  cost: MultiEraResourceStockpile;
+  debited: MultiEraResourceStockpile;
+  shortfall: MultiEraResourceStockpile;
+  missingPrerequisiteLabels: string[];
+  summary: string;
+  state: MultiEraArchitectureState;
+  saveBytes: number;
+}
+
+export interface LiveCommissionWingOptions extends CommissionWingOptions {
+  unlockedTech?: readonly string[];
+}
+
+export interface LiveCommissionWingResult {
+  ok: boolean;
+  rolledBack: boolean;
+  reasonCode: MultiEraFailureReasonCode | 'locked_early_days' | 'invalid_wing' | null;
+  wingId: CivilizationWingId | null;
+  wingLabel: string;
+  cost: MultiEraResourceStockpile;
+  debited: MultiEraResourceStockpile;
+  shortfall: MultiEraResourceStockpile;
+  missingPrerequisiteLabels: string[];
+  stepsRequired: number;
+  summary: string;
+  state: MultiEraArchitectureState;
+  saveBytes: number;
+}
+
+export interface LiveRetrofitBiomeInsulationResult {
+  ok: boolean;
+  rolledBack: boolean;
+  reasonCode: MultiEraFailureReasonCode | 'locked_early_days' | null;
+  biome: MultiEraBiome;
+  roomsInsulated: number;
+  cost: MultiEraResourceStockpile;
+  debited: MultiEraResourceStockpile;
+  shortfall: MultiEraResourceStockpile;
+  summary: string;
+  state: MultiEraArchitectureState;
+  saveBytes: number;
+}
+
+export interface LiveStepMultiEraArchitectureDailyOptions {
+  forceStep?: boolean;
+  powered?: boolean;
+  builderWorkSpeed?: number;
+}
+
+export interface LiveStepMultiEraArchitectureDailyResult {
+  day: number;
+  initializedNow: boolean;
+  pristine: boolean;
+  powered: boolean;
+  builderWorkSpeed: number;
+  completedWingIds: CivilizationWingId[];
+  completedWingLabels: string[];
+  pausedWingIds: CivilizationWingId[];
+  inProgressWingIds: CivilizationWingId[];
+  dailyWallSelfRepairCapacityHp: number;
+  wallsRepairedCount: number;
+  totalWallHpRepaired: number;
+  wingOperationalEffects: string[];
+  summary: string;
+  saveBytes: number;
+}
+
+const LIVE_MULTI_ERA_WING_ALIASES: Readonly<Record<string, CivilizationWingId>> = Object.freeze({
+  hospital_wing: 'hospital_wing',
+  throne_sanctuary: 'throne_sanctuary',
+  throne_wing: 'throne_sanctuary',
+  academy_university: 'academy_university',
+  university_wing: 'academy_university',
+  biotech_gene_lab: 'biotech_gene_lab',
+  gene_lab_wing: 'biotech_gene_lab',
+  orbital_spaceport: 'orbital_spaceport',
+  spaceport_wing: 'orbital_spaceport',
+});
+
+const WAVE69_ARCH_SNAKE_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  bio_alloy: 'Living Bio-Alloy Bulwark',
+  crystal_alloy: 'Photonic Crystal-Alloy Bastion',
+  hospital_wing: 'Medical Sterile Hospital Wing',
+  throne_sanctuary: 'Imperial Throne & Altar Sanctuary',
+  throne_wing: 'Imperial Throne & Altar Sanctuary',
+  academy_university: 'Grand Academy & University Wing',
+  university_wing: 'Grand Academy & University Wing',
+  biotech_gene_lab: 'Biotech Xenogenetics & Mech Wing',
+  gene_lab_wing: 'Biotech Xenogenetics & Mech Wing',
+  orbital_spaceport: 'Orbital Spaceport & Phase-Gate Wing',
+  spaceport_wing: 'Orbital Spaceport & Phase-Gate Wing',
+  signal_chip: 'Signal Chip',
+  nano_structuring_chip: 'Nano Structuring Chip',
+  xeno_decoding: 'Alien Xeno-Decoding',
+  zero_point: 'Zero-Point Alien Tech',
+  zero_point_generator: 'Zero-Point Alien Tech',
+  medicine_craft: 'Field Medicine',
+  sacred_doctrines: 'Sacred Doctrines',
+  grand_architecture: 'Grand Architecture',
+  biotech_gestation: 'Biotech Gestation',
+  transport_pods: 'Transport Pods',
+  locked_early_days: 'Unlocks on Day 10',
+});
+
+export function resolveCanonicalLiveCivilizationWingId(raw: string): CivilizationWingId | null {
+  const key = String(raw ?? '').trim().toLowerCase();
+  if (!key) return null;
+  if (Object.prototype.hasOwnProperty.call(LIVE_MULTI_ERA_WING_ALIASES, key)) {
+    return LIVE_MULTI_ERA_WING_ALIASES[key];
+  }
+  return null;
+}
+
+function toPlainWave69ArchEnglish(raw: string, maxLen = 170): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b/g, (token) => {
+      const mapped = WAVE69_ARCH_SNAKE_LABELS[token];
+      if (mapped) return mapped;
+      return formatArchitecturalPlainEnglishLabel(token);
+    })
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, Math.max(8, maxLen - 1)).trim()}…` : cleaned;
+}
+
+function deriveMultiEraArchSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x69a4e301) >>> 0) || 6901;
+}
+
+function zeroMultiEraStockpile(): MultiEraResourceStockpile {
+  return { wood: 0, stone: 0, steel: 0, component: 0, silver: 0 };
+}
+
+function isMultiEraArchStatePristine(state: Readonly<MultiEraArchitectureState>): boolean {
+  if (state.currentMaterialTier !== 'wood') return false;
+  if (state.insulatedRoomCount > 0) return false;
+  if (state.counters.tierUpgradesCompleted > 0) return false;
+  if (state.counters.wingsCommissioned > 0 || state.counters.wingsCompleted > 0) return false;
+  if (state.counters.insulationRetrofitsCompleted > 0) return false;
+  for (const wingId of CIVILIZATION_WING_IDS) {
+    const w = state.wings[wingId];
+    if (w.status !== 'not_started' || w.completedCount > 0 || w.stepsCompleted > 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isCompactMultiEraArchObjectPristine(obj: Record<string, unknown>): boolean {
+  if (Number(obj.m) !== 1 && !Array.isArray(obj.h) && !obj.tier && !Array.isArray(obj.wings)) {
+    return true;
+  }
+  if (Number(obj.m) === 1 && Array.isArray(obj.h)) {
+    const h = obj.h as unknown[];
+    const tierIdx = Math.floor(Number(h[3]) || 0);
+    const insulated = Math.floor(Number(h[5]) || 0);
+    if (tierIdx > 0 || insulated > 0) return false;
+    const k = Array.isArray(obj.k) ? (obj.k as unknown[]) : [];
+    if (
+      Math.floor(Number(k[0]) || 0) > 0 ||
+      Math.floor(Number(k[2]) || 0) > 0 ||
+      Math.floor(Number(k[3]) || 0) > 0 ||
+      Math.floor(Number(k[4]) || 0) > 0
+    ) {
+      return false;
+    }
+    if (Array.isArray(obj.w)) {
+      for (const row of obj.w) {
+        if (!Array.isArray(row)) continue;
+        if (
+          Math.floor(Number(row[0]) || 0) > 0 ||
+          Math.floor(Number(row[1]) || 0) > 0 ||
+          Math.floor(Number(row[3]) || 0) > 0
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (typeof obj.tier === 'string' && obj.tier !== 'wood') return false;
+  if (typeof obj.insulated === 'number' && obj.insulated > 0) return false;
+  if (Array.isArray(obj.wings)) {
+    for (const row of obj.wings) {
+      if (!Array.isArray(row)) continue;
+      if (
+        Math.floor(Number(row[0]) || 0) > 0 ||
+        Math.floor(Number(row[1]) || 0) > 0 ||
+        Math.floor(Number(row[3]) || 0) > 0
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function decodeCompactMultiEraArchFromSave(
+  saved: unknown,
+  fallbackSeed?: number
+): { state: MultiEraArchitectureState; lastEvalDay: number; isIdleMarker: boolean } | null {
+  if (!saved) return null;
+  try {
+    let rawObj: Record<string, unknown> | null = null;
+    if (typeof saved === 'string') {
+      const trimmed = saved.trim();
+      if (!trimmed.startsWith('{')) return null;
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawObj = parsed;
+    } else if (typeof saved === 'object' && !Array.isArray(saved)) {
+      rawObj = saved as Record<string, unknown>;
+    }
+    if (!rawObj) return null;
+
+    let payloadObj: Record<string, unknown> = rawObj;
+    let outerDay: number | null = null;
+    if ('p' in rawObj && rawObj.p !== undefined) {
+      if (typeof rawObj.d === 'number' && Number.isFinite(rawObj.d)) {
+        outerDay = Math.max(0, Math.floor(rawObj.d));
+      }
+      if (typeof rawObj.p === 'string') {
+        const inner = JSON.parse(rawObj.p) as Record<string, unknown>;
+        if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null;
+        payloadObj = inner;
+      } else if (rawObj.p && typeof rawObj.p === 'object' && !Array.isArray(rawObj.p)) {
+        payloadObj = rawObj.p as Record<string, unknown>;
+      } else {
+        return null;
+      }
+    }
+
+    const hasCompactHeader = Number(payloadObj.m) === 1 && Array.isArray(payloadObj.h);
+    const hasRichFields =
+      payloadObj.mode === 'rich' ||
+      typeof payloadObj.tier === 'string' ||
+      Array.isArray(payloadObj.wings);
+    const isIdleMarker =
+      Number(payloadObj.v) === 1 &&
+      !hasCompactHeader &&
+      !hasRichFields &&
+      (payloadObj.d === undefined || typeof payloadObj.d === 'number');
+
+    if (!hasCompactHeader && !hasRichFields && !isIdleMarker) {
+      return null;
+    }
+
+    if (isIdleMarker) {
+      const markerDay =
+        typeof payloadObj.d === 'number' && Number.isFinite(payloadObj.d)
+          ? Math.max(0, Math.floor(payloadObj.d))
+          : outerDay ?? 0;
+      const state = createMultiEraArchitectureState({
+        seed: fallbackSeed ?? 6901,
+        day: Math.max(1, markerDay || 1),
+      });
+      return { state, lastEvalDay: markerDay, isIdleMarker: true };
+    }
+
+    const state = deserializeMultiEraArchitectureFromSave(payloadObj);
+    const lastEvalDay =
+      typeof payloadObj.ld === 'number' && Number.isFinite(payloadObj.ld)
+        ? Math.max(0, Math.floor(payloadObj.ld))
+        : typeof rawObj.ld === 'number' && Number.isFinite(rawObj.ld)
+          ? Math.max(0, Math.floor(rawObj.ld))
+          : outerDay !== null
+            ? outerDay
+            : Math.floor(state.day);
+
+    return {
+      state,
+      lastEvalDay,
+      isIdleMarker: isMultiEraArchStatePristine(state),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function encodeCompactMultiEraArchForSave(
+  core: Readonly<MultiEraArchitectureState>,
+  meta: { lastEvalDay: number },
+  aggressivePrune = false
+): CompactLiveMultiEraArchSave {
+  const evalDay = Math.max(1, Math.floor(meta.lastEvalDay || core.day || 1));
+
+  // Ultra-compact idle marker (<= 60 B, typically 14 B) when colony is pristine wood-tier with 0 wings/insulation
+  if (isMultiEraArchStatePristine(core)) {
+    return { v: 1, d: evalDay };
+  }
+
+  const maxChron = aggressivePrune ? 0 : 2;
+  const maxChronText = aggressivePrune ? 0 : 72;
+  const trimmed: MultiEraArchitectureState = {
+    ...core,
+    day: Math.max(1, Math.floor(core.day)),
+    resources: aggressivePrune ? zeroMultiEraStockpile() : { ...core.resources },
+    chronicle:
+      maxChron > 0
+        ? core.chronicle.slice(-maxChron).map((entry) => ({
+            day: Math.max(1, Math.floor(entry.day)),
+            text: toPlainWave69ArchEnglish(entry.text, maxChronText),
+          }))
+        : [],
+  };
+
+  const payload = JSON.parse(
+    serializeMultiEraArchitectureForSave(trimmed, { compact: true })
+  ) as CompactLiveMultiEraArchSave;
+
+  const headerDay = Array.isArray(payload.h) ? Math.floor(Number(payload.h[1]) || 1) : evalDay;
+  if (evalDay !== headerDay) {
+    payload.ld = evalDay;
+  } else {
+    delete payload.ld;
+  }
+
+  const targetLimit = aggressivePrune ? 320 : LIVE_MULTI_ERA_ARCH_TARGET_SAVE_BYTES;
+  const measure = (): number => getLivingExpansionByteLength(payload);
+  let bytes = measure();
+
+  while (bytes > targetLimit && Array.isArray(payload.ch) && payload.ch.length > 0) {
+    payload.ch.shift();
+    if (payload.ch.length === 0) delete payload.ch;
+    bytes = measure();
+  }
+  while (bytes > targetLimit && Array.isArray(payload.tx) && payload.tx.length > 0) {
+    payload.tx.pop();
+    if (payload.tx.length === 0) delete payload.tx;
+    bytes = measure();
+  }
+  if (bytes > targetLimit && Array.isArray(payload.r)) {
+    payload.r = [0, 0, 0, 0, 0];
+    bytes = measure();
+  }
+  // Absolute ceiling safety guard (strictly <= 850 B)
+  if (bytes > LIVE_MULTI_ERA_ARCH_MAX_SAVE_BYTES) {
+    delete payload.ch;
+    delete payload.tx;
+    if (Array.isArray(payload.r)) payload.r = [0, 0, 0, 0, 0];
+  }
+  return payload;
+}
+
+function trimCompactMultiEraArchStage2(
+  src: unknown,
+  omitIfPristine: boolean
+): CompactLiveMultiEraArchSave | undefined {
+  if (!src) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof src === 'string') {
+    try {
+      const parsed = JSON.parse(src) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof src === 'object' && !Array.isArray(src)) {
+    obj = src as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if (isCompactMultiEraArchObjectPristine(obj)) {
+    if (omitIfPristine) return undefined;
+    const d =
+      typeof obj.d === 'number' && Number.isFinite(obj.d)
+        ? Math.max(1, Math.floor(obj.d))
+        : Array.isArray(obj.h)
+          ? Math.max(1, Math.floor(Number(obj.h[1]) || 1))
+          : undefined;
+    return d !== undefined ? { v: 1, d } : { v: 1 };
+  }
+  const out: Record<string, unknown> = { ...obj };
+  delete out.ch;
+  if (omitIfPristine) {
+    delete out.tx;
+  }
+  if (Array.isArray(out.h) && typeof out.ld === 'number' && out.ld === Number(out.h[1])) {
+    delete out.ld;
+  }
+  return out as unknown as CompactLiveMultiEraArchSave;
+}
+
+function trimCompactMultiEraArchExtreme(
+  src: unknown
+): CompactLiveMultiEraArchSave | undefined {
+  const out = trimCompactMultiEraArchStage2(src, true) as unknown as
+    | Record<string, unknown>
+    | undefined;
+  if (!out) return undefined;
+  delete out.ch;
+  delete out.tx;
+  if (Array.isArray(out.r)) {
+    out.r = [0, 0, 0, 0, 0];
+  }
+  return out as unknown as CompactLiveMultiEraArchSave;
+}
+
+function persistLiveMultiEraArch(
+  s: GameState,
+  core: MultiEraArchitectureState,
+  meta: { lastEvalDay: number }
+): CompactLiveMultiEraArchSave {
+  const compact = encodeCompactMultiEraArchForSave(core, meta, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.multiEraArch = compact;
+  return compact;
+}
+
+function readLiveMultiEraResources(s: GameState): MultiEraResourceStockpile {
+  const rawComp = s.resources?.component;
+  return {
+    wood: Math.max(0, Math.floor(Number.isFinite(s.resources?.wood) ? s.resources.wood : 0)),
+    stone: Math.max(0, Math.floor(Number.isFinite(s.resources?.stone) ? s.resources.stone : 0)),
+    steel: Math.max(0, Math.floor(Number.isFinite(s.resources?.steel) ? s.resources.steel : 0)),
+    component: Math.max(
+      0,
+      Math.floor(typeof rawComp === 'number' && Number.isFinite(rawComp) ? rawComp : 0)
+    ),
+    silver: Math.max(0, Math.floor(Number.isFinite(s.resources?.silver) ? s.resources.silver : 0)),
+  };
+}
+
+function canAffordLiveMultiEraCost(
+  s: GameState,
+  cost: Readonly<MultiEraResourceStockpile>
+): boolean {
+  const pool = readLiveMultiEraResources(s);
+  return (
+    pool.wood >= cost.wood &&
+    pool.stone >= cost.stone &&
+    pool.steel >= cost.steel &&
+    pool.component >= cost.component &&
+    pool.silver >= cost.silver
+  );
+}
+
+function deductLiveMultiEraResourcesAtomic(
+  s: GameState,
+  cost: Readonly<MultiEraResourceStockpile>
+): boolean {
+  if (!canAffordLiveMultiEraCost(s, cost)) return false;
+  s.resources.wood = Math.max(0, Math.floor((s.resources.wood ?? 0) - cost.wood));
+  s.resources.stone = Math.max(0, Math.floor((s.resources.stone ?? 0) - cost.stone));
+  s.resources.steel = Math.max(0, Math.floor((s.resources.steel ?? 0) - cost.steel));
+  s.resources.component = Math.max(0, Math.floor((s.resources.component ?? 0) - cost.component));
+  s.resources.silver = Math.max(0, Math.floor((s.resources.silver ?? 0) - cost.silver));
+  return true;
+}
+
+function collectLiveMultiEraUnlockedTech(
+  s: GameState,
+  persistedTech?: readonly string[],
+  extraTech?: readonly string[]
+): string[] {
+  const aug = s as BridgeAugmentedState;
+  const exp = aug.livingExpansion;
+  const idx = getColonyIndex(s);
+  const techSet = new Set<string>();
+
+  if (Array.isArray(persistedTech)) {
+    for (const t of persistedTech) {
+      const clean = String(t ?? '').trim().toLowerCase();
+      if (clean) techSet.add(clean);
+    }
+  }
+  if (Array.isArray(extraTech)) {
+    for (const t of extraTech) {
+      const clean = String(t ?? '').trim().toLowerCase();
+      if (clean) techSet.add(clean);
+    }
+  }
+
+  // 1. Live s.research.unlocked (including any extended tech flags)
+  const unlockedMap = s.research?.unlocked as unknown as Record<string, unknown> | undefined;
+  if (unlockedMap && typeof unlockedMap === 'object') {
+    for (const [key, val] of Object.entries(unlockedMap)) {
+      if (val === true) {
+        techSet.add(key.trim().toLowerCase());
+      }
+    }
+  }
+
+  // 2. Physical colony workshops / alien structures
+  if ((idx.structureCounts.fabrication_bench ?? 0) > 0) {
+    techSet.add('fabrication');
+    techSet.add('grand_architecture');
+  }
+  if ((idx.structureCounts.multi_analyzer ?? 0) > 0) {
+    techSet.add('grand_architecture');
+  }
+  if (
+    (idx.structureCounts.school_desk ?? 0) > 0 &&
+    Boolean(s.research?.unlocked?.electricity) &&
+    Boolean(s.research?.unlocked?.metallurgy)
+  ) {
+    techSet.add('grand_architecture');
+  }
+  if ((idx.structureCounts.bio_alloy_wall ?? 0) > 0) {
+    techSet.add('bio_alloy_wall');
+    techSet.add('xeno_decoding');
+  }
+  if ((idx.structureCounts.zero_point_gen ?? 0) > 0) {
+    techSet.add('zero_point_generator');
+    techSet.add('zero_point');
+    techSet.add('xeno_decoding');
+  }
+  if (
+    (idx.structureCounts.grav_pad ?? 0) > 0 ||
+    (idx.structureCounts.phase_gate ?? 0) > 0 ||
+    (idx.structureCounts.ship_reactor ?? 0) > 0
+  ) {
+    techSet.add('transport_pods');
+  }
+
+  // 3. Alien Ascension decoded blueprints & carryover blueprints
+  const alienDecoded = decodeCompactAlienAscensionFromSave(
+    exp?.alienAscension ?? aug.wave46AlienAscension
+  );
+  if (alienDecoded && alienDecoded.unlockedTechs.length > 0) {
+    techSet.add('xeno_decoding');
+    for (const bp of alienDecoded.unlockedTechs) {
+      techSet.add(bp);
+      if (bp === 'zero_point_generator') {
+        techSet.add('zero_point');
+      }
+    }
+    if (alienDecoded.unlockedTechs.length >= 3) {
+      techSet.add('alien_tech');
+    }
+  }
+  const carriedBps = extractWorld2CarriedAlienBlueprints(s);
+  if (carriedBps.length > 0) {
+    techSet.add('xeno_decoding');
+    for (const bp of carriedBps) {
+      techSet.add(bp);
+      if (bp === 'zero_point_generator') {
+        techSet.add('zero_point');
+      }
+    }
+  }
+  const rawAlienTechBps = exp?.alienTech?.decodedBlueprints;
+  if (Array.isArray(rawAlienTechBps) && rawAlienTechBps.length > 0) {
+    techSet.add('xeno_decoding');
+    for (const item of rawAlienTechBps) {
+      const resolved = resolveCanonicalLiveAlienBlueprintId(item);
+      if (resolved) {
+        techSet.add(resolved);
+        if (resolved === 'zero_point_generator') techSet.add('zero_point');
+      }
+    }
+  }
+
+  // 4. Ideology / Royalty -> Sacred Doctrines (Throne & Altar Sanctuary)
+  const ideoDecoded = decodeCompactIdeologyPreceptsFromSave(exp?.ideologyPrecepts);
+  if (
+    ideoDecoded &&
+    (ideoDecoded.state.creed.memes.length > 0 || Boolean(ideoDecoded.state.moralGuideId))
+  ) {
+    techSet.add('sacred_doctrines');
+  }
+  if (exp?.ideoligion && typeof exp.ideoligion.colonyCreed === 'string' && exp.ideoligion.colonyCreed.length > 0) {
+    techSet.add('sacred_doctrines');
+  }
+  const royaltyDecoded = decodeCompactRoyaltyPsycastsFromSave(exp?.royaltyPsycasts);
+  if (royaltyDecoded && royaltyDecoded.state.colonists.some((c) => c.title !== 'none')) {
+    techSet.add('sacred_doctrines');
+  }
+
+  // 5. Biotech Xenogenetics / Helper Mechs -> Biotech Gestation (Biotech Gene Lab)
+  const bioDecoded = decodeCompactBiotechXenoFromSave(exp?.biotechXeno);
+  if (
+    bioDecoded &&
+    (bioDecoded.state.colonists.length > 0 || bioDecoded.state.mechs.length > 0)
+  ) {
+    techSet.add('biotech_gestation');
+    techSet.add('biotech_mechs');
+  }
+  if (exp?.norlandCourt && Array.isArray(exp.norlandCourt.hm) && exp.norlandCourt.hm.length > 0) {
+    techSet.add('biotech_gestation');
+  }
+  if ((idx.structureCounts.xeno_lab ?? 0) > 0 && Boolean(s.research?.unlocked?.electricity)) {
+    techSet.add('biotech_gestation');
+  }
+
+  // 6. Dynasty Innovations -> Grand Architecture
+  const dynasty = exp?.dynastyInnov ?? aug.wave43DynastyInnov;
+  if (dynasty && Array.isArray(dynasty.i) && dynasty.i.length > 0) {
+    techSet.add('grand_architecture');
+  }
+
+  // 7. Comms Orbital -> Transport Pods
+  const commsPersisted = exp?.commsOrbital ?? aug.wave37CommsOrbital;
+  if (commsPersisted) {
+    try {
+      const commsState = deserializeCommsOrbitalPodsState(commsPersisted);
+      if (
+        commsState.structures.some(
+          (st) => (st.id === 'pod_launcher' || st.id === 'comms_console') && st.hp > 0
+        )
+      ) {
+        techSet.add('transport_pods');
+      }
+    } catch {
+      // ignore malformed comms payload
+    }
+  }
+
+  return Array.from(techSet).sort();
+}
+
+function collectLiveMultiEraBossChips(
+  s: GameState,
+  persistedChips?: Readonly<MultiEraBossChipInventory>,
+  extraChips?: Partial<MultiEraBossChipInventory>
+): MultiEraBossChipInventory {
+  const aug = s as BridgeAugmentedState;
+  const crossDlc = decodeCompactCrossDlcSynergyFromSave(
+    aug.livingExpansion?.crossDlcSynergy,
+    deriveCrossDlcSynergySeed(s)
+  );
+  const liveSignal = crossDlc?.state.chips.signal_chip ?? 0;
+  const liveNano = crossDlc?.state.chips.nano_structuring_chip ?? 0;
+  return {
+    signal_chip: Math.max(
+      0,
+      Math.floor(persistedChips?.signal_chip ?? 0),
+      Math.floor(liveSignal),
+      Math.floor(Number.isFinite(extraChips?.signal_chip) ? (extraChips!.signal_chip as number) : 0)
+    ),
+    nano_structuring_chip: Math.max(
+      0,
+      Math.floor(persistedChips?.nano_structuring_chip ?? 0),
+      Math.floor(liveNano),
+      Math.floor(
+        Number.isFinite(extraChips?.nano_structuring_chip)
+          ? (extraChips!.nano_structuring_chip as number)
+          : 0
+      )
+    ),
+  };
+}
+
+function computeLiveMultiEraBuilderSpeed(s: GameState): number {
+  const living = getLivingAtCampColonists(s).filter((p) => !p.downed);
+  if (living.length === 0) return 0.5;
+  let bestSkill = 0;
+  let builderCount = 0;
+  for (const p of living) {
+    const sk = Math.max(0, Math.floor(p.skills?.construction ?? 0));
+    if (sk > bestSkill) bestSkill = sk;
+    if (p.roles?.builder || sk >= 6) builderCount += 1;
+  }
+  const aug = s as BridgeAugmentedState;
+  const constructoids = Array.isArray(aug.livingExpansion?.norlandCourt?.hm)
+    ? aug.livingExpansion!.norlandCourt!.hm.filter((m) => m.k === 'constructoid' && m.a !== 0).length
+    : 0;
+  const raw =
+    0.85 +
+    Math.min(0.6, bestSkill * 0.04) +
+    Math.min(0.35, Math.max(0, builderCount - 1) * 0.1) +
+    Math.min(0.2, constructoids * 0.1);
+  return Math.round(Math.min(2.0, Math.max(0.75, raw)) * 100) / 100;
+}
+
+function countLiveColonyWallTiles(s: GameState): number {
+  const idx = getColonyIndex(s);
+  return (
+    (idx.structureCounts.wood_wall ?? 0) +
+    (idx.structureCounts.stone_wall ?? 0) +
+    (idx.structureCounts.bio_alloy_wall ?? 0)
+  );
+}
+
+function syncLiveMultiEraArchitectureState(
+  s: GameState,
+  extraOpts?: {
+    unlockedTech?: readonly string[];
+    bossChips?: Partial<MultiEraBossChipInventory>;
+  }
+): {
+  state: MultiEraArchitectureState;
+  decoded: { state: MultiEraArchitectureState; lastEvalDay: number; isIdleMarker: boolean } | null;
+  liveWallCount: number;
+  powerSurplusW: number;
+  builderWorkSpeed: number;
+} {
+  const day = Math.max(1, Math.floor(Number.isFinite(s?.day) ? s.day : 1));
+  const biome: MultiEraBiome =
+    s?.biome === 'tundra' || s?.biome === 'desert' ? s.biome : 'temperate';
+  const aug = s as BridgeAugmentedState;
+  const seed = deriveMultiEraArchSeed(s);
+  const decoded = decodeCompactMultiEraArchFromSave(aug?.livingExpansion?.multiEraArch, seed);
+  const idx = getColonyIndex(s);
+  const liveWallCount = countLiveColonyWallTiles(s);
+  const liveRoomCount =
+    idx.rooms.size > 0
+      ? idx.rooms.size
+      : Math.max(1, decoded && !decoded.isIdleMarker ? decoded.state.totalRoomCount : 4);
+  const resources = readLiveMultiEraResources(s);
+  const unlockedTech = collectLiveMultiEraUnlockedTech(
+    s,
+    decoded && !decoded.isIdleMarker ? decoded.state.unlockedTech : undefined,
+    extraOpts?.unlockedTech
+  );
+  const bossChips = collectLiveMultiEraBossChips(
+    s,
+    decoded && !decoded.isIdleMarker ? decoded.state.bossChips : undefined,
+    extraOpts?.bossChips
+  );
+
+  const base =
+    decoded && !decoded.isIdleMarker
+      ? decoded.state
+      : createMultiEraArchitectureState({
+          seed,
+          day,
+          biome,
+          upgradedTileCount: liveWallCount > 0 ? Math.min(48, Math.max(1, liveWallCount)) : 24,
+          totalRoomCount: liveRoomCount,
+          resources,
+          unlockedTech,
+          bossChips,
+        });
+
+  const synced: MultiEraArchitectureState = {
+    ...base,
+    seed: base.seed || seed,
+    day: Math.max(day, base.day),
+    biome,
+    totalRoomCount: liveRoomCount,
+    insulatedRoomCount: Math.min(liveRoomCount, Math.max(0, base.insulatedRoomCount)),
+    resources,
+    unlockedTech,
+    bossChips,
+    wings: {
+      hospital_wing: { ...base.wings.hospital_wing },
+      throne_sanctuary: { ...base.wings.throne_sanctuary },
+      academy_university: { ...base.wings.academy_university },
+      biotech_gene_lab: { ...base.wings.biotech_gene_lab },
+      orbital_spaceport: { ...base.wings.orbital_spaceport },
+    },
+    activeBonuses: { ...base.activeBonuses },
+    counters: { ...base.counters },
+    chronicle: base.chronicle.map((entry) => ({ ...entry })),
+  };
+
+  const power = getColonyPower(s);
+  const powerSurplusW = Math.round(power.generated - power.demand);
+  const builderWorkSpeed = computeLiveMultiEraBuilderSpeed(s);
+
+  return { state: synced, decoded, liveWallCount, powerSurplusW, builderWorkSpeed };
+}
+
+function buildLiveMultiEraPlanContext(
+  s: GameState,
+  synced: Readonly<MultiEraArchitectureState>,
+  liveWallCount: number,
+  powerSurplusW: number,
+  override?: Partial<MultiEraEvolutionPlanContext>
+): MultiEraEvolutionPlanContext {
+  const livingPop = getLivingAtCampColonists(s).length;
+  const ambientTempC = Math.round(getAmbientTemperature(s));
+  return {
+    day: synced.day,
+    biome: synced.biome,
+    population: Math.max(1, livingPop),
+    unlockedTech: synced.unlockedTech,
+    bossChips: synced.bossChips,
+    resources: synced.resources,
+    powerSurplusW,
+    totalRoomCount: synced.totalRoomCount,
+    uninsulatedRoomCount: Math.max(0, synced.totalRoomCount - synced.insulatedRoomCount),
+    ambientTempC,
+    tileCountToUpgrade:
+      liveWallCount > 0 ? Math.min(48, Math.max(1, liveWallCount)) : synced.upgradedTileCount,
+    ...override,
+  };
+}
+
+function reinforceLiveColonyWallsForTier(
+  s: GameState,
+  targetTier: MultiEraMaterialTierId,
+  tileCount: number
+): number {
+  const spec = MULTI_ERA_MATERIAL_TIERS[targetTier];
+  const limit = Math.max(0, Math.floor(tileCount));
+  if (limit <= 0 || !Array.isArray(s.tiles)) return 0;
+
+  let reinforced = 0;
+  for (let y = 0; y < s.tiles.length && reinforced < limit; y++) {
+    const row = s.tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 0; x < row.length && reinforced < limit; x++) {
+      const st = row[x]?.structure;
+      if (!st || st.hp <= 0) continue;
+      if (st.type !== 'wood_wall' && st.type !== 'stone_wall' && st.type !== 'bio_alloy_wall') {
+        continue;
+      }
+      const prevMax = Math.max(1, st.maxHp);
+      const nextMax = Math.max(prevMax, spec.wallHp);
+      let nextType: Structure['type'] = st.type;
+      if (targetTier === 'stone' && st.type === 'wood_wall') {
+        nextType = 'stone_wall';
+      } else if (targetTier === 'steel' && st.type === 'wood_wall') {
+        nextType = 'stone_wall';
+      } else if (targetTier === 'bio_alloy' || targetTier === 'crystal_alloy') {
+        nextType = 'bio_alloy_wall';
+      }
+      if (nextType !== st.type || nextMax > prevMax) {
+        const hpGain = Math.max(0, nextMax - prevMax);
+        st.type = nextType;
+        st.maxHp = nextMax;
+        st.hp = Math.min(nextMax, st.hp + hpGain);
+        reinforced += 1;
+      }
+    }
+  }
+  if (reinforced > 0) {
+    markGridDirty(s);
+  }
+  return reinforced;
+}
+
+function applyLiveWallSelfRepairDaily(
+  s: GameState,
+  wallSelfRepairHpPerSec: number,
+  dailyCapacityHp: number
+): { wallsRepairedCount: number; totalWallHpRepaired: number } {
+  if (
+    wallSelfRepairHpPerSec <= 0 ||
+    dailyCapacityHp <= 0 ||
+    !Array.isArray(s.tiles)
+  ) {
+    return { wallsRepairedCount: 0, totalWallHpRepaired: 0 };
+  }
+  const perTileDailyCap = Math.max(1, Math.round(wallSelfRepairHpPerSec * 60));
+  let remainingPool = Math.max(0, Math.round(dailyCapacityHp));
+  let wallsRepairedCount = 0;
+  let totalWallHpRepaired = 0;
+
+  for (let y = 0; y < s.tiles.length && remainingPool > 0; y++) {
+    const row = s.tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 0; x < row.length && remainingPool > 0; x++) {
+      const st = row[x]?.structure;
+      if (!st || st.hp <= 0 || st.hp >= st.maxHp) continue;
+      if (st.type !== 'wood_wall' && st.type !== 'stone_wall' && st.type !== 'bio_alloy_wall') {
+        continue;
+      }
+      const missing = st.maxHp - st.hp;
+      const heal = Math.min(missing, perTileDailyCap, remainingPool);
+      if (heal > 0) {
+        st.hp = Math.min(st.maxHp, st.hp + heal);
+        remainingPool -= heal;
+        wallsRepairedCount += 1;
+        totalWallHpRepaired += heal;
+      }
+    }
+  }
+
+  if (wallsRepairedCount > 0) {
+    markGridDirty(s);
+  }
+  return { wallsRepairedCount, totalWallHpRepaired };
+}
+
+function applyBoundedOperationalWingBenefitsDaily(
+  s: GameState,
+  state: Readonly<MultiEraArchitectureState>,
+  powered: boolean
+): string[] {
+  if (!powered) return [];
+  const effects: string[] = [];
+  const bonuses = state.activeBonuses;
+  const living = getLivingAtCampColonists(s);
+  const idx = getColonyIndex(s);
+
+  // 1. Hospital Wing: clinical immunity acceleration strictly for currently ill colonists
+  if (bonuses.immunityGainBonusPct > 0) {
+    const immunityGain = Math.min(6, Math.max(1, Math.round(bonuses.immunityGainBonusPct * 0.25)));
+    let treatedCount = 0;
+    for (const p of living) {
+      if (p.illness && typeof p.illness.immunity === 'number' && p.illness.immunity < 100) {
+        p.illness.immunity = Math.min(100, Math.round((p.illness.immunity + immunityGain) * 10) / 10);
+        treatedCount += 1;
+      }
+    }
+    if (treatedCount > 0) {
+      effects.push(
+        `Hospital Wing boosted clinical immunity (+${immunityGain}%) for ${treatedCount} ill ${treatedCount === 1 ? 'colonist' : 'colonists'}.`
+      );
+    }
+  }
+
+  // 2. Throne & Altar Sanctuary: bounded civic majesty morale aura (non-stacking thought)
+  if (bonuses.majestyBonusPct > 0 && living.length > 0) {
+    const moodDelta = Math.min(5, Math.max(2, Math.round(bonuses.majestyBonusPct / 5)));
+    const expiresAt = s.gameTime + SECONDS_PER_DAY * 1.5;
+    for (const p of living) {
+      if (!Array.isArray(p.thoughts)) p.thoughts = [];
+      p.thoughts = p.thoughts.filter((t) => t.id !== 'w69_arch_throne_majesty');
+      p.thoughts.push({
+        id: 'w69_arch_throne_majesty',
+        label: 'Imperial Throne Sanctuary',
+        moodDelta,
+        expiresAt,
+      });
+    }
+    effects.push(`Throne Sanctuary inspired +${moodDelta} civic majesty morale across ${living.length} colonists.`);
+  }
+
+  // 3. Grand Academy & University Wing: bounded scholarly progress on active research with real bench
+  if (bonuses.researchSpeedBonusPct > 0 && s.research?.activeTech) {
+    const hasBench =
+      (idx.structureCounts.research_bench ?? 0) > 0 ||
+      (idx.structureCounts.multi_analyzer ?? 0) > 0;
+    if (hasBench && living.length > 0) {
+      const activeTech = s.research.activeTech;
+      const def = TECH_TREE.find((t) => t.id === activeTech);
+      if (def && !s.research.unlocked?.[activeTech]) {
+        const cur = s.research.progress?.[activeTech] ?? 0;
+        const maxCapped = Math.max(cur, def.cost - 1);
+        const bonusPts = Math.min(12, Math.max(2, Math.round(bonuses.researchSpeedBonusPct * 0.35)));
+        const nextVal = Math.min(maxCapped, cur + bonusPts);
+        if (nextVal > cur) {
+          s.research.progress[activeTech] = nextVal;
+          effects.push(`Grand Academy advanced active research by +${nextVal - cur} scholarly points.`);
+        }
+      }
+    }
+  }
+
+  // 4. Biotech Xenogenetics & Mech Wing: bounded sterile containment scrubbing up to 2 filthy tiles
+  if (bonuses.pollutionContainmentBonusPct > 0 && idx.filthTiles.length > 0) {
+    const scrubbed = Math.min(2, idx.filthTiles.length);
+    for (let i = 0; i < scrubbed; i++) {
+      idx.filthTiles[i].filth = 0;
+    }
+    if (scrubbed > 0) {
+      markGridDirty(s);
+      effects.push(`Biotech Gene Lab containment scrubbed ${scrubbed} contaminated colony ${scrubbed === 1 ? 'tile' : 'tiles'}.`);
+    }
+  }
+
+  // 5. Orbital Spaceport & Phase-Gate Wing: bounded launch prep acceleration when ship launch is active
+  if (bonuses.launchPrepReductionPct > 0 && s.shipLaunch?.active && s.shipLaunch.progress < 99) {
+    const boost = Math.min(2, Math.max(0.5, Math.round(bonuses.launchPrepReductionPct * 10) / 100));
+    s.shipLaunch.progress = Math.min(99, Math.round((s.shipLaunch.progress + boost) * 100) / 100);
+    effects.push(`Orbital Spaceport accelerated launch preparations by +${boost}%.`);
+  }
+
+  return effects;
+}
+
+function recordWave69ArchThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    day: number;
+    aiCategory: AiThoughtCategory;
+    emitChronicle: boolean;
+    newsCategory?: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+    actorPawn?: Pawn | null;
+  }
+): void {
+  const day = Math.max(1, Math.floor(opts.day));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainWave69ArchEnglish(mayor.name ?? 'Colony Steward', 24);
+  const architectName = 'Chief Architect AI';
+  const cleanTitle = toPlainWave69ArchEnglish(opts.title, 92);
+  const cleanHeadline = toPlainWave69ArchEnglish(opts.headline, 180);
+  const cleanSituation = toPlainWave69ArchEnglish(opts.situation, 160);
+  const cleanDecision = toPlainWave69ArchEnglish(opts.decision, 128);
+  const cleanOutcome = toPlainWave69ArchEnglish(opts.outcome, 160);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: 'chief-architect-ai',
+    actorName: architectName,
+    actorRole: 'specialist',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 96, chosen: true },
+      {
+        label: 'Defer architectural expansion to conserve stockpiles',
+        score: 26,
+        rejectedReason: 'Colony structural resilience and multi-era growth justify the paid investment',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  // Critical Suite 238 invariant: emit paired 2-way Architect <-> Steward dialogue (report + approval, NEVER order!)
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'chief-architect-ai',
+    speakerName: architectName,
+    speakerRole: 'Chief Architect',
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'colony-leader',
+    speakerName: leaderName,
+    speakerRole: 'Colony Steward',
+    targetName: architectName,
+    intent: 'approval',
+    message: `Approved blueprint: ${cleanDecision}.`,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+
+  if (opts.emitChronicle) {
+    announceWave32Chronicle(
+      s,
+      cleanTitle,
+      cleanHeadline,
+      opts.newsCategory ?? 'house',
+      opts.plan,
+      opts.actorPawn
+    );
+  }
+}
+
+/**
+ * Pure zero-mutation read-only sync of live Multi-Era Architectural Evolution state:
+ * syncs colony `day`, `biome`, `resources`, `unlockedTech` (from `s.research.unlocked`
+ * + livingExpansion), `bossChips` (from live `crossDlcSynergy`), and enclosed room count.
+ */
+export function getLiveMultiEraArchitecture(s: GameState): MultiEraArchitectureState {
+  return syncLiveMultiEraArchitectureState(s).state;
+}
+
+/**
+ * Pure zero-mutation read-only Multi-Era City Evolution planner using live colony state.
+ */
+export function evaluateLiveMultiEraCityPlan(
+  s: GameState,
+  context?: Partial<MultiEraEvolutionPlanContext>
+): MultiEraCityEvolutionPlan {
+  const { state, liveWallCount, powerSurplusW } = syncLiveMultiEraArchitectureState(s);
+  const liveCtx = buildLiveMultiEraPlanContext(s, state, liveWallCount, powerSurplusW, context);
+  return evaluateMultiEraCityEvolutionPlan(state, liveCtx);
+}
+
+/**
+ * Pure zero-mutation read-only plain-English digest for Multi-Era Architecture & Megastructure Wings.
+ */
+export function getLiveMultiEraArchitectureDigest(
+  s: GameState,
+  context?: Partial<MultiEraEvolutionPlanContext>
+): MultiEraArchitectureDigest {
+  const { state, liveWallCount, powerSurplusW } = syncLiveMultiEraArchitectureState(s);
+  const liveCtx = buildLiveMultiEraPlanContext(s, state, liveWallCount, powerSurplusW, context);
+  return getMultiEraArchitectureDigest(state, liveCtx);
+}
+
+/**
+ * Pure zero-mutation read-only live bridge snapshot including unlock status, wire byte size,
+ * live power surplus, builder speed, plan, and digest.
+ */
+export function getLiveMultiEraArchitectureSnapshot(
+  s: GameState
+): LiveMultiEraArchitectureSnapshot {
+  const day = Math.max(1, Math.floor(Number.isFinite(s?.day) ? s.day : 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug?.livingExpansion?.multiEraArch;
+  const { state, decoded, liveWallCount, powerSurplusW, builderWorkSpeed } =
+    syncLiveMultiEraArchitectureState(s);
+  const liveCtx = buildLiveMultiEraPlanContext(s, state, liveWallCount, powerSurplusW);
+  const plan = evaluateMultiEraCityEvolutionPlan(state, liveCtx);
+  const digest = getMultiEraArchitectureDigest(state, liveCtx);
+  const initialized = Boolean(decoded);
+  const pristine = isMultiEraArchStatePristine(state);
+  const saveBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  return {
+    initialized,
+    unlocked: initialized || day >= LIVE_MULTI_ERA_ARCH_START_DAY,
+    unlockDay: LIVE_MULTI_ERA_ARCH_START_DAY,
+    pristine,
+    day,
+    biome: state.biome,
+    powerSurplusW,
+    builderWorkSpeed,
+    state,
+    plan,
+    digest,
+    saveBytes,
+  };
+}
+
+/**
+ * Atomically upgrades live colony architectural material tier sequentially
+ * (wood -> stone -> steel -> bio_alloy -> crystal_alloy), validating live prerequisites,
+ * cross-DLC boss chips, and real `s.resources` with 100% rollback on failure.
+ */
+export function upgradeLiveColonyMaterialTier(
+  s: GameState,
+  targetTier: MultiEraMaterialTierId,
+  options?: LiveUpgradeMaterialTierOptions
+): LiveUpgradeMaterialTierResult {
+  const day = Math.max(1, Math.floor(Number.isFinite(s?.day) ? s.day : 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.multiEraArch;
+  const { state: synced, liveWallCount } = syncLiveMultiEraArchitectureState(s, {
+    unlockedTech: options?.unlockedTech,
+    bossChips: options?.bossChips,
+  });
+  const currentSaveBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (day < LIVE_MULTI_ERA_ARCH_START_DAY && !persisted) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'locked_early_days',
+      fromTier: synced.currentMaterialTier,
+      toTier: targetTier,
+      tileCount: 0,
+      wallTilesReinforced: 0,
+      cost: zeroMultiEraStockpile(),
+      debited: zeroMultiEraStockpile(),
+      shortfall: zeroMultiEraStockpile(),
+      missingPrerequisiteLabels: [],
+      summary: toPlainWave69ArchEnglish(
+        `Multi-Era Architectural Evolution unlocks on Day ${LIVE_MULTI_ERA_ARCH_START_DAY} (currently Day ${day}).`
+      ),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const effectiveTileCount =
+    options?.tileCount !== undefined
+      ? options.tileCount
+      : liveWallCount > 0
+        ? Math.min(48, Math.max(1, liveWallCount))
+        : Math.max(1, synced.upgradedTileCount);
+
+  const upgradeRes = upgradeColonyArchitecturalTier(synced, targetTier, {
+    tileCount: effectiveTileCount,
+    unlockedTech: synced.unlockedTech,
+    bossChips: synced.bossChips,
+    day,
+  });
+
+  if (!upgradeRes.result.ok) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: upgradeRes.result.reasonCode,
+      fromTier: upgradeRes.result.fromTier,
+      toTier: upgradeRes.result.toTier,
+      tileCount: upgradeRes.result.tileCount,
+      wallTilesReinforced: 0,
+      cost: upgradeRes.result.cost,
+      debited: zeroMultiEraStockpile(),
+      shortfall: upgradeRes.result.shortfall,
+      missingPrerequisiteLabels: upgradeRes.result.missingPrerequisiteLabels,
+      summary: toPlainWave69ArchEnglish(upgradeRes.result.summary),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  // Atomic deduction against real colony s.resources (100% rollback if shortfall)
+  if (!deductLiveMultiEraResourcesAtomic(s, upgradeRes.result.debited)) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'insufficient_resources',
+      fromTier: upgradeRes.result.fromTier,
+      toTier: upgradeRes.result.toTier,
+      tileCount: upgradeRes.result.tileCount,
+      wallTilesReinforced: 0,
+      cost: upgradeRes.result.cost,
+      debited: zeroMultiEraStockpile(),
+      shortfall: upgradeRes.result.cost,
+      missingPrerequisiteLabels: [],
+      summary: toPlainWave69ArchEnglish(
+        `Upgrade to ${MULTI_ERA_MATERIAL_TIERS[targetTier].label} rolled back due to resource shortfall.`
+      ),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const wallTilesReinforced = reinforceLiveColonyWallsForTier(
+    s,
+    targetTier,
+    upgradeRes.result.tileCount
+  );
+  const finalState: MultiEraArchitectureState = {
+    ...upgradeRes.state,
+    resources: readLiveMultiEraResources(s),
+  };
+  const saved = persistLiveMultiEraArch(s, finalState, { lastEvalDay: day });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const toSpec = MULTI_ERA_MATERIAL_TIERS[targetTier];
+  const headline = toPlainWave69ArchEnglish(upgradeRes.result.summary, 180);
+
+  recordWave69ArchThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'building',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Architectural Era: ${toSpec.label}`,
+    headline,
+    plan: `w69-arch-tier-${targetTier}-d${day}`,
+    situation: `Colony fortifications progressed from ${MULTI_ERA_MATERIAL_TIERS[upgradeRes.result.fromTier].label} to ${toSpec.label} (${toSpec.wallHp} HP).`,
+    decision: `Fortify ${upgradeRes.result.tileCount} wall tiles to ${toSpec.label}`,
+    outcome: `${toSpec.label} online (${toSpec.wallHp} HP walls, ${toSpec.coverPct}% cover, beauty +${toSpec.beautyBonus}${toSpec.selfRepairHpPerSec > 0 ? `, self-repair +${toSpec.selfRepairHpPerSec} HP/s` : ''}).`,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    reasonCode: null,
+    fromTier: upgradeRes.result.fromTier,
+    toTier: upgradeRes.result.toTier,
+    tileCount: upgradeRes.result.tileCount,
+    wallTilesReinforced,
+    cost: upgradeRes.result.cost,
+    debited: upgradeRes.result.debited,
+    shortfall: zeroMultiEraStockpile(),
+    missingPrerequisiteLabels: [],
+    summary: headline,
+    state: finalState,
+    saveBytes,
+  };
+}
+
+/**
+ * Atomically commissions any of the 5 Specialized Civilization Megastructure Wings
+ * (accepts canonical CivilizationWingId and friendly aliases), deducts real colony resources
+ * with 100% rollback on failure, logs Chronicle + 2-way Architect/Steward AI Mind dialogue,
+ * and persists compactly to `livingExpansion.multiEraArch`.
+ */
+export function commissionLiveCivilizationWing(
+  s: GameState,
+  wingId: LiveCivilizationWingInputId,
+  options?: LiveCommissionWingOptions
+): LiveCommissionWingResult {
+  const day = Math.max(1, Math.floor(Number.isFinite(s?.day) ? s.day : 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.multiEraArch;
+  const { state: synced } = syncLiveMultiEraArchitectureState(s, {
+    unlockedTech: options?.unlockedTech,
+  });
+  const currentSaveBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (day < LIVE_MULTI_ERA_ARCH_START_DAY && !persisted) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'locked_early_days',
+      wingId: resolveCanonicalLiveCivilizationWingId(wingId),
+      wingLabel: formatArchitecturalPlainEnglishLabel(wingId),
+      cost: zeroMultiEraStockpile(),
+      debited: zeroMultiEraStockpile(),
+      shortfall: zeroMultiEraStockpile(),
+      missingPrerequisiteLabels: [],
+      stepsRequired: 0,
+      summary: toPlainWave69ArchEnglish(
+        `Megastructure wing commissioning unlocks on Day ${LIVE_MULTI_ERA_ARCH_START_DAY} (currently Day ${day}).`
+      ),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const canonicalId = resolveCanonicalLiveCivilizationWingId(wingId);
+  if (!canonicalId) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'invalid_wing',
+      wingId: null,
+      wingLabel: formatArchitecturalPlainEnglishLabel(wingId),
+      cost: zeroMultiEraStockpile(),
+      debited: zeroMultiEraStockpile(),
+      shortfall: zeroMultiEraStockpile(),
+      missingPrerequisiteLabels: [],
+      stepsRequired: 0,
+      summary: 'Unknown civilization megastructure wing blueprint; commission rolled back.',
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const commRes = commissionWingConstruction(synced, canonicalId, {
+    unlockedTech: synced.unlockedTech,
+    day,
+  });
+
+  if (!commRes.result.ok) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: commRes.result.reasonCode,
+      wingId: canonicalId,
+      wingLabel: commRes.result.wingLabel,
+      cost: commRes.result.cost,
+      debited: zeroMultiEraStockpile(),
+      shortfall: commRes.result.shortfall,
+      missingPrerequisiteLabels: commRes.result.missingPrerequisiteLabels,
+      stepsRequired: commRes.result.stepsRequired,
+      summary: toPlainWave69ArchEnglish(commRes.result.summary),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  if (!deductLiveMultiEraResourcesAtomic(s, commRes.result.debited)) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'insufficient_resources',
+      wingId: canonicalId,
+      wingLabel: commRes.result.wingLabel,
+      cost: commRes.result.cost,
+      debited: zeroMultiEraStockpile(),
+      shortfall: commRes.result.cost,
+      missingPrerequisiteLabels: [],
+      stepsRequired: commRes.result.stepsRequired,
+      summary: toPlainWave69ArchEnglish(
+        `Commission of ${commRes.result.wingLabel} rolled back due to resource shortfall.`
+      ),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const finalState: MultiEraArchitectureState = {
+    ...commRes.state,
+    resources: readLiveMultiEraResources(s),
+  };
+  const saved = persistLiveMultiEraArch(s, finalState, { lastEvalDay: day });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const spec = CIVILIZATION_WING_CATALOG[canonicalId];
+  const headline = toPlainWave69ArchEnglish(commRes.result.summary, 180);
+
+  recordWave69ArchThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'building',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Commissioned ${spec.shortLabel}`,
+    headline,
+    plan: `w69-wing-start-${canonicalId}-d${day}-${finalState.counters.wingsCommissioned}`,
+    situation: `Colony allocated materials for ${spec.width}x${spec.height} ${spec.label} (${spec.powerDrawW}W draw, ${spec.constructionSteps} construction steps).`,
+    decision: `Commission ${spec.label}`,
+    outcome: `Scaffolding raised; operational wing will grant ${spec.bonusSummary}.`,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    reasonCode: null,
+    wingId: canonicalId,
+    wingLabel: spec.label,
+    cost: commRes.result.cost,
+    debited: commRes.result.debited,
+    shortfall: zeroMultiEraStockpile(),
+    missingPrerequisiteLabels: [],
+    stepsRequired: commRes.result.stepsRequired,
+    summary: headline,
+    state: finalState,
+    saveBytes,
+  };
+}
+
+/**
+ * Atomically retrofits Tundra/Desert/Temperate colony rooms with biome thermal insulation,
+ * deducts real `s.resources` with 100% rollback on failure, logs Chronicle + 2-way
+ * Architect/Steward AI Mind dialogue, and persists compactly.
+ */
+export function retrofitLiveBiomeThermalInsulation(
+  s: GameState,
+  roomCountOrOpts?: number | { roomCount?: number }
+): LiveRetrofitBiomeInsulationResult {
+  const day = Math.max(1, Math.floor(Number.isFinite(s?.day) ? s.day : 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.multiEraArch;
+  const { state: synced } = syncLiveMultiEraArchitectureState(s);
+  const currentSaveBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (day < LIVE_MULTI_ERA_ARCH_START_DAY && !persisted) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'locked_early_days',
+      biome: synced.biome,
+      roomsInsulated: 0,
+      cost: zeroMultiEraStockpile(),
+      debited: zeroMultiEraStockpile(),
+      shortfall: zeroMultiEraStockpile(),
+      summary: toPlainWave69ArchEnglish(
+        `Biome thermal insulation retrofits unlock on Day ${LIVE_MULTI_ERA_ARCH_START_DAY} (currently Day ${day}).`
+      ),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const requestedRoomCount =
+    typeof roomCountOrOpts === 'number'
+      ? roomCountOrOpts
+      : roomCountOrOpts && typeof roomCountOrOpts === 'object'
+        ? roomCountOrOpts.roomCount
+        : undefined;
+
+  if (
+    requestedRoomCount !== undefined &&
+    (!Number.isFinite(requestedRoomCount) || Math.floor(requestedRoomCount) <= 0)
+  ) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'no_uninsulated_rooms',
+      biome: synced.biome,
+      roomsInsulated: 0,
+      cost: zeroMultiEraStockpile(),
+      debited: zeroMultiEraStockpile(),
+      shortfall: zeroMultiEraStockpile(),
+      summary: 'Thermal insulation retrofit rejected: room count must be at least 1.',
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const retroRes = retrofitBiomeThermalInsulation(synced, {
+    roomCount: requestedRoomCount,
+    day,
+  });
+
+  if (!retroRes.result.ok) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: retroRes.result.reasonCode,
+      biome: retroRes.result.biome,
+      roomsInsulated: 0,
+      cost: retroRes.result.cost,
+      debited: zeroMultiEraStockpile(),
+      shortfall: retroRes.result.shortfall,
+      summary: toPlainWave69ArchEnglish(retroRes.result.summary),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  if (!deductLiveMultiEraResourcesAtomic(s, retroRes.result.debited)) {
+    return {
+      ok: false,
+      rolledBack: true,
+      reasonCode: 'insufficient_resources',
+      biome: retroRes.result.biome,
+      roomsInsulated: 0,
+      cost: retroRes.result.cost,
+      debited: zeroMultiEraStockpile(),
+      shortfall: retroRes.result.cost,
+      summary: toPlainWave69ArchEnglish(
+        `Thermal insulation retrofit in ${MULTI_ERA_BIOME_PROFILES[synced.biome].label} rolled back due to resource shortfall.`
+      ),
+      state: synced,
+      saveBytes: currentSaveBytes,
+    };
+  }
+
+  const finalState: MultiEraArchitectureState = {
+    ...retroRes.state,
+    resources: readLiveMultiEraResources(s),
+  };
+  const saved = persistLiveMultiEraArch(s, finalState, { lastEvalDay: day });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const profile = MULTI_ERA_BIOME_PROFILES[finalState.biome];
+  const headline = toPlainWave69ArchEnglish(retroRes.result.summary, 180);
+
+  recordWave69ArchThoughtAndChronicle(s, {
+    day,
+    aiCategory: 'building',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `${profile.label} Thermal Retrofit`,
+    headline,
+    plan: `w69-insulate-${finalState.biome}-d${day}-${finalState.insulatedRoomCount}`,
+    situation: `${profile.label} climate exposure required sealed chambers (${finalState.insulatedRoomCount}/${finalState.totalRoomCount} rooms now insulated).`,
+    decision: profile.insulationActionLabel,
+    outcome: `Completed thermal sealing across ${retroRes.result.roomsInsulated} ${retroRes.result.roomsInsulated === 1 ? 'room' : 'rooms'} in ${profile.label}.`,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    reasonCode: null,
+    biome: finalState.biome,
+    roomsInsulated: retroRes.result.roomsInsulated,
+    cost: retroRes.result.cost,
+    debited: retroRes.result.debited,
+    shortfall: zeroMultiEraStockpile(),
+    summary: headline,
+    state: finalState,
+    saveBytes,
+  };
+}
+
+/**
+ * Daily deterministic live stepper for Wave 69 Multi-Era Architectural Evolution & 5 Megastructure Wings.
+ * - Strictly untouched on Days 1-9 (0 bytes written, 0 state mutations).
+ * - Respects Suite 61 `s.care.active` silence and O(1) integer-day cursor (`30Hz === 60Hz`).
+ * - Pristine Day 10+ colonies persist an ultra-compact <= 60 B idle marker with zero spam.
+ * - Advances active wing construction using live grid power & builder speed, logs Chronicle +
+ *   2-way Architect/Steward AI Mind dialogue on wing completion, repairs damaged colony walls
+ *   using `activeBonuses.wallSelfRepairHpPerSec`, and applies bounded authentic operational wing benefits.
+ */
+export function stepLiveMultiEraArchitectureDaily(
+  s: GameState,
+  opts?: LiveStepMultiEraArchitectureDailyOptions
+): LiveStepMultiEraArchitectureDailyResult | null {
+  const day = Math.max(1, Math.floor(Number.isFinite(s?.day) ? s.day : 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.multiEraArch;
+
+  // 1. Strict Day 1-9 zero-touch isolation
+  if (day < LIVE_MULTI_ERA_ARCH_START_DAY && !persisted) {
+    return null;
+  }
+
+  // 2. Suite 61 active care silence guard
+  if (s.care?.active) {
+    return null;
+  }
+
+  const decoded = decodeCompactMultiEraArchFromSave(persisted, deriveMultiEraArchSeed(s));
+
+  // 3. O(1) per-day idempotency guard for exact 30Hz === 60Hz parity
+  if (decoded && day <= decoded.lastEvalDay && !opts?.forceStep) {
+    return null;
+  }
+
+  const initializedNow = !decoded;
+  const { state: synced, builderWorkSpeed: liveBuilderSpeed } =
+    syncLiveMultiEraArchitectureState(s);
+
+  // Fast pristine path: ultra-compact <= 60 B idle marker, zero Chronicle/AI Mind spam
+  if (isMultiEraArchStatePristine(synced)) {
+    const saved = persistLiveMultiEraArch(s, synced, { lastEvalDay: day });
+    const saveBytes = getLivingExpansionByteLength(saved);
+    return {
+      day,
+      initializedNow,
+      pristine: true,
+      powered: true,
+      builderWorkSpeed: liveBuilderSpeed,
+      completedWingIds: [],
+      completedWingLabels: [],
+      pausedWingIds: [],
+      inProgressWingIds: [],
+      dailyWallSelfRepairCapacityHp: 0,
+      wallsRepairedCount: 0,
+      totalWallHpRepaired: 0,
+      wingOperationalEffects: [],
+      summary: toPlainWave69ArchEnglish(
+        `Day ${day}: Frontier architectural register standing by in ${MULTI_ERA_MATERIAL_TIERS.wood.label}.`
+      ),
+      saveBytes,
+    };
+  }
+
+  // Active path: evaluate live grid power for wings under construction / operational
+  const power = getColonyPower(s);
+  const activeConstructionDrawW = CIVILIZATION_WING_IDS.reduce((sum, wid) => {
+    const w = synced.wings[wid];
+    return w.status === 'under_construction'
+      ? sum + CIVILIZATION_WING_CATALOG[wid].powerDrawW
+      : sum;
+  }, 0);
+  const operationalDrawW = CIVILIZATION_WING_IDS.reduce((sum, wid) => {
+    const w = synced.wings[wid];
+    return w.completedCount > 0 ? sum + CIVILIZATION_WING_CATALOG[wid].powerDrawW : sum;
+  }, 0);
+  const neededPowerW = Math.max(activeConstructionDrawW, operationalDrawW);
+  const liveHasPower =
+    neededPowerW <= 0
+      ? power.powered || power.generated > 0
+      : power.powered &&
+        (power.generated - power.demand >= activeConstructionDrawW && power.generated > 0 ||
+          (power.generated > 0 && power.storedWh >= activeConstructionDrawW * 0.5));
+  const powered = opts?.powered !== undefined ? Boolean(opts.powered) : liveHasPower;
+  const builderWorkSpeed =
+    typeof opts?.builderWorkSpeed === 'number' &&
+    Number.isFinite(opts.builderWorkSpeed) &&
+    opts.builderWorkSpeed > 0
+      ? Math.min(4, Math.max(0.25, opts.builderWorkSpeed))
+      : liveBuilderSpeed;
+
+  const stepInput: MultiEraArchitectureState = {
+    ...synced,
+    day: Math.max(1, day - 1),
+  };
+  const stepRes = stepMultiEraArchitectureDaily(stepInput, {
+    days: 1,
+    builderWorkSpeed,
+    powered,
+  });
+  const nextCore: MultiEraArchitectureState = {
+    ...stepRes.state,
+    day,
+    resources: readLiveMultiEraResources(s),
+  };
+
+  // Log Chronicle + alert + 2-way Architect/Steward AI Mind dialogue whenever a Megastructure Wing completes!
+  for (const wingId of stepRes.result.completedWingIds) {
+    const spec = CIVILIZATION_WING_CATALOG[wingId];
+    const headline = toPlainWave69ArchEnglish(
+      `Completed ${spec.label} on Day ${day}: ${spec.bonusSummary}.`,
+      180
+    );
+    addAlert(s, `${spec.shortLabel} Operational`, headline, 'info');
+    recordWave69ArchThoughtAndChronicle(s, {
+      day,
+      aiCategory: 'building',
+      emitChronicle: true,
+      newsCategory: 'house',
+      title: `${spec.shortLabel} Completed`,
+      headline,
+      plan: `w69-wing-done-${wingId}-d${day}-${nextCore.wings[wingId].completedCount}`,
+      situation: `Powered construction crews finished all ${spec.constructionSteps} stages of the ${spec.width}x${spec.height} ${spec.label}.`,
+      decision: `Bring ${spec.label} into active colony service`,
+      outcome: `Colony now gains ${spec.bonusSummary} (${nextCore.counters.wingsCompleted} megastructure wings operational).`,
+    });
+  }
+
+  // Apply daily deterministic Bio-Alloy / Photonic Crystal-Alloy wall self-repair onto real damaged walls
+  const repairRes = applyLiveWallSelfRepairDaily(
+    s,
+    nextCore.activeBonuses.wallSelfRepairHpPerSec,
+    stepRes.result.dailyWallSelfRepairCapacityHp
+  );
+
+  // Apply bounded authentic operational wing benefits (strictly zero freebies!)
+  const wingOperationalEffects = applyBoundedOperationalWingBenefitsDaily(s, nextCore, powered);
+
+  const saved = persistLiveMultiEraArch(s, nextCore, { lastEvalDay: day });
+  const saveBytes = getLivingExpansionByteLength(saved);
+
+  return {
+    day,
+    initializedNow,
+    pristine: false,
+    powered,
+    builderWorkSpeed,
+    completedWingIds: [...stepRes.result.completedWingIds],
+    completedWingLabels: [...stepRes.result.completedWingLabels],
+    pausedWingIds: [...stepRes.result.pausedWingIds],
+    inProgressWingIds: [...stepRes.result.inProgressWingIds],
+    dailyWallSelfRepairCapacityHp: stepRes.result.dailyWallSelfRepairCapacityHp,
+    wallsRepairedCount: repairRes.wallsRepairedCount,
+    totalWallHpRepaired: repairRes.totalWallHpRepaired,
+    wingOperationalEffects,
+    summary: toPlainWave69ArchEnglish(stepRes.result.summary),
+    saveBytes,
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -43744,6 +45586,10 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   //     (strictly untouched on Day 1-9; respects Suite 61 s.care.active silence; exact 30Hz === 60Hz)
   stepLiveCrossDlcSynergyDaily(s);
   stepLiveFreeThinkingSimMindsDaily(s);
+
+  // 5z. Wave 69 Track 1: Day-10+ Live Multi-Era 5-Tier Architectural Evolution & 5 Megastructure Wings
+  //     (strictly untouched on Day 1-9; idle <= 60 B; active <= 550 B; Suite 61 silence; exact 30Hz === 60Hz)
+  stepLiveMultiEraArchitectureDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

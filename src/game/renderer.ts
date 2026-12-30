@@ -35,6 +35,16 @@ import type {
   NobleRankId as Wave65NobleRankId,
   PsycastId as Wave65PsycastId,
 } from './systems/rimworldRoyaltyPsycasts';
+import {
+  CIVILIZATION_WING_CATALOG,
+  CIVILIZATION_WING_IDS,
+  MULTI_ERA_MATERIAL_TIERS,
+  deserializeMultiEraArchitectureFromSave,
+  type CivilizationWingId,
+  type MultiEraArchitectureState,
+  type MultiEraBiome,
+  type MultiEraMaterialTierId,
+} from './systems/architecturalEvolution';
 import { ActiveTool, FirstLightState, GameState, HelmetItem, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
@@ -10319,6 +10329,19 @@ export function renderGame(
   // Cross-DLC Synergy Auras (Forged-Gold/Bionic Glint + Void-Relic Consecration Arc)
   // & HUD-Clamped Sim Ambition Debate Crests (0 draw calls on Day 1 / when empty)
   drawLiveWave67SynergyBossFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion,
+    showMinimap
+  );
+
+  // Wave 69: Passive 2.5D Volumetric Bio-Alloy & Photonic Crystal-Alloy Citadels,
+  // 5 Megastructure Wing Landmarks/Scaffolding, Biome Thermal FX & HUD-Clamped Badges
+  // (strictly 0 draw calls when livingExpansion.multiEraArch is absent, idle, or pristine wood)
+  drawLiveWave69MultiEraArchFx(
     ctx,
     state,
     { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
@@ -55263,3 +55286,2189 @@ export function drawLiveWave67SynergyBossFx(
     }
   }
 }
+
+// =============================================================================
+// Wave 69 Track 4: 2.5D Volumetric Bio-Alloy & Photonic Crystal-Alloy Citadels,
+// 5 Megastructure Wing Landmarks/Scaffolding & Biome Thermal Insulation FX
+// (Pure Read-Only Passive Renderer — Strictly 0 Draw Calls on Day-1 / Pristine)
+// =============================================================================
+
+export type Wave69CitadelCornerKind = 'nw' | 'ne' | 'sw' | 'se' | 'wall';
+
+export interface Wave69CitadelCornerOverlay {
+  tileX: number;
+  tileY: number;
+  cornerKind: Wave69CitadelCornerKind;
+  hasWallTile: boolean;
+  phase: number;
+}
+
+export interface Wave69MegastructureWingOverlay {
+  wingId: CivilizationWingId;
+  label: string;
+  shortLabel: string;
+  status: 'under_construction' | 'operational';
+  stepsCompleted: number;
+  stepsRequired: number;
+  progressRatio: number;
+  completedCount: number;
+  materialTier: MultiEraMaterialTierId;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave69BiomeThermalRoofOverlay {
+  tileX: number;
+  tileY: number;
+  biome: 'tundra' | 'desert';
+  eaveNorth: boolean;
+  eaveSouth: boolean;
+  phase: number;
+}
+
+export interface Wave69MultiEraArchVisualState {
+  materialTier: MultiEraMaterialTierId;
+  tierRank: 1 | 2 | 3 | 4 | 5;
+  tierLabel: string;
+  eraLabel: string;
+  selfRepairHpPerSec: number;
+  biome: MultiEraBiome;
+  insulatedRoomCount: number;
+  totalRoomCount: number;
+  upgradedTileCount: number;
+  citadelCorners: Wave69CitadelCornerOverlay[];
+  wings: Wave69MegastructureWingOverlay[];
+  operationalWingCount: number;
+  constructingWingCount: number;
+  thermalRoofs: Wave69BiomeThermalRoofOverlay[];
+  colonyCenterX: number;
+  colonyCenterY: number;
+}
+
+export interface Wave69ArchBadgeDrawInput {
+  badgeId?: string;
+  label: string;
+  accentColor: string;
+  dotColor?: string;
+  screenX?: number;
+  screenY?: number;
+  tileX?: number;
+  tileY?: number;
+  phase?: number;
+}
+
+export interface Wave69ArchBadgeDrawOptions {
+  viewportW?: number;
+  viewportH?: number;
+  zoom?: number;
+  camX?: number;
+  camY?: number;
+  hasHostiles?: boolean;
+  inWorldSpace?: boolean;
+  showMinimap?: boolean;
+  occupied?: readonly SpeechBubbleRect[];
+  timeSec?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave69PlacedArchBadge {
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  clamped: boolean;
+  label: string;
+  reservedRect: SpeechBubbleRect;
+}
+
+const WAVE69_TIER_ORDER: readonly MultiEraMaterialTierId[] = [
+  'wood',
+  'stone',
+  'steel',
+  'bio_alloy',
+  'crystal_alloy',
+];
+
+const WAVE69_WING_BADGE_LABELS: Readonly<Record<CivilizationWingId, string>> = {
+  hospital_wing: 'Hospital',
+  throne_sanctuary: 'Throne',
+  academy_university: 'Academy',
+  biotech_gene_lab: 'Gene Lab',
+  orbital_spaceport: 'Spaceport',
+};
+
+const WAVE69_WING_ACCENT_COLORS: Readonly<Record<CivilizationWingId, string>> = {
+  hospital_wing: '#10b981',
+  throne_sanctuary: '#fbbf24',
+  academy_university: '#f59e0b',
+  biotech_gene_lab: '#22d3ee',
+  orbital_spaceport: '#38bdf8',
+};
+
+const WAVE69_WING_CIVIC_OFFSETS: Readonly<
+  Record<CivilizationWingId, readonly [number, number]>
+> = {
+  hospital_wing: [-5.2, 0.6],
+  throne_sanctuary: [-1.4, -4.8],
+  academy_university: [2.8, -4.8],
+  biotech_gene_lab: [-3.2, 4.6],
+  orbital_spaceport: [4.0, 4.2],
+};
+
+const WAVE69_WING_STRUCTURE_HINTS: Readonly<
+  Record<CivilizationWingId, readonly string[]>
+> = {
+  hospital_wing: ['med_bed', 'drug_lab', 'hospital_bed', 'vitals_monitor'],
+  throne_sanctuary: ['royal_throne', 'throne', 'grand_stele', 'dream_dome'],
+  academy_university: ['multi_analyzer', 'school_desk', 'research_bench'],
+  biotech_gene_lab: ['xeno_lab', 'android_cradle', 'gene_extractor', 'mech_gestator'],
+  orbital_spaceport: ['phase_gate', 'grav_pad', 'ship_reactor', 'ship_engine', 'comms_console'],
+};
+
+const WAVE69_IDLE_META_KEYS = new Set([
+  'v',
+  'version',
+  'd',
+  'ld',
+  'lastEvalDay',
+  'hd',
+  'idle',
+  'seed',
+  'day',
+]);
+
+function clampW69(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function hashStringW69(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function normalizeMaterialTierW69(raw: unknown): MultiEraMaterialTierId {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return WAVE69_TIER_ORDER[idx] ?? 'wood';
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE69_TIER_ORDER.length; i++) {
+      if (WAVE69_TIER_ORDER[i] === clean) return WAVE69_TIER_ORDER[i];
+    }
+    if (clean === 'bioalloy' || clean === 'bio') return 'bio_alloy';
+    if (clean === 'crystalalloy' || clean === 'crystal' || clean === 'photonic') {
+      return 'crystal_alloy';
+    }
+  }
+  return 'wood';
+}
+
+function normalizeBiomeW69(raw: unknown): MultiEraBiome | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    if (idx === 1) return 'tundra';
+    if (idx === 2) return 'desert';
+    if (idx === 0) return 'temperate';
+    return null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'tundra' || clean === 'frost' || clean === 'arctic') return 'tundra';
+    if (clean === 'desert' || clean === 'arid' || clean === 'scorching') return 'desert';
+    if (clean === 'temperate' || clean === 'forest') return 'temperate';
+  }
+  return null;
+}
+
+export function normalizeWave69WingId(raw: unknown): CivilizationWingId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < CIVILIZATION_WING_IDS.length ? CIVILIZATION_WING_IDS[idx] : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < CIVILIZATION_WING_IDS.length; i++) {
+      if (CIVILIZATION_WING_IDS[i] === clean) return CIVILIZATION_WING_IDS[i];
+    }
+    if (clean === 'hospital' || clean === 'grand_hospital' || clean === 'med_wing') {
+      return 'hospital_wing';
+    }
+    if (
+      clean === 'throne_wing' ||
+      clean === 'imperial_throne' ||
+      clean === 'throne' ||
+      clean === 'imperial_throne_wing'
+    ) {
+      return 'throne_sanctuary';
+    }
+    if (
+      clean === 'university_wing' ||
+      clean === 'colonial_university' ||
+      clean === 'university' ||
+      clean === 'academy'
+    ) {
+      return 'academy_university';
+    }
+    if (
+      clean === 'gene_lab_wing' ||
+      clean === 'biotech_gene_lab_wing' ||
+      clean === 'gene_lab' ||
+      clean === 'biotech_wing'
+    ) {
+      return 'biotech_gene_lab';
+    }
+    if (
+      clean === 'spaceport_wing' ||
+      clean === 'orbital_spaceport_wing' ||
+      clean === 'spaceport' ||
+      clean === 'orbital_wing'
+    ) {
+      return 'orbital_spaceport';
+    }
+  }
+  return null;
+}
+
+function unwrapWave69Payload(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (
+      typeof obj.serialized === 'string' &&
+      obj.serialized.length >= 2 &&
+      obj.serialized.indexOf('{') >= 0
+    ) {
+      current = obj.serialized;
+      continue;
+    }
+    if (obj.state !== undefined && (typeof obj.state === 'object' || typeof obj.state === 'string')) {
+      current = obj.state;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    if (
+      obj.snapshot !== undefined &&
+      (typeof obj.snapshot === 'object' || typeof obj.snapshot === 'string')
+    ) {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+function isIdleWave69Payload(obj: Record<string, unknown>): boolean {
+  const keys = Object.keys(obj);
+  if (keys.length === 0) return true;
+  for (let i = 0; i < keys.length; i++) {
+    if (!WAVE69_IDLE_META_KEYS.has(keys[i])) return false;
+  }
+  return true;
+}
+
+interface ParsedWave69ArchRaw {
+  materialTier: MultiEraMaterialTierId;
+  biome: MultiEraBiome | null;
+  insulatedRoomCount: number;
+  totalRoomCount: number;
+  upgradedTileCount: number;
+  wings: Array<{
+    wingId: CivilizationWingId;
+    status: 'under_construction' | 'operational';
+    stepsCompleted: number;
+    stepsRequired: number;
+    completedCount: number;
+    materialTier: MultiEraMaterialTierId;
+    explicitX?: number;
+    explicitY?: number;
+  }>;
+}
+
+function parseWave69ArchPayload(obj: Record<string, unknown>): ParsedWave69ArchRaw | null {
+  if (isIdleWave69Payload(obj)) return null;
+
+  // Compact wire ({ m: 1, h: [...] }) or Rich wire ({ mode: 'rich', tier, wings: [...] })
+  const isCompactWire = Number(obj.m) === 1 && Array.isArray(obj.h);
+  const isRichWire =
+    obj.mode === 'rich' ||
+    ('tier' in obj && !('currentMaterialTier' in obj) && Array.isArray(obj.wings));
+
+  if (isCompactWire || isRichWire) {
+    const decoded: MultiEraArchitectureState = deserializeMultiEraArchitectureFromSave(obj);
+    const wings: ParsedWave69ArchRaw['wings'] = [];
+    for (let i = 0; i < CIVILIZATION_WING_IDS.length; i++) {
+      const wid = CIVILIZATION_WING_IDS[i];
+      const w = decoded.wings[wid];
+      if (!w) continue;
+      if (w.status === 'under_construction') {
+        wings.push({
+          wingId: wid,
+          status: 'under_construction',
+          stepsCompleted: Math.max(0, Math.floor(finiteOr(w.stepsCompleted, 0))),
+          stepsRequired: Math.max(
+            1,
+            Math.floor(finiteOr(w.stepsRequired, CIVILIZATION_WING_CATALOG[wid].constructionSteps))
+          ),
+          completedCount: Math.max(0, Math.floor(finiteOr(w.completedCount, 0))),
+          materialTier: w.materialTierBuilt ?? decoded.currentMaterialTier,
+        });
+      } else if (w.status === 'operational' || w.completedCount > 0) {
+        const req = Math.max(
+          1,
+          Math.floor(finiteOr(w.stepsRequired, CIVILIZATION_WING_CATALOG[wid].constructionSteps))
+        );
+        wings.push({
+          wingId: wid,
+          status: 'operational',
+          stepsCompleted: req,
+          stepsRequired: req,
+          completedCount: Math.max(1, Math.floor(finiteOr(w.completedCount, 1))),
+          materialTier: w.materialTierBuilt ?? decoded.currentMaterialTier,
+        });
+      }
+    }
+    return {
+      materialTier: decoded.currentMaterialTier,
+      biome: decoded.biome,
+      insulatedRoomCount: Math.max(0, Math.floor(finiteOr(decoded.insulatedRoomCount, 0))),
+      totalRoomCount: Math.max(1, Math.floor(finiteOr(decoded.totalRoomCount, 4))),
+      upgradedTileCount: Math.max(1, Math.floor(finiteOr(decoded.upgradedTileCount, 24))),
+      wings,
+    };
+  }
+
+  // Direct MultiEraArchitectureState object or sparse partial object
+  const materialTier = normalizeMaterialTierW69(
+    obj.currentMaterialTier ?? obj.materialTier ?? obj.tier
+  );
+  const biome = normalizeBiomeW69(obj.biome);
+  const totalRoomCount = Math.max(
+    1,
+    Math.floor(finiteOr(Number(obj.totalRoomCount ?? obj.rooms), 4))
+  );
+  const insulatedRoomCount = Math.max(
+    0,
+    Math.floor(finiteOr(Number(obj.insulatedRoomCount ?? obj.insulated), 0))
+  );
+  const upgradedTileCount = Math.max(
+    1,
+    Math.floor(finiteOr(Number(obj.upgradedTileCount ?? obj.tiles), 24))
+  );
+
+  const wings: ParsedWave69ArchRaw['wings'] = [];
+  const seenWing = new Set<CivilizationWingId>();
+
+  const pushWingEntry = (rawKey: unknown, rawVal: unknown) => {
+    if (!rawVal || typeof rawVal !== 'object') return;
+    const rec = rawVal as Record<string, unknown>;
+    const wid = normalizeWave69WingId(rec.wingId ?? rec.id ?? rawKey);
+    if (!wid || seenWing.has(wid)) return;
+    const spec = CIVILIZATION_WING_CATALOG[wid];
+    const rawStatus = String(rec.status ?? '').trim().toLowerCase();
+    const completedCount = Math.max(0, Math.floor(finiteOr(Number(rec.completedCount ?? rec.count), 0)));
+    const stepsRequired = Math.max(
+      1,
+      Math.floor(finiteOr(Number(rec.stepsRequired ?? rec.requiredSteps), spec.constructionSteps))
+    );
+    const stepsCompleted = Math.max(
+      0,
+      Math.min(stepsRequired, Math.floor(finiteOr(Number(rec.stepsCompleted ?? rec.steps), 0)))
+    );
+
+    let status: 'under_construction' | 'operational' | null = null;
+    if (
+      rawStatus === 'under_construction' ||
+      rawStatus === 'constructing' ||
+      rawStatus === 'building'
+    ) {
+      status = 'under_construction';
+    } else if (rawStatus === 'operational' || rawStatus === 'complete' || rawStatus === 'completed') {
+      status = 'operational';
+    } else if (completedCount > 0) {
+      status = 'operational';
+    } else if (stepsCompleted > 0) {
+      status = 'under_construction';
+    }
+    if (!status) return;
+
+    seenWing.add(wid);
+    const ex = Number(rec.tileX ?? rec.x);
+    const ey = Number(rec.tileY ?? rec.y);
+    wings.push({
+      wingId: wid,
+      status,
+      stepsCompleted: status === 'operational' ? stepsRequired : stepsCompleted,
+      stepsRequired,
+      completedCount: status === 'operational' ? Math.max(1, completedCount) : completedCount,
+      materialTier: rec.materialTierBuilt
+        ? normalizeMaterialTierW69(rec.materialTierBuilt)
+        : materialTier,
+      explicitX: Number.isFinite(ex) ? ex : undefined,
+      explicitY: Number.isFinite(ey) ? ey : undefined,
+    });
+  };
+
+  const rawWings = obj.wings ?? obj.w;
+  if (Array.isArray(rawWings)) {
+    // Support either compact wing rows via deserializeMultiEraArchitectureFromSave or array of wing objects
+    const looksCompactRows = rawWings.every((row) => Array.isArray(row));
+    if (looksCompactRows && rawWings.length > 0) {
+      const decoded = deserializeMultiEraArchitectureFromSave({
+        v: 1,
+        mode: 'rich',
+        tier: materialTier,
+        biome: biome ?? 'temperate',
+        insulated: insulatedRoomCount,
+        rooms: totalRoomCount,
+        wings: rawWings,
+      });
+      for (let i = 0; i < CIVILIZATION_WING_IDS.length; i++) {
+        const wid = CIVILIZATION_WING_IDS[i];
+        const w = decoded.wings[wid];
+        if (!w) continue;
+        if (w.status === 'under_construction' || w.status === 'operational' || w.completedCount > 0) {
+          pushWingEntry(wid, w);
+        }
+      }
+    } else {
+      for (let i = 0; i < rawWings.length; i++) {
+        pushWingEntry(i, rawWings[i]);
+      }
+    }
+  } else if (rawWings && typeof rawWings === 'object') {
+    const entries = Object.entries(rawWings as Record<string, unknown>);
+    for (let i = 0; i < entries.length; i++) {
+      pushWingEntry(entries[i][0], entries[i][1]);
+    }
+  }
+
+  return {
+    materialTier,
+    biome,
+    insulatedRoomCount,
+    totalRoomCount,
+    upgradedTileCount,
+    wings,
+  };
+}
+
+function collectCitadelCornersW69(
+  state: GameState,
+  colonyX: number,
+  colonyY: number,
+  mapW: number,
+  mapH: number
+): Wave69CitadelCornerOverlay[] {
+  const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+  const wallCandidates: Wave69CitadelCornerOverlay[] = [];
+  const cornerWalls: Wave69CitadelCornerOverlay[] = [];
+
+  for (let y = 0; y < tiles.length; y++) {
+    const row = tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 0; x < row.length; x++) {
+      const tile = row[x];
+      if (!tile || !isWallLike(tile)) continue;
+      if (tile.structure?.type === 'door') continue;
+
+      const n = isWallLike(tiles[y - 1]?.[x]);
+      const s = isWallLike(tiles[y + 1]?.[x]);
+      const w = isWallLike(tiles[y]?.[x - 1]);
+      const e = isWallLike(tiles[y]?.[x + 1]);
+
+      let cornerKind: Wave69CitadelCornerKind = 'wall';
+      if (!n && !w && (s || e)) cornerKind = 'nw';
+      else if (!n && !e && (s || w)) cornerKind = 'ne';
+      else if (!s && !w && (n || e)) cornerKind = 'sw';
+      else if (!s && !e && (n || w)) cornerKind = 'se';
+
+      const phase = ((hashStringW69(`w69_c_${x}_${y}`) & 255) / 255) * Math.PI * 2;
+      const entry: Wave69CitadelCornerOverlay = {
+        tileX: x,
+        tileY: y,
+        cornerKind,
+        hasWallTile: true,
+        phase,
+      };
+      if (cornerKind !== 'wall') {
+        cornerWalls.push(entry);
+      } else if (!n || !s || !w || !e) {
+        wallCandidates.push(entry);
+      }
+    }
+  }
+
+  if (cornerWalls.length > 0 || wallCandidates.length > 0) {
+    const selected: Wave69CitadelCornerOverlay[] = [];
+    const maxCorners = 12;
+    for (let i = 0; i < cornerWalls.length && selected.length < maxCorners; i++) {
+      selected.push(cornerWalls[i]);
+    }
+    if (selected.length < 8 && wallCandidates.length > 0) {
+      const stride = Math.max(1, Math.floor(wallCandidates.length / (8 - selected.length)));
+      for (let i = 0; i < wallCandidates.length && selected.length < 8; i += stride) {
+        selected.push(wallCandidates[i]);
+      }
+    }
+    return selected;
+  }
+
+  // Deterministic 4-corner perimeter piers around colony anchor when no wall tiles exist yet
+  const cx = Math.round(clampW69(colonyX, 5, mapW - 6));
+  const cy = Math.round(clampW69(colonyY, 4, mapH - 5));
+  const rx = Math.min(4, Math.max(2, Math.floor(mapW * 0.12)));
+  const ry = Math.min(3, Math.max(2, Math.floor(mapH * 0.1)));
+  const fallbackSpecs: ReadonlyArray<readonly [number, number, Wave69CitadelCornerKind]> = [
+    [clampW69(cx - rx, 1, mapW - 2), clampW69(cy - ry, 1, mapH - 2), 'nw'],
+    [clampW69(cx + rx, 1, mapW - 2), clampW69(cy - ry, 1, mapH - 2), 'ne'],
+    [clampW69(cx - rx, 1, mapW - 2), clampW69(cy + ry, 1, mapH - 2), 'sw'],
+    [clampW69(cx + rx, 1, mapW - 2), clampW69(cy + ry, 1, mapH - 2), 'se'],
+  ];
+  return fallbackSpecs.map(([tx, ty, cornerKind], idx) => ({
+    tileX: tx,
+    tileY: ty,
+    cornerKind,
+    hasWallTile: false,
+    phase: idx * 1.57,
+  }));
+}
+
+function collectThermalRoofsW69(
+  state: GameState,
+  biome: 'tundra' | 'desert',
+  insulatedRoomCount: number,
+  colonyX: number,
+  colonyY: number,
+  mapW: number,
+  mapH: number
+): Wave69BiomeThermalRoofOverlay[] {
+  const cap = clampW69(insulatedRoomCount * 4, 4, 16);
+  const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+  const enclosedCandidates: Wave69BiomeThermalRoofOverlay[] = [];
+
+  for (let y = 1; y < tiles.length - 1; y++) {
+    const row = tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 1; x < row.length - 1; x++) {
+      const tile = row[x];
+      if (!tile || isWallLike(tile)) continue;
+      if (!isTileEnclosed(state, x, y)) continue;
+      const wallNorth = isWallLike(tiles[y - 1]?.[x]);
+      const wallSouth = isWallLike(tiles[y + 1]?.[x]);
+      if (!wallNorth && !wallSouth) continue;
+      const phase = ((hashStringW69(`w69_th_${x}_${y}`) & 255) / 255) * Math.PI * 2;
+      enclosedCandidates.push({
+        tileX: x,
+        tileY: y,
+        biome,
+        eaveNorth: wallNorth,
+        eaveSouth: wallSouth,
+        phase,
+      });
+    }
+  }
+
+  if (enclosedCandidates.length > 0) {
+    if (enclosedCandidates.length <= cap) return enclosedCandidates;
+    const picked: Wave69BiomeThermalRoofOverlay[] = [];
+    const stride = enclosedCandidates.length / cap;
+    for (let i = 0; i < cap; i++) {
+      picked.push(enclosedCandidates[Math.min(enclosedCandidates.length - 1, Math.floor(i * stride))]);
+    }
+    return picked;
+  }
+
+  // Deterministic enclosed shelter roof bands around colony center for clean test fixtures
+  const cx = Math.round(clampW69(colonyX, 4, mapW - 5));
+  const cy = Math.round(clampW69(colonyY, 4, mapH - 5));
+  const spanCount = Math.min(4, Math.max(2, insulatedRoomCount));
+  const fallbackRoofs: Wave69BiomeThermalRoofOverlay[] = [];
+  for (let i = 0; i < spanCount; i++) {
+    const tx = clampW69(cx - 1 + (i % 3), 2, mapW - 3);
+    const ty = clampW69(cy - 1 + Math.floor(i / 3) * 2, 2, mapH - 3);
+    fallbackRoofs.push({
+      tileX: tx,
+      tileY: ty,
+      biome,
+      eaveNorth: i < 3,
+      eaveSouth: i >= 1,
+      phase: i * 1.15,
+    });
+  }
+  return fallbackRoofs;
+}
+
+/**
+ * Pure Read-Only Zero-Mutation Visual State Extractor for Wave 69 Track 4.
+ *
+ * Reads `state.livingExpansion?.multiEraArch` (or top-level `wave69MultiEraArch` /
+ * `multiEraArch` fallback) across compact wire, rich wire, `{ p }` wrapped, JSON string,
+ * and direct `MultiEraArchitectureState` payloads using `deserializeMultiEraArchitectureFromSave`.
+ *
+ * STRICT DAY-1 / PRISTINE ZERO-OP: returns `null` immediately when absent, idle (`{ v: 1 }`),
+ * or pristine (`wood` tier + 0 wings started/completed + 0 active biome thermal retrofits).
+ */
+export function extractWave69MultiEraArchVisualState(
+  state: GameState
+): Wave69MultiEraArchVisualState | null {
+  if (!state) return null;
+
+  const stateRec = state as unknown as {
+    livingExpansion?: { multiEraArch?: unknown };
+    wave69MultiEraArch?: unknown;
+    multiEraArch?: unknown;
+  };
+  const rawArch =
+    stateRec.livingExpansion?.multiEraArch ??
+    stateRec.wave69MultiEraArch ??
+    stateRec.multiEraArch;
+
+  if (!rawArch) return null;
+
+  const unwrapped = unwrapWave69Payload(rawArch);
+  if (!unwrapped) return null;
+
+  const parsed = parseWave69ArchPayload(unwrapped);
+  if (!parsed) return null;
+
+  const liveBiome = normalizeBiomeW69(state.biome) ?? 'temperate';
+  const effectiveBiome: MultiEraBiome =
+    parsed.biome && parsed.biome !== 'temperate'
+      ? parsed.biome
+      : liveBiome === 'tundra' || liveBiome === 'desert'
+        ? liveBiome
+        : 'temperate';
+
+  const hasMaterialUpgrade = parsed.materialTier !== 'wood';
+  const hasActiveWings = parsed.wings.length > 0;
+  const hasThermalFx =
+    parsed.insulatedRoomCount > 0 &&
+    (effectiveBiome === 'tundra' || effectiveBiome === 'desert');
+
+  // Strict Day-1 / pristine zero-op guarantee
+  if (!hasMaterialUpgrade && !hasActiveWings && !hasThermalFx) {
+    return null;
+  }
+
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const anchor = resolveColonyAnchorW63(state);
+  const tierSpec = MULTI_ERA_MATERIAL_TIERS[parsed.materialTier];
+
+  const citadelCorners = hasMaterialUpgrade
+    ? collectCitadelCornersW69(state, anchor.x, anchor.y, mapW, mapH)
+    : [];
+
+  // Pre-scan structure tiles once only when active wings exist
+  const structByKind = new Map<string, { x: number; y: number }>();
+  if (hasActiveWings && Array.isArray(state.tiles)) {
+    for (let y = 0; y < state.tiles.length; y++) {
+      const row = state.tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x++) {
+        const stType = row[x]?.structure?.type;
+        if (stType && !structByKind.has(stType)) {
+          structByKind.set(stType, { x: x + 0.5, y: y + 0.5 });
+        }
+      }
+    }
+  }
+
+  const wings: Wave69MegastructureWingOverlay[] = [];
+  const usedCoords: Array<{ x: number; y: number }> = [];
+  let operationalWingCount = 0;
+  let constructingWingCount = 0;
+
+  for (let i = 0; i < parsed.wings.length; i++) {
+    const w = parsed.wings[i];
+    const spec = CIVILIZATION_WING_CATALOG[w.wingId];
+    let tx = w.explicitX;
+    let ty = w.explicitY;
+
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+      const hints = WAVE69_WING_STRUCTURE_HINTS[w.wingId];
+      for (let h = 0; h < hints.length; h++) {
+        const hit = structByKind.get(hints[h]);
+        if (hit) {
+          tx = hit.x;
+          ty = hit.y;
+          break;
+        }
+      }
+    }
+
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+      const [ox, oy] = WAVE69_WING_CIVIC_OFFSETS[w.wingId];
+      tx = anchor.x + ox;
+      ty = anchor.y + oy;
+    }
+
+    let finalX = clampW69(tx as number, 2.0, mapW - 2.0);
+    let finalY = clampW69(ty as number, 2.0, mapH - 2.0);
+
+    // Deterministic anti-overlap nudge so no two wings ever share the same tile
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const overlaps = usedCoords.some((c) => Math.hypot(c.x - finalX, c.y - finalY) < 2.2);
+      if (!overlaps) break;
+      finalX = clampW69(finalX + (attempt % 2 === 0 ? 2.4 : -2.4), 2.0, mapW - 2.0);
+      finalY = clampW69(finalY + (attempt >= 2 ? 2.0 : -1.8), 2.0, mapH - 2.0);
+    }
+    usedCoords.push({ x: finalX, y: finalY });
+
+    const req = Math.max(1, w.stepsRequired);
+    const ratio =
+      w.status === 'operational' ? 1 : clampW69(w.stepsCompleted / req, 0, 1);
+
+    if (w.status === 'operational') operationalWingCount++;
+    else constructingWingCount++;
+
+    wings.push({
+      wingId: w.wingId,
+      label: spec.label,
+      shortLabel: spec.shortLabel,
+      status: w.status,
+      stepsCompleted: w.stepsCompleted,
+      stepsRequired: req,
+      progressRatio: ratio,
+      completedCount: w.completedCount,
+      materialTier: w.materialTier,
+      tileX: finalX,
+      tileY: finalY,
+      phase: ((hashStringW69(`w69_wing_${w.wingId}`) & 255) / 255) * Math.PI * 2,
+    });
+  }
+
+  const thermalRoofs = hasThermalFx
+    ? collectThermalRoofsW69(
+        state,
+        effectiveBiome as 'tundra' | 'desert',
+        parsed.insulatedRoomCount,
+        anchor.x,
+        anchor.y,
+        mapW,
+        mapH
+      )
+    : [];
+
+  return {
+    materialTier: parsed.materialTier,
+    tierRank: tierSpec.tierRank,
+    tierLabel: tierSpec.label,
+    eraLabel: tierSpec.eraLabel,
+    selfRepairHpPerSec: tierSpec.selfRepairHpPerSec,
+    biome: effectiveBiome,
+    insulatedRoomCount: parsed.insulatedRoomCount,
+    totalRoomCount: parsed.totalRoomCount,
+    upgradedTileCount: parsed.upgradedTileCount,
+    citadelCorners,
+    wings,
+    operationalWingCount,
+    constructingWingCount,
+    thermalRoofs,
+    colonyCenterX: anchor.x,
+    colonyCenterY: anchor.y,
+  };
+}
+
+/**
+ * 2.5D Volumetric 5-Tier Material Citadel Architecture Polish Renderer.
+ * - `wood`: strictly 0 draw calls (Day-1 pristine zero-op).
+ * - `stone`: warm dressed-ashlar keystone corner quoins & masonry bevel shadows.
+ * - `steel`: riveted gunmetal plates, brushed specular edge highlights & corner reinforcement plates.
+ * - `bio_alloy`: living emerald-teal organic carapace (`#10b981` / `#34d399`) with smooth
+ *   deterministic cellular self-repair pulse ripples flowing along Citadel corners.
+ * - `crystal_alloy`: faceted prismatic photonic spires & cyan-violet refraction beacons
+ *   (`#38bdf8` / `#a78bfa` / `#f0f9ff`) crowning Citadel corners with harmonic light-prism halos.
+ */
+export function drawCitadelMaterialPolish25d(
+  ctx: CanvasRenderingContext2D,
+  tier: MultiEraMaterialTierId,
+  corners: readonly Wave69CitadelCornerOverlay[],
+  tileSize = TILE_SIZE,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  if (tier === 'wood' || !Array.isArray(corners) || corners.length === 0) return;
+  const ts = finiteOr(tileSize, TILE_SIZE);
+  if (ts <= 4) return;
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const scale = ts / 40;
+
+  ctx.save();
+  for (let i = 0; i < corners.length; i++) {
+    const c = corners[i];
+    if (!c || !Number.isFinite(c.tileX) || !Number.isFinite(c.tileY)) continue;
+    const px = c.tileX * ts;
+    const py = c.tileY * ts;
+    const cx = px + ts * 0.5;
+    const cy = py + ts * 0.5;
+    const phase = finiteOr(c.phase, 0);
+
+    if (tier === 'stone') {
+      // Warm dressed-ashlar keystone corner quoins & subtle masonry bevel shadows
+      ctx.fillStyle = 'rgba(28, 25, 23, 0.34)';
+      ctx.fillRect(px + 2 * scale, py + ts - 7 * scale, ts - 4 * scale, 6.5 * scale);
+
+      // Alternating staggered ashlar quoin blocks on corner edges
+      const qH = 6.2 * scale;
+      for (let row = 0; row < 3; row++) {
+        const longBlock = row % 2 === 0;
+        const bw = (longBlock ? 13 : 9) * scale;
+        const by = py + (6 + row * 7.5) * scale;
+        ctx.fillStyle = longBlock ? '#d6c7b2' : '#b8a58c';
+        ctx.fillRect(px + 3 * scale, by, bw, qH);
+        ctx.fillRect(px + ts - 3 * scale - bw, by, bw, qH);
+        ctx.strokeStyle = '#8c7a64';
+        ctx.lineWidth = Math.max(0.7, 0.9 * scale);
+        ctx.strokeRect(px + 3 * scale, by, bw, qH);
+        ctx.strokeRect(px + ts - 3 * scale - bw, by, bw, qH);
+      }
+
+      // Chamfered dressed-ashlar keystone cap
+      ctx.fillStyle = '#e7dcc8';
+      ctx.beginPath();
+      ctx.moveTo(cx - 7 * scale, py + 3.2 * scale);
+      ctx.lineTo(cx + 7 * scale, py + 3.2 * scale);
+      ctx.lineTo(cx + 9 * scale, py + 7.5 * scale);
+      ctx.lineTo(cx - 9 * scale, py + 7.5 * scale);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#574b3e';
+      ctx.lineWidth = Math.max(0.7, 0.85 * scale);
+      ctx.stroke();
+    } else if (tier === 'steel') {
+      // Heavy riveted gunmetal corner reinforcement plates & brushed specular edge highlights
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
+      ctx.fillRect(px + 3 * scale, py + 5 * scale, ts - 6 * scale, ts - 7 * scale);
+
+      // Chamfered octagonal steel armor plate
+      const inset = 4.2 * scale;
+      const ch = 4.5 * scale;
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.moveTo(px + inset + ch, py + inset);
+      ctx.lineTo(px + ts - inset - ch, py + inset);
+      ctx.lineTo(px + ts - inset, py + inset + ch);
+      ctx.lineTo(px + ts - inset, py + ts - inset - ch);
+      ctx.lineTo(px + ts - inset - ch, py + ts - inset);
+      ctx.lineTo(px + inset + ch, py + ts - inset);
+      ctx.lineTo(px + inset, py + ts - inset - ch);
+      ctx.lineTo(px + inset, py + inset + ch);
+      ctx.closePath();
+      ctx.fill();
+
+      // Inner reinforced gunmetal bevel plate
+      ctx.fillStyle = '#475569';
+      ctx.fillRect(px + 8 * scale, py + 8 * scale, ts - 16 * scale, ts - 17 * scale);
+
+      // Brushed specular edge highlights
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = Math.max(0.85, 1.2 * scale);
+      ctx.beginPath();
+      ctx.moveTo(px + inset + ch, py + inset + 0.8 * scale);
+      ctx.lineTo(px + ts - inset - ch, py + inset + 0.8 * scale);
+      ctx.moveTo(px + 9 * scale, py + 11 * scale);
+      ctx.lineTo(px + 17 * scale, py + 9 * scale);
+      ctx.stroke();
+
+      // Corner reinforcement gusset plate & 4 precision rivets
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = Math.max(0.8, 1.0 * scale);
+      ctx.strokeRect(px + 8 * scale, py + 8 * scale, ts - 16 * scale, ts - 17 * scale);
+
+      const rivetOffsets: ReadonlyArray<readonly [number, number]> = [
+        [10.2, 10.2],
+        [29.8, 10.2],
+        [10.2, 28.8],
+        [29.8, 28.8],
+      ];
+      for (let r = 0; r < rivetOffsets.length; r++) {
+        const rx = px + rivetOffsets[r][0] * scale;
+        const ry = py + rivetOffsets[r][1] * scale;
+        ctx.fillStyle = '#0f172a';
+        ctx.beginPath();
+        ctx.arc(rx + 0.4 * scale, ry + 0.4 * scale, 1.45 * scale, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.arc(rx, ry, 1.25 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (tier === 'bio_alloy') {
+      // Living emerald-teal organic carapace with smooth deterministic cellular self-repair pulse ripples
+      const pulse = reducedMotion
+        ? 0.55
+        : 0.5 + 0.5 * Math.sin(safeTime * 2.4 + phase + i * 0.65);
+      const ripplePhase = reducedMotion ? 0.42 : (safeTime * 0.55 + phase * 0.16) % 1;
+
+      if (!lowPerf) {
+        const auraR = (17 + pulse * 4.5) * scale;
+        const aura = ctx.createRadialGradient(cx, cy, 2 * scale, cx, cy, auraR);
+        aura.addColorStop(0, `rgba(16, 185, 129, ${(0.34 + pulse * 0.18).toFixed(3)})`);
+        aura.addColorStop(0.6, `rgba(52, 211, 153, ${(0.14 + pulse * 0.1).toFixed(3)})`);
+        aura.addColorStop(1, 'rgba(16, 185, 129, 0)');
+        ctx.fillStyle = aura;
+        ctx.beginPath();
+        ctx.arc(cx, cy, auraR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Organic vaulted carapace dome-plates
+      ctx.fillStyle = '#065f46';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + 2.5 * scale, 14.5 * scale, 11.5 * scale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#10b981';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy - 0.5 * scale, 12.2 * scale, 9.2 * scale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Chitin organic rib veins & cellular seam highlight
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = Math.max(0.85, 1.15 * scale);
+      ctx.beginPath();
+      ctx.moveTo(cx - 10 * scale, cy - 1 * scale);
+      ctx.quadraticCurveTo(cx, cy - 6.5 * scale, cx + 10 * scale, cy - 1 * scale);
+      ctx.moveTo(cx - 8 * scale, cy + 3.5 * scale);
+      ctx.quadraticCurveTo(cx, cy - 1.5 * scale, cx + 8 * scale, cy + 3.5 * scale);
+      ctx.stroke();
+
+      // Smooth deterministic cellular self-repair pulse ripple expanding across corner
+      const rippleR = (6 + ripplePhase * 13.5) * scale;
+      const rippleAlpha = Math.max(0.08, (1 - ripplePhase) * 0.72);
+      ctx.strokeStyle = `rgba(52, 211, 153, ${rippleAlpha.toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.8, (1.8 - ripplePhase * 0.9) * scale);
+      ctx.beginPath();
+      ctx.arc(cx, cy - 0.5 * scale, rippleR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Bioluminescent cellular repair suture nodes
+      ctx.fillStyle = '#a7f3d0';
+      ctx.globalAlpha = 0.65 + pulse * 0.35;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 2.2 * scale, 2.2 * scale, 0, Math.PI * 2);
+      ctx.arc(cx - 6.2 * scale, cy + 1.4 * scale, 1.35 * scale, 0, Math.PI * 2);
+      ctx.arc(cx + 6.2 * scale, cy + 1.4 * scale, 1.35 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    } else if (tier === 'crystal_alloy') {
+      // Faceted prismatic photonic spires & cyan-violet refraction beacons with harmonic prism halos
+      const pulse = reducedMotion
+        ? 0.62
+        : 0.5 + 0.5 * Math.sin(safeTime * 2.1 + phase + i * 0.8);
+      const orbitA = reducedMotion ? phase : safeTime * 1.35 + phase;
+      const spireTopY = cy - 15.5 * scale;
+
+      if (!lowPerf) {
+        const haloR = (19 + pulse * 5) * scale;
+        const halo = ctx.createRadialGradient(cx, spireTopY + 5 * scale, 1.5 * scale, cx, spireTopY + 5 * scale, haloR);
+        halo.addColorStop(0, `rgba(240, 249, 255, ${(0.48 + pulse * 0.22).toFixed(3)})`);
+        halo.addColorStop(0.45, `rgba(56, 189, 248, ${(0.32 + pulse * 0.16).toFixed(3)})`);
+        halo.addColorStop(0.78, `rgba(167, 139, 250, ${(0.18 + pulse * 0.12).toFixed(3)})`);
+        halo.addColorStop(1, 'rgba(167, 139, 250, 0)');
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(cx, spireTopY + 5 * scale, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Obsidian crystal plinth base
+      ctx.fillStyle = '#1e1b4b';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy + 5.5 * scale, 12.5 * scale, 6.2 * scale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Left lit photonic facet (#38bdf8)
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(cx, spireTopY);
+      ctx.lineTo(cx - 8.2 * scale, cy + 3.2 * scale);
+      ctx.lineTo(cx, cy + 7.2 * scale);
+      ctx.closePath();
+      ctx.fill();
+
+      // Right amethyst refraction facet (#a78bfa)
+      ctx.fillStyle = '#a78bfa';
+      ctx.beginPath();
+      ctx.moveTo(cx, spireTopY);
+      ctx.lineTo(cx + 8.2 * scale, cy + 3.2 * scale);
+      ctx.lineTo(cx, cy + 7.2 * scale);
+      ctx.closePath();
+      ctx.fill();
+
+      // Specular photonic crown ridge (#f0f9ff)
+      ctx.strokeStyle = '#f0f9ff';
+      ctx.lineWidth = Math.max(0.9, 1.3 * scale);
+      ctx.beginPath();
+      ctx.moveTo(cx, spireTopY);
+      ctx.lineTo(cx, cy + 6.8 * scale);
+      ctx.moveTo(cx - 4.2 * scale, cy - 4.5 * scale);
+      ctx.lineTo(cx + 4.2 * scale, cy - 4.5 * scale);
+      ctx.stroke();
+
+      // Harmonic light-prism halo ring encircling spire crown
+      ctx.strokeStyle = `rgba(56, 189, 248, ${(0.45 + pulse * 0.35).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.8, 1.15 * scale);
+      ctx.beginPath();
+      ctx.ellipse(
+        cx,
+        spireTopY + 5.2 * scale,
+        (10.5 + pulse * 1.8) * scale,
+        (4.2 + pulse * 0.7) * scale,
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.stroke();
+
+      // Orbiting prismatic light-glint diamond nodes
+      const gx = cx + Math.cos(orbitA) * 10.5 * scale;
+      const gy = spireTopY + 5.2 * scale + Math.sin(orbitA) * 4.2 * scale;
+      ctx.fillStyle = '#f0f9ff';
+      ctx.beginPath();
+      ctx.arc(gx, gy, 1.75 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * 2.5D Volumetric Megastructure Wing Landmark & Scaffolding Renderer.
+ * - `under_construction`: 2.5D shaded scaffolding trusses, cyan blueprint corner markers
+ *   & smooth deterministic radial progress ring (`stepsCompleted / stepsRequired`).
+ * - `operational`: 5 distinct volumetric 2.5D architectural crests + ambient auras:
+ *   1. `hospital_wing`: ivory sterile dome + crimson-emerald medical cross + rhythmic vitals ring
+ *   2. `throne_sanctuary`: royal crimson-gold vaulted canopy + twin braziers + golden laurel crest
+ *   3. `academy_university`: polished brass astrolabe observatory dome + warm golden scholar arcs
+ *   4. `biotech_gene_lab`: pressurized cyan-emerald double-helix bioshell atrium + soft bio-motes
+ *   5. `orbital_spaceport`: steel-cyan launch gantry pad + perimeter landing strobes + azure guidance rings
+ */
+export function drawMegastructureWing25d(
+  ctx: CanvasRenderingContext2D,
+  wing: Wave69MegastructureWingOverlay,
+  tileSize = TILE_SIZE,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  if (!wing || !Number.isFinite(wing.tileX) || !Number.isFinite(wing.tileY)) return;
+  const ts = finiteOr(tileSize, TILE_SIZE);
+  if (ts <= 4) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const scale = ts / 40;
+  const cx = wing.tileX * ts;
+  const cy = wing.tileY * ts;
+  const phase = finiteOr(wing.phase, 0);
+  const accent = WAVE69_WING_ACCENT_COLORS[wing.wingId] ?? '#38bdf8';
+
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  if (wing.status === 'under_construction') {
+    const progress = clampW69(
+      wing.progressRatio ?? wing.stepsCompleted / Math.max(1, wing.stepsRequired),
+      0,
+      1
+    );
+    const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 2.6 + phase);
+    const hw = 21 * scale;
+    const hh = 15 * scale;
+
+    // 1. Grounded blueprint footprint & drop shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+    ctx.fillRect(-hw + 2 * scale, -hh + 3 * scale, hw * 2, hh * 2);
+
+    ctx.fillStyle = 'rgba(14, 165, 233, 0.14)';
+    ctx.fillRect(-hw, -hh, hw * 2, hh * 2);
+
+    // 2. Blueprint corner L-brackets (#38bdf8)
+    const br = 6.5 * scale;
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = Math.max(1.0, 1.5 * scale);
+    ctx.beginPath();
+    // NW
+    ctx.moveTo(-hw, -hh + br);
+    ctx.lineTo(-hw, -hh);
+    ctx.lineTo(-hw + br, -hh);
+    // NE
+    ctx.moveTo(hw - br, -hh);
+    ctx.lineTo(hw, -hh);
+    ctx.lineTo(hw, -hh + br);
+    // SW
+    ctx.moveTo(-hw, hh - br);
+    ctx.lineTo(-hw, hh);
+    ctx.lineTo(-hw + br, hh);
+    // SE
+    ctx.moveTo(hw - br, hh);
+    ctx.lineTo(hw, hh);
+    ctx.lineTo(hw, hh - br);
+    ctx.stroke();
+
+    // 3. 2.5D shaded scaffolding trusses & raised catwalk deck
+    const scafTop = -hh - 9 * scale;
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = Math.max(0.95, 1.45 * scale);
+    ctx.beginPath();
+    // Vertical steel scaffold poles
+    ctx.moveTo(-hw + 3 * scale, hh - 2 * scale);
+    ctx.lineTo(-hw + 3 * scale, scafTop);
+    ctx.moveTo(hw - 3 * scale, hh - 2 * scale);
+    ctx.lineTo(hw - 3 * scale, scafTop);
+    ctx.moveTo(-hw + 3 * scale, -hh + 3 * scale);
+    ctx.lineTo(-hw + 3 * scale, scafTop + 5 * scale);
+    ctx.moveTo(hw - 3 * scale, -hh + 3 * scale);
+    ctx.lineTo(hw - 3 * scale, scafTop + 5 * scale);
+    // X-braced diagonal steel trusses
+    ctx.moveTo(-hw + 3 * scale, hh - 2 * scale);
+    ctx.lineTo(hw - 3 * scale, scafTop + 4 * scale);
+    ctx.moveTo(hw - 3 * scale, hh - 2 * scale);
+    ctx.lineTo(-hw + 3 * scale, scafTop + 4 * scale);
+    ctx.stroke();
+
+    // Raised timber/steel catwalk plank deck
+    ctx.fillStyle = '#b45309';
+    ctx.fillRect(-hw + 2 * scale, scafTop + 3.5 * scale, (hw - 2 * scale) * 2, 4.2 * scale);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(-hw + 2.5 * scale, scafTop + 3.8 * scale, (hw - 2.5 * scale) * 2, 1.8 * scale);
+
+    // Wing-specific color safety beacon bar
+    ctx.fillStyle = accent;
+    ctx.fillRect(-8 * scale, hh - 4.5 * scale, 16 * scale, 2.2 * scale);
+
+    // 4. Smooth deterministic radial progress ring (stepsCompleted / stepsRequired)
+    const ringR = 9.2 * scale;
+    const ringY = -2 * scale;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
+    ctx.beginPath();
+    ctx.arc(0, ringY, ringR + 2.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.38)';
+    ctx.lineWidth = Math.max(1.6, 2.6 * scale);
+    ctx.beginPath();
+    ctx.arc(0, ringY, ringR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const startA = -Math.PI * 0.5;
+    const sweepA = Math.max(0.12, progress * Math.PI * 2);
+    ctx.strokeStyle = progress >= 0.75 ? '#fbbf24' : '#38bdf8';
+    ctx.lineWidth = Math.max(1.8, 2.8 * scale);
+    ctx.beginPath();
+    ctx.arc(0, ringY, ringR, startA, startA + sweepA);
+    ctx.stroke();
+
+    // Deterministic leading spark dot at progress arc tip
+    const tipX = Math.cos(startA + sweepA) * ringR;
+    const tipY = ringY + Math.sin(startA + sweepA) * ringR;
+    ctx.fillStyle = '#f0f9ff';
+    ctx.globalAlpha = 0.7 + pulse * 0.3;
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, 2.0 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    ctx.restore();
+    return;
+  }
+
+  // Operational Megastructure Wing Landmarks (5 distinct volumetric 2.5D architectural crests)
+  const pulse = reducedMotion ? 0.55 : 0.5 + 0.5 * Math.sin(safeTime * 2.2 + phase);
+
+  if (wing.wingId === 'hospital_wing') {
+    // Ivory sterile dome with crimson-emerald medical cross & rhythmic vitals pulse ring
+    if (!lowPerf) {
+      const auraR = (27 + pulse * 4) * scale;
+      const grad = ctx.createRadialGradient(0, -3 * scale, 3 * scale, 0, -3 * scale, auraR);
+      grad.addColorStop(0, `rgba(16, 185, 129, ${(0.28 + pulse * 0.14).toFixed(3)})`);
+      grad.addColorStop(0.65, 'rgba(248, 250, 252, 0.12)');
+      grad.addColorStop(1, 'rgba(16, 185, 129, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, -3 * scale, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Extruded surgical-white plinth shadow & base
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(1.5 * scale, 9.5 * scale, 22 * scale, 10.5 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.ellipse(0, 7.5 * scale, 21 * scale, 9.5 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Volumetric ivory sterile dome
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.arc(0, 2 * scale, 17 * scale, Math.PI, 0);
+    ctx.lineTo(17 * scale, 6 * scale);
+    ctx.ellipse(0, 6 * scale, 17 * scale, 6.2 * scale, 0, 0, Math.PI);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = Math.max(0.85, 1.15 * scale);
+    ctx.stroke();
+
+    // Dome specular ivory highlight arc
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.ellipse(-5.5 * scale, -6.5 * scale, 5.2 * scale, 3.0 * scale, -0.4, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crimson-emerald medical cross crest (Suite 203 clean crimson #be123c + emerald #10b981)
+    ctx.fillStyle = '#10b981';
+    ctx.fillRect(-3.4 * scale, -11.4 * scale, 6.8 * scale, 14.8 * scale);
+    ctx.fillRect(-7.4 * scale, -7.4 * scale, 14.8 * scale, 6.8 * scale);
+
+    ctx.fillStyle = '#be123c';
+    ctx.fillRect(-2.1 * scale, -10.0 * scale, 4.2 * scale, 12.0 * scale);
+    ctx.fillRect(-6.0 * scale, -6.1 * scale, 12.0 * scale, 4.2 * scale);
+
+    // Rhythmic vitals pulse ring (expanding heartbeat wave)
+    const beatCycle = reducedMotion ? 0.35 : (safeTime * 0.85 + phase * 0.2) % 1;
+    const beatR = (15.5 + beatCycle * 11) * scale;
+    const beatAlpha = Math.max(0.1, (1 - beatCycle) * 0.78);
+    ctx.strokeStyle = `rgba(16, 185, 129, ${beatAlpha.toFixed(3)})`;
+    ctx.lineWidth = Math.max(0.95, 1.55 * scale);
+    ctx.beginPath();
+    ctx.ellipse(0, 6.5 * scale, beatR, beatR * 0.48, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  } else if (wing.wingId === 'throne_sanctuary') {
+    // Royal crimson-gold vaulted canopy with twin braziers & golden laurel crest
+    if (!lowPerf) {
+      const auraR = (28 + pulse * 4) * scale;
+      const grad = ctx.createRadialGradient(0, -4 * scale, 3 * scale, 0, -4 * scale, auraR);
+      grad.addColorStop(0, `rgba(251, 191, 36, ${(0.34 + pulse * 0.14).toFixed(3)})`);
+      grad.addColorStop(0.6, 'rgba(159, 18, 57, 0.16)');
+      grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, -4 * scale, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Stepped marble royal dais plinth
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+    ctx.fillRect(-22 * scale, 5 * scale, 44 * scale, 11 * scale);
+    ctx.fillStyle = '#a8a29e';
+    ctx.fillRect(-21 * scale, 4 * scale, 42 * scale, 9.5 * scale);
+    ctx.fillStyle = '#e7e5e4';
+    ctx.fillRect(-18.5 * scale, 1.5 * scale, 37 * scale, 7.5 * scale);
+
+    // Royal crimson vaulted canopy (#9f1239 / #be123c) with gilded imperial ribs (#f59e0b)
+    ctx.fillStyle = '#9f1239';
+    ctx.beginPath();
+    ctx.moveTo(-19 * scale, 2 * scale);
+    ctx.quadraticCurveTo(-17 * scale, -15 * scale, 0, -19.5 * scale);
+    ctx.quadraticCurveTo(17 * scale, -15 * scale, 19 * scale, 2 * scale);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#be123c';
+    ctx.beginPath();
+    ctx.moveTo(-12 * scale, 2 * scale);
+    ctx.quadraticCurveTo(-10 * scale, -13 * scale, 0, -18.5 * scale);
+    ctx.quadraticCurveTo(10 * scale, -13 * scale, 12 * scale, 2 * scale);
+    ctx.closePath();
+    ctx.fill();
+
+    // Gilded canopy ribs & cornice gold trim
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = Math.max(0.95, 1.35 * scale);
+    ctx.beginPath();
+    ctx.moveTo(-19 * scale, 2 * scale);
+    ctx.lineTo(19 * scale, 2 * scale);
+    ctx.moveTo(0, -19.5 * scale);
+    ctx.quadraticCurveTo(-9 * scale, -11 * scale, -10.5 * scale, 2 * scale);
+    ctx.moveTo(0, -19.5 * scale);
+    ctx.quadraticCurveTo(9 * scale, -11 * scale, 10.5 * scale, 2 * scale);
+    ctx.stroke();
+
+    // Golden laurel crest crowning apex
+    ctx.strokeStyle = '#fde047';
+    ctx.lineWidth = Math.max(1.0, 1.45 * scale);
+    ctx.beginPath();
+    ctx.arc(-3.5 * scale, -18.5 * scale, 4.5 * scale, Math.PI * 0.45, Math.PI * 1.45);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(3.5 * scale, -18.5 * scale, 4.5 * scale, -Math.PI * 0.45, Math.PI * 0.55);
+    ctx.stroke();
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(0, -21.5 * scale, 2.1 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Twin flanking bronze braziers with deterministic flickering amber-gold flames
+    const flickerL = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 4.7 + phase);
+    const flickerR = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 5.1 + phase + 1.4);
+    for (const [bx, fl] of [
+      [-15.5 * scale, flickerL],
+      [15.5 * scale, flickerR],
+    ] as const) {
+      ctx.fillStyle = '#92400e';
+      ctx.fillRect(bx - 2.6 * scale, 2.5 * scale, 5.2 * scale, 4.0 * scale);
+      ctx.fillStyle = '#fb923c';
+      ctx.beginPath();
+      ctx.moveTo(bx - 2.5 * scale, 2.5 * scale);
+      ctx.quadraticCurveTo(bx, (-4.2 - fl * 2.8) * scale, bx + 2.5 * scale, 2.5 * scale);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(bx, (0.2 - fl * 1.2) * scale, (1.4 + fl * 0.5) * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (wing.wingId === 'academy_university') {
+    // Polished brass astrolabe observatory dome & warm golden scholar arcs
+    const rot = reducedMotion ? phase : safeTime * 0.95 + phase;
+    if (!lowPerf) {
+      const auraR = (27 + pulse * 3.5) * scale;
+      const grad = ctx.createRadialGradient(0, -4 * scale, 2 * scale, 0, -4 * scale, auraR);
+      grad.addColorStop(0, `rgba(252, 211, 77, ${(0.34 + pulse * 0.14).toFixed(3)})`);
+      grad.addColorStop(0.65, 'rgba(217, 119, 6, 0.14)');
+      grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, -4 * scale, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Cut-slate rotunda drum plinth
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+    ctx.beginPath();
+    ctx.ellipse(1.5 * scale, 9.5 * scale, 20.5 * scale, 9.5 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#475569';
+    ctx.fillRect(-17.5 * scale, 0, 35 * scale, 8.5 * scale);
+    ctx.fillStyle = '#64748b';
+    ctx.beginPath();
+    ctx.ellipse(0, 8.5 * scale, 17.5 * scale, 5.8 * scale, 0, 0, Math.PI);
+    ctx.fill();
+
+    // Polished brass observatory hemisphere (#d97706 / #f59e0b / #fcd34d)
+    ctx.fillStyle = '#d97706';
+    ctx.beginPath();
+    ctx.arc(0, 1 * scale, 16.5 * scale, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(-2 * scale, 0.5 * scale, 13.5 * scale, Math.PI * 1.05, -Math.PI * 0.1);
+    ctx.closePath();
+    ctx.fill();
+
+    // Observatory telescope slit aperture + azure lens glint
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(-2.4 * scale, -14.8 * scale, 4.8 * scale, 14.5 * scale);
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(0, -11.5 * scale, 2.0 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Warm golden scholar astrolabe armillary arcs
+    ctx.strokeStyle = '#fcd34d';
+    ctx.lineWidth = Math.max(0.95, 1.35 * scale);
+    ctx.beginPath();
+    ctx.ellipse(0, -7 * scale, 20.5 * scale, 7.2 * scale, 0.25, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fde68a';
+    ctx.lineWidth = Math.max(0.8, 1.1 * scale);
+    ctx.beginPath();
+    ctx.ellipse(0, -7 * scale, 16.5 * scale, 5.8 * scale, -0.32, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Orbiting scholar brass star-nodes
+    for (let k = 0; k < 2; k++) {
+      const a = rot + k * Math.PI;
+      const sx = Math.cos(a) * 20.5 * scale;
+      const sy = -7 * scale + Math.sin(a) * 7.2 * scale;
+      ctx.fillStyle = '#fde68a';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 2.0 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (wing.wingId === 'biotech_gene_lab') {
+    // Pressurized cyan-emerald double-helix bioshell atrium & soft bio-motes
+    if (!lowPerf) {
+      const auraR = (27 + pulse * 4) * scale;
+      const grad = ctx.createRadialGradient(0, -3 * scale, 2.5 * scale, 0, -3 * scale, auraR);
+      grad.addColorStop(0, `rgba(6, 182, 212, ${(0.34 + pulse * 0.14).toFixed(3)})`);
+      grad.addColorStop(0.58, 'rgba(16, 185, 129, 0.16)');
+      grad.addColorStop(1, 'rgba(6, 182, 212, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, -3 * scale, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Titanium pressurized bulkhead ring plinth
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+    ctx.beginPath();
+    ctx.ellipse(1.5 * scale, 9.5 * scale, 21 * scale, 9.8 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.ellipse(0, 7.2 * scale, 19.5 * scale, 8.6 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = Math.max(0.9, 1.3 * scale);
+    ctx.stroke();
+
+    // Translucent cyan-emerald geodesic bioshell glass dome
+    ctx.fillStyle = 'rgba(13, 148, 136, 0.62)';
+    ctx.beginPath();
+    ctx.arc(0, 2 * scale, 16.5 * scale, Math.PI, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#67e8f9';
+    ctx.lineWidth = Math.max(0.95, 1.3 * scale);
+    ctx.stroke();
+
+    // Rotating deterministic double-helix inside bioshell atrium
+    const helixSteps = lowPerf ? 5 : 8;
+    const hTop = -12.5 * scale;
+    const hBot = 4.5 * scale;
+    for (let s = 0; s < helixSteps; s++) {
+      const t = s / Math.max(1, helixSteps - 1);
+      const hy = hTop + t * (hBot - hTop);
+      const ang = t * Math.PI * 2.2 + (reducedMotion ? phase : safeTime * 2.0 + phase);
+      const x1 = Math.sin(ang) * 6.4 * scale;
+      const x2 = -x1;
+      // Base-pair rung
+      ctx.strokeStyle = '#a7f3d0';
+      ctx.lineWidth = Math.max(0.75, 1.0 * scale);
+      ctx.beginPath();
+      ctx.moveTo(x1, hy);
+      ctx.lineTo(x2, hy);
+      ctx.stroke();
+      // Strand 1 node (emerald) & Strand 2 node (cyan)
+      ctx.fillStyle = '#34d399';
+      ctx.beginPath();
+      ctx.arc(x1, hy, 1.55 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#22d3ee';
+      ctx.beginPath();
+      ctx.arc(x2, hy, 1.55 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Soft drifting bio-motes orbiting bioshell
+    const moteCount = lowPerf ? 3 : 5;
+    for (let m = 0; m < moteCount; m++) {
+      const ma = (reducedMotion ? 0.5 : safeTime * 1.4) + phase + m * 1.26;
+      const mx = Math.cos(ma) * (17.5 + (m % 2) * 3.5) * scale;
+      const my = -4 * scale + Math.sin(ma * 1.3) * 8.5 * scale;
+      ctx.fillStyle = m % 2 === 0 ? '#34d399' : '#67e8f9';
+      ctx.globalAlpha = 0.58 + pulse * 0.36;
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.65 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  } else {
+    // orbital_spaceport: Steel-cyan launch gantry pad, perimeter landing strobes & pulsing azure orbital guidance rings
+    if (!lowPerf) {
+      const auraR = (30 + pulse * 4.5) * scale;
+      const grad = ctx.createRadialGradient(0, -5 * scale, 3 * scale, 0, -5 * scale, auraR);
+      grad.addColorStop(0, `rgba(56, 189, 248, ${(0.34 + pulse * 0.16).toFixed(3)})`);
+      grad.addColorStop(0.65, 'rgba(14, 165, 233, 0.14)');
+      grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, -5 * scale, auraR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Octagonal steel launch blast pad
+    const pw = 22 * scale;
+    const ph = 13.5 * scale;
+    const cut = 5.5 * scale;
+    ctx.fillStyle = '#1e293b';
+    ctx.beginPath();
+    ctx.moveTo(-pw + cut, -ph + 4 * scale);
+    ctx.lineTo(pw - cut, -ph + 4 * scale);
+    ctx.lineTo(pw, -ph + 4 * scale + cut);
+    ctx.lineTo(pw, ph - cut);
+    ctx.lineTo(pw - cut, ph);
+    ctx.lineTo(-pw + cut, ph);
+    ctx.lineTo(-pw, ph - cut);
+    ctx.lineTo(-pw, -ph + 4 * scale + cut);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = Math.max(0.95, 1.3 * scale);
+    ctx.stroke();
+
+    // Recessed thruster exhaust ring & hazard pad stripes
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.ellipse(0, 2.2 * scale, 10.5 * scale, 5.2 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = Math.max(0.85, 1.2 * scale);
+    ctx.stroke();
+
+    // Twin angled steel umbilical launch gantry towers with cyan conduits
+    for (const side of [-1, 1] as const) {
+      const gx = side * 14.5 * scale;
+      ctx.fillStyle = '#64748b';
+      ctx.fillRect(gx - 2.4 * scale, -18.5 * scale, 4.8 * scale, 21 * scale);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillRect(gx - 1.2 * scale, -18.5 * scale, 1.6 * scale, 20.5 * scale);
+      // Umbilical arm toward center
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = Math.max(0.9, 1.25 * scale);
+      ctx.beginPath();
+      ctx.moveTo(gx, -14.5 * scale);
+      ctx.lineTo(side * 5.2 * scale, -12.0 * scale);
+      ctx.stroke();
+    }
+
+    // Sequenced perimeter landing strobes (4 corners)
+    const activeStrobe = reducedMotion ? 0 : Math.floor(safeTime * 3.2 + phase) & 3;
+    const strobeCoords: ReadonlyArray<readonly [number, number]> = [
+      [-17.5 * scale, -5.5 * scale],
+      [17.5 * scale, -5.5 * scale],
+      [17.5 * scale, 9.8 * scale],
+      [-17.5 * scale, 9.8 * scale],
+    ];
+    for (let s = 0; s < strobeCoords.length; s++) {
+      const [sx, sy] = strobeCoords[s];
+      const lit = s === activeStrobe;
+      ctx.fillStyle = lit ? '#f0f9ff' : '#38bdf8';
+      ctx.globalAlpha = lit ? 0.98 : 0.45;
+      ctx.beginPath();
+      ctx.arc(sx, sy, (lit ? 2.45 : 1.55) * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Pulsing ascending azure orbital guidance rings
+    const ringCount = lowPerf ? 2 : 3;
+    for (let r = 0; r < ringCount; r++) {
+      const lift = reducedMotion ? r * 0.33 : (safeTime * 0.65 + r * 0.33 + phase * 0.1) % 1;
+      const ry = -4 * scale - lift * 16.5 * scale;
+      const rRad = (13.5 - lift * 4.5) * scale;
+      const rAlpha = Math.max(0.12, (1 - lift) * 0.78);
+      ctx.strokeStyle = `rgba(56, 189, 248, ${rAlpha.toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.85, 1.3 * scale);
+      ctx.beginPath();
+      ctx.ellipse(0, ry, rRad, rRad * 0.4, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // Multi-copy prestige chevron pips when completedCount > 1 (up to 3)
+  if (wing.completedCount > 1) {
+    const pips = Math.min(3, wing.completedCount);
+    for (let p = 0; p < pips; p++) {
+      const px = (p - (pips - 1) * 0.5) * 5.2 * scale;
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(px, 13.8 * scale, 1.55 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2.5D Biome Thermal Insulation FX Renderer.
+ * - `tundra`: subtle warm amber frost-seal eaves shimmer along enclosed roofs.
+ * - `desert`: ceramic sun-canopy louver gleam & cool cyan air-vent shimmer.
+ * - `temperate` or empty list: strictly 0 draw calls.
+ */
+export function drawBiomeThermalInsulation25d(
+  ctx: CanvasRenderingContext2D,
+  biome: MultiEraBiome,
+  roofs: readonly Wave69BiomeThermalRoofOverlay[],
+  tileSize = TILE_SIZE,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  if (
+    (biome !== 'tundra' && biome !== 'desert') ||
+    !Array.isArray(roofs) ||
+    roofs.length === 0
+  ) {
+    return;
+  }
+  const ts = finiteOr(tileSize, TILE_SIZE);
+  if (ts <= 4) return;
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const scale = ts / 40;
+
+  ctx.save();
+  for (let i = 0; i < roofs.length; i++) {
+    const r = roofs[i];
+    if (!r || !Number.isFinite(r.tileX) || !Number.isFinite(r.tileY)) continue;
+    const px = r.tileX * ts;
+    const py = r.tileY * ts;
+    const phase = finiteOr(r.phase, 0);
+    const pulse = reducedMotion
+      ? 0.55
+      : 0.5 + 0.5 * Math.sin(safeTime * (biome === 'tundra' ? 2.1 : 2.5) + phase);
+
+    if (biome === 'tundra') {
+      // Subtle warm amber frost-seal eaves shimmer along enclosed roofs
+      const eaveY = r.eaveSouth ? py + ts - 6.5 * scale : py + 2.5 * scale;
+      if (!lowPerf) {
+        const g = ctx.createLinearGradient(px + 2 * scale, eaveY, px + ts - 2 * scale, eaveY + 5 * scale);
+        g.addColorStop(0, 'rgba(245, 158, 11, 0.14)');
+        g.addColorStop(0.5, `rgba(251, 191, 36, ${(0.34 + pulse * 0.22).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(245, 158, 11, 0.14)');
+        ctx.fillStyle = g;
+      } else {
+        ctx.fillStyle = 'rgba(251, 191, 36, 0.32)';
+      }
+      ctx.fillRect(px + 2.5 * scale, eaveY, ts - 5 * scale, 5.2 * scale);
+
+      // Insulated amber-copper eaves trim bar
+      ctx.fillStyle = '#d97706';
+      ctx.fillRect(px + 3 * scale, eaveY, ts - 6 * scale, 2.0 * scale);
+      ctx.fillStyle = '#fcd34d';
+      ctx.globalAlpha = 0.58 + pulse * 0.35;
+      ctx.fillRect(px + 5 * scale, eaveY + 0.5 * scale, ts - 10 * scale, 0.95 * scale);
+
+      // Subtle rising warm frost-seal shimmer wisp
+      const wispShift = reducedMotion ? 0 : Math.sin(safeTime * 2.4 + phase) * 2.0 * scale;
+      ctx.strokeStyle = `rgba(252, 211, 77, ${(0.32 + pulse * 0.28).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.75, 1.0 * scale);
+      ctx.beginPath();
+      ctx.moveTo(px + ts * 0.35, eaveY + 4.2 * scale);
+      ctx.quadraticCurveTo(
+        px + ts * 0.5 + wispShift,
+        eaveY + 1.2 * scale,
+        px + ts * 0.65,
+        eaveY - 1.4 * scale
+      );
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    } else {
+      // Desert: ceramic sun-canopy louver gleam & cool cyan air-vent shimmer
+      const canopyY = r.eaveNorth ? py + 3.0 * scale : py + ts - 10.5 * scale;
+
+      // Glazed sandstone-ceramic sun-canopy louver slats
+      ctx.fillStyle = '#d6b88d';
+      ctx.fillRect(px + 2.5 * scale, canopyY, ts - 5 * scale, 7.2 * scale);
+
+      ctx.fillStyle = '#fef3c7';
+      for (let slat = 0; slat < 3; slat++) {
+        ctx.fillRect(
+          px + 4 * scale,
+          canopyY + (1.0 + slat * 2.1) * scale,
+          ts - 8 * scale,
+          1.15 * scale
+        );
+      }
+
+      // Deterministic sunlit louver specular gleam sweep
+      const gleamX =
+        px + (6 + ((reducedMotion ? 0.4 : (safeTime * 0.45 + phase * 0.2) % 1) * (ts - 16))) * scale;
+      ctx.fillStyle = '#fffbeb';
+      ctx.globalAlpha = 0.55 + pulse * 0.35;
+      ctx.fillRect(gleamX, canopyY + 0.8 * scale, 5.5 * scale, 5.2 * scale);
+      ctx.globalAlpha = 1;
+
+      // Recessed evaporative cooler vent port + cool cyan air-vent shimmer
+      const vx = px + ts * 0.5;
+      const vy = canopyY + 8.6 * scale;
+      ctx.fillStyle = '#0e7490';
+      ctx.fillRect(vx - 5.2 * scale, canopyY + 6.2 * scale, 10.4 * scale, 3.2 * scale);
+
+      if (!lowPerf) {
+        const ventGrad = ctx.createRadialGradient(vx, vy + 1.5 * scale, 1 * scale, vx, vy + 1.5 * scale, 9.5 * scale);
+        ventGrad.addColorStop(0, `rgba(34, 211, 238, ${(0.38 + pulse * 0.2).toFixed(3)})`);
+        ventGrad.addColorStop(1, 'rgba(34, 211, 238, 0)');
+        ctx.fillStyle = ventGrad;
+        ctx.beginPath();
+        ctx.arc(vx, vy + 1.5 * scale, 9.5 * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.strokeStyle = `rgba(103, 232, 249, ${(0.45 + pulse * 0.35).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.8, 1.15 * scale);
+      const waveOff = reducedMotion ? 0 : Math.sin(safeTime * 3.0 + phase) * 1.4 * scale;
+      ctx.beginPath();
+      ctx.moveTo(vx - 4.5 * scale, vy + 2.2 * scale);
+      ctx.quadraticCurveTo(vx + waveOff, vy + 4.4 * scale, vx + 4.5 * scale, vy + 2.2 * scale);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Pure deterministic HUD-safe placement solver for Wave 69 Zoom-Gated Architectural Badges.
+ * Strictly zoom-gated (`zoom >= 0.72`) and strictly clamped via `computeSpeechBubbleHudSafeRect`
+ * so ZERO overlap occurs with `Lina`/`Bram`/`Dax`, `Plans`/`Watch`, top bar, minimap, or
+ * bottom dock at `390x844` Portrait and `844x390` Landscape.
+ */
+export function computeWave69ArchBadgePlacement(
+  rawScreenX: number,
+  rawScreenY: number,
+  opts: {
+    viewportW: number;
+    viewportH: number;
+    zoom?: number;
+    hasHostiles?: boolean;
+    showMinimap?: boolean;
+    label?: string;
+    occupied?: readonly SpeechBubbleRect[];
+  }
+): Wave69PlacedArchBadge | null {
+  const zoom = finiteOr(opts.zoom ?? 1, 1);
+  if (zoom < 0.72) return null;
+  if (!Number.isFinite(rawScreenX) || !Number.isFinite(rawScreenY)) return null;
+
+  const vw = Number.isFinite(opts.viewportW) && opts.viewportW > 0 ? opts.viewportW : 390;
+  const vh = Number.isFinite(opts.viewportH) && opts.viewportH > 0 ? opts.viewportH : 844;
+  if (rawScreenX < -56 || rawScreenX > vw + 56 || rawScreenY < -56 || rawScreenY > vh + 56) {
+    return null;
+  }
+
+  const label = String(opts.label ?? 'Wing').slice(0, 14);
+  const badgeW = clampW69(18 + label.length * 5.2, 40, 82);
+  const badgeH = 16;
+  const halfW = badgeW * 0.5;
+  const halfH = badgeH * 0.5;
+
+  const safeRect = computeSpeechBubbleHudSafeRect(vw, vh, Boolean(opts.hasHostiles));
+  if (safeRect.safeBottom - safeRect.safeTop < badgeH) return null;
+  if (safeRect.safeRight - safeRect.safeLeft < badgeW) return null;
+
+  const blockers: SpeechBubbleRect[] = Array.isArray(opts.occupied) ? [...opts.occupied] : [];
+  if (opts.showMinimap) {
+    const mm = getMinimapRect(vw, vh);
+    blockers.push({
+      left: mm.mx - 6,
+      right: mm.mx + mm.mw + 6,
+      top: mm.my - 6,
+      bottom: mm.my + mm.mh + 6,
+    });
+  }
+
+  const baseY = clampW69(rawScreenY, safeRect.safeTop + halfH, safeRect.safeBottom - halfH);
+  const baseInLeftRail =
+    safeRect.leftRailBottom > safeRect.leftRailTop &&
+    baseY + halfH > safeRect.leftRailTop &&
+    baseY - halfH < safeRect.leftRailBottom;
+  const baseEffectiveLeft = baseInLeftRail
+    ? Math.max(safeRect.safeLeft, safeRect.leftRailClearX)
+    : safeRect.safeLeft;
+  const baseX = clampW69(rawScreenX, baseEffectiveLeft + halfW, safeRect.safeRight - halfW);
+
+  const stepX = badgeW * 0.6 + 4;
+  const stepY = badgeH + 4;
+  const nudges: ReadonlyArray<readonly [number, number]> = [
+    [0, 0],
+    [0, -1],
+    [0, 1],
+    [1, 0],
+    [-1, 0],
+    [1, -1],
+    [-1, -1],
+    [1, 1],
+    [-1, 1],
+    [0, -2],
+    [0, 2],
+    [2, 0],
+    [-2, 0],
+    [0, -3],
+    [0, 3],
+    [2, -1],
+    [-2, -1],
+    [2, 1],
+    [-2, 1],
+  ];
+
+  for (let i = 0; i < nudges.length; i++) {
+    const [dx, dy] = nudges[i];
+    const candY = clampW69(
+      baseY + dy * stepY,
+      safeRect.safeTop + halfH,
+      safeRect.safeBottom - halfH
+    );
+    const inLeftRail =
+      safeRect.leftRailBottom > safeRect.leftRailTop &&
+      candY + halfH > safeRect.leftRailTop &&
+      candY - halfH < safeRect.leftRailBottom;
+    const effectiveLeft = inLeftRail
+      ? Math.max(safeRect.safeLeft, safeRect.leftRailClearX)
+      : safeRect.safeLeft;
+    if (safeRect.safeRight - effectiveLeft < badgeW) continue;
+
+    const candX = clampW69(
+      baseX + dx * stepX,
+      effectiveLeft + halfW,
+      safeRect.safeRight - halfW
+    );
+    const left = candX - halfW;
+    const right = candX + halfW;
+    const top = candY - halfH;
+    const bottom = candY + halfH;
+
+    let collides = false;
+    for (let bi = 0; bi < blockers.length; bi++) {
+      const b = blockers[bi];
+      if (left - 1 < b.right && right + 1 > b.left && top - 1 < b.bottom && bottom + 1 > b.top) {
+        collides = true;
+        break;
+      }
+    }
+    if (collides) continue;
+
+    return {
+      cx: candX,
+      cy: candY,
+      width: badgeW,
+      height: badgeH,
+      left,
+      right,
+      top,
+      bottom,
+      clamped: Math.abs(candX - rawScreenX) > 0.01 || Math.abs(candY - rawScreenY) > 0.01,
+      label,
+      reservedRect: { left: left - 2, right: right + 2, top: top - 2, bottom: bottom + 2 },
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Zoom-Gated (`zoom >= 0.72`) HUD-Clamped Architectural Badge Renderer.
+ * Renders a sleek miniature dark-slate architectural pill badge strictly inside the
+ * clamped HUD-safe rectangle (`390x844` Portrait & `844x390` Landscape).
+ */
+export function drawWave69ArchBadge25d(
+  ctx: CanvasRenderingContext2D,
+  badge: Wave69ArchBadgeDrawInput,
+  opts: Wave69ArchBadgeDrawOptions = {}
+): Wave69PlacedArchBadge | null {
+  if (!badge || !badge.label) return null;
+  const zoom = finiteOr(opts.zoom ?? 1, 1);
+  if (zoom < 0.72) return null;
+
+  const viewportW = finiteOr(opts.viewportW ?? ctx.canvas?.width ?? 390, 390);
+  const viewportH = finiteOr(opts.viewportH ?? ctx.canvas?.height ?? 844, 844);
+  const inWorldSpace = Boolean(opts.inWorldSpace);
+
+  let rawScreenX = Number.NaN;
+  let rawScreenY = Number.NaN;
+  if (Number.isFinite(badge.screenX) && Number.isFinite(badge.screenY)) {
+    rawScreenX = badge.screenX as number;
+    rawScreenY = badge.screenY as number;
+  } else if (Number.isFinite(badge.tileX) && Number.isFinite(badge.tileY)) {
+    const wx = (badge.tileX as number) * TILE_SIZE;
+    const wy = (badge.tileY as number) * TILE_SIZE;
+    if (Number.isFinite(opts.camX) && Number.isFinite(opts.camY)) {
+      rawScreenX = viewportW * 0.5 + (wx - (opts.camX as number)) * zoom;
+      rawScreenY = viewportH * 0.5 + (wy - (opts.camY as number)) * zoom - 26 * zoom;
+    } else {
+      rawScreenX = wx;
+      rawScreenY = wy - 26 * zoom;
+    }
+  }
+  if (!Number.isFinite(rawScreenX) || !Number.isFinite(rawScreenY)) return null;
+
+  const placed = computeWave69ArchBadgePlacement(rawScreenX, rawScreenY, {
+    viewportW,
+    viewportH,
+    zoom,
+    hasHostiles: opts.hasHostiles,
+    showMinimap: opts.showMinimap,
+    label: badge.label,
+    occupied: opts.occupied,
+  });
+  if (!placed) return null;
+
+  const halfW = placed.width * 0.5;
+  const halfH = placed.height * 0.5;
+
+  ctx.save();
+  if (inWorldSpace && Number.isFinite(opts.camX) && Number.isFinite(opts.camY)) {
+    const drawWorldX = (opts.camX as number) + (placed.cx - viewportW * 0.5) / zoom;
+    const drawWorldY = (opts.camY as number) + (placed.cy - viewportH * 0.5) / zoom;
+    ctx.translate(drawWorldX, drawWorldY);
+    ctx.scale(1 / zoom, 1 / zoom);
+  } else {
+    ctx.translate(placed.cx, placed.cy);
+  }
+
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.strokeStyle = badge.accentColor || '#38bdf8';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(-halfW, -halfH, placed.width, placed.height, 4.5);
+  } else {
+    ctx.rect(-halfW, -halfH, placed.width, placed.height);
+  }
+  ctx.fill();
+  ctx.stroke();
+
+  // Status dot on left inside pill
+  ctx.fillStyle = badge.dotColor ?? badge.accentColor ?? '#38bdf8';
+  ctx.beginPath();
+  ctx.arc(-halfW + 6, 0, 2.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Plain-English compact badge label
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '600 9px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(placed.label, -halfW + 11, 0.3);
+
+  ctx.restore();
+  return placed;
+}
+
+/**
+ * Unified Wave 69 Track 4 live FX pass wired passively into `renderGame`.
+ * Parses Multi-Era Architecture visual state at most once per frame and exits immediately
+ * with strictly 0 canvas operations when absent, idle, pristine (`wood` + 0 wings + 0
+ * active thermal retrofits), off-screen, or given a non-finite camera.
+ */
+export function drawLiveWave69MultiEraArchFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false,
+  showMinimap = false
+): void {
+  const visual = extractWave69MultiEraArchVisualState(state);
+  if (!visual) return;
+
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+
+  // 1. Biome Thermal Insulation FX (camera-culled)
+  if (
+    visual.thermalRoofs.length > 0 &&
+    (visual.biome === 'tundra' || visual.biome === 'desert')
+  ) {
+    const roofMargin = 2.0;
+    const visibleRoofs: Wave69BiomeThermalRoofOverlay[] = [];
+    for (let i = 0; i < visual.thermalRoofs.length; i++) {
+      const r = visual.thermalRoofs[i];
+      if (
+        r.tileX >= view.minX - roofMargin &&
+        r.tileX <= view.maxX + roofMargin &&
+        r.tileY >= view.minY - roofMargin &&
+        r.tileY <= view.maxY + roofMargin
+      ) {
+        visibleRoofs.push(r);
+      }
+    }
+    if (visibleRoofs.length > 0) {
+      drawBiomeThermalInsulation25d(
+        ctx,
+        visual.biome,
+        visibleRoofs,
+        TILE_SIZE,
+        safeTime,
+        lowPerf,
+        reducedMotion
+      );
+    }
+  }
+
+  // 2. 5-Tier Material Citadel Architecture Polish (camera-culled)
+  let topVisibleCorner: Wave69CitadelCornerOverlay | null = null;
+  if (visual.materialTier !== 'wood' && visual.citadelCorners.length > 0) {
+    const cornerMargin = 2.0;
+    const visibleCorners: Wave69CitadelCornerOverlay[] = [];
+    for (let i = 0; i < visual.citadelCorners.length; i++) {
+      const c = visual.citadelCorners[i];
+      if (
+        c.tileX >= view.minX - cornerMargin &&
+        c.tileX <= view.maxX + cornerMargin &&
+        c.tileY >= view.minY - cornerMargin &&
+        c.tileY <= view.maxY + cornerMargin
+      ) {
+        visibleCorners.push(c);
+        if (!topVisibleCorner || c.tileY < topVisibleCorner.tileY) {
+          topVisibleCorner = c;
+        }
+      }
+    }
+    if (visibleCorners.length > 0) {
+      drawCitadelMaterialPolish25d(
+        ctx,
+        visual.materialTier,
+        visibleCorners,
+        TILE_SIZE,
+        safeTime,
+        lowPerf,
+        reducedMotion
+      );
+    }
+  }
+
+  // 3. 5 Specialized Megastructure Wings (Under Construction & Operational, camera-culled)
+  const visibleWings: Wave69MegastructureWingOverlay[] = [];
+  if (visual.wings.length > 0) {
+    const wingMargin = 2.5;
+    for (let i = 0; i < visual.wings.length; i++) {
+      const wing = visual.wings[i];
+      if (
+        wing.tileX < view.minX - wingMargin ||
+        wing.tileX > view.maxX + wingMargin ||
+        wing.tileY < view.minY - wingMargin ||
+        wing.tileY > view.maxY + wingMargin
+      ) {
+        continue;
+      }
+      visibleWings.push(wing);
+      drawMegastructureWing25d(ctx, wing, TILE_SIZE, safeTime, lowPerf, reducedMotion);
+    }
+  }
+
+  // 4. Zoom-Gated (`zoom >= 0.72`) HUD-Clamped Architectural Badges
+  if (view.zoom >= 0.72 && (visibleWings.length > 0 || (topVisibleCorner && visual.tierRank >= 4))) {
+    const camBounds = cam as Wave50CameraCullBounds | null | undefined;
+    const viewportW = Math.max(
+      64,
+      finiteOr(
+        Number(camBounds?.width ?? ctx.canvas?.width ?? Math.round(view.viewW * view.zoom)),
+        Math.round(view.viewW * view.zoom)
+      )
+    );
+    const viewportH = Math.max(
+      64,
+      finiteOr(
+        Number(camBounds?.height ?? ctx.canvas?.height ?? Math.round(view.viewH * view.zoom)),
+        Math.round(view.viewH * view.zoom)
+      )
+    );
+    const hasHostiles =
+      Array.isArray(state.pawns) &&
+      state.pawns.some(
+        (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && isAtCamp(p)
+      );
+
+    const occupied: SpeechBubbleRect[] = [];
+
+    for (let i = 0; i < visibleWings.length; i++) {
+      const w = visibleWings[i];
+      const baseTag = WAVE69_WING_BADGE_LABELS[w.wingId];
+      const badgeLabel =
+        w.status === 'under_construction'
+          ? `${baseTag} ${w.stepsCompleted}/${w.stepsRequired}`
+          : w.completedCount > 1
+            ? `${baseTag} x${w.completedCount}`
+            : baseTag;
+      const placed = drawWave69ArchBadge25d(
+        ctx,
+        {
+          badgeId: w.wingId,
+          label: badgeLabel,
+          accentColor:
+            w.status === 'under_construction'
+              ? '#38bdf8'
+              : WAVE69_WING_ACCENT_COLORS[w.wingId],
+          dotColor: w.status === 'under_construction' ? '#fbbf24' : '#34d399',
+          tileX: w.tileX,
+          tileY: w.tileY,
+          phase: w.phase,
+        },
+        {
+          viewportW,
+          viewportH,
+          zoom: view.zoom,
+          camX: view.camX,
+          camY: view.camY,
+          hasHostiles,
+          inWorldSpace: true,
+          showMinimap,
+          occupied,
+          timeSec: safeTime,
+          lowPerf,
+          reducedMotion,
+        }
+      );
+      if (placed) occupied.push(placed.reservedRect);
+    }
+
+    if (topVisibleCorner && visual.tierRank >= 4) {
+      const tierTag = visual.materialTier === 'crystal_alloy' ? 'Crystal Spire' : 'Bio-Alloy';
+      const placed = drawWave69ArchBadge25d(
+        ctx,
+        {
+          badgeId: `tier_${visual.materialTier}`,
+          label: tierTag,
+          accentColor: visual.materialTier === 'crystal_alloy' ? '#a78bfa' : '#10b981',
+          dotColor: visual.materialTier === 'crystal_alloy' ? '#38bdf8' : '#34d399',
+          tileX: topVisibleCorner.tileX + 0.5,
+          tileY: topVisibleCorner.tileY + 0.5,
+          phase: topVisibleCorner.phase,
+        },
+        {
+          viewportW,
+          viewportH,
+          zoom: view.zoom,
+          camX: view.camX,
+          camY: view.camY,
+          hasHostiles,
+          inWorldSpace: true,
+          showMinimap,
+          occupied,
+          timeSec: safeTime,
+          lowPerf,
+          reducedMotion,
+        }
+      );
+      if (placed) occupied.push(placed.reservedRect);
+    }
+  }
+}
+
