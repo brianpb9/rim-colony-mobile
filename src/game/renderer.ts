@@ -25,6 +25,16 @@ import type {
   ClimateHazardId as Wave63ClimateHazardId,
   CropId as Wave63CropId,
 } from './systems/rimworldAgriTamingCaravans';
+import type {
+  ClusterBuildingType as Wave65ClusterBuildingType,
+  ClusterStatus as Wave65ClusterStatus,
+  MechanoidUnitType as Wave65MechanoidUnitType,
+} from './systems/rimworldMechanoidClusters';
+import type {
+  MeditationFocusType as Wave65MeditationFocusType,
+  NobleRankId as Wave65NobleRankId,
+  PsycastId as Wave65PsycastId,
+} from './systems/rimworldRoyaltyPsycasts';
 import { ActiveTool, FirstLightState, GameState, HelmetItem, Pawn, ResourceType, StructureType, TerrainType, Tile } from './types';
 
 export interface Camera {
@@ -10274,6 +10284,17 @@ export function renderGame(
   // Trained Companion Animal Pack Saddles / Training Collars / Bond Hearts & Pack-Animal World
   // Caravan Trail Silhouettes (0 draw calls when livingExpansion.rimworldAgri is absent or inactive)
   drawLiveWave63AgriCaravanFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
+  // Wave 65: Passive 2.5D Volumetric Mechanoid Clusters, Bullet Shield Domes, Psychic Suppressor
+  // Waves & Imperial Royalty/Psycast FX (0 draw calls when mechClusters & royaltyPsycasts are absent/inactive)
+  drawLiveWave65MechRoyaltyFx(
     ctx,
     state,
     { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
@@ -46916,5 +46937,2791 @@ export function drawLiveWave63AgriCaravanFx(
     );
   }
 }
+
+// ============================================================================
+// Wave 65 Track 4: 2.5D Volumetric Mechanoid Clusters, Bullet Shield Domes,
+// Psychic Suppressor Waves & Imperial Royalty / Psycast FX
+//
+// Strictly pure & deterministic (zero non-seeded RNG), zero NaN, strictly
+// balanced ctx.save()/ctx.restore(), zero state mutation, Day-1 / inactive
+// zero-op (0 draw calls when livingExpansion.mechClusters and
+// livingExpansion.royaltyPsycasts are absent or inactive), full camera
+// viewport culling, lowPerf (0 gradients & 0 canvas shadow blur) & reducedMotion
+// (frame-invariant) aware, Suite 203 / 367 / 371 / 379 hex-safe, zero bridge
+// imports.
+// ============================================================================
+
+const WAVE65_CLUSTER_STATUSES: readonly Wave65ClusterStatus[] = [
+  'dormant',
+  'awakened',
+  'cleared',
+] as const;
+
+const WAVE65_CLUSTER_BUILDING_TYPES: readonly Wave65ClusterBuildingType[] = [
+  'auto_mortar',
+  'high_shield',
+  'low_shield',
+  'psychic_suppressor',
+  'defoliator_ship',
+  'toxic_spewer',
+] as const;
+
+const WAVE65_MECHANOID_UNIT_TYPES: readonly Wave65MechanoidUnitType[] = [
+  'pikeman',
+  'scyther',
+  'lancer',
+  'centipede_blaster',
+] as const;
+
+const WAVE65_NOBLE_RANK_IDS: readonly Wave65NobleRankId[] = [
+  'none',
+  'yeoman',
+  'acolyte',
+  'knight',
+  'praetor',
+  'baron',
+  'count',
+] as const;
+
+const WAVE65_MEDITATION_FOCUSES: readonly Wave65MeditationFocusType[] = [
+  'throne',
+  'anima_tree',
+  'artistic',
+  'morbid',
+  'natural',
+] as const;
+
+const WAVE65_PSYCAST_IDS: readonly Wave65PsycastId[] = [
+  'burden',
+  'stun',
+  'waterskip',
+  'beckon',
+  'smokepop',
+  'skip_teleport',
+  'invisibility',
+  'berserk_pulse',
+] as const;
+
+const WAVE65_PSYLINK_BASE_MAX_HEAT: readonly number[] = [0, 40, 55, 70, 85, 100, 120] as const;
+
+const WAVE65_BUILDING_MAX_HP: Readonly<Record<Wave65ClusterBuildingType, number>> = {
+  auto_mortar: 240,
+  high_shield: 190,
+  low_shield: 180,
+  psychic_suppressor: 280,
+  defoliator_ship: 360,
+  toxic_spewer: 260,
+};
+
+const WAVE65_BUILDING_MAX_SHIELD_HP: Readonly<Record<Wave65ClusterBuildingType, number>> = {
+  auto_mortar: 0,
+  high_shield: 220,
+  low_shield: 180,
+  psychic_suppressor: 0,
+  defoliator_ship: 0,
+  toxic_spewer: 0,
+};
+
+const WAVE65_UNIT_MAX_HP: Readonly<Record<Wave65MechanoidUnitType, number>> = {
+  pikeman: 120,
+  scyther: 145,
+  lancer: 130,
+  centipede_blaster: 340,
+};
+
+export interface Wave65ClusterBuildingOverlay {
+  id: string;
+  type: Wave65ClusterBuildingType;
+  hp: number;
+  maxHp: number;
+  hpRatio: number;
+  shieldHp: number;
+  maxShieldHp: number;
+  shieldActive: boolean;
+  empDisabledDays: number;
+  recoilActive: boolean;
+  defoliatorRadiusTiles: number;
+  offsetX: number;
+  offsetY: number;
+  phase: number;
+}
+
+export interface Wave65MechanoidUnitOverlay {
+  id: string;
+  type: Wave65MechanoidUnitType;
+  hp: number;
+  maxHp: number;
+  hpRatio: number;
+  empStunDays: number;
+  isStunned: boolean;
+  isEmpAdapted: boolean;
+  offsetX: number;
+  offsetY: number;
+  phase: number;
+}
+
+export interface Wave65MechClusterOverlay {
+  clusterId: string;
+  status: 'dormant' | 'awakened';
+  tileX: number;
+  tileY: number;
+  hasProximityActivator: boolean;
+  proximityRadiusTiles: number;
+  hasCountdownActivator: boolean;
+  countdownDaysRemaining: number;
+  buildings: Wave65ClusterBuildingOverlay[];
+  units: Wave65MechanoidUnitOverlay[];
+  phase: number;
+  maxVisualRadiusTiles: number;
+}
+
+export interface Wave65RoyaltyNobleOverlay {
+  colonistId: string;
+  rank: Wave65NobleRankId;
+  rankIndex: number;
+  psylinkLevel: number;
+  meditationFocus: Wave65MeditationFocusType;
+  psyfocusPct: number;
+  neuralHeat: number;
+  maxNeuralHeat: number;
+  neuralHeatRatio: number;
+  psychicComaDays: number;
+  psychicHeatstrokeActive: boolean;
+  neuralHeatWarning: boolean;
+  hasCrown: boolean;
+  hasThrone: boolean;
+  hasRoyalBed: boolean;
+  activePsycastId: Wave65PsycastId | null;
+  activePsycastRemainingSec: number;
+  hasPsycastRipple: boolean;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave65ThroneMajestyAnchor {
+  anchorId: string;
+  tileX: number;
+  tileY: number;
+  rankIndex: number;
+  isRoyalBed: boolean;
+  impressiveness: number;
+  phase: number;
+}
+
+export interface Wave65MechRoyaltyVisualState {
+  clusters: Wave65MechClusterOverlay[];
+  nobles: Wave65RoyaltyNobleOverlay[];
+  throneAnchors: Wave65ThroneMajestyAnchor[];
+}
+
+export interface Wave65ClusterStructureOptions {
+  type: Wave65ClusterBuildingType;
+  shieldActive?: boolean;
+  empDisabledDays?: number;
+  recoilActive?: boolean;
+  defoliatorRadiusTiles?: number;
+  hpRatio?: number;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave65MechanoidUnitOptions {
+  type: Wave65MechanoidUnitType;
+  empStunDays?: number;
+  isStunned?: boolean;
+  isEmpAdapted?: boolean;
+  hpRatio?: number;
+  facing?: 1 | -1;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave65ClusterEncampmentOptions {
+  timeSec?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave65ImperialCrownOptions {
+  rank: Wave65NobleRankId | number;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave65ThroneMajestyOptions {
+  rankIndex?: number;
+  impressiveness?: number;
+  isRoyalBed?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave65PsycastRippleOptions {
+  psylinkLevel?: number;
+  psyfocusPct?: number;
+  activePsycastId?: Wave65PsycastId | null;
+  meditationFocus?: Wave65MeditationFocusType;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave65NeuralHeatWarningOptions {
+  neuralHeatRatio?: number;
+  psychicComaDays?: number;
+  psychicHeatstrokeActive?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  scale?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+function hashStringW65(s: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
+function hashUnitW65(seed: number, saltA: number, saltB: number): number {
+  let x = ((seed ^ Math.imul(saltA + 1, 374761393) ^ Math.imul(saltB + 1, 668265263)) >>> 0);
+  x = Math.imul(x ^ (x >>> 13), 1274126177) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return (x & 0xffffff) / 0x1000000;
+}
+
+function clampW65(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function normalizeClusterStatusW65(raw: unknown): Wave65ClusterStatus | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE65_CLUSTER_STATUSES.length
+      ? WAVE65_CLUSTER_STATUSES[idx]
+      : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE65_CLUSTER_STATUSES.length; i++) {
+      if (WAVE65_CLUSTER_STATUSES[i] === clean) return WAVE65_CLUSTER_STATUSES[i];
+    }
+  }
+  return null;
+}
+
+function normalizeClusterBuildingTypeW65(raw: unknown): Wave65ClusterBuildingType | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE65_CLUSTER_BUILDING_TYPES.length
+      ? WAVE65_CLUSTER_BUILDING_TYPES[idx]
+      : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE65_CLUSTER_BUILDING_TYPES.length; i++) {
+      if (WAVE65_CLUSTER_BUILDING_TYPES[i] === clean) return WAVE65_CLUSTER_BUILDING_TYPES[i];
+    }
+  }
+  return null;
+}
+
+function normalizeMechUnitTypeW65(raw: unknown): Wave65MechanoidUnitType | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE65_MECHANOID_UNIT_TYPES.length
+      ? WAVE65_MECHANOID_UNIT_TYPES[idx]
+      : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE65_MECHANOID_UNIT_TYPES.length; i++) {
+      if (WAVE65_MECHANOID_UNIT_TYPES[i] === clean) return WAVE65_MECHANOID_UNIT_TYPES[i];
+    }
+  }
+  return null;
+}
+
+function normalizeNobleRankW65(raw: unknown): { rank: Wave65NobleRankId; rankIndex: number } {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = clampW65(Math.floor(raw), 0, WAVE65_NOBLE_RANK_IDS.length - 1);
+    return { rank: WAVE65_NOBLE_RANK_IDS[idx] ?? 'none', rankIndex: idx };
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE65_NOBLE_RANK_IDS.length; i++) {
+      if (WAVE65_NOBLE_RANK_IDS[i] === clean) {
+        return { rank: WAVE65_NOBLE_RANK_IDS[i], rankIndex: i };
+      }
+    }
+  }
+  return { rank: 'none', rankIndex: 0 };
+}
+
+function normalizeMeditationFocusW65(raw: unknown): Wave65MeditationFocusType {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = clampW65(Math.floor(raw), 0, WAVE65_MEDITATION_FOCUSES.length - 1);
+    return WAVE65_MEDITATION_FOCUSES[idx] ?? 'natural';
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE65_MEDITATION_FOCUSES.length; i++) {
+      if (WAVE65_MEDITATION_FOCUSES[i] === clean) return WAVE65_MEDITATION_FOCUSES[i];
+    }
+  }
+  return 'natural';
+}
+
+function normalizePsycastIdW65(raw: unknown): Wave65PsycastId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE65_PSYCAST_IDS.length ? WAVE65_PSYCAST_IDS[idx] : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE65_PSYCAST_IDS.length; i++) {
+      if (WAVE65_PSYCAST_IDS[i] === clean) return WAVE65_PSYCAST_IDS[i];
+    }
+  }
+  return null;
+}
+
+function computeMaxNeuralHeatW65(
+  psylinkLevel: number,
+  sensitivity: number,
+  wearingCrown: boolean,
+  wearingPrestigeArmor: boolean
+): number {
+  const lv = clampW65(Math.floor(finiteOr(psylinkLevel, 0)), 0, 6);
+  if (lv <= 0) return 0;
+  const base = WAVE65_PSYLINK_BASE_MAX_HEAT[lv] ?? 40;
+  const gearBonus = (wearingCrown ? 5 : 0) + (wearingPrestigeArmor ? 15 : 0);
+  const sens = clampW65(finiteOr(sensitivity, 1.0), 0.5, 2.0);
+  return Math.max(10, Math.round((base + gearBonus) * sens));
+}
+
+/**
+ * Pure read-only payload unwrapper for `state.livingExpansion?.mechClusters` and
+ * `state.livingExpansion?.royaltyPsycasts`.
+ * Accepts direct compact or full objects, JSON strings, or `{ p }` / `{ data }` /
+ * `{ state }` / `{ snapshot }` / `{ serialized }` wrappers up to 4 levels deep.
+ */
+function unwrapWave65Payload(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (
+      typeof obj.serialized === 'string' &&
+      obj.serialized.length >= 2 &&
+      obj.serialized.indexOf('{') >= 0
+    ) {
+      current = obj.serialized;
+      continue;
+    }
+    if (obj.state !== undefined && (typeof obj.state === 'object' || typeof obj.state === 'string')) {
+      current = obj.state;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    if (
+      obj.snapshot !== undefined &&
+      (typeof obj.snapshot === 'object' || typeof obj.snapshot === 'string')
+    ) {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Deterministic seeded outer-map-edge coordinate solver for Mechanoid Cluster drop platforms.
+ * Places each cluster cleanly on the outer perimeter band away from the colony core so it
+ * never overlaps starter cabins and remains 100% camera-cullable and deterministic.
+ */
+export function computeWave65MechClusterAnchor(
+  clusterId: string,
+  seed: number,
+  distanceTiles: number,
+  mapW: number,
+  mapH: number,
+  colonyAnchorX: number,
+  colonyAnchorY: number,
+  slotIndex = 0
+): { tileX: number; tileY: number } {
+  const safeW = Math.max(12, Math.floor(finiteOr(mapW, 32)));
+  const safeH = Math.max(12, Math.floor(finiteOr(mapH, 32)));
+  const cx = clampW65(finiteOr(colonyAnchorX, safeW * 0.5), 4, safeW - 5);
+  const cy = clampW65(finiteOr(colonyAnchorY, safeH * 0.5), 4, safeH - 5);
+  const safeSeed = ((finiteOr(seed, 6401) >>> 0) ^ hashStringW65(`${clusterId}:${slotIndex}`)) >>> 0;
+  const distBias = clampW65(finiteOr(distanceTiles, 28) / 60, 0, 1);
+
+  const edgeIdx = (Math.floor(hashUnitW65(safeSeed, slotIndex, 7) * 4) + (slotIndex % 4)) % 4;
+  const along = 0.22 + hashUnitW65(safeSeed, slotIndex, 19) * 0.56;
+  const inset = 3.6 + (1 - distBias) * 2.2 + hashUnitW65(safeSeed, slotIndex, 31) * 1.4;
+
+  let tx: number;
+  let ty: number;
+  if (edgeIdx === 0) {
+    // North outer frontier edge
+    tx = 4 + along * Math.max(4, safeW - 8);
+    ty = inset;
+  } else if (edgeIdx === 1) {
+    // East outer frontier edge
+    tx = safeW - 1 - inset;
+    ty = 4 + along * Math.max(4, safeH - 8);
+  } else if (edgeIdx === 2) {
+    // South outer frontier edge
+    tx = 4 + along * Math.max(4, safeW - 8);
+    ty = safeH - 1 - inset;
+  } else {
+    // West outer frontier edge
+    tx = inset;
+    ty = 4 + along * Math.max(4, safeH - 8);
+  }
+
+  // Ensure cluster sits away from the colony core on compact maps
+  if (Math.hypot(tx - cx, ty - cy) < 5.5) {
+    tx = cx < safeW * 0.5 ? safeW - 4.5 : 4.5;
+    ty = cy < safeH * 0.5 ? safeH - 4.5 : 4.5;
+  }
+
+  return {
+    tileX: clampW65(tx, 3.2, safeW - 4.2),
+    tileY: clampW65(ty, 3.2, safeH - 4.2),
+  };
+}
+
+/**
+ * Pure Read-Only Zero-Mutation Visual State Extractor for Wave 65 Track 4.
+ *
+ * Reads `state.livingExpansion?.mechClusters` & `state.livingExpansion?.royaltyPsycasts`
+ * directly (supporting compact object, `{ p }` wrapper, JSON string, full state, and
+ * empty/Day-1 state).
+ *
+ * STRICT DAY-1 / INACTIVE ZERO-OP: returns `null` immediately when there are zero
+ * active (dormant/awakened) mechanoid clusters AND zero active noble/psycaster/throne
+ * records, guaranteeing strictly 0 canvas operations.
+ */
+export function extractWave65MechRoyaltyVisualState(
+  state: GameState
+): Wave65MechRoyaltyVisualState | null {
+  if (!state) return null;
+
+  const stateRec = state as unknown as {
+    livingExpansion?: {
+      mechClusters?: unknown;
+      royaltyPsycasts?: unknown;
+      structuresTemp?: { placements?: Array<Record<string, unknown>> };
+    };
+    mechClusters?: unknown;
+    royaltyPsycasts?: unknown;
+    structuresTemp?: { placements?: Array<Record<string, unknown>> };
+  };
+
+  const rawMech = stateRec.livingExpansion?.mechClusters ?? stateRec.mechClusters;
+  const rawRoyalty = stateRec.livingExpansion?.royaltyPsycasts ?? stateRec.royaltyPsycasts;
+  if (!rawMech && !rawRoyalty) return null;
+
+  const mechObj = rawMech ? unwrapWave65Payload(rawMech) : null;
+  const royaltyObj = rawRoyalty ? unwrapWave65Payload(rawRoyalty) : null;
+  if (!mechObj && !royaltyObj) return null;
+
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const colonyAnchor = resolveColonyAnchorW63(state);
+  const fallbackDay = Math.max(1, Math.floor(finiteOr(Number(state.day), 1)));
+
+  // ── 1. Parse active Mechanoid Clusters (dormant / awakened only; skip cleared) ──
+  const clusters: Wave65MechClusterOverlay[] = [];
+  if (mechObj) {
+    const mechDay = Math.max(
+      1,
+      finiteOr(Number(mechObj.d ?? mechObj.day ?? fallbackDay), fallbackDay)
+    );
+    const mechSeed = (finiteOr(Number(mechObj.s ?? mechObj.seed ?? 6401), 6401) >>> 0) || 6401;
+    const rawClusters = mechObj.clusters ?? mechObj.cl;
+
+    if (Array.isArray(rawClusters)) {
+      for (let ci = 0; ci < rawClusters.length && clusters.length < 3; ci++) {
+        const entry = rawClusters[ci];
+        let clusterId = `mc-${ci + 1}`;
+        let status: Wave65ClusterStatus | null = null;
+        let hasProx = false;
+        let proxRad = 9;
+        let hasCount = false;
+        let countDays = 0;
+        let distTiles = 28;
+        let explicitX = Number.NaN;
+        let explicitY = Number.NaN;
+        let rawBuildings: unknown[] = [];
+        let rawUnits: unknown[] = [];
+
+        if (Array.isArray(entry) && entry.length >= 12) {
+          clusterId = String(entry[0] ?? clusterId);
+          status = normalizeClusterStatusW65(entry[2]);
+          const flags = Math.floor(finiteOr(Number(entry[6]), 0));
+          hasProx = (flags & 1) !== 0;
+          hasCount = (flags & 2) !== 0;
+          proxRad = clampW65(finiteOr(Number(entry[7]), 9), 2, 30);
+          countDays = clampW65(finiteOr(Number(entry[8]), 0), 0, 30);
+          distTiles = clampW65(finiteOr(Number(entry[9]), 28), 8, 120);
+          rawBuildings = Array.isArray(entry[10]) ? entry[10] : [];
+          rawUnits = Array.isArray(entry[11]) ? entry[11] : [];
+        } else if (entry && typeof entry === 'object') {
+          const cObj = entry as Record<string, unknown>;
+          clusterId = String(cObj.id ?? clusterId);
+          status = normalizeClusterStatusW65(cObj.status ?? 'dormant');
+          hasProx = Boolean(cObj.hasProximityActivator);
+          proxRad = clampW65(finiteOr(Number(cObj.proximityRadiusTiles ?? 9), 9), 2, 30);
+          hasCount = Boolean(cObj.hasCountdownActivator);
+          countDays = clampW65(finiteOr(Number(cObj.countdownDaysRemaining ?? 0), 0), 0, 30);
+          distTiles = clampW65(finiteOr(Number(cObj.distanceFromColonyTiles ?? 28), 28), 8, 120);
+          if (typeof cObj.tileX === 'number' && Number.isFinite(cObj.tileX)) explicitX = cObj.tileX;
+          else if (typeof cObj.x === 'number' && Number.isFinite(cObj.x)) explicitX = cObj.x;
+          if (typeof cObj.tileY === 'number' && Number.isFinite(cObj.tileY)) explicitY = cObj.tileY;
+          else if (typeof cObj.y === 'number' && Number.isFinite(cObj.y)) explicitY = cObj.y;
+          rawBuildings = Array.isArray(cObj.buildings) ? cObj.buildings : [];
+          rawUnits = Array.isArray(cObj.units) ? cObj.units : [];
+        } else {
+          continue;
+        }
+
+        if (status !== 'dormant' && status !== 'awakened') continue;
+
+        const buildings: Wave65ClusterBuildingOverlay[] = [];
+        let maxDefoliatorVisualTiles = 0;
+
+        for (let bi = 0; bi < rawBuildings.length && buildings.length < 6; bi++) {
+          const bEntry = rawBuildings[bi];
+          let bId = `${clusterId}-b${bi}`;
+          let bType: Wave65ClusterBuildingType | null = null;
+          let hp = 0;
+          let maxHp = 200;
+          let shieldHp = 0;
+          let maxShieldHp = 0;
+          let empDisabledDays = 0;
+          let defoliatorRadiusTiles = 0;
+
+          if (Array.isArray(bEntry) && bEntry.length >= 7) {
+            bId = String(bEntry[0] ?? bId);
+            bType = normalizeClusterBuildingTypeW65(bEntry[1]);
+            if (!bType) continue;
+            maxHp = WAVE65_BUILDING_MAX_HP[bType];
+            maxShieldHp = WAVE65_BUILDING_MAX_SHIELD_HP[bType];
+            hp = clampW65(finiteOr(Number(bEntry[2]), 0), 0, maxHp);
+            if (hp <= 0) continue;
+            shieldHp = clampW65(finiteOr(Number(bEntry[3]), 0), 0, maxShieldHp);
+            const empUntil = finiteOr(Number(bEntry[4]), 0);
+            empDisabledDays = Math.max(0, empUntil - mechDay);
+            if (bType === 'defoliator_ship') {
+              defoliatorRadiusTiles = clampW65(finiteOr(Number(bEntry[5]), 4), 2, 30);
+            }
+          } else if (bEntry && typeof bEntry === 'object') {
+            const bObj = bEntry as Record<string, unknown>;
+            if (bObj.destroyed === true) continue;
+            bId = String(bObj.id ?? bId);
+            bType = normalizeClusterBuildingTypeW65(bObj.type ?? bObj.buildingType);
+            if (!bType) continue;
+            maxHp = Math.max(1, finiteOr(Number(bObj.maxHp ?? WAVE65_BUILDING_MAX_HP[bType]), WAVE65_BUILDING_MAX_HP[bType]));
+            maxShieldHp = Math.max(
+              0,
+              finiteOr(Number(bObj.maxShieldHp ?? WAVE65_BUILDING_MAX_SHIELD_HP[bType]), WAVE65_BUILDING_MAX_SHIELD_HP[bType])
+            );
+            hp = bObj.hp !== undefined ? clampW65(finiteOr(Number(bObj.hp), maxHp), 0, maxHp) : maxHp;
+            if (hp <= 0) continue;
+            shieldHp =
+              bObj.shieldHp !== undefined
+                ? clampW65(finiteOr(Number(bObj.shieldHp), maxShieldHp), 0, Math.max(maxShieldHp, 1))
+                : maxShieldHp;
+            const explicitEmp = finiteOr(Number(bObj.empDisabledDays ?? 0), 0);
+            const untilEmp = finiteOr(Number(bObj.empDisabledUntilDay ?? 0), 0);
+            empDisabledDays = Math.max(0, explicitEmp, untilEmp - mechDay);
+            if (bType === 'defoliator_ship') {
+              defoliatorRadiusTiles = clampW65(
+                finiteOr(Number(bObj.defoliatorRadiusTiles ?? 4), 4),
+                2,
+                30
+              );
+            }
+          } else {
+            continue;
+          }
+
+          const isShield = bType === 'high_shield' || bType === 'low_shield';
+          const shieldActive = isShield && empDisabledDays <= 0 && shieldHp > 0;
+          const recoilActive = bType === 'auto_mortar' && status === 'awakened' && empDisabledDays <= 0;
+
+          // Deterministic hexagonal layout on the drop platform
+          let offsetX = 0;
+          let offsetY = 0;
+          if (buildings.length > 0) {
+            const slotAngle = -Math.PI * 0.5 + ((buildings.length - 1) * Math.PI * 2) / 5;
+            offsetX = Math.cos(slotAngle) * 26;
+            offsetY = Math.sin(slotAngle) * 18;
+          }
+
+          if (bType === 'defoliator_ship') {
+            const visualDefolTiles = clampW65(2.2 + defoliatorRadiusTiles * 0.16, 2.2, 6.5);
+            if (visualDefolTiles > maxDefoliatorVisualTiles) {
+              maxDefoliatorVisualTiles = visualDefolTiles;
+            }
+          }
+
+          buildings.push({
+            id: bId,
+            type: bType,
+            hp,
+            maxHp,
+            hpRatio: clampW65(hp / Math.max(1, maxHp), 0, 1),
+            shieldHp,
+            maxShieldHp,
+            shieldActive,
+            empDisabledDays,
+            recoilActive,
+            defoliatorRadiusTiles,
+            offsetX,
+            offsetY,
+            phase: (hashStringW65(bId) & 255) * 0.025,
+          });
+        }
+
+        const units: Wave65MechanoidUnitOverlay[] = [];
+        for (let ui = 0; ui < rawUnits.length && units.length < 8; ui++) {
+          const uEntry = rawUnits[ui];
+          let uId = `${clusterId}-u${ui}`;
+          let uType: Wave65MechanoidUnitType | null = null;
+          let hp = 0;
+          let maxHp = 130;
+          let empStunDays = 0;
+          let isEmpAdapted = false;
+
+          if (Array.isArray(uEntry) && uEntry.length >= 6) {
+            uId = String(uEntry[0] ?? uId);
+            uType = normalizeMechUnitTypeW65(uEntry[1]);
+            if (!uType) continue;
+            maxHp = WAVE65_UNIT_MAX_HP[uType];
+            hp = clampW65(finiteOr(Number(uEntry[2]), 0), 0, maxHp);
+            if (hp <= 0) continue;
+            empStunDays = Math.max(0, finiteOr(Number(uEntry[3]), 0));
+            const adaptedUntil = finiteOr(Number(uEntry[4]), 0);
+            isEmpAdapted = adaptedUntil > mechDay;
+          } else if (uEntry && typeof uEntry === 'object') {
+            const uObj = uEntry as Record<string, unknown>;
+            if (uObj.alive === false) continue;
+            uId = String(uObj.id ?? uId);
+            uType = normalizeMechUnitTypeW65(uObj.type ?? uObj.unitType);
+            if (!uType) continue;
+            maxHp = Math.max(1, finiteOr(Number(uObj.maxHp ?? WAVE65_UNIT_MAX_HP[uType]), WAVE65_UNIT_MAX_HP[uType]));
+            hp = uObj.hp !== undefined ? clampW65(finiteOr(Number(uObj.hp), maxHp), 0, maxHp) : maxHp;
+            if (hp <= 0) continue;
+            const stunDirect = finiteOr(Number(uObj.empStunDays ?? 0), 0);
+            const stunUntil = finiteOr(Number(uObj.empStunUntilDay ?? 0), 0);
+            empStunDays = Math.max(0, stunDirect, stunUntil - mechDay);
+            if (uObj.stunned === true && empStunDays <= 0) empStunDays = 0.5;
+            const adaptedUntil = finiteOr(Number(uObj.empAdaptedUntilDay ?? 0), 0);
+            isEmpAdapted = Boolean(uObj.empAdapted) || adaptedUntil > mechDay;
+          } else {
+            continue;
+          }
+
+          const patrolAngle = (units.length * Math.PI * 2) / Math.max(4, Math.min(8, rawUnits.length)) + 0.35;
+          const patrolR = 40 + (units.length % 2) * 8;
+          units.push({
+            id: uId,
+            type: uType,
+            hp,
+            maxHp,
+            hpRatio: clampW65(hp / Math.max(1, maxHp), 0, 1),
+            empStunDays,
+            isStunned: empStunDays > 0,
+            isEmpAdapted,
+            offsetX: Math.cos(patrolAngle) * patrolR,
+            offsetY: Math.sin(patrolAngle) * (patrolR * 0.72),
+            phase: (hashStringW65(uId) & 255) * 0.025,
+          });
+        }
+
+        if (buildings.length === 0 && units.length === 0) continue;
+
+        const computedAnchor =
+          Number.isFinite(explicitX) && Number.isFinite(explicitY)
+            ? {
+                tileX: clampW65(explicitX, 2, mapW - 2),
+                tileY: clampW65(explicitY, 2, mapH - 2),
+              }
+            : computeWave65MechClusterAnchor(
+                clusterId,
+                mechSeed,
+                distTiles,
+                mapW,
+                mapH,
+                colonyAnchor.x,
+                colonyAnchor.y,
+                clusters.length
+              );
+
+        clusters.push({
+          clusterId,
+          status,
+          tileX: computedAnchor.tileX,
+          tileY: computedAnchor.tileY,
+          hasProximityActivator: hasProx,
+          proximityRadiusTiles: proxRad,
+          hasCountdownActivator: hasCount,
+          countdownDaysRemaining: countDays,
+          buildings,
+          units,
+          phase: (hashStringW65(clusterId) & 255) * 0.025,
+          maxVisualRadiusTiles: Math.max(4.5, maxDefoliatorVisualTiles + 1.5),
+        });
+      }
+    }
+  }
+
+  // ── 2. Parse Imperial Nobles, Active Psycasters, Neural Heat Warnings & Thrones ──
+  const nobles: Wave65RoyaltyNobleOverlay[] = [];
+  const throneAnchors: Wave65ThroneMajestyAnchor[] = [];
+
+  if (royaltyObj) {
+    // 2a. Collect active psycast effects by casterId
+    const activeEffectByCaster = new Map<
+      string,
+      { psycastId: Wave65PsycastId; remainingSec: number; overload: boolean }
+    >();
+    const rawEffects = royaltyObj.activeEffects ?? royaltyObj.psycastEffects ?? royaltyObj.ef;
+    if (Array.isArray(rawEffects)) {
+      for (let ei = 0; ei < rawEffects.length; ei++) {
+        const efEntry = rawEffects[ei];
+        let casterId = '';
+        let psycastId: Wave65PsycastId | null = null;
+        let remSec = 0;
+        let overload = false;
+
+        if (Array.isArray(efEntry) && efEntry.length >= 4) {
+          casterId = String(efEntry[0] ?? '');
+          psycastId = normalizePsycastIdW65(efEntry[2]);
+          remSec = Math.max(0, finiteOr(Number(efEntry[3]), 0));
+          overload = Number(efEntry[6]) === 1;
+        } else if (efEntry && typeof efEntry === 'object') {
+          const eObj = efEntry as Record<string, unknown>;
+          casterId = String(eObj.casterId ?? eObj.colonistId ?? '');
+          psycastId = normalizePsycastIdW65(eObj.psycastId ?? eObj.id ?? eObj.type);
+          remSec =
+            eObj.remainingSeconds !== undefined
+              ? Math.max(0, finiteOr(Number(eObj.remainingSeconds), 0))
+              : 6;
+          overload = Boolean(eObj.overloadTriggered);
+        }
+
+        if (casterId && psycastId && remSec > 0) {
+          const prev = activeEffectByCaster.get(casterId);
+          if (!prev || remSec > prev.remainingSec) {
+            activeEffectByCaster.set(casterId, { psycastId, remainingSec: remSec, overload });
+          }
+        }
+      }
+    }
+
+    // 2b. Index live camp pawns by ID & name (read-only)
+    const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+    const pawnById = new Map<string, Pawn>();
+    const liveCampColonyPawns: Pawn[] = [];
+    for (let i = 0; i < pawns.length; i++) {
+      const p = pawns[i];
+      if (!p) continue;
+      pawnById.set(p.id, p);
+      if (!p.dead && p.faction === 'colony' && isAtCamp(p)) {
+        liveCampColonyPawns.push(p);
+      }
+    }
+    const matchedPawnIds = new Set<string>();
+
+    const rawColonists = royaltyObj.colonists ?? royaltyObj.nobles ?? royaltyObj.nb;
+    const seenNobleIds = new Set<string>();
+    let highestThroneRank = 0;
+    let bestThroneImpr = 0;
+    let anyRoyalBedFlag = false;
+    let anyThroneFlag = false;
+
+    const resolvePawnTileForNoble = (
+      cid: string,
+      cname: string,
+      explicitX: number,
+      explicitY: number,
+      slotIdx: number
+    ): { tileX: number; tileY: number } | null => {
+      const directPawn = pawnById.get(cid);
+      if (directPawn) {
+        if (directPawn.dead || !isAtCamp(directPawn)) return null;
+        matchedPawnIds.add(directPawn.id);
+        const a = pawnAnchor(state, directPawn);
+        if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+          return { tileX: a.x, tileY: a.y };
+        }
+      }
+      if (Number.isFinite(explicitX) && Number.isFinite(explicitY)) {
+        return {
+          tileX: clampW65(explicitX, 1, mapW - 1),
+          tileY: clampW65(explicitY, 1, mapH - 1),
+        };
+      }
+      if (cname) {
+        const lower = cname.toLowerCase();
+        const byName = liveCampColonyPawns.find(
+          (p) => !matchedPawnIds.has(p.id) && String(p.name ?? '').toLowerCase() === lower
+        );
+        if (byName) {
+          matchedPawnIds.add(byName.id);
+          const a = pawnAnchor(state, byName);
+          if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+            return { tileX: a.x, tileY: a.y };
+          }
+        }
+      }
+      const unmatched = liveCampColonyPawns.find((p) => !matchedPawnIds.has(p.id));
+      if (unmatched) {
+        matchedPawnIds.add(unmatched.id);
+        const a = pawnAnchor(state, unmatched);
+        if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+          return { tileX: a.x, tileY: a.y };
+        }
+      }
+      return {
+        tileX: clampW65(colonyAnchor.x + ((slotIdx % 3) - 1) * 1.3, 2, mapW - 2),
+        tileY: clampW65(colonyAnchor.y + Math.floor(slotIdx / 3) * 1.2, 2, mapH - 2),
+      };
+    };
+
+    if (Array.isArray(rawColonists)) {
+      for (let ni = 0; ni < rawColonists.length && nobles.length < 8; ni++) {
+        const nEntry = rawColonists[ni];
+        let cid = '';
+        let cname = '';
+        let rank: Wave65NobleRankId = 'none';
+        let rankIndex = 0;
+        let psylinkLevel = 0;
+        let focus: Wave65MeditationFocusType = 'natural';
+        let psyfocusPct = 0;
+        let neuralHeat = 0;
+        let explicitMaxHeat = 0;
+        let sensitivity = 1.0;
+        let comaDays = 0;
+        let heatstroke = false;
+        let hasThrone = false;
+        let hasRoyalBed = false;
+        let wearingCrown = false;
+        let wearingPrestigeArmor = false;
+        let throneImpr = 0;
+        let meditating = false;
+        let explicitX = Number.NaN;
+        let explicitY = Number.NaN;
+
+        if (Array.isArray(nEntry) && nEntry.length >= 14) {
+          cid = String(nEntry[0] ?? '');
+          if (!cid || seenNobleIds.has(cid)) continue;
+          cname = String(nEntry[1] ?? '');
+          const normRank = normalizeNobleRankW65(nEntry[2]);
+          rank = normRank.rank;
+          rankIndex = normRank.rankIndex;
+          psylinkLevel = clampW65(Math.floor(finiteOr(Number(nEntry[6]), 0)), 0, 6);
+          focus = normalizeMeditationFocusW65(nEntry[8]);
+          const rawPf = finiteOr(Number(nEntry[9]), 0);
+          psyfocusPct = rawPf > 0 && rawPf < 1 ? rawPf * 100 : clampW65(rawPf, 0, 100);
+          neuralHeat = Math.max(0, finiteOr(Number(nEntry[10]), 0));
+          sensitivity = clampW65(finiteOr(Number(nEntry[11]), 1.0), 0.5, 2.0);
+          comaDays = Math.max(0, Math.floor(finiteOr(Number(nEntry[12]), 0)));
+          const flags = Math.floor(finiteOr(Number(nEntry[13]), 0));
+          hasThrone = (flags & 1) !== 0;
+          hasRoyalBed = (flags & 2) !== 0;
+          wearingCrown = (flags & 4) !== 0;
+          wearingPrestigeArmor = (flags & 8) !== 0;
+          heatstroke = (flags & 16) !== 0;
+          throneImpr = clampW65(finiteOr(Number(nEntry[14] ?? 0), 0), 0, 100);
+        } else if (nEntry && typeof nEntry === 'object') {
+          const nObj = nEntry as Record<string, unknown>;
+          cid = String(nObj.id ?? nObj.colonistId ?? `noble-${ni}`);
+          if (!cid || seenNobleIds.has(cid)) continue;
+          cname = String(nObj.name ?? '');
+          const normRank = normalizeNobleRankW65(nObj.title ?? nObj.rank ?? nObj.rankIndex ?? 0);
+          rank = normRank.rank;
+          rankIndex = normRank.rankIndex;
+          psylinkLevel = clampW65(Math.floor(finiteOr(Number(nObj.psylinkLevel ?? 0), 0)), 0, 6);
+          focus = normalizeMeditationFocusW65(nObj.meditationFocus ?? 'natural');
+          const rawPf = finiteOr(Number(nObj.psyfocus ?? 0), 0);
+          psyfocusPct = rawPf > 0 && rawPf < 1 ? rawPf * 100 : clampW65(rawPf, 0, 100);
+          neuralHeat = Math.max(0, finiteOr(Number(nObj.neuralHeat ?? 0), 0));
+          explicitMaxHeat = Math.max(0, finiteOr(Number(nObj.maxNeuralHeat ?? 0), 0));
+          sensitivity = clampW65(finiteOr(Number(nObj.psychicSensitivity ?? 1.0), 1.0), 0.5, 2.0);
+          comaDays = Math.max(0, Math.floor(finiteOr(Number(nObj.psychicComaDays ?? 0), 0)));
+          heatstroke = Boolean(nObj.psychicHeatstrokeActive);
+          const court =
+            nObj.courtRooms && typeof nObj.courtRooms === 'object'
+              ? (nObj.courtRooms as Record<string, unknown>)
+              : null;
+          hasThrone = Boolean(court?.hasThrone ?? nObj.hasThrone);
+          hasRoyalBed = Boolean(court?.hasRoyalBed ?? nObj.hasRoyalBed);
+          throneImpr = clampW65(
+            finiteOr(Number(court?.throneRoomImpressiveness ?? nObj.throneRoomImpressiveness ?? 0), 0),
+            0,
+            100
+          );
+          wearingCrown = Boolean(nObj.wearingCrown);
+          wearingPrestigeArmor = Boolean(nObj.wearingPrestigeArmor);
+          meditating = Boolean(nObj.meditating);
+          if (typeof nObj.x === 'number' && Number.isFinite(nObj.x)) explicitX = nObj.x;
+          if (typeof nObj.y === 'number' && Number.isFinite(nObj.y)) explicitY = nObj.y;
+        } else {
+          continue;
+        }
+
+        const activeEff = activeEffectByCaster.get(cid) ?? null;
+        const computedMaxHeat =
+          explicitMaxHeat > 0
+            ? explicitMaxHeat
+            : computeMaxNeuralHeatW65(
+                Math.max(psylinkLevel, rankIndex > 0 ? rankIndex : 0),
+                sensitivity,
+                wearingCrown,
+                wearingPrestigeArmor
+              );
+        const neuralHeatRatio =
+          computedMaxHeat > 0
+            ? neuralHeat / computedMaxHeat
+            : neuralHeat > 0
+              ? 1.0
+              : 0;
+        const neuralHeatWarning = neuralHeatRatio >= 0.75 || comaDays > 0 || heatstroke;
+        const hasCrown = rankIndex > 0 || wearingCrown;
+        const hasPsycastRipple =
+          Boolean(activeEff) ||
+          (psylinkLevel > 0 && (meditating || psyfocusPct >= 20));
+
+        // Skip completely inactive commoners with no title, no psycast/meditation, no warning, no throne
+        if (!hasCrown && !hasPsycastRipple && !neuralHeatWarning && !hasThrone && !hasRoyalBed) {
+          continue;
+        }
+
+        seenNobleIds.add(cid);
+        if (hasThrone || hasRoyalBed) {
+          if (hasThrone) anyThroneFlag = true;
+          if (hasRoyalBed) anyRoyalBedFlag = true;
+          if (rankIndex > highestThroneRank) highestThroneRank = rankIndex;
+          if (throneImpr > bestThroneImpr) bestThroneImpr = throneImpr;
+        }
+
+        const pos = resolvePawnTileForNoble(cid, cname, explicitX, explicitY, nobles.length);
+        if (!pos) continue;
+
+        nobles.push({
+          colonistId: cid,
+          rank: rankIndex > 0 ? rank : wearingCrown ? 'yeoman' : 'none',
+          rankIndex: rankIndex > 0 ? rankIndex : wearingCrown ? 1 : 0,
+          psylinkLevel,
+          meditationFocus: focus,
+          psyfocusPct,
+          neuralHeat,
+          maxNeuralHeat: computedMaxHeat,
+          neuralHeatRatio,
+          psychicComaDays: comaDays,
+          psychicHeatstrokeActive: heatstroke,
+          neuralHeatWarning,
+          hasCrown,
+          hasThrone,
+          hasRoyalBed,
+          activePsycastId: activeEff?.psycastId ?? null,
+          activePsycastRemainingSec: activeEff?.remainingSec ?? 0,
+          hasPsycastRipple,
+          tileX: pos.tileX,
+          tileY: pos.tileY,
+          phase: (hashStringW65(cid) & 255) * 0.025,
+        });
+      }
+    }
+
+    // 2c. Also include active psycast casters if activeEffects references an unlisted colonist
+    for (const [casterId, eff] of activeEffectByCaster.entries()) {
+      if (seenNobleIds.has(casterId) || nobles.length >= 8) continue;
+      const pos = resolvePawnTileForNoble(casterId, '', Number.NaN, Number.NaN, nobles.length);
+      if (!pos) continue;
+      seenNobleIds.add(casterId);
+      nobles.push({
+        colonistId: casterId,
+        rank: 'none',
+        rankIndex: 0,
+        psylinkLevel: 1,
+        meditationFocus: 'natural',
+        psyfocusPct: 50,
+        neuralHeat: eff.overload ? 40 : 12,
+        maxNeuralHeat: 40,
+        neuralHeatRatio: eff.overload ? 1.0 : 0.3,
+        psychicComaDays: 0,
+        psychicHeatstrokeActive: eff.overload,
+        neuralHeatWarning: eff.overload,
+        hasCrown: false,
+        hasThrone: false,
+        hasRoyalBed: false,
+        activePsycastId: eff.psycastId,
+        activePsycastRemainingSec: eff.remainingSec,
+        hasPsycastRipple: true,
+        tileX: pos.tileX,
+        tileY: pos.tileY,
+        phase: (hashStringW65(casterId) & 255) * 0.025,
+      });
+    }
+
+    // 2d. Resolve Throne Room Majesty floor radiance anchors ONLY when active titled court exists
+    if (anyThroneFlag || anyRoyalBedFlag) {
+      const seenCoord = new Set<string>();
+      const pushAnchor = (
+        anchorId: string,
+        tx: number,
+        ty: number,
+        isRoyalBed: boolean
+      ) => {
+        if (throneAnchors.length >= 4) return;
+        const key = `${Math.round(tx)},${Math.round(ty)}`;
+        if (seenCoord.has(key)) return;
+        seenCoord.add(key);
+        throneAnchors.push({
+          anchorId,
+          tileX: clampW65(tx, 1, mapW - 1),
+          tileY: clampW65(ty, 1, mapH - 1),
+          rankIndex: Math.max(1, highestThroneRank),
+          isRoyalBed,
+          impressiveness: Math.max(40, bestThroneImpr),
+          phase: (hashStringW65(anchorId) & 255) * 0.025,
+        });
+      };
+
+      // Priority 1: Explicit throne / royal_bed tiles in state.tiles
+      const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+      const fallbackHallTiles: Array<{ x: number; y: number; isBed: boolean }> = [];
+      for (let ty = 0; ty < tiles.length; ty++) {
+        const row = tiles[ty];
+        if (!Array.isArray(row)) continue;
+        for (let tx = 0; tx < row.length; tx++) {
+          const stType = String(row[tx]?.structure?.type ?? '');
+          if (!stType) continue;
+          if (
+            stType === 'royal_bed' ||
+            stType === 'throne' ||
+            stType === 'grand_throne' ||
+            stType === 'meditation_throne'
+          ) {
+            pushAnchor(`tile_${stType}_${tx}_${ty}`, tx + 0.5, ty + 0.5, stType === 'royal_bed');
+          } else if (
+            fallbackHallTiles.length < 4 &&
+            (stType === 'bed' || stType === 'game_hall' || stType === 'hearth_cafe')
+          ) {
+            fallbackHallTiles.push({ x: tx + 0.5, y: ty + 0.5, isBed: stType === 'bed' });
+          }
+        }
+      }
+
+      // Priority 2: Wave 36 structuresTemp placements (`royal_bed` / `throne`)
+      const structTemp =
+        stateRec.livingExpansion?.structuresTemp ?? stateRec.structuresTemp;
+      const placements = Array.isArray(structTemp?.placements) ? structTemp.placements : [];
+      for (let i = 0; i < placements.length && throneAnchors.length < 4; i++) {
+        const pl = placements[i];
+        if (!pl) continue;
+        const pid = String(pl.id ?? '');
+        if (
+          (pid === 'royal_bed' ||
+            pid === 'throne' ||
+            pid === 'grand_throne' ||
+            pid === 'meditation_throne') &&
+          typeof pl.x === 'number' &&
+          Number.isFinite(pl.x) &&
+          typeof pl.y === 'number' &&
+          Number.isFinite(pl.y)
+        ) {
+          pushAnchor(`pl_${pid}_${pl.x}_${pl.y}`, pl.x + 0.5, pl.y + 0.5, pid === 'royal_bed');
+        }
+      }
+
+      // Priority 3: Graceful fallback to indoor bed / hall tile or highest-ranking noble court spot
+      if (throneAnchors.length === 0 && fallbackHallTiles.length > 0) {
+        const ft = fallbackHallTiles[0];
+        pushAnchor(`court_hall_${Math.round(ft.x)}_${Math.round(ft.y)}`, ft.x, ft.y, ft.isBed);
+      }
+      if (throneAnchors.length === 0 && nobles.length > 0) {
+        const leadNoble = nobles[0];
+        pushAnchor(
+          `court_noble_${leadNoble.colonistId}`,
+          leadNoble.tileX,
+          leadNoble.tileY,
+          anyRoyalBedFlag && !anyThroneFlag
+        );
+      }
+    }
+  }
+
+  // Strict zero-op exit when no active cluster, noble, psycaster, or throne exists
+  if (clusters.length === 0 && nobles.length === 0 && throneAnchors.length === 0) {
+    return null;
+  }
+
+  return {
+    clusters,
+    nobles,
+    throneAnchors,
+  };
+}
+
+/**
+ * Helper: deterministic jagged electric arc path between two local points
+ * (used for EMP-disabled amber shield arcs and cyan EMP-stun spark rings).
+ */
+function strokeDeterministicArcW65(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  seed: number,
+  timePhase: number,
+  amp: number,
+  segments = 4
+): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = Math.max(0.001, Math.hypot(dx, dy));
+  const nx = -dy / len;
+  const ny = dx / len;
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  for (let s = 1; s < segments; s++) {
+    const t = s / segments;
+    const jitter =
+      (hashUnitW65(seed, s, Math.floor(timePhase * 6) & 63) - 0.5) * 2 * amp +
+      Math.sin(timePhase * 9 + s * 2.1) * amp * 0.35;
+    ctx.lineTo(x0 + dx * t + nx * jitter, y0 + dy * t + ny * jitter);
+  }
+  ctx.lineTo(x1, y1);
+  ctx.stroke();
+}
+
+/**
+ * 1. Volumetric 2.5D Mechanoid Cluster Structure renderer covering all 6 authentic buildings:
+ *    - `auto_mortar`: dark-titanium turret base, shaded elevated barrel & glowing recoil flash
+ *    - `high_shield`: tall overhead translucent cyan `#38bdf8` hemisphere dome (or crackling amber EMP-disabled arcs)
+ *    - `low_shield`: ground-skimming translucent cyan `#38bdf8` perimeter hemisphere dome (or crackling amber EMP-disabled arcs)
+ *    - `psychic_suppressor`: dark obelisk + pulsing violet concentric drone rings
+ *    - `defoliator_ship`: crashed armored wedge hull + withered amber expanding dead-zone ring
+ *    - `toxic_spewer`: dual-vent furnace housing + rising layered olive smog plumes
+ */
+export function drawMechanoidClusterStructure25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave65ClusterStructureOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const bType = normalizeClusterBuildingTypeW65(opts?.type);
+  if (!bType) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW65(finiteOr(Number(opts.scale ?? 1), 1), 0.45, 2.5);
+  const empDisabledDays = Math.max(0, finiteOr(Number(opts.empDisabledDays ?? 0), 0));
+  const empDisabled = empDisabledDays > 0;
+  const shieldActive =
+    (bType === 'high_shield' || bType === 'low_shield') &&
+    !empDisabled &&
+    opts.shieldActive !== false;
+  const recoilActive = bType === 'auto_mortar' && !empDisabled && opts.recoilActive !== false;
+  const seed = hashStringW65(`${bType}:${Math.round(phase * 100)}`);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Ground contact shadow beneath every cluster structure
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.36)';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.2, bType === 'defoliator_ship' ? 16 : 11.5, 4.4, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (bType === 'auto_mortar') {
+    // Heavy dark-titanium octagonal armored turret base
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    for (let k = 0; k < 8; k++) {
+      const a = (k * Math.PI) / 4 + Math.PI / 8;
+      const vx = Math.cos(a) * 10.5;
+      const vy = Math.sin(a) * 6.8 + 1.5;
+      if (k === 0) ctx.moveTo(vx, vy);
+      else ctx.lineTo(vx, vy);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Twin hydraulic recoil shock-struts
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.moveTo(-6.2, 2.8);
+    ctx.lineTo(-2.5, -4.5);
+    ctx.moveTo(6.2, 2.8);
+    ctx.lineTo(2.5, -4.5);
+    ctx.stroke();
+
+    // Volumetric shaded Auto-Mortar elevated barrel with deterministic recoil travel
+    const recoilCycle = reducedMotion ? 0.35 : (((safeTime * 0.9 + phase) % 1) + 1) % 1;
+    const kick = recoilActive && recoilCycle < 0.25 ? (1 - recoilCycle / 0.25) * 2.4 : 0;
+
+    ctx.save();
+    ctx.translate(0, -2.2 + kick * 0.45);
+    ctx.rotate(-0.48);
+    if (!lowPerf) {
+      const barrelGrad = ctx.createLinearGradient(-4, -14, 4, -14);
+      barrelGrad.addColorStop(0, '#94a3b8');
+      barrelGrad.addColorStop(0.45, '#475569');
+      barrelGrad.addColorStop(1, '#0f172a');
+      ctx.fillStyle = barrelGrad;
+    } else {
+      ctx.fillStyle = '#475569';
+    }
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.roundRect(-3.6, -15.5, 7.2, 14.5, 1.8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Reinforced muzzle collar
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillRect(-4.3, -16.5, 8.6, 2.6);
+
+    // Glowing recoil muzzle flash when awakened & not EMP-paused
+    if (recoilActive) {
+      const flashAlpha = reducedMotion
+        ? 0.85
+        : clampW65(0.45 + 0.55 * Math.abs(Math.sin(safeTime * 4.4 + phase)), 0.35, 1);
+      const flashR = 6.5 + (reducedMotion ? 1.2 : Math.sin(safeTime * 6.0 + phase) * 1.8);
+      ctx.globalAlpha = flashAlpha;
+      if (!lowPerf) {
+        const flashGrad = ctx.createRadialGradient(0, -18.5, 0.8, 0, -18.5, flashR * 1.5);
+        flashGrad.addColorStop(0, '#fef08a');
+        flashGrad.addColorStop(0.42, '#fb923c');
+        flashGrad.addColorStop(1, 'rgba(249, 115, 22, 0)');
+        ctx.fillStyle = flashGrad;
+        ctx.beginPath();
+        ctx.arc(0, -18.5, flashR * 1.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#fb923c';
+      ctx.beginPath();
+      ctx.arc(0, -18.5, flashR * 0.65, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fef08a';
+      ctx.beginPath();
+      ctx.arc(0, -18.5, flashR * 0.32, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+
+    // Crackling amber EMP pause sparks across breech when EMP-disabled
+    if (empDisabled) {
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.25;
+      strokeDeterministicArcW65(ctx, -8, -4, 8, -9, seed, safeTime, 3.2, 4);
+      ctx.strokeStyle = '#fde68a';
+      ctx.lineWidth = 0.85;
+      strokeDeterministicArcW65(ctx, -6, 2, 7, -3, seed ^ 17, safeTime + 0.4, 2.4, 3);
+    }
+  } else if (bType === 'high_shield' || bType === 'low_shield') {
+    const isHigh = bType === 'high_shield';
+    const domeRx = isHigh ? 28 : 21;
+    const domeRy = isHigh ? 24 : 14.5;
+    const baseRy = isHigh ? 9.2 : 7.0;
+
+    // Dark-titanium shield projector pedestal
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.ellipse(0, 3.5, 7.8, 3.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.moveTo(-4.8, 2.6);
+    ctx.lineTo(-2.6, isHigh ? -11.5 : -7.8);
+    ctx.lineTo(2.6, isHigh ? -11.5 : -7.8);
+    ctx.lineTo(4.8, 2.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Emitter capacitor crown
+    ctx.fillStyle = empDisabled ? '#f59e0b' : shieldActive ? '#38bdf8' : '#64748b';
+    ctx.beginPath();
+    ctx.arc(0, isHigh ? -12.4 : -8.5, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (empDisabled) {
+      // EMP-Disabled state: collapsed shield with crackling amber EMP arcs & broken dashed amber ring
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.58)';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.ellipse(0, 3.2, domeRx * 0.85, baseRy * 0.85, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const arcCount = lowPerf ? 3 : 5;
+      for (let a = 0; a < arcCount; a++) {
+        const ang = (a * Math.PI * 2) / arcCount + (reducedMotion ? 0.3 : safeTime * 1.4);
+        const sx = Math.cos(ang) * 4.5;
+        const sy = (isHigh ? -11 : -7.5) + Math.sin(ang) * 2.4;
+        const ex = Math.cos(ang + 0.45) * (domeRx * 0.72);
+        const ey = 2.5 - Math.abs(Math.sin(ang)) * (domeRy * 0.45);
+        ctx.strokeStyle = a % 2 === 0 ? '#f59e0b' : '#fbbf24';
+        ctx.lineWidth = a % 2 === 0 ? 1.55 : 1.1;
+        strokeDeterministicArcW65(ctx, sx, sy, ex, ey, seed + a * 31, safeTime, 4.2, 4);
+      }
+
+      // Bright amber overload glint sparks
+      ctx.fillStyle = '#fde68a';
+      for (let sp = 0; sp < (lowPerf ? 2 : 4); sp++) {
+        const sa = sp * 1.7 + (reducedMotion ? 0 : safeTime * 2.8);
+        ctx.beginPath();
+        ctx.arc(Math.cos(sa) * 11, -5 + Math.sin(sa) * 5, 1.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (shieldActive) {
+      // Active Translucent Cyan `#38bdf8` High/Low Bullet Shield Hemisphere Dome
+      const pulse = reducedMotion ? 1.0 : 0.94 + 0.06 * Math.sin(safeTime * 3.1 + phase);
+      const rx = domeRx * pulse;
+      const ry = domeRy * pulse;
+
+      // Ground contact refraction ring
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = isHigh ? 1.65 : 1.45;
+      ctx.globalAlpha = 0.78;
+      ctx.beginPath();
+      ctx.ellipse(0, 3.2, rx, baseRy, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      // Translucent cyan hemisphere dome body
+      ctx.beginPath();
+      ctx.ellipse(0, 3.2, rx, ry, 0, Math.PI, 0, false);
+      ctx.ellipse(0, 3.2, rx, baseRy, 0, 0, Math.PI, false);
+      ctx.closePath();
+
+      if (!lowPerf) {
+        const domeGrad = ctx.createRadialGradient(-rx * 0.25, -ry * 0.48, 2.5, 0, 2, rx * 1.08);
+        domeGrad.addColorStop(0, 'rgba(186, 230, 253, 0.36)');
+        domeGrad.addColorStop(0.55, 'rgba(56, 189, 248, 0.22)');
+        domeGrad.addColorStop(1, 'rgba(14, 165, 233, 0.09)');
+        ctx.fillStyle = domeGrad;
+      } else {
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+      }
+      ctx.fill();
+
+      // Crisp `#38bdf8` outer hemisphere contour
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = isHigh ? 1.8 : 1.5;
+      ctx.beginPath();
+      ctx.ellipse(0, 3.2, rx, ry, 0, Math.PI, 0, false);
+      ctx.stroke();
+
+      // Meridian lattice ribs & specular dome highlight (distinguishes high vs low shield)
+      ctx.strokeStyle = '#7dd3fc';
+      ctx.lineWidth = 0.9;
+      ctx.globalAlpha = 0.56;
+      ctx.beginPath();
+      ctx.ellipse(0, 3.2, rx * 0.48, ry, 0, Math.PI, 0, false);
+      ctx.stroke();
+      if (isHigh) {
+        // High-shield upper orbital interception latitude band
+        ctx.beginPath();
+        ctx.ellipse(0, -ry * 0.38, rx * 0.78, baseRy * 0.52, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        // Low-shield perimeter gunfire deflection band
+        ctx.beginPath();
+        ctx.ellipse(0, -1.5, rx * 0.94, baseRy * 0.78, 0, Math.PI, 0, false);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+
+      // Specular crescent highlight (Suite 203 & Wave 21 frost-hex safe `#bae6fd`)
+      ctx.strokeStyle = '#bae6fd';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.ellipse(-rx * 0.15, 1.5, rx * 0.62, ry * 0.72, 0, Math.PI * 1.18, Math.PI * 1.52, false);
+      ctx.stroke();
+    } else {
+      // Depleted (0 HP) non-EMP shield emitter standby ring
+      ctx.strokeStyle = '#475569';
+      ctx.lineWidth = 1.0;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.ellipse(0, 3.2, domeRx * 0.65, baseRy * 0.65, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  } else if (bType === 'psychic_suppressor') {
+    // Pulsing violet concentric drone rings radiating outward
+    const ringCount = lowPerf ? 2 : 3;
+    for (let r = 0; r < ringCount; r++) {
+      const frac = reducedMotion
+        ? 0.28 + r * (0.68 / ringCount)
+        : (((safeTime * 0.42 + phase * 0.2 + r / ringCount) % 1) + 1) % 1;
+      const rx = 11 + frac * 25;
+      const ry = 4.6 + frac * 11;
+      const alpha = clampW65((1 - frac) * 0.78 + 0.12, 0.1, 0.86);
+      ctx.globalAlpha = alpha;
+      ctx.strokeStyle = r % 2 === 0 ? '#a855f7' : '#c084fc';
+      ctx.lineWidth = 1.65 - frac * 0.75;
+      ctx.beginPath();
+      ctx.ellipse(0, 2.2, rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // Volumetric violet field haze (0 gradients in lowPerf)
+    if (!lowPerf) {
+      const psyGrad = ctx.createRadialGradient(0, -10, 1.5, 0, -10, 20);
+      psyGrad.addColorStop(0, 'rgba(192, 132, 252, 0.36)');
+      psyGrad.addColorStop(0.55, 'rgba(168, 85, 247, 0.16)');
+      psyGrad.addColorStop(1, 'rgba(168, 85, 247, 0)');
+      ctx.fillStyle = psyGrad;
+      ctx.beginPath();
+      ctx.arc(0, -10, 20, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Dark obsidian-titanium obelisk pylon (safe indigo-900 `#312e81`)
+    ctx.fillStyle = '#1e293b';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(-6.5, 4.5);
+    ctx.lineTo(-4.2, -16.5);
+    ctx.lineTo(0, -21.5);
+    ctx.lineTo(4.2, -16.5);
+    ctx.lineTo(6.5, 4.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Inner violet resonator core crystal
+    const corePulse = reducedMotion ? 1.0 : 0.86 + 0.14 * Math.sin(safeTime * 4.2 + phase);
+    ctx.fillStyle = '#312e81';
+    ctx.fillRect(-2.4, -14.5, 4.8, 12.5);
+    ctx.fillStyle = '#a855f7';
+    ctx.beginPath();
+    ctx.ellipse(0, -10.2, 2.8 * corePulse, 5.2 * corePulse, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e9d5ff';
+    ctx.beginPath();
+    ctx.arc(0, -10.8, 1.45 * corePulse, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (bType === 'defoliator_ship') {
+    const defolTiles = clampW65(finiteOr(Number(opts.defoliatorRadiusTiles ?? 4), 4), 2, 30);
+    const deadRx = clampW65(22 + defolTiles * 2.2, 22, 62);
+    const deadRy = deadRx * 0.44;
+    const expandPulse = reducedMotion ? 1.0 : 0.96 + 0.04 * Math.sin(safeTime * 2.1 + phase);
+
+    // Withered amber expanding dead-zone ring
+    if (!lowPerf) {
+      const deadGrad = ctx.createRadialGradient(0, 2, 5, 0, 2, deadRx * expandPulse);
+      deadGrad.addColorStop(0, 'rgba(180, 83, 9, 0.24)');
+      deadGrad.addColorStop(0.7, 'rgba(217, 119, 6, 0.13)');
+      deadGrad.addColorStop(1, 'rgba(217, 119, 6, 0)');
+      ctx.fillStyle = deadGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 2, deadRx * expandPulse, deadRy * expandPulse, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.65;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    ctx.ellipse(0, 2, deadRx * expandPulse, deadRy * expandPulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 0.95;
+    ctx.globalAlpha = 0.72;
+    ctx.beginPath();
+    ctx.ellipse(0, 2, deadRx * 0.68, deadRy * 0.68, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // Crashed armored Defoliator Ship hull wedge embedded in crater
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#78350f';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(-14.5, 4.5);
+    ctx.lineTo(-9.5, -9.2);
+    ctx.lineTo(1.5, -13.5);
+    ctx.lineTo(13.5, -4.2);
+    ctx.lineTo(11.5, 5.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Upper metallic dorsal plate + withered amber reactor fissure
+    ctx.fillStyle = '#475569';
+    ctx.beginPath();
+    ctx.moveTo(-8.5, -7.5);
+    ctx.lineTo(1.2, -11.4);
+    ctx.lineTo(9.8, -3.5);
+    ctx.lineTo(-2.5, -1.5);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.ellipse(0.5, -4.2, 4.2, 1.8, -0.22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fcd34d';
+    ctx.beginPath();
+    ctx.arc(0.5, -4.2, 1.4, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // toxic_spewer: industrial dual-vent housing + rising olive smog plumes
+    ctx.strokeStyle = '#3f6212';
+    ctx.lineWidth = 1.15;
+    ctx.globalAlpha = 0.65;
+    ctx.beginPath();
+    ctx.ellipse(0, 4.2, 15.5, 6.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // Squat armored furnace chassis
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#365314';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.roundRect(-9.5, -7.5, 19, 12.2, 2.5);
+    ctx.fill();
+    ctx.stroke();
+
+    // Twin exhaust smokestacks
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-7.2, -13.5, 4.4, 6.5);
+    ctx.fillRect(2.8, -14.8, 4.4, 7.8);
+
+    // Acid-olive furnace vent slits
+    ctx.fillStyle = '#84cc16';
+    ctx.fillRect(-6.5, -3.2, 13, 2.2);
+    ctx.fillStyle = '#a3e635';
+    ctx.fillRect(-4.2, -2.8, 8.4, 1.2);
+
+    // Rising layered olive smog plumes
+    const puffCount = lowPerf ? 3 : 5;
+    for (let p = 0; p < puffCount; p++) {
+      const frac = reducedMotion
+        ? 0.14 + p * (0.72 / puffCount)
+        : (((safeTime * 0.34 + phase * 0.25 + p / puffCount) % 1) + 1) % 1;
+      const env = Math.sin(frac * Math.PI);
+      const side = p % 2 === 0 ? -5.0 : 5.0;
+      const px = side + frac * 7.5 + Math.sin(frac * Math.PI * 2 + phase + p) * 3.2;
+      const py = -14.5 - frac * 22;
+      const pr = 4.2 + frac * 7.2;
+
+      ctx.globalAlpha = clampW65(0.22 + env * 0.44, 0.12, 0.68);
+      if (!lowPerf) {
+        const smogGrad = ctx.createRadialGradient(px, py, 1, px, py, pr);
+        smogGrad.addColorStop(0, 'rgba(132, 204, 22, 0.48)');
+        smogGrad.addColorStop(0.55, 'rgba(101, 163, 13, 0.34)');
+        smogGrad.addColorStop(1, 'rgba(77, 124, 15, 0)');
+        ctx.fillStyle = smogGrad;
+        ctx.beginPath();
+        ctx.arc(px, py, pr, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = p % 2 === 0 ? '#65a30d' : '#4d7c0f';
+        ctx.beginPath();
+        ctx.ellipse(px, py, pr * 0.85, pr * 0.62, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 2. Distinct Shaded 2.5D Silhouettes for all 4 Authentic Mechanoid Combat Units:
+ *    - `pikeman`: quadruped spider artillery walker + long forward needle gun barrel
+ *    - `scyther`: sleek upright predatory biped + twin curved razor forearm blades
+ *    - `lancer`: tall slender humanoid sniper frame + cyan cyclops lens + long charge lance
+ *    - `centipede_blaster`: heavy 4-segment armored juggernaut + heavy charge blaster cannon
+ *    Plus translucent cyan `#38bdf8` EMP-stun spark ring & crackling arcs when stunned!
+ */
+export function drawMechanoidUnit25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave65MechanoidUnitOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const uType = normalizeMechUnitTypeW65(opts?.type);
+  if (!uType) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW65(finiteOr(Number(opts.scale ?? 1), 1), 0.45, 2.5);
+  const facing: 1 | -1 = opts.facing === -1 ? -1 : 1;
+  const empStunDays = Math.max(0, finiteOr(Number(opts.empStunDays ?? 0), 0));
+  const isStunned = Boolean(opts.isStunned) || empStunDays > 0;
+  const isEmpAdapted = Boolean(opts.isEmpAdapted) && !isStunned;
+  const idleBob = reducedMotion ? 0 : Math.sin(safeTime * (isStunned ? 9.5 : 2.6) + phase) * (isStunned ? 0.55 : 0.85);
+  const seed = hashStringW65(`${uType}:${Math.round(phase * 100)}`);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Contact shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(
+    0,
+    5.8,
+    uType === 'centipede_blaster' ? 14.5 : uType === 'pikeman' ? 9.5 : 7.5,
+    uType === 'centipede_blaster' ? 4.8 : 3.1,
+    0,
+    0,
+    Math.PI * 2
+  );
+  ctx.fill();
+
+  ctx.save();
+  ctx.scale(facing, 1);
+  ctx.translate(0, idleBob);
+
+  if (uType === 'pikeman') {
+    // Quadruped spider legs (4 articulated dark-titanium limbs)
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.6;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(-4, 0.5);
+    ctx.lineTo(-9.5, -1.5);
+    ctx.lineTo(-10.8, 5.2);
+    ctx.moveTo(-1, 1.5);
+    ctx.lineTo(-4.8, 5.6);
+    ctx.moveTo(3, 1.2);
+    ctx.lineTo(7.5, 5.4);
+    ctx.moveTo(4.2, -0.5);
+    ctx.lineTo(9.8, -1.2);
+    ctx.lineTo(10.6, 4.8);
+    ctx.stroke();
+
+    // Ovoid ceramic-steel artillery carapace
+    if (!lowPerf) {
+      const shellGrad = ctx.createLinearGradient(-7, -8, 7, 3);
+      shellGrad.addColorStop(0, '#e2e8f0');
+      shellGrad.addColorStop(0.55, '#94a3b8');
+      shellGrad.addColorStop(1, '#334155');
+      ctx.fillStyle = shellGrad;
+    } else {
+      ctx.fillStyle = '#94a3b8';
+    }
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.ellipse(-1.2, -2.8, 6.8, 4.4, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Long forward needle gun barrel + targeting optic
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(3.2, -4.6, 11.8, 2.2);
+    ctx.fillStyle = '#64748b';
+    ctx.fillRect(3.2, -4.6, 6.0, 0.9);
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(3.5, -5.2, 1.25, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (uType === 'scyther') {
+    // Sleek bipedal predatory legs
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-2.4, -1.5);
+    ctx.lineTo(-4.2, 5.4);
+    ctx.moveTo(2.4, -1.5);
+    ctx.lineTo(4.2, 5.4);
+    ctx.stroke();
+
+    // Narrow predatory torso + white-ceramic shoulder carapace
+    if (!lowPerf) {
+      const torsoGrad = ctx.createLinearGradient(-5, -13, 5, 0);
+      torsoGrad.addColorStop(0, '#f1f5f9');
+      torsoGrad.addColorStop(0.55, '#cbd5e1');
+      torsoGrad.addColorStop(1, '#475569');
+      ctx.fillStyle = torsoGrad;
+    } else {
+      ctx.fillStyle = '#cbd5e1';
+    }
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.moveTo(-5.6, -10.5);
+    ctx.lineTo(5.6, -10.5);
+    ctx.lineTo(3.2, -1.8);
+    ctx.lineTo(-3.2, -1.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // Angular head + glowing amber-orange hunter visor
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.moveTo(-3.2, -10.8);
+    ctx.lineTo(0, -15.2);
+    ctx.lineTo(3.2, -10.8);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#f97316';
+    ctx.fillRect(-2.1, -12.8, 4.2, 1.3);
+
+    // Twin curved razor scyther forearm blades
+    ctx.fillStyle = '#f8fafc';
+    ctx.strokeStyle = '#64748b';
+    ctx.lineWidth = 0.9;
+    // Left blade
+    ctx.beginPath();
+    ctx.moveTo(-5.2, -9.2);
+    ctx.quadraticCurveTo(-11.5, -5.5, -9.2, 2.2);
+    ctx.quadraticCurveTo(-7.2, -4.0, -3.8, -7.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // Right blade
+    ctx.beginPath();
+    ctx.moveTo(5.2, -9.2);
+    ctx.quadraticCurveTo(12.2, -5.0, 10.2, 2.8);
+    ctx.quadraticCurveTo(7.5, -3.8, 3.8, -7.2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else if (uType === 'lancer') {
+    // Tall slender sniper legs
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-2.0, -2.5);
+    ctx.lineTo(-3.0, 5.6);
+    ctx.moveTo(2.0, -2.5);
+    ctx.lineTo(3.0, 5.6);
+    ctx.stroke();
+
+    // Tall narrow humanoid chassis
+    if (!lowPerf) {
+      const lancerGrad = ctx.createLinearGradient(-4, -14, 4, -2);
+      lancerGrad.addColorStop(0, '#e2e8f0');
+      lancerGrad.addColorStop(0.55, '#94a3b8');
+      lancerGrad.addColorStop(1, '#334155');
+      ctx.fillStyle = lancerGrad;
+    } else {
+      ctx.fillStyle = '#94a3b8';
+    }
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.roundRect(-3.6, -12.6, 7.2, 10.4, 2.0);
+    ctx.fill();
+    ctx.stroke();
+
+    // Crested tall sniper helm + bright cyan cyclops lens
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.moveTo(-2.8, -12.4);
+    ctx.lineTo(-1.4, -18.2);
+    ctx.lineTo(1.4, -18.2);
+    ctx.lineTo(2.8, -12.4);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.arc(0.8, -15.0, 1.45, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Long diagonal Charge Lance rifle with glowing cyan charge coils
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2.3;
+    ctx.beginPath();
+    ctx.moveTo(-3.5, -6.5);
+    ctx.lineTo(14.5, -11.8);
+    ctx.stroke();
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(4.5, -8.8);
+    ctx.lineTo(12.2, -11.1);
+    ctx.stroke();
+  } else {
+    // centipede_blaster: heavy 4-segment armored juggernaut + charge blaster cannon
+    const segOffsets: ReadonlyArray<readonly [number, number, number]> = [
+      [-9.2, 0.2, 4.6],
+      [-4.2, -1.6, 5.4],
+      [1.2, -2.2, 5.8],
+      [6.6, -1.0, 5.2],
+    ];
+
+    // Dark mechanical underbelly legs
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.4;
+    for (let s = 0; s < segOffsets.length; s++) {
+      const [sx, sy] = segOffsets[s];
+      ctx.beginPath();
+      ctx.moveTo(sx - 1.5, sy + 2.5);
+      ctx.lineTo(sx - 2.6, 5.4);
+      ctx.moveTo(sx + 1.5, sy + 2.5);
+      ctx.lineTo(sx + 2.6, 5.4);
+      ctx.stroke();
+    }
+
+    // 4 overlapping armored ivory-titanium carapace plates
+    for (let s = 0; s < segOffsets.length; s++) {
+      const [sx, sy, sr] = segOffsets[s];
+      if (!lowPerf) {
+        const segGrad = ctx.createLinearGradient(sx, sy - sr, sx, sy + sr);
+        segGrad.addColorStop(0, '#f1f5f9');
+        segGrad.addColorStop(0.5, '#cbd5e1');
+        segGrad.addColorStop(1, '#475569');
+        ctx.fillStyle = segGrad;
+      } else {
+        ctx.fillStyle = s % 2 === 0 ? '#cbd5e1' : '#94a3b8';
+      }
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 0.95;
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, sr * 0.95, sr * 0.78, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Twin orange sensor optics on front head segment
+    ctx.fillStyle = '#f97316';
+    ctx.beginPath();
+    ctx.arc(8.5, -2.6, 1.25, 0, Math.PI * 2);
+    ctx.arc(9.8, -0.6, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Heavy front Charge Blaster cannon with warm muzzle glow
+    ctx.fillStyle = '#334155';
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.roundRect(8.5, -3.5, 9.2, 4.4, 1.2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fb923c';
+    ctx.beginPath();
+    ctx.arc(17.5, -1.3, 1.6, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore(); // undo facing + bob
+
+  // Cyan EMP-Stun Spark Ring when stunned
+  if (isStunned) {
+    const stunRx = uType === 'centipede_blaster' ? 16.5 : 12.2;
+    const stunRy = uType === 'centipede_blaster' ? 7.8 : 6.0;
+    const stunPulse = reducedMotion ? 1.0 : 0.9 + 0.1 * Math.sin(safeTime * 7.2 + phase);
+
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.ellipse(0, -1.8, stunRx * stunPulse, stunRy * stunPulse, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    const sparkCount = lowPerf ? 3 : 5;
+    for (let k = 0; k < sparkCount; k++) {
+      const a0 = (k * Math.PI * 2) / sparkCount + (reducedMotion ? 0.2 : safeTime * 2.5);
+      const a1 = a0 + 0.95;
+      ctx.strokeStyle = k % 2 === 0 ? '#22d3ee' : '#7dd3fc';
+      ctx.lineWidth = 1.15;
+      strokeDeterministicArcW65(
+        ctx,
+        Math.cos(a0) * stunRx * 0.88,
+        -1.8 + Math.sin(a0) * stunRy * 0.88,
+        Math.cos(a1) * stunRx * 0.95,
+        -1.8 + Math.sin(a1) * stunRy * 0.95,
+        seed + k * 41,
+        safeTime,
+        2.6,
+        3
+      );
+    }
+  } else if (isEmpAdapted) {
+    // Subtle grounded copper-amber EMP adaptation indicator arc
+    ctx.strokeStyle = 'rgba(217, 119, 6, 0.55)';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.ellipse(0, 4.8, 9.5, 3.6, 0, Math.PI * 0.15, Math.PI * 0.85);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 3. Complete 2.5D Mechanoid Cluster Encampment:
+ *    - Hexagonal dark-titanium drop platform with 2.5D extruded bevel skirt & thruster rivets
+ *    - Dormant vs Awakened perimeter beacon nodes + optional proximity sensor dashed ring
+ *    - All intact cluster structures (`auto_mortar`, `high_shield`, `low_shield`,
+ *      `psychic_suppressor`, `defoliator_ship`, `toxic_spewer`)
+ *    - All alive defending Mechanoid combat units (`pikeman`, `scyther`, `lancer`, `centipede_blaster`)
+ */
+export function drawMechanoidClusterEncampment25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  cluster: Wave65MechClusterOverlay,
+  opts: Wave65ClusterEncampmentOptions = {}
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !cluster) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const hexRx = 52;
+  const hexRy = 35;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // 3a. Optional Dormant Proximity Activator warning perimeter
+  if (cluster.status === 'dormant' && cluster.hasProximityActivator) {
+    const proxR = clampW65(cluster.proximityRadiusTiles * 5.2, 54, 78);
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.34)';
+    ctx.lineWidth = 1.15;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.ellipse(0, 4, proxR, proxR * 0.68, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 3b. Hexagonal Dark-Titanium Drop Platform (contact shadow + 2.5D extruded skirt + top deck)
+  const hexPts: Array<[number, number]> = [];
+  for (let i = 0; i < 6; i++) {
+    const a = (i * Math.PI) / 3;
+    hexPts.push([Math.cos(a) * hexRx, Math.sin(a) * hexRy]);
+  }
+
+  // Ground drop shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
+  ctx.beginPath();
+  for (let i = 0; i < 6; i++) {
+    const [px, py] = hexPts[i];
+    if (i === 0) ctx.moveTo(px + 2, py + 8.5);
+    else ctx.lineTo(px + 2, py + 8.5);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // Extruded 2.5D dark-titanium lower bevel skirt
+  ctx.fillStyle = '#0f172a';
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  for (let i = 0; i < 6; i++) {
+    const [px, py] = hexPts[i];
+    if (i === 0) ctx.moveTo(px, py + 5.5);
+    else ctx.lineTo(px, py + 5.5);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Top hexagonal dark-titanium deck face
+  if (!lowPerf) {
+    const deckGrad = ctx.createLinearGradient(-hexRx, -hexRy, hexRx, hexRy);
+    deckGrad.addColorStop(0, '#334155');
+    deckGrad.addColorStop(0.5, '#1e293b');
+    deckGrad.addColorStop(1, '#0f172a');
+    ctx.fillStyle = deckGrad;
+  } else {
+    ctx.fillStyle = '#293548';
+  }
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  for (let i = 0; i < 6; i++) {
+    const [px, py] = hexPts[i];
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner recessed hexagonal circuit deck & radial expansion seams
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  for (let i = 0; i < 6; i++) {
+    const [px, py] = hexPts[i];
+    if (i === 0) ctx.moveTo(px * 0.62, py * 0.62);
+    else ctx.lineTo(px * 0.62, py * 0.62);
+  }
+  ctx.closePath();
+  for (let i = 0; i < 6; i++) {
+    const [px, py] = hexPts[i];
+    ctx.moveTo(px * 0.62, py * 0.62);
+    ctx.lineTo(px * 0.96, py * 0.96);
+  }
+  ctx.stroke();
+
+  // 6 corner landing thruster anchor rivets & Dormant/Awakened status beacons
+  const beaconPulse = reducedMotion ? 0.9 : 0.55 + 0.45 * Math.sin(safeTime * 4.5 + cluster.phase);
+  for (let i = 0; i < 6; i++) {
+    const [px, py] = hexPts[i];
+    const rx = px * 0.86;
+    const ry = py * 0.86;
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(rx, ry, 2.7, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.globalAlpha = beaconPulse;
+    ctx.fillStyle = cluster.status === 'awakened' ? '#fb923c' : '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(rx, ry, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // 3c. Draw non-shield cluster buildings first, then mechanoids, then shield domes overtop
+  const shieldBuildings: Wave65ClusterBuildingOverlay[] = [];
+  for (let i = 0; i < cluster.buildings.length; i++) {
+    const b = cluster.buildings[i];
+    if (b.type === 'high_shield' || b.type === 'low_shield') {
+      shieldBuildings.push(b);
+      continue;
+    }
+    drawMechanoidClusterStructure25d(ctx, b.offsetX, b.offsetY, {
+      type: b.type,
+      shieldActive: b.shieldActive,
+      empDisabledDays: b.empDisabledDays,
+      recoilActive: b.recoilActive,
+      defoliatorRadiusTiles: b.defoliatorRadiusTiles,
+      hpRatio: b.hpRatio,
+      timeSec: safeTime,
+      phaseOffset: b.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 3d. Draw defending Mechanoid combat units around platform perimeter
+  for (let i = 0; i < cluster.units.length; i++) {
+    const u = cluster.units[i];
+    const patrolShift = reducedMotion ? 0 : Math.sin(safeTime * 1.1 + u.phase) * 2.4;
+    drawMechanoidUnit25d(ctx, u.offsetX + patrolShift, u.offsetY, {
+      type: u.type,
+      empStunDays: u.empStunDays,
+      isStunned: u.isStunned,
+      isEmpAdapted: u.isEmpAdapted,
+      hpRatio: u.hpRatio,
+      facing: u.offsetX >= 0 ? 1 : -1,
+      timeSec: safeTime,
+      phaseOffset: u.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 3e. Draw High / Low Bullet Shield emitters & translucent cyan hemisphere domes overtop
+  for (let i = 0; i < shieldBuildings.length; i++) {
+    const sb = shieldBuildings[i];
+    drawMechanoidClusterStructure25d(ctx, sb.offsetX, sb.offsetY, {
+      type: sb.type,
+      shieldActive: sb.shieldActive,
+      empDisabledDays: sb.empDisabledDays,
+      hpRatio: sb.hpRatio,
+      timeSec: safeTime,
+      phaseOffset: sb.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 4. Crisp Golden Imperial Crown / Circlet rendered above titled nobles (`Yeoman..Count`).
+ *    Scales width, height, spire count (1 -> 3 -> 5 -> 7), velvet sovereign cap, and imperial
+ *    gemstone accents monotonically with rank `1..6`.
+ */
+export function drawImperialNobleCrown25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave65ImperialCrownOptions
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const { rankIndex } = normalizeNobleRankW65(opts?.rank);
+  if (rankIndex <= 0) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW65(finiteOr(Number(opts.scale ?? 1), 1), 0.5, 2.5);
+  const floatY = reducedMotion ? 0 : Math.sin(safeTime * 2.4 + phase) * 0.85;
+  const glint = reducedMotion ? 0.95 : 0.78 + 0.22 * Math.sin(safeTime * 3.6 + phase);
+
+  // Rank-scaled crest dimensions (Yeoman=1 .. Count=6)
+  const halfW = 4.6 + rankIndex * 0.95;
+  const bandH = 2.1 + rankIndex * 0.28;
+  const spireH = 2.2 + rankIndex * 1.15;
+  const spireCount = rankIndex === 1 ? 1 : rankIndex <= 3 ? 3 : rankIndex <= 5 ? 5 : 7;
+
+  ctx.save();
+  ctx.translate(x, y + floatY);
+  ctx.scale(scale, scale);
+
+  // Soft imperial golden radiance halo for high nobles (Praetor/Baron/Count; 0 gradients in lowPerf)
+  if (rankIndex >= 4 && !lowPerf) {
+    const auraR = 8.5 + rankIndex * 1.6;
+    const auraGrad = ctx.createRadialGradient(0, -spireH * 0.4, 1, 0, -spireH * 0.4, auraR);
+    auraGrad.addColorStop(0, 'rgba(254, 240, 138, 0.42)');
+    auraGrad.addColorStop(0.55, 'rgba(251, 191, 36, 0.16)');
+    auraGrad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    ctx.fillStyle = auraGrad;
+    ctx.beginPath();
+    ctx.arc(0, -spireH * 0.4, auraR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Royal velvet inner sovereign cap for Baron (5) and Count (6)
+  if (rankIndex >= 5) {
+    ctx.fillStyle = '#881337';
+    ctx.beginPath();
+    ctx.ellipse(0, -bandH * 0.85, halfW * 0.72, spireH * 0.58, 0, Math.PI, 0, false);
+    ctx.fill();
+  }
+
+  // Sculpted golden crown / circlet body with rank-scaled spires
+  if (!lowPerf) {
+    const goldGrad = ctx.createLinearGradient(-halfW, -spireH, halfW, bandH);
+    goldGrad.addColorStop(0, '#fef08a');
+    goldGrad.addColorStop(0.42, '#fbbf24');
+    goldGrad.addColorStop(1, '#b45309');
+    ctx.fillStyle = goldGrad;
+  } else {
+    ctx.fillStyle = '#fbbf24';
+  }
+  ctx.strokeStyle = '#78350f';
+  ctx.lineWidth = 0.85;
+
+  ctx.beginPath();
+  ctx.moveTo(-halfW, 0);
+  ctx.lineTo(-halfW * 0.96, -bandH);
+  if (spireCount === 1) {
+    // Yeoman circlet with crisp central point
+    ctx.lineTo(-1.8, -bandH);
+    ctx.lineTo(0, -(bandH + spireH));
+    ctx.lineTo(1.8, -bandH);
+  } else {
+    const span = halfW * 1.92;
+    for (let s = 0; s < spireCount; s++) {
+      const frac = s / (spireCount - 1);
+      const sx = -halfW * 0.96 + frac * span;
+      const centerWeight = 1 - Math.abs(frac - 0.5) * 1.35;
+      const tipY = -(bandH + spireH * (0.58 + 0.48 * Math.max(0, centerWeight)));
+      ctx.lineTo(sx, tipY);
+      if (s < spireCount - 1) {
+        const nextFrac = (s + 1) / (spireCount - 1);
+        const midX = -halfW * 0.96 + ((frac + nextFrac) * 0.5) * span;
+        ctx.lineTo(midX, -bandH * 1.05);
+      }
+    }
+  }
+  ctx.lineTo(halfW * 0.96, -bandH);
+  ctx.lineTo(halfW, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Lower burnished gold filigree trim band
+  ctx.fillStyle = '#fde047';
+  ctx.fillRect(-halfW * 0.9, -bandH * 0.58, halfW * 1.8, Math.max(0.9, bandH * 0.34));
+
+  // Center crest jewel scaling with rank (Suite 203 hex-safe!)
+  const gemColor =
+    rankIndex === 1
+      ? '#fde047'
+      : rankIndex === 2
+        ? '#fb923c'
+        : rankIndex === 3
+          ? '#f43f5e'
+          : rankIndex === 4
+            ? '#a855f7'
+            : rankIndex === 5
+              ? '#34d399'
+              : '#fef08a';
+  ctx.fillStyle = gemColor;
+  ctx.beginPath();
+  ctx.arc(0, -bandH * 0.85, 1.05 + rankIndex * 0.14, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Additional flanking jewels & spire tip pearls for Praetor..Count
+  if (rankIndex >= 4) {
+    ctx.fillStyle = rankIndex === 6 ? '#c084fc' : '#fde047';
+    ctx.beginPath();
+    ctx.arc(-halfW * 0.48, -bandH * 0.78, 0.95, 0, Math.PI * 2);
+    ctx.arc(halfW * 0.48, -bandH * 0.78, 0.95, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Radiant imperial sunburst star perched above Count (rank 6)
+  if (rankIndex >= 6) {
+    const starY = -(bandH + spireH + 2.4);
+    ctx.globalAlpha = glint;
+    ctx.strokeStyle = '#fef08a';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(0, starY - 2.6);
+    ctx.lineTo(0, starY + 2.6);
+    ctx.moveTo(-2.6, starY);
+    ctx.lineTo(2.6, starY);
+    ctx.stroke();
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.arc(0, starY, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+/**
+ * 5. Subtle Gold Throne Room Majesty Floor Radiance rendered near royal beds / thrones.
+ */
+export function drawThroneRoomMajestyRadiance25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave65ThroneMajestyOptions = {}
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW65(finiteOr(Number(opts.scale ?? 1), 1), 0.5, 2.5);
+  const rankIndex = clampW65(Math.floor(finiteOr(Number(opts.rankIndex ?? 1), 1)), 1, 6);
+  const pulse = reducedMotion ? 1.0 : 0.92 + 0.08 * Math.sin(safeTime * 1.9 + phase);
+  const radRx = (17 + rankIndex * 2.2) * pulse;
+  const radRy = (11.5 + rankIndex * 1.4) * pulse;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Warm gold Majesty floor radiance glow
+  if (!lowPerf) {
+    const floorGrad = ctx.createRadialGradient(0, 0, 2.5, 0, 0, radRx);
+    floorGrad.addColorStop(0, 'rgba(254, 240, 138, 0.24)');
+    floorGrad.addColorStop(0.55, 'rgba(251, 191, 36, 0.14)');
+    floorGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = floorGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, radRx, radRy, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, radRx * 0.85, radRy * 0.85, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Delicate octagonal gilded filigree floor border
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.05;
+  ctx.globalAlpha = 0.58;
+  ctx.beginPath();
+  for (let k = 0; k < 8; k++) {
+    const a = (k * Math.PI) / 4 + Math.PI / 8;
+    const vx = Math.cos(a) * radRx * 0.86;
+    const vy = Math.sin(a) * radRy * 0.86;
+    if (k === 0) ctx.moveTo(vx, vy);
+    else ctx.lineTo(vx, vy);
+  }
+  ctx.closePath();
+  ctx.stroke();
+
+  // Inner subtle royal floor seal ellipse
+  ctx.strokeStyle = '#fde047';
+  ctx.lineWidth = 0.85;
+  ctx.globalAlpha = 0.42;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, radRx * 0.52, radRy * 0.52, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Gentle rising gold majesty light motes
+  const moteCount = lowPerf ? 2 : 4;
+  for (let m = 0; m < moteCount; m++) {
+    const frac = reducedMotion
+      ? 0.2 + m * (0.65 / moteCount)
+      : (((safeTime * 0.28 + phase * 0.2 + m / moteCount) % 1) + 1) % 1;
+    const ang = m * ((Math.PI * 2) / moteCount) + phase;
+    const mx = Math.cos(ang) * (radRx * 0.55);
+    const my = Math.sin(ang) * (radRy * 0.45) - frac * 11;
+    ctx.globalAlpha = clampW65(Math.sin(frac * Math.PI) * 0.72, 0.15, 0.75);
+    ctx.fillStyle = m % 2 === 0 ? '#fef08a' : '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(mx, my, 1.25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+}
+
+/**
+ * 6. Concentric Violet-Gold Psycast Ripple & Meditation Light Motes around active psycasters.
+ */
+export function drawPsycastRippleAndMotes25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave65PsycastRippleOptions = {}
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW65(finiteOr(Number(opts.scale ?? 1), 1), 0.5, 2.5);
+  const psylinkLevel = clampW65(Math.floor(finiteOr(Number(opts.psylinkLevel ?? 1), 1)), 1, 6);
+  const activeCast = normalizePsycastIdW65(opts.activePsycastId);
+  const ringCount = lowPerf ? 2 : activeCast ? 3 : 2;
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Volumetric violet-gold psychic ambient bloom (0 gradients in lowPerf)
+  if (!lowPerf) {
+    const auraR = 14 + psylinkLevel * 1.6 + (activeCast ? 4.5 : 0);
+    const psyGrad = ctx.createRadialGradient(0, -3, 1.5, 0, -3, auraR);
+    psyGrad.addColorStop(0, 'rgba(253, 230, 138, 0.24)');
+    psyGrad.addColorStop(0.55, 'rgba(168, 85, 247, 0.18)');
+    psyGrad.addColorStop(1, 'rgba(147, 51, 234, 0)');
+    ctx.fillStyle = psyGrad;
+    ctx.beginPath();
+    ctx.arc(0, -3, auraR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Concentric violet-gold Psycast Ripples
+  for (let r = 0; r < ringCount; r++) {
+    const frac = reducedMotion
+      ? 0.24 + r * (0.66 / ringCount)
+      : (((safeTime * (activeCast ? 0.65 : 0.38) + phase * 0.2 + r / ringCount) % 1) + 1) % 1;
+    const rx = 8.5 + frac * (13 + psylinkLevel * 1.2 + (activeCast ? 4 : 0));
+    const ry = 4.2 + frac * (6.2 + psylinkLevel * 0.5);
+    const alpha = clampW65((1 - frac) * 0.78 + 0.14, 0.14, 0.88);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle =
+      r % 2 === 0
+        ? activeCast === 'waterskip'
+          ? '#38bdf8'
+          : '#a855f7'
+        : '#fbbf24';
+    ctx.lineWidth = r % 2 === 0 ? 1.5 : 1.15;
+    ctx.beginPath();
+    ctx.ellipse(0, 3.2, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // Floating violet-and-gold meditation light motes orbiting & rising around psycaster
+  const moteCount = lowPerf ? 3 : 5;
+  for (let m = 0; m < moteCount; m++) {
+    const frac = reducedMotion
+      ? 0.15 + m * (0.72 / moteCount)
+      : (((safeTime * 0.35 + phase * 0.15 + m / moteCount) % 1) + 1) % 1;
+    const orbitAng = m * ((Math.PI * 2) / moteCount) + safeTime * 1.15 + phase;
+    const orbitR = 7.2 + (m % 2) * 3.8;
+    const mx = Math.cos(orbitAng) * orbitR;
+    const my = 3.5 - frac * 20.5 + Math.sin(orbitAng) * 2.1;
+    const mr = 1.25 + (m % 2) * 0.45;
+
+    ctx.globalAlpha = clampW65(0.28 + Math.sin(frac * Math.PI) * 0.68, 0.18, 0.94);
+    ctx.fillStyle = m % 2 === 0 ? '#c084fc' : '#fde68a';
+    ctx.beginPath();
+    ctx.arc(mx, my, mr, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#e9d5ff';
+    ctx.beginPath();
+    ctx.arc(mx - mr * 0.2, my - mr * 0.2, mr * 0.42, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+}
+
+/**
+ * 7. Pulsing Crimson Neural Heat Warning Ring rendered when Neural Heat >= 75% max
+ *    or when a colonist is incapacitated in Psychic Coma.
+ *    100% Suite 203 hex-safe crimson palette (`#f43f5e`, `#be123c`, `#fb7185`, `#991b1b`).
+ */
+export function drawNeuralHeatWarningRing25d(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  opts: Wave65NeuralHeatWarningOptions = {}
+): void {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+
+  const heatRatio = clampW65(finiteOr(Number(opts.neuralHeatRatio ?? 0), 0), 0, 2);
+  const comaDays = Math.max(0, Math.floor(finiteOr(Number(opts.psychicComaDays ?? 0), 0)));
+  const heatstroke = Boolean(opts.psychicHeatstrokeActive);
+  if (heatRatio < 0.75 && comaDays <= 0 && !heatstroke) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(Number(opts.timeSec ?? 0), 0);
+  const phase = finiteOr(Number(opts.phaseOffset ?? 0), 0);
+  const scale = clampW65(finiteOr(Number(opts.scale ?? 1), 1), 0.5, 2.5);
+  const inComa = comaDays > 0;
+  const pulse = reducedMotion ? 1.0 : 0.88 + 0.14 * Math.sin(safeTime * (inComa ? 3.4 : 6.2) + phase);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+
+  // Pulsing crimson entropy glow (Suite 203 safe `#f43f5e` / `#be123c`; 0 gradients in lowPerf)
+  if (!lowPerf) {
+    const glowGrad = ctx.createRadialGradient(0, -1, 2, 0, -1, 16.5 * pulse);
+    glowGrad.addColorStop(0, inComa ? 'rgba(153, 27, 27, 0.34)' : 'rgba(244, 63, 94, 0.28)');
+    glowGrad.addColorStop(0.6, 'rgba(190, 18, 60, 0.16)');
+    glowGrad.addColorStop(1, 'rgba(190, 18, 60, 0)');
+    ctx.fillStyle = glowGrad;
+    ctx.beginPath();
+    ctx.arc(0, -1, 16.5 * pulse, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Outer pulsing segmented crimson Neural Heat Warning ring
+  const ringRx = 13.8 * pulse;
+  const ringRy = 6.4 * pulse;
+  ctx.strokeStyle = inComa ? '#be123c' : '#f43f5e';
+  ctx.lineWidth = inComa ? 2.1 : 1.75;
+  ctx.setLineDash([5, 3]);
+  ctx.beginPath();
+  ctx.ellipse(0, 3.6, ringRx, ringRy, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Solid inner crimson heat-gauge arc proportional to Neural Heat ratio
+  const fillFrac = inComa ? 1 : clampW65(heatRatio, 0.75, 1);
+  ctx.strokeStyle = '#fb7185';
+  ctx.lineWidth = 1.45;
+  ctx.beginPath();
+  ctx.ellipse(
+    0,
+    3.6,
+    ringRx * 0.76,
+    ringRy * 0.76,
+    0,
+    -Math.PI * 0.5,
+    -Math.PI * 0.5 + Math.PI * 2 * fillFrac
+  );
+  ctx.stroke();
+
+  // Rising crimson psychic-entropy sparks
+  const sparkCount = lowPerf ? 2 : 4;
+  for (let s = 0; s < sparkCount; s++) {
+    const frac = reducedMotion
+      ? 0.2 + s * (0.65 / sparkCount)
+      : (((safeTime * 0.6 + phase * 0.2 + s / sparkCount) % 1) + 1) % 1;
+    const sx = (s - (sparkCount - 1) * 0.5) * 4.4 + Math.sin(frac * Math.PI * 2 + s) * 1.8;
+    const sy = 1.5 - frac * 17.5;
+    ctx.globalAlpha = clampW65(Math.sin(frac * Math.PI) * 0.9, 0.2, 0.92);
+    ctx.fillStyle = s % 2 === 0 ? '#fb7185' : '#f43f5e';
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // Overhead Psychic Coma breakdown crest when incapacitated in Psychic Coma
+  if (inComa) {
+    const cy = -14.8;
+    ctx.fillStyle = '#991b1b';
+    ctx.strokeStyle = '#fb7185';
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.arc(0, cy, 4.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fda4af';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(-2.1, cy - 2.1);
+    ctx.lineTo(2.1, cy + 2.1);
+    ctx.moveTo(2.1, cy - 2.1);
+    ctx.lineTo(-2.1, cy + 2.1);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function renderWave65MechClustersResolved(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  visual: Wave65MechRoyaltyVisualState,
+  cam: Wave50CameraCullBounds | Camera | null | undefined,
+  timeSec: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (visual.clusters.length === 0) return;
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  for (let i = 0; i < visual.clusters.length; i++) {
+    const cl = visual.clusters[i];
+    const margin = cl.maxVisualRadiusTiles;
+    if (
+      cl.tileX < view.minX - margin ||
+      cl.tileX > view.maxX + margin ||
+      cl.tileY < view.minY - margin ||
+      cl.tileY > view.maxY + margin
+    ) {
+      continue;
+    }
+    drawMechanoidClusterEncampment25d(
+      ctx,
+      cl.tileX * TILE_SIZE,
+      cl.tileY * TILE_SIZE,
+      cl,
+      {
+        timeSec: safeTime,
+        lowPerf,
+        reducedMotion,
+      }
+    );
+  }
+}
+
+function renderWave65RoyaltyResolved(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  visual: Wave65MechRoyaltyVisualState,
+  cam: Wave50CameraCullBounds | Camera | null | undefined,
+  timeSec: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (visual.throneAnchors.length === 0 && visual.nobles.length === 0) return;
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+  const margin = 2.4;
+
+  // 1. Subtle Gold Throne Room Majesty Floor Radiance near royal beds / thrones
+  for (let i = 0; i < visual.throneAnchors.length; i++) {
+    const th = visual.throneAnchors[i];
+    if (
+      th.tileX < view.minX - margin ||
+      th.tileX > view.maxX + margin ||
+      th.tileY < view.minY - margin ||
+      th.tileY > view.maxY + margin
+    ) {
+      continue;
+    }
+    drawThroneRoomMajestyRadiance25d(ctx, th.tileX * TILE_SIZE, th.tileY * TILE_SIZE, {
+      rankIndex: th.rankIndex,
+      impressiveness: th.impressiveness,
+      isRoyalBed: th.isRoyalBed,
+      timeSec: safeTime,
+      phaseOffset: th.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 2. Per-noble / psycaster FX: Psycast Ripples & Motes, Neural Heat Warning Rings, Imperial Crowns
+  for (let i = 0; i < visual.nobles.length; i++) {
+    const nb = visual.nobles[i];
+    if (
+      nb.tileX < view.minX - margin ||
+      nb.tileX > view.maxX + margin ||
+      nb.tileY < view.minY - margin ||
+      nb.tileY > view.maxY + margin
+    ) {
+      continue;
+    }
+    const px = nb.tileX * TILE_SIZE;
+    const py = nb.tileY * TILE_SIZE;
+
+    if (nb.hasPsycastRipple) {
+      drawPsycastRippleAndMotes25d(ctx, px, py, {
+        psylinkLevel: Math.max(1, nb.psylinkLevel),
+        psyfocusPct: nb.psyfocusPct,
+        activePsycastId: nb.activePsycastId,
+        meditationFocus: nb.meditationFocus,
+        timeSec: safeTime,
+        phaseOffset: nb.phase,
+        lowPerf,
+        reducedMotion,
+      });
+    }
+
+    if (nb.neuralHeatWarning) {
+      drawNeuralHeatWarningRing25d(ctx, px, py, {
+        neuralHeatRatio: nb.neuralHeatRatio,
+        psychicComaDays: nb.psychicComaDays,
+        psychicHeatstrokeActive: nb.psychicHeatstrokeActive,
+        timeSec: safeTime,
+        phaseOffset: nb.phase,
+        lowPerf,
+        reducedMotion,
+      });
+    }
+
+    if (nb.hasCrown && nb.rankIndex > 0) {
+      drawImperialNobleCrown25d(ctx, px, py - 16.5, {
+        rank: nb.rank,
+        timeSec: safeTime,
+        phaseOffset: nb.phase,
+        lowPerf,
+        reducedMotion,
+      });
+    }
+  }
+}
+
+/**
+ * Passive Wave 65 Track 4 Mechanoid Cluster Encampments renderer.
+ * STRICT ZERO-OP when no active (dormant/awakened) clusters exist: emits 0 canvas calls.
+ */
+export function drawWave65MechClustersFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = extractWave65MechRoyaltyVisualState(state);
+  if (!visual || visual.clusters.length === 0) return;
+  renderWave65MechClustersResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+}
+
+/**
+ * Passive Wave 65 Track 4 Imperial Royalty & Psycast FX renderer.
+ * STRICT ZERO-OP when no active nobles, psycasters, or thrones exist: emits 0 canvas calls.
+ */
+export function drawWave65RoyaltyPsycastFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = extractWave65MechRoyaltyVisualState(state);
+  if (!visual || (visual.nobles.length === 0 && visual.throneAnchors.length === 0)) return;
+  renderWave65RoyaltyResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+}
+
+/**
+ * Unified Wave 65 Track 4 live FX pass wired into `renderGame`.
+ * Parses visual state at most once per frame and exits immediately with strictly 0 canvas
+ * operations on Day-1 / inactive worlds.
+ */
+export function drawLiveWave65MechRoyaltyFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = extractWave65MechRoyaltyVisualState(state);
+  if (!visual) return;
+  renderWave65MechClustersResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+  renderWave65RoyaltyResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+}
+
 
 

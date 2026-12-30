@@ -333,6 +333,10 @@ import { runWave64MechanoidClustersCoreTests } from './wave64MechanoidClustersCo
 import { runWave64RoyaltyPsycastsCoreTests } from './wave64RoyaltyPsycastsCore.test';
 import { runWave64BiotechXenogeneticsCoreTests } from './wave64BiotechXenogeneticsCore.test';
 import { runWave64IdeologyPreceptsCoreTests } from './wave64IdeologyPreceptsCore.test';
+import { runWave65LiveMechRoyaltyBridgeTests } from './wave65LiveMechRoyaltyBridge.test';
+import { runWave65UiMechRoyaltyTests } from './wave65UiMechRoyalty.test';
+import { runWave65AutoLlmMechRoyaltyTests } from './wave65AutoLlmMechRoyalty.test';
+import { runWave65RendererMechRoyaltyFxTests } from './wave65RendererMechRoyaltyFx.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6254,6 +6258,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 381 (Wave 64 RimWorld Royalty Imperial Titles, Throne Rooms, 5 Meditation Focuses, Neural Heat/Psyfocus, 8 Tactical Psycasts & 3 Imperial Permits Core — Zero Arbitrage & <2.5KB Save)',fn:async()=>{const r=await runWave64RoyaltyPsycastsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 382 (Wave 64 RimWorld Biotech Xenogenetics, 12 Heritable Genes & Exact -5..+5 Metabolic Efficiency, Gene Extractor, Xenogerms, Mechanitor Bandwidth, 4 Combat Mechs & Toxic Wastepacks Core — <2.5KB Save)',fn:async()=>{const r=await runWave64BiotechXenogeneticsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 383 (Wave 64 RimWorld Deep Ideology Precepts, 8 Memes, 12 Precepts, Moral Guide Certainty Conversion, 5 Altar Rituals & 3 Sacred Relic Hunt Chains Core — Zero Arbitrage & <2.5KB Save)',fn:async()=>{const r=await runWave64IdeologyPreceptsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 384 (Wave 65 Live Mechanoid Clusters & Royalty Imperial Titles / 8 Tactical Psycasts / 3 Imperial Permits Bridge + <9.6KB Diet — 30Hz===60Hz & <115KB Save)',fn:async()=>{const r=await runWave65LiveMechRoyaltyBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 385 (Wave 65 Mobile Mechanoid Cluster Tactical Radar/Strike Deck in WorldModal & Imperial Title/Throne/8 Psycasts/3 Permits Deck in CharacterProfileModal — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave65UiMechRoyaltyTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 386 (Wave 65 Autopilot Mechanoid EMP/Assault/Salvage & Royalty Bestowing/Psycasts/Meditation + Leader LLM Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave65AutoLlmMechRoyaltyTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 387 (Wave 65 2.5D Volumetric Mechanoid Clusters, High/Low Bullet Shield Domes, Psychic Suppressor Waves, 4 Mech Silhouettes & Imperial Crown/Throne/Psycast FX in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave65RendererMechRoyaltyFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

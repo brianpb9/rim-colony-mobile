@@ -329,6 +329,41 @@ import {
   type WorldQuestType,
 } from '../systems/rimworldAgriTamingCaravans';
 import {
+  EMP_DELIVERY_CATALOG,
+  EMP_DELIVERY_MODES,
+  MAX_BUILDINGS_PER_CLUSTER,
+  MAX_MECH_CLUSTERS,
+  MAX_MECH_WRECKAGES,
+  MAX_UNITS_PER_CLUSTER,
+  computeColonyClusterEffects,
+  createMechanoidClustersState,
+  deserializeMechanoidClustersFromSave,
+  fireEmpStrikeOnCluster,
+  serializeMechanoidClustersForSave,
+  type EmpDeliveryMode,
+  type MechanoidCluster,
+  type MechanoidClustersState,
+} from '../systems/rimworldMechanoidClusters';
+import {
+  IMPERIAL_TITLE_CATALOG,
+  MAX_ROYALTY_COLONISTS,
+  PSYCAST_CATALOG,
+  PSYCAST_IDS,
+  SILVER_PER_HONOR,
+  awardImperialHonor,
+  castTacticalPsycast,
+  computeMaxNeuralHeat,
+  conductBestowingCeremony,
+  createRimworldRoyaltyPsycastsState,
+  deserializeRoyaltyPsycastsFromSave,
+  getNextImperialTitle,
+  registerRoyaltyColonist,
+  serializeRoyaltyPsycastsForSave,
+  type PsycastId,
+  type RimworldRoyaltyPsycastsState,
+  type RoyaltyColonistRecord,
+} from '../systems/rimworldRoyaltyPsycasts';
+import {
   DIPLOMATIC_ENVOY_MEAL_COST,
   DIPLOMATIC_ENVOY_SILVER_COST,
   FEDERATION_RESOURCE_IDS,
@@ -2427,6 +2462,32 @@ export interface DispatchQuestCaravanDirective {
   extraCargoKg?: number;
 }
 
+export const LEADER_EMP_STRIKE_MIN_DAY = 10;
+export const LEADER_EMP_SHELL_FABRICATE_STEEL = 15;
+export const LEADER_BESTOW_TITLE_MIN_DAY = 10;
+export const LEADER_CAST_PSYCAST_MIN_DAY = 10;
+export const WAVE65_COMPACT_MAX_BYTES = 850;
+
+export interface EmpStrikeMechClusterDirective {
+  clusterId?: string;
+  deliveryMode?: EmpDeliveryMode;
+}
+
+export interface BestowImperialTitleDirective {
+  colonistId?: string;
+  colonistName?: string;
+  mode?: 'ceremony' | 'tribute_silver';
+  silverTribute?: number;
+}
+
+export interface CastTacticalPsycastDirective {
+  colonistId?: string;
+  colonistName?: string;
+  psycastId?: PsycastId;
+  targetLabel?: string;
+  enforceHeatLimiter?: boolean;
+}
+
 export interface LeaderCivDirectives {
   district_focus?: DistrictFocus;
   quota_priority?: QuotaPriorityDirective;
@@ -2487,6 +2548,9 @@ export interface LeaderCivDirectives {
   quarantine_crop_blight?: boolean | CropId | QuarantineCropBlightDirective;
   train_colony_animal?: boolean | AnimalTrainingSkill | AnimalSpeciesId | TrainColonyAnimalDirective;
   dispatch_quest_caravan?: boolean | WorldQuestType | DispatchQuestCaravanDirective;
+  emp_strike_mech_cluster?: boolean | EmpDeliveryMode | EmpStrikeMechClusterDirective;
+  bestow_imperial_title?: boolean | 'ceremony' | 'tribute_silver' | BestowImperialTitleDirective;
+  cast_tactical_psycast?: boolean | PsycastId | CastTacticalPsycastDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2712,6 +2776,7 @@ export interface CivilizationContext {
   festival?: CivTownFestivalSnapshot;
   medMood?: CivMedMoodSnapshot;
   agriCaravan?: CivAgriCaravanSnapshot;
+  mechRoyalty?: CivMechRoyaltySnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2769,6 +2834,17 @@ export interface CivAgriCaravanSnapshot {
   bonded: number;
   caravans: number;
   quests: number;
+}
+
+export interface CivMechRoyaltySnapshot {
+  clusters: number;
+  shields: number;
+  mortars: number;
+  mechs: number;
+  wreckage: number;
+  nobles: number;
+  readyBestow: number;
+  avgFocus: number;
 }
 
 export interface CivFrontierTransportSnapshot {
@@ -2864,6 +2940,9 @@ export interface ActiveCivDirectivesView {
   lastCropBlightQuarantineOutcome?: string;
   lastAnimalTrainingOutcome?: string;
   lastQuestCaravanOutcome?: string;
+  lastEmpStrikeOutcome?: string;
+  lastImperialTitleOutcome?: string;
+  lastTacticalPsycastOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -2931,6 +3010,9 @@ type StoredCivDirector = {
   lastCropBlightQuarantineOutcome?: string;
   lastAnimalTrainingOutcome?: string;
   lastQuestCaravanOutcome?: string;
+  lastEmpStrikeOutcome?: string;
+  lastImperialTitleOutcome?: string;
+  lastTacticalPsycastOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -5168,6 +5250,446 @@ function readWave63AgriCaravanTelemetryReadOnly(s: GameState): CivAgriCaravanSna
   };
 }
 
+// ── Wave 65 Track 3: Mechanoid Clusters & Royalty Psycasts Read-Only Decoders, <=850 B Persistence & Telemetry ──
+
+type AdviserWave65BridgeMeta = {
+  ld?: number;
+  hd?: number;
+  sd?: number;
+  ls?: number;
+  cd?: number;
+};
+
+function isValidEmpDeliveryMode(value: unknown): value is EmpDeliveryMode {
+  return typeof value === 'string' && (EMP_DELIVERY_MODES as readonly string[]).includes(value);
+}
+
+function isValidPsycastId(value: unknown): value is PsycastId {
+  return typeof value === 'string' && (PSYCAST_IDS as readonly string[]).includes(value);
+}
+
+function extractAdviserWave65BridgeMeta(obj: Record<string, unknown>): AdviserWave65BridgeMeta {
+  const meta: AdviserWave65BridgeMeta = {};
+  if (typeof obj.ld === 'number' && Number.isFinite(obj.ld)) meta.ld = Math.floor(obj.ld);
+  if (typeof obj.hd === 'number' && Number.isFinite(obj.hd)) meta.hd = Math.floor(obj.hd);
+  if (typeof obj.sd === 'number' && Number.isFinite(obj.sd)) meta.sd = Math.floor(obj.sd);
+  if (typeof obj.ls === 'number' && Number.isFinite(obj.ls)) meta.ls = Math.floor(obj.ls);
+  if (typeof obj.cd === 'number' && Number.isFinite(obj.cd)) meta.cd = Math.floor(obj.cd);
+  return meta;
+}
+
+function attachAdviserWave65BridgeMeta(
+  payload: Record<string, unknown>,
+  meta?: AdviserWave65BridgeMeta,
+): void {
+  if (!meta) return;
+  if (meta.ld !== undefined) payload.ld = meta.ld;
+  if (meta.hd !== undefined) payload.hd = meta.hd;
+  if (meta.sd !== undefined) payload.sd = meta.sd;
+  if (meta.ls !== undefined) payload.ls = meta.ls;
+  if (meta.cd !== undefined) payload.cd = meta.cd;
+}
+
+/** Pure read-only decoder for `livingExpansion.mechClusters` (zero mutation, safe for Suite 108). */
+function readWave65MechClustersReadOnly(s: GameState): {
+  state: MechanoidClustersState;
+  persisted: boolean;
+  bridgeMeta: AdviserWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6401));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.mechClusters;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeMechanoidClustersFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAdviserWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeMechanoidClustersFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.cl) || Array.isArray(obj.wk) || typeof obj.v === 'number')) {
+      return {
+        state: deserializeMechanoidClustersFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.clusters)) {
+      const base = createMechanoidClustersState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: MechanoidClustersState = {
+        ...base,
+        ...(obj as Partial<MechanoidClustersState>),
+        stockpile:
+          obj.stockpile && typeof obj.stockpile === 'object'
+            ? { ...base.stockpile, ...(obj.stockpile as Partial<MechanoidClustersState['stockpile']>) }
+            : base.stockpile,
+        clusters: (obj.clusters as MechanoidClustersState['clusters']).map(c => ({
+          ...c,
+          buildings: Array.isArray(c.buildings) ? c.buildings.map(b => ({ ...b })) : [],
+          units: Array.isArray(c.units) ? c.units.map(u => ({ ...u })) : [],
+        })),
+        wreckages: Array.isArray(obj.wreckages)
+          ? (obj.wreckages as MechanoidClustersState['wreckages']).map(w => ({ ...w }))
+          : [],
+        recentInjuries: Array.isArray(obj.recentInjuries)
+          ? (obj.recentInjuries as MechanoidClustersState['recentInjuries']).map(inj => ({ ...inj }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as MechanoidClustersState['chronicle']).map(e => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeMechanoidClustersFromSave(serializeMechanoidClustersForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createMechanoidClustersState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 850 B` UTF-8) under `livingExpansion.mechClusters`, preserving full 32-char IDs and bridge metadata. */
+function persistWave65MechClustersCompact(
+  s: GameState,
+  nextSt: MechanoidClustersState,
+  bridgeMeta?: AdviserWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(serializeMechanoidClustersForSave(nextSt)) as Record<string, unknown>;
+  attachAdviserWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  if (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk)) {
+    payloadObj.wk = (payloadObj.wk as Array<unknown[]>).filter(w => !Array.isArray(w) || Number(w[5]) === 0);
+    bytes = measure();
+  }
+  if (bytes > WAVE65_COMPACT_MAX_BYTES) {
+    if (Array.isArray(payloadObj.cl)) {
+      for (const row of payloadObj.cl as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 12);
+      }
+    }
+    if (Array.isArray(payloadObj.in)) {
+      for (const row of payloadObj.in as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    bytes = measure();
+  }
+  if (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl)) {
+    payloadObj.cl = (payloadObj.cl as Array<unknown[]>).filter(c => !Array.isArray(c) || Number(c[2]) !== 2);
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.in) && payloadObj.in.length > 2) {
+    payloadObj.in.shift();
+    bytes = measure();
+  }
+  if (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl)) {
+    for (const c of payloadObj.cl as Array<unknown[]>) {
+      if (!Array.isArray(c)) continue;
+      if (Array.isArray(c[10])) {
+        c[10] = (c[10] as Array<unknown[]>).filter(b => !Array.isArray(b) || Number(b[2]) > 0);
+      }
+      if (Array.isArray(c[11])) {
+        c[11] = (c[11] as Array<unknown[]>).filter(u => !Array.isArray(u) || Number(u[2]) > 0);
+      }
+    }
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.in) && payloadObj.in.length > 1) {
+    payloadObj.in.shift();
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk) && payloadObj.wk.length > 2) {
+    payloadObj.wk.shift();
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl) && payloadObj.cl.length > 1) {
+    const clArr = payloadObj.cl as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = clArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(clArr[i]) && Number(clArr[i][2]) === 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) dropIdx = clArr.length - 1;
+    clArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.in) && payloadObj.in.length > 0) {
+    payloadObj.in.shift();
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk) && payloadObj.wk.length > 0) {
+    payloadObj.wk.shift();
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl) && payloadObj.cl.length > 0) {
+    const first = payloadObj.cl[0] as unknown[];
+    if (Array.isArray(first) && Array.isArray(first[11]) && (first[11] as unknown[]).length > 1) {
+      (first[11] as unknown[]).pop();
+    } else if (Array.isArray(first) && Array.isArray(first[10]) && (first[10] as unknown[]).length > 1) {
+      (first[10] as unknown[]).pop();
+    } else {
+      payloadObj.cl.pop();
+    }
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.mechClusters = payloadObj;
+}
+
+/** Pure read-only decoder for `livingExpansion.royaltyPsycasts` (zero mutation, safe for Suite 108). */
+function readWave65RoyaltyPsycastsReadOnly(s: GameState): {
+  state: RimworldRoyaltyPsycastsState;
+  persisted: boolean;
+  bridgeMeta: AdviserWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6402));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.royaltyPsycasts;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeRoyaltyPsycastsFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAdviserWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeRoyaltyPsycastsFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.nb) || Array.isArray(obj.ef) || typeof obj.v === 'number')) {
+      return {
+        state: deserializeRoyaltyPsycastsFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.colonists)) {
+      const base = createRimworldRoyaltyPsycastsState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: RimworldRoyaltyPsycastsState = {
+        ...base,
+        ...(obj as Partial<RimworldRoyaltyPsycastsState>),
+        colonists: (obj.colonists as RimworldRoyaltyPsycastsState['colonists']).map(c => ({
+          ...c,
+          unlockedPsycasts: Array.isArray(c.unlockedPsycasts) ? [...c.unlockedPsycasts] : [],
+          courtRooms: { ...c.courtRooms },
+          permitCooldowns: { ...c.permitCooldowns },
+        })),
+        activeEffects: Array.isArray(obj.activeEffects)
+          ? (obj.activeEffects as RimworldRoyaltyPsycastsState['activeEffects']).map(e => ({ ...e }))
+          : [],
+        claimedQuestIds: Array.isArray(obj.claimedQuestIds) ? [...(obj.claimedQuestIds as string[])] : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as RimworldRoyaltyPsycastsState['chronicle']).map(e => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeRoyaltyPsycastsFromSave(serializeRoyaltyPsycastsForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createRimworldRoyaltyPsycastsState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 850 B` UTF-8) under `livingExpansion.royaltyPsycasts`, preserving full 32-char IDs and bridge metadata. */
+function persistWave65RoyaltyPsycastsCompact(
+  s: GameState,
+  nextSt: RimworldRoyaltyPsycastsState,
+  bridgeMeta?: AdviserWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(serializeRoyaltyPsycastsForSave(nextSt)) as Record<string, unknown>;
+  attachAdviserWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ef) && payloadObj.ef.length > 0) {
+    payloadObj.ef.shift();
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cq) && payloadObj.cq.length > 0) {
+    payloadObj.cq.shift();
+    bytes = measure();
+  }
+  if (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.nb)) {
+    for (const row of payloadObj.nb as Array<unknown[]>) {
+      if (!Array.isArray(row)) continue;
+      if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      if (typeof row[9] === 'number') row[9] = Math.round(row[9]);
+      if (typeof row[10] === 'number') row[10] = Math.round(row[10]);
+    }
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.nb)) {
+    const nbArr = payloadObj.nb as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = nbArr.length - 1; i >= 0; i -= 1) {
+      if (
+        Array.isArray(nbArr[i]) &&
+        Number(nbArr[i][2]) === 0 &&
+        Number(nbArr[i][3]) === 0 &&
+        Number(nbArr[i][6]) === 0
+      ) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    nbArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  while (bytes > WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.nb) && payloadObj.nb.length > 1) {
+    const nbArr = payloadObj.nb as Array<unknown[]>;
+    let dropIdx = nbArr.length - 1;
+    let lowestScore = Infinity;
+    for (let i = 0; i < nbArr.length; i += 1) {
+      const row = nbArr[i];
+      if (!Array.isArray(row)) continue;
+      const score = Number(row[2]) * 1000 + Number(row[6]) * 100 + Number(row[3]);
+      if (score <= lowestScore) {
+        lowestScore = score;
+        dropIdx = i;
+      }
+    }
+    nbArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.royaltyPsycasts = payloadObj;
+}
+
+/** Pure read-only Wave 65 Mechanoid Clusters & Imperial Royalty telemetry (strictly omitted Day 1-9 or when all zero; zero PII, zero mutation). */
+function readWave65MechRoyaltyTelemetryReadOnly(s: GameState): CivMechRoyaltySnapshot | undefined {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < LEADER_EMP_STRIKE_MIN_DAY) return undefined;
+
+  const mechRead = readWave65MechClustersReadOnly(s);
+  const royaltyRead = readWave65RoyaltyPsycastsReadOnly(s);
+  if (!mechRead.persisted && !royaltyRead.persisted) return undefined;
+
+  let clusters = 0;
+  let shields = 0;
+  let mortars = 0;
+  let mechs = 0;
+  let wreckage = 0;
+
+  if (mechRead.persisted) {
+    const eff = computeColonyClusterEffects({
+      ...mechRead.state,
+      day: Math.max(mechRead.state.day, day),
+    });
+    clusters = bounded(eff.activeClusterCount + eff.dormantClusterCount, MAX_MECH_CLUSTERS, 0);
+    shields = bounded(eff.activeHighShields + eff.activeLowShields, MAX_MECH_CLUSTERS * MAX_BUILDINGS_PER_CLUSTER, 0);
+    mortars = bounded(eff.activeAutoMortars, MAX_MECH_CLUSTERS * MAX_BUILDINGS_PER_CLUSTER, 0);
+    mechs = bounded(eff.activeHostileMechs, MAX_MECH_CLUSTERS * MAX_UNITS_PER_CLUSTER, 0);
+    wreckage = bounded(eff.pendingWreckages, MAX_MECH_WRECKAGES, 0);
+  }
+
+  let nobles = 0;
+  let readyBestow = 0;
+  let avgFocus = 0;
+
+  if (royaltyRead.persisted) {
+    let psycasterCount = 0;
+    let psyfocusSum = 0;
+    for (const c of royaltyRead.state.colonists) {
+      if (c.title !== 'none') nobles += 1;
+      const nextTitle = getNextImperialTitle(c.title);
+      if (nextTitle && c.psychicComaDays <= 0 && c.honor >= IMPERIAL_TITLE_CATALOG[nextTitle].honorCost) {
+        readyBestow += 1;
+      }
+      if (c.psylinkLevel >= 1) {
+        psycasterCount += 1;
+        psyfocusSum += Math.max(0, Math.min(100, c.psyfocus));
+      }
+    }
+    nobles = bounded(nobles, MAX_ROYALTY_COLONISTS, 0);
+    readyBestow = bounded(readyBestow, MAX_ROYALTY_COLONISTS, 0);
+    avgFocus = psycasterCount > 0 ? bounded(Math.round(psyfocusSum / psycasterCount), 100, 0) : 0;
+  }
+
+  if (
+    clusters === 0 &&
+    shields === 0 &&
+    mortars === 0 &&
+    mechs === 0 &&
+    wreckage === 0 &&
+    nobles === 0 &&
+    readyBestow === 0 &&
+    avgFocus === 0
+  ) {
+    return undefined;
+  }
+
+  return {
+    clusters,
+    shields,
+    mortars,
+    mechs,
+    wreckage,
+    nobles,
+    readyBestow,
+    avgFocus,
+  };
+}
+
 function buildWave41TacticalSnapshotReadOnly(s: GameState): ColonyTacticalSnapshot {
   const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
   const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
@@ -5546,6 +6068,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastCropBlightQuarantineOutcome ? { lastCropBlightQuarantineOutcome: d.lastCropBlightQuarantineOutcome } : {}),
     ...(d.lastAnimalTrainingOutcome ? { lastAnimalTrainingOutcome: d.lastAnimalTrainingOutcome } : {}),
     ...(d.lastQuestCaravanOutcome ? { lastQuestCaravanOutcome: d.lastQuestCaravanOutcome } : {}),
+    ...(d.lastEmpStrikeOutcome ? { lastEmpStrikeOutcome: d.lastEmpStrikeOutcome } : {}),
+    ...(d.lastImperialTitleOutcome ? { lastImperialTitleOutcome: d.lastImperialTitleOutcome } : {}),
+    ...(d.lastTacticalPsycastOutcome ? { lastTacticalPsycastOutcome: d.lastTacticalPsycastOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -5649,6 +6174,9 @@ export interface CivDirectiveOutcome {
   cropBlightQuarantined?: string;
   colonyAnimalTrained?: string;
   questCaravanDispatched?: string;
+  empStrikeExecuted?: string;
+  imperialTitleBestowed?: string;
+  tacticalPsycastCast?: string;
 }
 
 function applyCallAlliesDirective(
@@ -5771,6 +6299,312 @@ function applyCallAlliesDirective(
   return { changed: true, alliesCalled: res.factionId };
 }
 
+function applyCastTacticalPsycastDirective(
+  s: GameState,
+  rawPsy: LeaderCivDirectives['cast_tactical_psycast'],
+  next: StoredCivDirector,
+  grant: number,
+  leaderSpeech: string | undefined,
+  applied: string[],
+  rejected: string[],
+  meta?: { secrets?: string[] },
+  emitLeaderOrderCb?: (planKey: string, title: string, bubbleText: string, chronicleText: string) => void,
+): { changed: boolean; tacticalPsycastCast?: string } {
+  const crewCount = s.pawns.filter(local).length;
+  if (s.gameOver || s.victory || crewCount === 0) {
+    rejected.push('Casting a tactical psycast requires living colonists.');
+    return { changed: false };
+  }
+  if (s.pendingEvent || s.pendingRaidNegotiation) {
+    rejected.push('Cannot cast a tactical psycast while an event or raid negotiation is pending.');
+    return { changed: false };
+  }
+
+  let requestedColonistId: string | undefined;
+  let requestedColonistName: string | undefined;
+  let requestedPsycastId: PsycastId | undefined;
+  let requestedTargetLabel: string | undefined;
+  let requestedEnforceHeatLimiter: boolean | undefined;
+  let validPsyPayload = false;
+
+  if (rawPsy === true) {
+    validPsyPayload = true;
+  } else if (isValidPsycastId(rawPsy)) {
+    validPsyPayload = true;
+    requestedPsycastId = rawPsy;
+  } else if (isPlainObject(rawPsy)) {
+    const keysOk = Object.keys(rawPsy).every(
+      k =>
+        k === 'colonistId' ||
+        k === 'colonistName' ||
+        k === 'psycastId' ||
+        k === 'targetLabel' ||
+        k === 'enforceHeatLimiter',
+    );
+    const secretBlock = meta?.secrets?.[0];
+    const cidOk =
+      rawPsy.colonistId === undefined || isSafeCouncilString(rawPsy.colonistId, 1, 32, secretBlock);
+    const cnameOk =
+      rawPsy.colonistName === undefined ||
+      isSafeCouncilString(rawPsy.colonistName, 1, 32, secretBlock);
+    const pidOk = rawPsy.psycastId === undefined || isValidPsycastId(rawPsy.psycastId);
+    const tgtOk =
+      rawPsy.targetLabel === undefined ||
+      isSafeCouncilString(rawPsy.targetLabel, 1, 28, secretBlock);
+    const limOk =
+      rawPsy.enforceHeatLimiter === undefined || typeof rawPsy.enforceHeatLimiter === 'boolean';
+    if (keysOk && cidOk && cnameOk && pidOk && tgtOk && limOk) {
+      validPsyPayload = true;
+      if (typeof rawPsy.colonistId === 'string') requestedColonistId = rawPsy.colonistId.trim();
+      if (typeof rawPsy.colonistName === 'string') requestedColonistName = rawPsy.colonistName.trim();
+      if (isValidPsycastId(rawPsy.psycastId)) requestedPsycastId = rawPsy.psycastId;
+      if (typeof rawPsy.targetLabel === 'string') requestedTargetLabel = rawPsy.targetLabel.trim();
+      if (typeof rawPsy.enforceHeatLimiter === 'boolean') {
+        requestedEnforceHeatLimiter = rawPsy.enforceHeatLimiter;
+      }
+    }
+  }
+
+  if (!validPsyPayload) {
+    rejected.push('Invalid Tactical Psycast payload rejected.');
+    return { changed: false };
+  }
+
+  const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+  if (currentDay < LEADER_CAST_PSYCAST_MIN_DAY) {
+    rejected.push(
+      `Tactical Psycast directives unlock on Day ${LEADER_CAST_PSYCAST_MIN_DAY}+ (currently Day ${currentDay}).`,
+    );
+    return { changed: false };
+  }
+
+  const royaltyRead = readWave65RoyaltyPsycastsReadOnly(s);
+  const localCrew65 = s.pawns.filter(local);
+  const combatCapable65 = localCrew65.filter(p => !p.downed && p.mentalBreakUntil <= s.gameTime);
+  const combatById65 = new Map<string, Pawn>(combatCapable65.map(p => [p.id, p]));
+  const idx65 = getColonyIndex(s);
+  const activeFires65 = idx65.fireTiles.filter(t => (t.fire ?? 0) > 0.05);
+  const activeRaiders65 = s.pawns.filter(
+    p => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && p.faction === 'raider',
+  );
+
+  if (!royaltyRead.persisted || royaltyRead.state.colonists.length === 0) {
+    rejected.push('No psycaster is registered in the Imperial psylink ledger.');
+    return { changed: false };
+  }
+
+  const matchingCasters = royaltyRead.state.colonists
+    .filter(rec => {
+      const pawn = combatById65.get(rec.id);
+      if (!pawn) return false;
+      if (requestedColonistId && rec.id !== requestedColonistId) return false;
+      if (requestedColonistName && pawn.name.toLowerCase() !== requestedColonistName.toLowerCase()) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const aCan = requestedPsycastId && a.unlockedPsycasts.includes(requestedPsycastId) ? 1 : 0;
+      const bCan = requestedPsycastId && b.unlockedPsycasts.includes(requestedPsycastId) ? 1 : 0;
+      if (bCan !== aCan) return bCan - aCan;
+      if (b.psylinkLevel !== a.psylinkLevel) return b.psylinkLevel - a.psylinkLevel;
+      if (Math.abs(b.psyfocus - a.psyfocus) > 1e-6) return b.psyfocus - a.psyfocus;
+      return a.id.localeCompare(b.id);
+    });
+
+  if (matchingCasters.length === 0) {
+    rejected.push('No matching capable psycaster is available at camp.');
+    return { changed: false };
+  }
+
+  const casterRec: RoyaltyColonistRecord = matchingCasters[0];
+  const casterPawn = combatById65.get(casterRec.id)!;
+  let chosenPsycastId: PsycastId | undefined = requestedPsycastId;
+  if (!chosenPsycastId) {
+    if (activeFires65.length > 0 && casterRec.unlockedPsycasts.includes('waterskip')) {
+      chosenPsycastId = 'waterskip';
+    } else if (
+      (activeRaiders65.length > 0 || s.defense) &&
+      casterRec.unlockedPsycasts.includes('stun')
+    ) {
+      chosenPsycastId = 'stun';
+    } else if (
+      (activeRaiders65.length > 0 || s.defense) &&
+      casterRec.unlockedPsycasts.includes('burden')
+    ) {
+      chosenPsycastId = 'burden';
+    } else {
+      chosenPsycastId = casterRec.unlockedPsycasts[0];
+    }
+  }
+
+  if (!chosenPsycastId) {
+    rejected.push(
+      `${sanitizeCouncilText(casterPawn.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Colonist'} has not unlocked any tactical psycasts yet.`,
+    );
+    return { changed: false };
+  }
+
+  const pSpec = PSYCAST_CATALOG[chosenPsycastId];
+  const enforceHeatLimiter = requestedEnforceHeatLimiter ?? true;
+  const targetKind =
+    pSpec.targetMode === 'area'
+      ? ('area' as const)
+      : pSpec.targetMode === 'ally_or_self'
+        ? ('self' as const)
+        : ('hostile' as const);
+  const sortedRaiders = [...activeRaiders65].sort((a, b) => b.hp - a.hp || a.id.localeCompare(b.id));
+  const targetRaider = targetKind === 'hostile' ? sortedRaiders[0] ?? null : null;
+  const cleanTargetLabel =
+    (requestedTargetLabel
+      ? sanitizeCouncilText(requestedTargetLabel.replace(/_/g, ' '), 24, meta?.secrets)
+      : '') ||
+    (chosenPsycastId === 'waterskip'
+      ? 'Colony Fire'
+      : targetRaider
+        ? sanitizeCouncilText(targetRaider.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Hostile Raider'
+        : pSpec.targetMode === 'ally_or_self'
+          ? sanitizeCouncilText(casterPawn.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Psycaster'
+          : 'Hostile Target');
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const prevLivingExisted = Boolean(aug.livingExpansion);
+  const prevRoyaltyEntry = aug.livingExpansion?.royaltyPsycasts;
+  const savedFires: Array<{ tile: Tile; fire: number }> = [];
+  let stunnedRaider: Pawn | null = null;
+  let stunnedRaiderWaitBefore: number | undefined;
+
+  const rollbackPsycast = () => {
+    for (const sf of savedFires) {
+      sf.tile.fire = sf.fire;
+    }
+    if (savedFires.length > 0) markGridDirty(s);
+    if (stunnedRaider) {
+      stunnedRaider.idleWaitUntil = stunnedRaiderWaitBefore;
+    }
+    try {
+      if (prevLivingExisted && aug.livingExpansion) {
+        if (prevRoyaltyEntry === undefined) {
+          if ('royaltyPsycasts' in aug.livingExpansion) delete aug.livingExpansion.royaltyPsycasts;
+        } else if (aug.livingExpansion.royaltyPsycasts !== prevRoyaltyEntry) {
+          aug.livingExpansion.royaltyPsycasts = prevRoyaltyEntry;
+        }
+      } else if (
+        !prevLivingExisted &&
+        aug.livingExpansion &&
+        Object.keys(aug.livingExpansion).length <= 1
+      ) {
+        delete aug.livingExpansion;
+      }
+    } catch {
+      // Persisted slot already threw; tile fires & raider timers restored above.
+    }
+  };
+
+  try {
+    const workingRoyalty: RimworldRoyaltyPsycastsState = {
+      ...royaltyRead.state,
+      day: Math.max(royaltyRead.state.day, currentDay),
+    };
+    const castRes = castTacticalPsycast(workingRoyalty, {
+      colonistId: casterRec.id,
+      psycastId: chosenPsycastId,
+      targetKind,
+      targetLabel: cleanTargetLabel,
+      targetCount:
+        chosenPsycastId === 'waterskip'
+          ? Math.min(3, Math.max(1, activeFires65.length))
+          : chosenPsycastId === 'berserk_pulse'
+            ? Math.min(4, Math.max(1, activeRaiders65.length))
+            : 1,
+      enforceHeatLimiter,
+    });
+    if (!castRes.result.ok) {
+      rollbackPsycast();
+      rejected.push(
+        sanitizeCouncilText(castRes.result.summary.replace(/_/g, ' '), 96, meta?.secrets) ||
+          'Tactical psycast rejected.',
+      );
+      return { changed: false };
+    }
+
+    if (chosenPsycastId === 'waterskip' && activeFires65.length > 0) {
+      const orderedFires = [...activeFires65].sort((a, b) => {
+        const da = Math.hypot(a.x - casterPawn.x, a.y - casterPawn.y);
+        const db = Math.hypot(b.x - casterPawn.x, b.y - casterPawn.y);
+        if (Math.abs(da - db) > 1e-6) return da - db;
+        return a.y - b.y || a.x - b.x;
+      });
+      const extCap = Math.max(1, castRes.result.effect?.firesExtinguished ?? 3);
+      for (const ft of orderedFires.slice(0, extCap)) {
+        savedFires.push({ tile: ft, fire: ft.fire ?? 0 });
+        ft.fire = 0;
+      }
+      if (savedFires.length > 0) markGridDirty(s);
+    } else if (
+      (chosenPsycastId === 'stun' ||
+        chosenPsycastId === 'burden' ||
+        chosenPsycastId === 'beckon' ||
+        chosenPsycastId === 'berserk_pulse') &&
+      targetRaider
+    ) {
+      stunnedRaider = targetRaider;
+      stunnedRaiderWaitBefore = targetRaider.idleWaitUntil;
+      targetRaider.idleWaitUntil = Math.max(
+        targetRaider.idleWaitUntil ?? 0,
+        s.gameTime + Math.max(2, Math.min(6, pSpec.durationSeconds || 4)),
+      );
+    }
+
+    castRes.state.day = Math.max(castRes.state.day, currentDay);
+    persistWave65RoyaltyPsycastsCompact(s, castRes.state, royaltyRead.bridgeMeta);
+
+    const casterClean =
+      sanitizeCouncilText(casterPawn.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Psycaster';
+    const comaNote = castRes.result.psychicComaTriggered
+      ? ` (Psychic Coma ${castRes.result.psychicComaDays}d)`
+      : '';
+    const label = `${casterClean} cast ${pSpec.label} on ${cleanTargetLabel} (${Math.round(castRes.result.psyfocusRemaining)}% Psyfocus, ${Math.round(castRes.result.neuralHeatAfter)}/${Math.round(castRes.result.maxNeuralHeat)} heat)${comaNote}`;
+    next.lastTacticalPsycastOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+    applied.push(`Tactical Psycast: ${label}`);
+
+    const planKey = `council-tactical-psycast-${chosenPsycastId.replace(/_/g, '-')}-d${currentDay}`;
+    const title = `Leader Tactical Psycast: ${pSpec.label}`;
+    const bubble = `${casterClean} cast ${pSpec.label} on ${cleanTargetLabel}!`;
+    if (emitLeaderOrderCb) {
+      emitLeaderOrderCb(planKey, title, bubble, label);
+    } else if (s.living) {
+      const leaderPawn = findColonyLeaderPawn(s) ?? casterPawn;
+      if (leaderPawn && !leaderSpeech) {
+        const cleanB = sanitizeSpeechBubbleText(stripInternalIds(bubble, s), 72, meta?.secrets);
+        if (cleanB) {
+          leaderPawn.speechBubble = {
+            from: s.gameTime,
+            icon: '👑',
+            text: cleanB,
+            until: s.gameTime + 5.5,
+          };
+        }
+      }
+      emitLiving(s, {
+        kind: 'fact',
+        actor: casterPawn.id,
+        action: 'council_speech',
+        plan: `${planKey}-${grant}-${s.living.serial}`,
+        text: sanitizeCouncilText(label, 160, meta?.secrets),
+        x: Math.floor(casterPawn.x),
+        y: Math.floor(casterPawn.y),
+      });
+    }
+
+    return { changed: true, tacticalPsycastCast: label };
+  } catch {
+    rollbackPsycast();
+    rejected.push('Tactical psycast failed and was atomically rolled back.');
+    return { changed: false };
+  }
+}
+
 /**
  * Strictly validate and safely apply Leader civilizational directives.
  * Never spawns free buildings/items, never touches resources without honest costs, and never overrides emergencies or player pauses.
@@ -5792,7 +6626,11 @@ export function applyCivDirectives(
     };
   }
   const hold = adviceHold(s);
-  if (hold && directives.call_allies === undefined) {
+  if (
+    hold &&
+    directives.call_allies === undefined &&
+    directives.cast_tactical_psycast === undefined
+  ) {
     return {
       ok: false,
       applied: [],
@@ -5823,22 +6661,42 @@ export function applyCivDirectives(
 
   if (hold) {
     const hasOtherDirectives = Object.entries(directives).some(
-      ([k, v]) => k !== 'call_allies' && v !== undefined,
+      ([k, v]) => k !== 'call_allies' && k !== 'cast_tactical_psycast' && v !== undefined,
     );
     if (hasOtherDirectives) {
       rejected.push(hold);
     }
-    const alliesResult = applyCallAlliesDirective(
-      s,
-      directives.call_allies,
-      next,
-      grant,
-      undefined,
-      applied,
-      rejected,
-      meta,
-    );
-    if (alliesResult.changed) {
+    let alliesCalledHold: string | undefined;
+    let tacticalPsycastHold: string | undefined;
+    if (directives.call_allies !== undefined) {
+      const alliesResult = applyCallAlliesDirective(
+        s,
+        directives.call_allies,
+        next,
+        grant,
+        undefined,
+        applied,
+        rejected,
+        meta,
+      );
+      if (alliesResult.changed) changed = true;
+      alliesCalledHold = alliesResult.alliesCalled;
+    }
+    if (directives.cast_tactical_psycast !== undefined) {
+      const psyResult = applyCastTacticalPsycastDirective(
+        s,
+        directives.cast_tactical_psycast,
+        next,
+        grant,
+        undefined,
+        applied,
+        rejected,
+        meta,
+      );
+      if (psyResult.changed) changed = true;
+      tacticalPsycastHold = psyResult.tacticalPsycastCast;
+    }
+    if (changed) {
       civDirectors.set(s, next);
     }
     return {
@@ -5846,7 +6704,8 @@ export function applyCivDirectives(
       applied,
       rejected,
       summary: applied.join(' · '),
-      ...(alliesResult.alliesCalled ? { alliesCalled: alliesResult.alliesCalled } : {}),
+      ...(alliesCalledHold ? { alliesCalled: alliesCalledHold } : {}),
+      ...(tacticalPsycastHold ? { tacticalPsycastCast: tacticalPsycastHold } : {}),
     };
   }
 
@@ -12894,6 +13753,586 @@ export function applyCivDirectives(
     }
   }
 
+  // Wave 65A: Leader-only emp_strike_mech_cluster directive (Day >= 10, real component/silver & optional shell steel debit, pops shields / pauses Auto-Mortar / stuns non-adapted mechs, atomic rollback & compact <=850 B persistence).
+  let empStrikeExecuted: string | undefined;
+  let imperialTitleBestowed: string | undefined;
+  let tacticalPsycastCast: string | undefined;
+
+  if (directives.emp_strike_mech_cluster !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Firing an EMP strike requires living colonists.');
+    } else {
+      const rawEmp = directives.emp_strike_mech_cluster;
+      let requestedClusterId: string | undefined;
+      let requestedDeliveryMode: EmpDeliveryMode | undefined;
+      let validEmpPayload = false;
+
+      if (rawEmp === true) {
+        validEmpPayload = true;
+      } else if (isValidEmpDeliveryMode(rawEmp)) {
+        validEmpPayload = true;
+        requestedDeliveryMode = rawEmp;
+      } else if (isPlainObject(rawEmp)) {
+        const keysOk = Object.keys(rawEmp).every(k => k === 'clusterId' || k === 'deliveryMode');
+        const secretBlock = meta?.secrets?.[0];
+        const cidOk =
+          rawEmp.clusterId === undefined || isSafeCouncilString(rawEmp.clusterId, 1, 32, secretBlock);
+        const modeOk =
+          rawEmp.deliveryMode === undefined || isValidEmpDeliveryMode(rawEmp.deliveryMode);
+        if (keysOk && cidOk && modeOk) {
+          validEmpPayload = true;
+          if (typeof rawEmp.clusterId === 'string') requestedClusterId = rawEmp.clusterId.trim();
+          if (isValidEmpDeliveryMode(rawEmp.deliveryMode)) requestedDeliveryMode = rawEmp.deliveryMode;
+        }
+      }
+
+      if (!validEmpPayload) {
+        rejected.push('Invalid Mechanoid EMP Strike payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_EMP_STRIKE_MIN_DAY) {
+          rejected.push(
+            `Mechanoid EMP Strike directives unlock on Day ${LEADER_EMP_STRIKE_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const localCrew65 = s.pawns.filter(local);
+          const capableCrew65 = localCrew65.filter(
+            p => !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          if (capableCrew65.length === 0) {
+            rejected.push('No capable settler is available to launch an EMP strike.');
+          } else {
+            const mechRead = readWave65MechClustersReadOnly(s);
+            const evalDay = Math.max(mechRead.state.day, currentDay);
+            const candidateClusters = mechRead.persisted
+              ? mechRead.state.clusters
+                  .filter(c => {
+                    if (c.status === 'cleared') return false;
+                    if (requestedClusterId && c.id !== requestedClusterId) return false;
+                    return (
+                      c.buildings.some(b => !b.destroyed && b.hp > 0) ||
+                      c.units.some(u => u.alive && u.hp > 0)
+                    );
+                  })
+                  .sort((a, b) => {
+                    const aAwake = a.status === 'awakened' ? 10 : 0;
+                    const bAwake = b.status === 'awakened' ? 10 : 0;
+                    const aThreat =
+                      aAwake +
+                      a.buildings.filter(
+                        x =>
+                          !x.destroyed &&
+                          x.hp > 0 &&
+                          (x.type === 'auto_mortar' ||
+                            ((x.type === 'high_shield' || x.type === 'low_shield') && x.shieldHp > 0)) &&
+                          evalDay >= x.empDisabledUntilDay,
+                      ).length;
+                    const bThreat =
+                      bAwake +
+                      b.buildings.filter(
+                        x =>
+                          !x.destroyed &&
+                          x.hp > 0 &&
+                          (x.type === 'auto_mortar' ||
+                            ((x.type === 'high_shield' || x.type === 'low_shield') && x.shieldHp > 0)) &&
+                          evalDay >= x.empDisabledUntilDay,
+                      ).length;
+                    if (bThreat !== aThreat) return bThreat - aThreat;
+                    return a.id.localeCompare(b.id);
+                  })
+              : [];
+
+            if (candidateClusters.length === 0) {
+              rejected.push('No active mechanoid cluster was found to target with EMP.');
+            } else {
+              const targetCluster: MechanoidCluster = candidateClusters[0];
+              const hasActiveHighShield = targetCluster.buildings.some(
+                b =>
+                  !b.destroyed &&
+                  b.hp > 0 &&
+                  b.type === 'high_shield' &&
+                  b.shieldHp > 0 &&
+                  evalDay >= b.empDisabledUntilDay,
+              );
+
+              const steelBefore = Number(s.resources.steel ?? 0);
+              const compBefore = Number(s.resources.component ?? 0);
+              const silverBefore = Number(s.resources.silver ?? 0);
+              const availSteel = Math.max(0, Math.floor(steelBefore));
+              const availComp = Math.max(0, Math.floor(compBefore));
+              const availSilver = Math.max(0, Math.floor(silverBefore));
+              const stockEmpShells = Math.max(0, Math.floor(mechRead.state.stockpile.empShells));
+
+              let deliveryMode: EmpDeliveryMode;
+              if (requestedDeliveryMode) {
+                deliveryMode = requestedDeliveryMode;
+              } else if (stockEmpShells >= 1) {
+                deliveryMode = 'emp_shell';
+              } else if (hasActiveHighShield) {
+                if (
+                  availComp >= EMP_DELIVERY_CATALOG.emp_launcher.costComponents &&
+                  availSilver >= EMP_DELIVERY_CATALOG.emp_launcher.costSilver
+                ) {
+                  deliveryMode = 'emp_launcher';
+                } else {
+                  deliveryMode = 'emp_shell';
+                }
+              } else {
+                deliveryMode = 'emp_grenade';
+              }
+
+              const empSpec = EMP_DELIVERY_CATALOG[deliveryMode];
+              const fabricateShellSteel =
+                deliveryMode === 'emp_shell' && stockEmpShells < empSpec.costEmpShells
+                  ? LEADER_EMP_SHELL_FABRICATE_STEEL
+                  : 0;
+
+              if (
+                availComp < empSpec.costComponents ||
+                availSilver < empSpec.costSilver ||
+                availSteel < fabricateShellSteel
+              ) {
+                rejected.push(
+                  `Insufficient supplies for ${empSpec.label} (need ${empSpec.costComponents} Components, ${empSpec.costSilver} Silver${fabricateShellSteel > 0 ? `, ${fabricateShellSteel} Steel for shell casing` : ''}).`,
+                );
+              } else {
+                const shooter = [...capableCrew65].sort(
+                  (a, b) => (b.skills.shooting ?? 0) - (a.skills.shooting ?? 0) || a.id.localeCompare(b.id),
+                )[0];
+                const shooterClean =
+                  sanitizeCouncilText(shooter.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Colony Gunner';
+
+                const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+                const prevLivingExisted = Boolean(aug.livingExpansion);
+                const prevMechEntry = aug.livingExpansion?.mechClusters;
+
+                const rollbackEmp = () => {
+                  s.resources.steel = steelBefore;
+                  s.resources.component = compBefore;
+                  s.resources.silver = silverBefore;
+                  try {
+                    if (prevLivingExisted && aug.livingExpansion) {
+                      if (prevMechEntry === undefined) {
+                        if ('mechClusters' in aug.livingExpansion) delete aug.livingExpansion.mechClusters;
+                      } else if (aug.livingExpansion.mechClusters !== prevMechEntry) {
+                        aug.livingExpansion.mechClusters = prevMechEntry;
+                      }
+                    } else if (
+                      !prevLivingExisted &&
+                      aug.livingExpansion &&
+                      Object.keys(aug.livingExpansion).length <= 1
+                    ) {
+                      delete aug.livingExpansion;
+                    }
+                  } catch {
+                    // Persisted slot already threw; colony resources restored above.
+                  }
+                };
+
+                try {
+                  const workingMech: MechanoidClustersState = {
+                    ...mechRead.state,
+                    day: evalDay,
+                    stockpile: {
+                      ...mechRead.state.stockpile,
+                      empShells: stockEmpShells + (fabricateShellSteel > 0 ? 1 : 0),
+                      components: availComp,
+                      silver: availSilver,
+                      steel: Math.max(0, availSteel - fabricateShellSteel),
+                    },
+                  };
+                  const empRes = fireEmpStrikeOnCluster(workingMech, {
+                    clusterId: targetCluster.id,
+                    deliveryMode,
+                    shooterColonistId: shooter.id,
+                    shooterName: shooterClean,
+                  });
+                  if (!empRes.result.ok) {
+                    rollbackEmp();
+                    rejected.push(
+                      sanitizeCouncilText(empRes.result.summary.replace(/_/g, ' '), 96, meta?.secrets) ||
+                        'Mechanoid EMP strike rejected.',
+                    );
+                  } else {
+                    const compSpent = empRes.result.costPaid.components;
+                    const silvSpent = empRes.result.costPaid.silver;
+                    s.resources.steel = Math.max(
+                      0,
+                      Math.round((steelBefore - fabricateShellSteel) * 100) / 100,
+                    );
+                    s.resources.component = Math.max(
+                      0,
+                      Math.round((compBefore - compSpent) * 100) / 100,
+                    );
+                    s.resources.silver = Math.max(
+                      0,
+                      Math.round((silverBefore - silvSpent) * 100) / 100,
+                    );
+                    empRes.state.stockpile.steel = Math.max(0, Math.floor(s.resources.steel));
+                    empRes.state.stockpile.components = Math.max(0, Math.floor(s.resources.component ?? 0));
+                    empRes.state.stockpile.silver = Math.max(0, Math.floor(s.resources.silver));
+
+                    persistWave65MechClustersCompact(s, empRes.state, mechRead.bridgeMeta);
+
+                    const clusterClean =
+                      sanitizeCouncilText(targetCluster.name.replace(/_/g, ' '), 22, meta?.secrets) ||
+                      'Mechanoid Cluster';
+                    const shieldsPopped = empRes.result.highShieldsPopped + empRes.result.lowShieldsPopped;
+                    const steelPart = fabricateShellSteel > 0 ? `-${fabricateShellSteel} Steel, ` : '';
+                    const label = `${shooterClean} fired ${empSpec.label} at ${clusterClean} (${steelPart}-${compSpent} Comp, -${silvSpent} Silver; ${shieldsPopped} shields popped, ${empRes.result.autoMortarsPaused} mortars paused, ${empRes.result.stunnedUnitIds.length} stunned)`;
+                    empStrikeExecuted = label;
+                    next.lastEmpStrikeOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                    applied.push(`EMP Strike: ${label}`);
+                    changed = true;
+                    emitLeaderOrder(
+                      `council-emp-strike-${targetCluster.id.replace(/_/g, '-')}-d${currentDay}`,
+                      `Leader Mechanoid EMP Strike: ${empSpec.label}`,
+                      `${shooterClean} disrupted ${clusterClean} with ${empSpec.label}!`,
+                      label,
+                    );
+                  }
+                } catch {
+                  rollbackEmp();
+                  rejected.push('Mechanoid EMP strike failed and was atomically rolled back.');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 65B: Leader-only bestow_imperial_title directive (Day >= 10, conducts earned Bestowing Ceremony or pays real Silver Honor tribute, atomic rollback & compact <=850 B persistence).
+  if (directives.bestow_imperial_title !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Imperial title proceedings require living colonists.');
+    } else {
+      const rawBestow = directives.bestow_imperial_title;
+      let requestedColonistId: string | undefined;
+      let requestedColonistName: string | undefined;
+      let requestedMode: 'ceremony' | 'tribute_silver' | undefined;
+      let requestedSilverTribute: number | undefined;
+      let validBestowPayload = false;
+
+      if (rawBestow === true) {
+        validBestowPayload = true;
+      } else if (rawBestow === 'ceremony' || rawBestow === 'tribute_silver') {
+        validBestowPayload = true;
+        requestedMode = rawBestow;
+      } else if (isPlainObject(rawBestow)) {
+        const keysOk = Object.keys(rawBestow).every(
+          k => k === 'colonistId' || k === 'colonistName' || k === 'mode' || k === 'silverTribute',
+        );
+        const secretBlock = meta?.secrets?.[0];
+        const cidOk =
+          rawBestow.colonistId === undefined ||
+          isSafeCouncilString(rawBestow.colonistId, 1, 32, secretBlock);
+        const cnameOk =
+          rawBestow.colonistName === undefined ||
+          isSafeCouncilString(rawBestow.colonistName, 1, 32, secretBlock);
+        const modeOk =
+          rawBestow.mode === undefined ||
+          rawBestow.mode === 'ceremony' ||
+          rawBestow.mode === 'tribute_silver';
+        const tribOk =
+          rawBestow.silverTribute === undefined ||
+          (typeof rawBestow.silverTribute === 'number' &&
+            Number.isInteger(rawBestow.silverTribute) &&
+            rawBestow.silverTribute >= 1 &&
+            rawBestow.silverTribute <= 50000);
+        if (keysOk && cidOk && cnameOk && modeOk && tribOk) {
+          validBestowPayload = true;
+          if (typeof rawBestow.colonistId === 'string') requestedColonistId = rawBestow.colonistId.trim();
+          if (typeof rawBestow.colonistName === 'string') requestedColonistName = rawBestow.colonistName.trim();
+          if (rawBestow.mode === 'ceremony' || rawBestow.mode === 'tribute_silver') {
+            requestedMode = rawBestow.mode;
+          }
+          if (typeof rawBestow.silverTribute === 'number') {
+            requestedSilverTribute = Math.floor(rawBestow.silverTribute);
+          }
+        }
+      }
+
+      if (!validBestowPayload) {
+        rejected.push('Invalid Imperial Title directive payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_BESTOW_TITLE_MIN_DAY) {
+          rejected.push(
+            `Imperial Title directives unlock on Day ${LEADER_BESTOW_TITLE_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const localCrew65 = s.pawns.filter(local);
+          const capableCrew65 = localCrew65.filter(
+            p => !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          const localById65 = new Map<string, Pawn>(capableCrew65.map(p => [p.id, p]));
+          if (capableCrew65.length === 0) {
+            rejected.push('No capable settler is available for an Imperial court proceeding.');
+          } else {
+            const royaltyRead = readWave65RoyaltyPsycastsReadOnly(s);
+            const silverBefore = Number(s.resources.silver ?? 0);
+            const availSilver = Math.max(0, Math.floor(silverBefore));
+            const matchesPawnSelector = (p: Pawn): boolean => {
+              if (requestedColonistId && p.id !== requestedColonistId) return false;
+              if (
+                requestedColonistName &&
+                p.name.toLowerCase() !== requestedColonistName.toLowerCase()
+              ) {
+                return false;
+              }
+              return true;
+            };
+
+            const isExplicitTribute =
+              requestedMode === 'tribute_silver' ||
+              (requestedSilverTribute !== undefined && requestedMode !== 'ceremony');
+
+            const ceremonyCandidates = royaltyRead.persisted
+              ? royaltyRead.state.colonists
+                  .filter(rec => {
+                    if (rec.psychicComaDays > 0) return false;
+                    const pawn = localById65.get(rec.id);
+                    if (!pawn || !matchesPawnSelector(pawn)) return false;
+                    const nextTitle = getNextImperialTitle(rec.title);
+                    if (!nextTitle) return false;
+                    return rec.honor >= IMPERIAL_TITLE_CATALOG[nextTitle].honorCost;
+                  })
+                  .sort((a, b) => b.honor - a.honor || a.id.localeCompare(b.id))
+              : [];
+
+            const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+            const prevLivingExisted = Boolean(aug.livingExpansion);
+            const prevRoyaltyEntry = aug.livingExpansion?.royaltyPsycasts;
+
+            if (!isExplicitTribute && ceremonyCandidates.length > 0) {
+              // Conduct earned Bestowing Ceremony spending real accumulated Imperial Honor
+              const rec = ceremonyCandidates[0];
+              const pawn = localById65.get(rec.id)!;
+              const moodBefore = pawn.mood;
+              const thoughtsBefore = pawn.thoughts.map(th => ({ ...th }));
+
+              const rollbackCeremony = () => {
+                pawn.mood = moodBefore;
+                pawn.thoughts = thoughtsBefore;
+                try {
+                  if (prevLivingExisted && aug.livingExpansion) {
+                    if (prevRoyaltyEntry === undefined) {
+                      if ('royaltyPsycasts' in aug.livingExpansion) delete aug.livingExpansion.royaltyPsycasts;
+                    } else if (aug.livingExpansion.royaltyPsycasts !== prevRoyaltyEntry) {
+                      aug.livingExpansion.royaltyPsycasts = prevRoyaltyEntry;
+                    }
+                  } else if (
+                    !prevLivingExisted &&
+                    aug.livingExpansion &&
+                    Object.keys(aug.livingExpansion).length <= 1
+                  ) {
+                    delete aug.livingExpansion;
+                  }
+                } catch {
+                  // Persisted slot already threw; pawn mood & thoughts restored above.
+                }
+              };
+
+              try {
+                const workingRoyalty: RimworldRoyaltyPsycastsState = {
+                  ...royaltyRead.state,
+                  day: Math.max(royaltyRead.state.day, currentDay),
+                };
+                const bRes = conductBestowingCeremony(workingRoyalty, {
+                  colonistId: rec.id,
+                  bestowerPresent: true,
+                });
+                if (!bRes.result.ok || bRes.result.newTitle === 'none') {
+                  rollbackCeremony();
+                  rejected.push(
+                    sanitizeCouncilText(bRes.result.summary.replace(/_/g, ' '), 96, meta?.secrets) ||
+                      'Bestowing Ceremony rejected.',
+                  );
+                } else {
+                  if (bRes.result.courtEvaluation) {
+                    const delta = bRes.result.courtEvaluation.throneRoomMoodDelta;
+                    if (delta !== 0) {
+                      pawn.mood = Math.max(0, Math.min(100, Math.round((pawn.mood ?? 65) + delta)));
+                      addThought(
+                        pawn,
+                        delta > 0 ? 'royal_majesty_throne' : 'royal_discontent_throne',
+                        delta > 0 ? 'Royal Majesty' : 'Royal Discontent',
+                        delta,
+                        SECONDS_PER_DAY * 2.0,
+                        s.gameTime,
+                      );
+                    }
+                  }
+
+                  bRes.state.day = Math.max(bRes.state.day, currentDay);
+                  persistWave65RoyaltyPsycastsCompact(s, bRes.state, royaltyRead.bridgeMeta);
+
+                  const nobleClean =
+                    sanitizeCouncilText(pawn.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Settler';
+                  const label = `${nobleClean} ascended to ${bRes.result.newTitleLabel} via Bestowing Ceremony (Psylink Level ${bRes.result.newPsylinkLevel}, -${bRes.result.honorSpent} earned Honor)`;
+                  imperialTitleBestowed = label;
+                  next.lastImperialTitleOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                  applied.push(`Imperial Title: ${label}`);
+                  changed = true;
+                  emitLeaderOrder(
+                    `council-bestow-title-${rec.id.replace(/_/g, '-')}-d${currentDay}`,
+                    `Leader Imperial Bestowing: ${bRes.result.newTitleLabel}`,
+                    `${nobleClean} was crowned ${bRes.result.newTitleLabel}!`,
+                    label,
+                  );
+                }
+              } catch {
+                rollbackCeremony();
+                rejected.push('Bestowing Ceremony failed and was atomically rolled back.');
+              }
+            } else if (requestedMode === 'ceremony') {
+              rejected.push(
+                'No matching capable colonist holds enough earned Imperial Honor for a Bestowing Ceremony.',
+              );
+            } else {
+              // Paid real Silver Honor tribute (SILVER_PER_HONOR = 250 Silver per +1 Honor, zero freebies!)
+              const tributeOffer = requestedSilverTribute ?? SILVER_PER_HONOR;
+              if (tributeOffer < SILVER_PER_HONOR) {
+                rejected.push(
+                  `Imperial Tribute Collector requires at least ${SILVER_PER_HONOR} Silver per Honor point.`,
+                );
+              } else if (availSilver < tributeOffer) {
+                rejected.push(
+                  `Insufficient Silver for Imperial Honor tribute (need ${tributeOffer} Silver, have ${availSilver}).`,
+                );
+              } else {
+                const matchingPawns = capableCrew65
+                  .filter(matchesPawnSelector)
+                  .sort((a, b) => {
+                    const aReg = royaltyRead.state.colonists.some(c => c.id === a.id) ? 1 : 0;
+                    const bReg = royaltyRead.state.colonists.some(c => c.id === b.id) ? 1 : 0;
+                    if (bReg !== aReg) return bReg - aReg;
+                    const aSoc = Math.floor(a.origin?.socialSkill ?? a.skills.intellectual ?? 0);
+                    const bSoc = Math.floor(b.origin?.socialSkill ?? b.skills.intellectual ?? 0);
+                    if (bSoc !== aSoc) return bSoc - aSoc;
+                    return a.id.localeCompare(b.id);
+                  });
+
+                if (matchingPawns.length === 0) {
+                  rejected.push('No matching capable colonist was found for Imperial Honor tribute.');
+                } else {
+                  const recipient = matchingPawns[0];
+                  const rollbackTribute = () => {
+                    s.resources.silver = silverBefore;
+                    try {
+                      if (prevLivingExisted && aug.livingExpansion) {
+                        if (prevRoyaltyEntry === undefined) {
+                          if ('royaltyPsycasts' in aug.livingExpansion) delete aug.livingExpansion.royaltyPsycasts;
+                        } else if (aug.livingExpansion.royaltyPsycasts !== prevRoyaltyEntry) {
+                          aug.livingExpansion.royaltyPsycasts = prevRoyaltyEntry;
+                        }
+                      } else if (
+                        !prevLivingExisted &&
+                        aug.livingExpansion &&
+                        Object.keys(aug.livingExpansion).length <= 1
+                      ) {
+                        delete aug.livingExpansion;
+                      }
+                    } catch {
+                      // Persisted slot already threw; Silver restored above.
+                    }
+                  };
+
+                  try {
+                    let workingRoyalty: RimworldRoyaltyPsycastsState = {
+                      ...royaltyRead.state,
+                      day: Math.max(royaltyRead.state.day, currentDay),
+                    };
+                    const recipientClean =
+                      sanitizeCouncilText(recipient.name.replace(/_/g, ' '), 18, meta?.secrets) || 'Settler';
+                    if (!workingRoyalty.colonists.some(c => c.id === recipient.id)) {
+                      const regRes = registerRoyaltyColonist(workingRoyalty, {
+                        id: recipient.id,
+                        name: recipientClean,
+                      });
+                      if (!regRes.ok) {
+                        rollbackTribute();
+                        rejected.push(
+                          sanitizeCouncilText(
+                            (regRes.reason ?? 'Imperial registry full.').replace(/_/g, ' '),
+                            96,
+                            meta?.secrets,
+                          ),
+                        );
+                        workingRoyalty = regRes.state;
+                      } else {
+                        workingRoyalty = regRes.state;
+                      }
+                    }
+
+                    if (workingRoyalty.colonists.some(c => c.id === recipient.id)) {
+                      const honorRes = awardImperialHonor(workingRoyalty, {
+                        colonistId: recipient.id,
+                        colonistName: recipientClean,
+                        source: 'tribute_silver',
+                        amount: tributeOffer,
+                        tributeCollectorPresent: true,
+                      });
+                      if (!honorRes.result.ok || honorRes.result.resourceSpent <= 0) {
+                        rollbackTribute();
+                        rejected.push(
+                          sanitizeCouncilText(honorRes.result.summary.replace(/_/g, ' '), 96, meta?.secrets) ||
+                            'Imperial Honor tribute rejected.',
+                        );
+                      } else {
+                        const spentSilver = honorRes.result.resourceSpent;
+                        s.resources.silver = Math.max(
+                          0,
+                          Math.round((silverBefore - spentSilver) * 100) / 100,
+                        );
+                        honorRes.state.day = Math.max(honorRes.state.day, currentDay);
+                        persistWave65RoyaltyPsycastsCompact(s, honorRes.state, royaltyRead.bridgeMeta);
+
+                        const label = `${recipientClean} paid ${spentSilver} Silver Imperial tribute for +${honorRes.result.honorGained} Honor (${honorRes.result.honorTotal} total)`;
+                        imperialTitleBestowed = label;
+                        next.lastImperialTitleOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                        applied.push(`Imperial Tribute: ${label}`);
+                        changed = true;
+                        emitLeaderOrder(
+                          `council-imperial-tribute-${recipient.id.replace(/_/g, '-')}-d${currentDay}`,
+                          'Leader Imperial Honor Tribute',
+                          `${recipientClean} paid ${spentSilver} Silver for +${honorRes.result.honorGained} Honor!`,
+                          label,
+                        );
+                      }
+                    }
+                  } catch {
+                    rollbackTribute();
+                    rejected.push('Imperial Honor tribute failed and was atomically rolled back.');
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 65C: Leader-only cast_tactical_psycast directive (Day >= 10, casts an unlocked Psycast obeying Psyfocus & Neural Heat limits, atomic rollback & compact <=850 B persistence).
+  if (directives.cast_tactical_psycast !== undefined) {
+    const psyRes = applyCastTacticalPsycastDirective(
+      s,
+      directives.cast_tactical_psycast,
+      next,
+      grant,
+      leaderSpeech,
+      applied,
+      rejected,
+      meta,
+      emitLeaderOrder,
+    );
+    if (psyRes.changed) changed = true;
+    tacticalPsycastCast = psyRes.tacticalPsycastCast;
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -12959,6 +14398,9 @@ export function applyCivDirectives(
     ...(cropBlightQuarantined ? { cropBlightQuarantined } : {}),
     ...(colonyAnimalTrained ? { colonyAnimalTrained } : {}),
     ...(questCaravanDispatched ? { questCaravanDispatched } : {}),
+    ...(empStrikeExecuted ? { empStrikeExecuted } : {}),
+    ...(imperialTitleBestowed ? { imperialTitleBestowed } : {}),
+    ...(tacticalPsycastCast ? { tacticalPsycastCast } : {}),
   };
 }
 
@@ -13799,6 +15241,9 @@ export function adviserContext(s: GameState): CivilizationContext {
   // 23. Wave 63 Agriculture, Animal Taming & World Caravans Telemetry (strictly read-only, omitted Day 1-7 or when all zero/clear, zero PII)
   const w63AgriCaravan = readWave63AgriCaravanTelemetryReadOnly(s);
 
+  // 24. Wave 65 Mechanoid Clusters & Imperial Royalty Telemetry (strictly read-only, omitted Day 1-9 or when all zero, zero PII)
+  const w65MechRoyalty = readWave65MechRoyaltyTelemetryReadOnly(s);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -13890,6 +15335,7 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(w53Festival ? { festival: w53Festival } : {}),
     ...(w62MedMood ? { medMood: w62MedMood } : {}),
     ...(w63AgriCaravan ? { agriCaravan: w63AgriCaravan } : {}),
+    ...(w65MechRoyalty ? { mechRoyalty: w65MechRoyalty } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -13961,7 +15407,8 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.geopolitics) ||
     Boolean(brief.civ.festival) ||
     Boolean(brief.civ.medMood) ||
-    Boolean(brief.civ.agriCaravan)
+    Boolean(brief.civ.agriCaravan) ||
+    Boolean(brief.civ.mechRoyalty)
       ? 1650
       : 1600;
 
@@ -14521,6 +15968,9 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     }
     if (JSON.stringify(brief).length > budget && brief.civ.agriCaravan !== undefined) {
       delete brief.civ.agriCaravan;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.mechRoyalty !== undefined) {
+      delete brief.civ.mechRoyalty;
     }
   }
 
@@ -15125,6 +16575,64 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     }
   }
 
+  const rawMechRoyalty = civ.mechRoyalty;
+  let safeMechRoyalty: CivMechRoyaltySnapshot | undefined;
+  if (rawMechRoyalty && typeof rawMechRoyalty === 'object') {
+    const safeClusters =
+      typeof rawMechRoyalty.clusters === 'number' && Number.isFinite(rawMechRoyalty.clusters)
+        ? bounded(rawMechRoyalty.clusters, MAX_MECH_CLUSTERS, 0)
+        : 0;
+    const safeShields =
+      typeof rawMechRoyalty.shields === 'number' && Number.isFinite(rawMechRoyalty.shields)
+        ? bounded(rawMechRoyalty.shields, MAX_MECH_CLUSTERS * MAX_BUILDINGS_PER_CLUSTER, 0)
+        : 0;
+    const safeMortars =
+      typeof rawMechRoyalty.mortars === 'number' && Number.isFinite(rawMechRoyalty.mortars)
+        ? bounded(rawMechRoyalty.mortars, MAX_MECH_CLUSTERS * MAX_BUILDINGS_PER_CLUSTER, 0)
+        : 0;
+    const safeMechs =
+      typeof rawMechRoyalty.mechs === 'number' && Number.isFinite(rawMechRoyalty.mechs)
+        ? bounded(rawMechRoyalty.mechs, MAX_MECH_CLUSTERS * MAX_UNITS_PER_CLUSTER, 0)
+        : 0;
+    const safeWreckage =
+      typeof rawMechRoyalty.wreckage === 'number' && Number.isFinite(rawMechRoyalty.wreckage)
+        ? bounded(rawMechRoyalty.wreckage, MAX_MECH_WRECKAGES, 0)
+        : 0;
+    const safeNobles =
+      typeof rawMechRoyalty.nobles === 'number' && Number.isFinite(rawMechRoyalty.nobles)
+        ? bounded(rawMechRoyalty.nobles, MAX_ROYALTY_COLONISTS, 0)
+        : 0;
+    const safeReadyBestow =
+      typeof rawMechRoyalty.readyBestow === 'number' && Number.isFinite(rawMechRoyalty.readyBestow)
+        ? bounded(rawMechRoyalty.readyBestow, MAX_ROYALTY_COLONISTS, 0)
+        : 0;
+    const safeAvgFocus =
+      typeof rawMechRoyalty.avgFocus === 'number' && Number.isFinite(rawMechRoyalty.avgFocus)
+        ? bounded(rawMechRoyalty.avgFocus, 100, 0)
+        : 0;
+    if (
+      safeClusters > 0 ||
+      safeShields > 0 ||
+      safeMortars > 0 ||
+      safeMechs > 0 ||
+      safeWreckage > 0 ||
+      safeNobles > 0 ||
+      safeReadyBestow > 0 ||
+      safeAvgFocus > 0
+    ) {
+      safeMechRoyalty = {
+        clusters: safeClusters,
+        shields: safeShields,
+        mortars: safeMortars,
+        mechs: safeMechs,
+        wreckage: safeWreckage,
+        nobles: safeNobles,
+        readyBestow: safeReadyBestow,
+        avgFocus: safeAvgFocus,
+      };
+    }
+  }
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -15270,6 +16778,7 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeTownFestival ? { festival: safeTownFestival } : {}),
     ...(safeMedMood ? { medMood: safeMedMood } : {}),
     ...(safeAgriCaravan ? { agriCaravan: safeAgriCaravan } : {}),
+    ...(safeMechRoyalty ? { mechRoyalty: safeMechRoyalty } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -15398,6 +16907,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'quarantine_crop_blight',
   'train_colony_animal',
   'dispatch_quest_caravan',
+  'emp_strike_mech_cluster',
+  'bestow_imperial_title',
+  'cast_tactical_psycast',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -16877,6 +18389,102 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 65 strictly validated Leader-only Mechanoid Cluster EMP, Imperial Bestowing & Tactical Psycast directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.emp_strike_mech_cluster !== undefined && parsed.emp_strike_mech_cluster !== null) {
+    const emp = parsed.emp_strike_mech_cluster;
+    if (emp === true) {
+      directives.emp_strike_mech_cluster = true;
+      hasAny = true;
+    } else if (isValidEmpDeliveryMode(emp)) {
+      directives.emp_strike_mech_cluster = emp;
+      hasAny = true;
+    } else if (isPlainObject(emp)) {
+      const validKeysOnly = Object.keys(emp).every(k => k === 'clusterId' || k === 'deliveryMode');
+      const validCid = emp.clusterId === undefined || isSafeCouncilString(emp.clusterId, 1, 32, secretToBlock);
+      const validMode = emp.deliveryMode === undefined || isValidEmpDeliveryMode(emp.deliveryMode);
+      if (validKeysOnly && validCid && validMode) {
+        directives.emp_strike_mech_cluster = {
+          ...(typeof emp.clusterId === 'string' ? { clusterId: emp.clusterId.trim() } : {}),
+          ...(isValidEmpDeliveryMode(emp.deliveryMode) ? { deliveryMode: emp.deliveryMode } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.bestow_imperial_title !== undefined && parsed.bestow_imperial_title !== null) {
+    const bit = parsed.bestow_imperial_title;
+    if (bit === true) {
+      directives.bestow_imperial_title = true;
+      hasAny = true;
+    } else if (bit === 'ceremony' || bit === 'tribute_silver') {
+      directives.bestow_imperial_title = bit;
+      hasAny = true;
+    } else if (isPlainObject(bit)) {
+      const validKeysOnly = Object.keys(bit).every(
+        k => k === 'colonistId' || k === 'colonistName' || k === 'mode' || k === 'silverTribute',
+      );
+      const validCid = bit.colonistId === undefined || isSafeCouncilString(bit.colonistId, 1, 32, secretToBlock);
+      const validCname =
+        bit.colonistName === undefined || isSafeCouncilString(bit.colonistName, 1, 32, secretToBlock);
+      const validMode = bit.mode === undefined || bit.mode === 'ceremony' || bit.mode === 'tribute_silver';
+      const validTrib =
+        bit.silverTribute === undefined ||
+        (typeof bit.silverTribute === 'number' &&
+          Number.isInteger(bit.silverTribute) &&
+          bit.silverTribute >= 1 &&
+          bit.silverTribute <= 50000);
+      if (validKeysOnly && validCid && validCname && validMode && validTrib) {
+        directives.bestow_imperial_title = {
+          ...(typeof bit.colonistId === 'string' ? { colonistId: bit.colonistId.trim() } : {}),
+          ...(typeof bit.colonistName === 'string' ? { colonistName: bit.colonistName.trim() } : {}),
+          ...(bit.mode === 'ceremony' || bit.mode === 'tribute_silver' ? { mode: bit.mode } : {}),
+          ...(typeof bit.silverTribute === 'number' ? { silverTribute: Math.floor(bit.silverTribute) } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.cast_tactical_psycast !== undefined && parsed.cast_tactical_psycast !== null) {
+    const ctp = parsed.cast_tactical_psycast;
+    if (ctp === true) {
+      directives.cast_tactical_psycast = true;
+      hasAny = true;
+    } else if (isValidPsycastId(ctp)) {
+      directives.cast_tactical_psycast = ctp;
+      hasAny = true;
+    } else if (isPlainObject(ctp)) {
+      const validKeysOnly = Object.keys(ctp).every(
+        k =>
+          k === 'colonistId' ||
+          k === 'colonistName' ||
+          k === 'psycastId' ||
+          k === 'targetLabel' ||
+          k === 'enforceHeatLimiter',
+      );
+      const validCid = ctp.colonistId === undefined || isSafeCouncilString(ctp.colonistId, 1, 32, secretToBlock);
+      const validCname =
+        ctp.colonistName === undefined || isSafeCouncilString(ctp.colonistName, 1, 32, secretToBlock);
+      const validPid = ctp.psycastId === undefined || isValidPsycastId(ctp.psycastId);
+      const validTgt =
+        ctp.targetLabel === undefined || isSafeCouncilString(ctp.targetLabel, 1, 28, secretToBlock);
+      const validLim = ctp.enforceHeatLimiter === undefined || typeof ctp.enforceHeatLimiter === 'boolean';
+      if (validKeysOnly && validCid && validCname && validPid && validTgt && validLim) {
+        directives.cast_tactical_psycast = {
+          ...(typeof ctp.colonistId === 'string' ? { colonistId: ctp.colonistId.trim() } : {}),
+          ...(typeof ctp.colonistName === 'string' ? { colonistName: ctp.colonistName.trim() } : {}),
+          ...(isValidPsycastId(ctp.psycastId) ? { psycastId: ctp.psycastId } : {}),
+          ...(typeof ctp.targetLabel === 'string' ? { targetLabel: ctp.targetLabel.trim() } : {}),
+          ...(typeof ctp.enforceHeatLimiter === 'boolean'
+            ? { enforceHeatLimiter: ctp.enforceHeatLimiter }
+            : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -17071,6 +18679,9 @@ export async function requestCouncilAdvice(
     '"quarantine_crop_blight":true (or CropId on Day>=8 when civ.agriCaravan.blighted>0; cuts infected crop tiles immediately with 0 free harvest to halt +18%/day blight spread), ' +
     '"train_colony_animal":{"animalName":"<name>","skill":"obedience|release_attack|rescue|haul"} (or true on Day>=8; spends real Raw Food to train tamed colony animals & halt wildness decay), ' +
     '"dispatch_quest_caravan":{"questType":"item_stash|peace_talks|trade_request|prisoner_rescue|bandit_camp|ancient_vault","mealsPacked":10,"silver":20} (or true on Day>=10; spends real trail Meals & optional Silver enforcing real pack-animal kg carry cap), ' +
+    '"emp_strike_mech_cluster":"emp_shell|emp_launcher|emp_grenade" (or true on Day>=10 when civ.mechRoyalty.clusters>0; spends real Components & Silver to pop shields, pause Auto-Mortars & stun non-adapted mechs), ' +
+    '"bestow_imperial_title":{"mode":"ceremony|tribute_silver","silverTribute":250} (or true on Day>=10; conducts earned Honor Bestowing Ceremony or pays real Silver Honor tribute), ' +
+    '"cast_tactical_psycast":"burden|stun|waterskip|beckon|smokepop|skip_teleport|invisibility|berserk_pulse" (or true on Day>=10; casts unlocked Psycast obeying real Psyfocus & Neural Heat limits), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

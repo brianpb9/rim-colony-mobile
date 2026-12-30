@@ -46,6 +46,7 @@ import {
   Utensils,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { explainWhyNotWorking, getRolePriority } from '../game/ai/utility';
 import { getPawnJourney } from '../game/character/journey';
@@ -243,6 +244,40 @@ import {
   type MentalBreakSeverity,
   type RimworldMoodMentalState,
 } from '../game/systems/rimworldMoodMental';
+import {
+  IMPERIAL_PERMIT_CATALOG,
+  IMPERIAL_PERMIT_COOLDOWN_DAYS,
+  IMPERIAL_PERMIT_IDS,
+  IMPERIAL_TITLE_CATALOG,
+  MEDITATION_FOCUS_CATALOG,
+  NOBLE_APPAREL_CATALOG,
+  PSYCAST_CATALOG,
+  PSYCAST_IDS,
+  PSYCHIC_COMA_MOOD_PENALTY,
+  SILVER_PER_HONOR,
+  awardImperialHonor,
+  callImperialPermit,
+  castTacticalPsycast,
+  computeMaxNeuralHeat,
+  conductBestowingCeremony,
+  createRimworldRoyaltyPsycastsState,
+  deserializeRoyaltyPsycastsFromSave,
+  evaluateNobleCourtExpectations,
+  getNextImperialTitle,
+  getRankLabel,
+  isPermitUnlockedForRank,
+  meditateForPsyfocus,
+  sanitizePlainEnglishLabel as sanitizeRoyaltyPlainEnglishLabel,
+  serializeRoyaltyPsycastsForSave,
+  type ImperialPermitId,
+  type ImperialTitleId,
+  type MeditationFocusType,
+  type NobleCourtStatusLabel,
+  type NobleRankId,
+  type PsycastId,
+  type RimworldRoyaltyPsycastsState,
+  type RoyaltyColonistRecord,
+} from '../game/systems/rimworldRoyaltyPsycasts';
 import type {
   BodyPartSlot,
   ColonyMemorial,
@@ -4305,6 +4340,1350 @@ export function executeWave53HostTownFestival(
   };
 }
 
+// ============================================================================
+// Wave 65 Track 2: Mobile Imperial Title, Throne Court & Tactical Psycasts Deck
+// Pure zero-mutation view-model + atomic paid Honor Tribute / Bestowing Ceremony /
+// Meditation / 8 Tactical Psycasts / 3 Imperial Permits persisting <= 850 B
+// compact wire format under livingExpansion.royaltyPsycasts (ZERO bridge imports,
+// ZERO non-seeded RNG).
+// ============================================================================
+
+export const WAVE65_ROYALTY_MAX_PERSIST_BYTES = 850;
+export const WAVE65_DEFAULT_TRIBUTE_SILVER = SILVER_PER_HONOR;
+export const WAVE65_DEFAULT_MEDITATION_HOURS = 2;
+
+type StateWithWave65Royalty = GameState & {
+  livingExpansion?: {
+    royaltyPsycasts?: unknown;
+    [key: string]: unknown;
+  };
+};
+
+export interface Wave65RoyaltyCourtVm {
+  hasTitle: boolean;
+  statusLabel: NobleCourtStatusLabel;
+  totalRoyaltyMoodDelta: number;
+  moodDeltaLabel: string;
+  throneRoomSatisfied: boolean;
+  throneRoomMoodDelta: number;
+  throneRoomSummary: string;
+  bedroomSatisfied: boolean;
+  bedroomMoodDelta: number;
+  royalBedSummary: string;
+  apparelSatisfied: boolean;
+  apparelMoodDelta: number;
+  apparelSummary: string;
+  missingApparelLabels: string[];
+  throneMeditationBonusPct: number;
+  unmetReasons: string[];
+}
+
+export interface Wave65RoyaltyControlVm {
+  canExecute: boolean;
+  disabledReason: string | null;
+  costLabel: string;
+  detailLine: string;
+}
+
+export interface Wave65PsycastButtonVm {
+  id: PsycastId;
+  label: string;
+  minPsylinkLevel: number;
+  psyfocusCost: number;
+  neuralHeatGain: number;
+  rangeTiles: number;
+  radiusTiles: number;
+  durationSeconds: number;
+  description: string;
+  unlocked: boolean;
+  wouldOverload: boolean;
+  canCast: boolean;
+  disabledReason: string | null;
+  costReadout: string;
+}
+
+export interface Wave65ImperialPermitButtonVm {
+  id: ImperialPermitId;
+  label: string;
+  requiredTitle: ImperialTitleId;
+  requiredTitleLabel: string;
+  cooldownDays: number;
+  remainingCooldownDays: number;
+  emergencyHonorCost: number;
+  unlocked: boolean;
+  onCooldown: boolean;
+  canCallFree: boolean;
+  canCallEmergency: boolean;
+  canCall: boolean;
+  disabledReason: string | null;
+  cooldownReadout: string;
+  description: string;
+}
+
+export interface Wave65ActivePsycastEffectVm {
+  psycastId: PsycastId;
+  psycastLabel: string;
+  remainingSeconds: number;
+  affectedCount: number;
+  dayCast: number;
+  overloadTriggered: boolean;
+}
+
+export interface Wave65RoyaltyPsycastViewModel {
+  pawnId: string;
+  colonistName: string;
+  day: number;
+  persistedPresent: boolean;
+  isTracked: boolean;
+  title: NobleRankId;
+  titleLabel: string;
+  nextTitleId: ImperialTitleId | null;
+  nextTitleLabel: string | null;
+  nextTitleHonorCost: number;
+  honor: number;
+  lifetimeHonorEarned: number;
+  honorProgressPct: number;
+  honorProgressLabel: string;
+  psylinkLevel: number;
+  meditationFocus: MeditationFocusType;
+  meditationFocusLabel: string;
+  psyfocusPct: number;
+  neuralHeat: number;
+  maxNeuralHeat: number;
+  neuralHeatPct: number;
+  psychicSensitivityPct: number;
+  inPsychicComa: boolean;
+  psychicComaDays: number;
+  psychicHeatstrokeActive: boolean;
+  highNeuralHeatWarning: boolean;
+  comaWarningText: string | null;
+  availableSilver: number;
+  court: Wave65RoyaltyCourtVm;
+  payHonorTribute: Wave65RoyaltyControlVm;
+  bestowingCeremony: Wave65RoyaltyControlVm;
+  meditatePsyfocus: Wave65RoyaltyControlVm;
+  psycasts: Wave65PsycastButtonVm[];
+  unlockedPsycastCount: number;
+  permits: Wave65ImperialPermitButtonVm[];
+  unlockedPermitCount: number;
+  activeEffects: Wave65ActivePsycastEffectVm[];
+}
+
+export interface Wave65PayHonorTributeResult {
+  ok: boolean;
+  code: 'ok' | 'campaign_ended' | 'pawn_unavailable' | 'insufficient_silver' | 'rejected';
+  colonistId: string;
+  silverSpent: number;
+  honorGained: number;
+  honorTotal: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave65BestowingCeremonyResult {
+  ok: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'pawn_unavailable'
+    | 'max_rank'
+    | 'psychic_coma'
+    | 'insufficient_honor'
+    | 'rejected';
+  colonistId: string;
+  previousTitle: NobleRankId;
+  newTitle: NobleRankId;
+  newTitleLabel: string;
+  honorSpent: number;
+  honorRemaining: number;
+  newPsylinkLevel: number;
+  newlyUnlockedPsycasts: PsycastId[];
+  newlyUnlockedPermit: ImperialPermitId | null;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave65MeditatePsyfocusResult {
+  ok: boolean;
+  code: 'ok' | 'campaign_ended' | 'pawn_unavailable' | 'no_psylink' | 'psychic_coma' | 'rejected';
+  colonistId: string;
+  focusType: MeditationFocusType;
+  focusLabel: string;
+  hoursMeditated: number;
+  psyfocusBefore: number;
+  psyfocusAfter: number;
+  psyfocusGained: number;
+  neuralHeatCooled: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave65CastPsycastResult {
+  ok: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'pawn_unavailable'
+    | 'psychic_coma'
+    | 'locked'
+    | 'insufficient_psyfocus'
+    | 'heat_limited'
+    | 'rejected';
+  colonistId: string;
+  psycastId: PsycastId;
+  psycastLabel: string;
+  psyfocusSpent: number;
+  psyfocusRemaining: number;
+  neuralHeatAdded: number;
+  neuralHeatAfter: number;
+  maxNeuralHeat: number;
+  psychicComaTriggered: boolean;
+  psychicComaDays: number;
+  firesExtinguishedOnMap: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave65CallPermitResult {
+  ok: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'pawn_unavailable'
+    | 'psychic_coma'
+    | 'locked'
+    | 'on_cooldown'
+    | 'insufficient_honor'
+    | 'rejected';
+  colonistId: string;
+  permitId: ImperialPermitId;
+  permitLabel: string;
+  usedEmergencyHonor: boolean;
+  honorSpent: number;
+  honorRemaining: number;
+  cooldownDaysSet: number;
+  mealsDropped: number;
+  troopsDeployed: number;
+  shellsFired: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+const WAVE65_ROYALTY_CORE_KEYS = new Set([
+  'v',
+  's',
+  'd',
+  'q',
+  'st',
+  'nb',
+  'ef',
+  'cq',
+  'ch',
+  'p',
+]);
+
+function wave65Utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function cloneWave65RoyaltyState(
+  src: Readonly<RimworldRoyaltyPsycastsState>
+): RimworldRoyaltyPsycastsState {
+  return {
+    version: src.version,
+    seed: src.seed,
+    day: src.day,
+    seq: src.seq,
+    colonists: Array.isArray(src.colonists)
+      ? src.colonists.map((c) => ({
+          ...c,
+          unlockedPsycasts: Array.isArray(c.unlockedPsycasts) ? [...c.unlockedPsycasts] : [],
+          courtRooms: { ...c.courtRooms },
+          permitCooldowns: { ...c.permitCooldowns },
+        }))
+      : [],
+    activeEffects: Array.isArray(src.activeEffects)
+      ? src.activeEffects.map((e) => ({ ...e }))
+      : [],
+    claimedQuestIds: Array.isArray(src.claimedQuestIds) ? [...src.claimedQuestIds] : [],
+    totalHonorEarned: src.totalHonorEarned,
+    totalCeremoniesCompleted: src.totalCeremoniesCompleted,
+    totalMeditationSessions: src.totalMeditationSessions,
+    totalPsycastsCast: src.totalPsycastsCast,
+    totalPsychicComas: src.totalPsychicComas,
+    totalPermitsCalled: src.totalPermitsCalled,
+    totalEmergencyPermitCalls: src.totalEmergencyPermitCalls,
+    chronicle: Array.isArray(src.chronicle) ? src.chronicle.map((e) => ({ ...e })) : [],
+  };
+}
+
+function extractWave65RoyaltyMeta(
+  obj: Record<string, unknown>
+): Record<string, number | boolean> {
+  const meta: Record<string, number | boolean> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (WAVE65_ROYALTY_CORE_KEYS.has(k)) continue;
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      meta[k] = Math.round(v * 100) / 100;
+    } else if (typeof v === 'boolean') {
+      meta[k] = v;
+    }
+  }
+  return meta;
+}
+
+function readWave65RoyaltyState(state: GameState | null | undefined): {
+  royalty: RimworldRoyaltyPsycastsState;
+  persistedPresent: boolean;
+  rawMeta: Record<string, number | boolean>;
+} {
+  const safeDay = Math.max(1, Math.floor(wave62SafeNum(state?.day, 1)));
+  const fallback = (): {
+    royalty: RimworldRoyaltyPsycastsState;
+    persistedPresent: boolean;
+    rawMeta: Record<string, number | boolean>;
+  } => ({
+    royalty: createRimworldRoyaltyPsycastsState({ seed: 6402, day: safeDay }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  const host = state as StateWithWave65Royalty | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.royaltyPsycasts;
+  if (!candidate) return fallback();
+
+  let rawMeta: Record<string, number | boolean> = {};
+  if (typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)) {
+    rawMeta = extractWave65RoyaltyMeta(candidate as Record<string, unknown>);
+  }
+
+  const parseFullOrCompactObject = (
+    obj: Record<string, unknown>
+  ): RimworldRoyaltyPsycastsState | null => {
+    if (Array.isArray(obj.colonists)) {
+      return cloneWave65RoyaltyState(obj as unknown as RimworldRoyaltyPsycastsState);
+    }
+    if (
+      Array.isArray(obj.nb) ||
+      Array.isArray(obj.st) ||
+      Array.isArray(obj.ef) ||
+      Array.isArray(obj.cq) ||
+      Array.isArray(obj.ch)
+    ) {
+      return deserializeRoyaltyPsycastsFromSave(obj);
+    }
+    return null;
+  };
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return fallback();
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const decoded = parseFullOrCompactObject(parsed as Record<string, unknown>);
+        if (decoded) return { royalty: decoded, persistedPresent: true, rawMeta };
+      }
+      return {
+        royalty: deserializeRoyaltyPsycastsFromSave(trimmed),
+        persistedPresent: true,
+        rawMeta,
+      };
+    } catch {
+      return fallback();
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') {
+          const innerTrimmed = inner.trim();
+          if (innerTrimmed.startsWith('{')) {
+            const parsedInner = JSON.parse(innerTrimmed) as unknown;
+            if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) {
+              const decoded = parseFullOrCompactObject(parsedInner as Record<string, unknown>);
+              if (decoded) return { royalty: decoded, persistedPresent: true, rawMeta };
+            }
+          }
+          return {
+            royalty: deserializeRoyaltyPsycastsFromSave(inner),
+            persistedPresent: true,
+            rawMeta,
+          };
+        }
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const decoded = parseFullOrCompactObject(inner as Record<string, unknown>);
+          if (decoded) return { royalty: decoded, persistedPresent: true, rawMeta };
+        }
+      } catch {
+        return fallback();
+      }
+    }
+
+    try {
+      const decoded = parseFullOrCompactObject(obj);
+      if (decoded) return { royalty: decoded, persistedPresent: true, rawMeta };
+    } catch {
+      return fallback();
+    }
+  }
+
+  return fallback();
+}
+
+function persistWave65RoyaltyCompact(
+  state: GameState,
+  next: Readonly<RimworldRoyaltyPsycastsState>,
+  rawMeta: Record<string, number | boolean>,
+  opts: { keepColonistId?: string } = {}
+): number {
+  const compact = JSON.parse(serializeRoyaltyPsycastsForSave(next)) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (!WAVE65_ROYALTY_CORE_KEYS.has(k)) {
+      compact[k] = v;
+    }
+  }
+
+  const measure = (): number => wave65Utf8ByteLength(JSON.stringify(compact));
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first (NEVER truncate 32-char colonist IDs!)
+  if (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && Array.isArray(compact.ch)) {
+    const ch = compact.ch as unknown[];
+    while (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && ch.length > 0) {
+      ch.shift();
+      bytes = measure();
+    }
+  }
+
+  // 2. Trim oldest active psycast effects
+  if (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && Array.isArray(compact.ef)) {
+    const ef = compact.ef as unknown[];
+    while (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && ef.length > 0) {
+      ef.shift();
+      bytes = measure();
+    }
+  }
+
+  // 3. Trim oldest claimed quest IDs
+  if (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && Array.isArray(compact.cq)) {
+    const cq = compact.cq as unknown[];
+    while (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && cq.length > 0) {
+      cq.shift();
+      bytes = measure();
+    }
+  }
+
+  // 4. Gently shorten display names in nb while preserving full 32-char colonistId (row[0])
+  if (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && Array.isArray(compact.nb)) {
+    for (const row of compact.nb as unknown[][]) {
+      if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+    }
+    bytes = measure();
+  }
+
+  // 5. Extreme synthetic fallback: drop lowest-rank non-protected nobles until <= 850 B
+  if (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && Array.isArray(compact.nb)) {
+    const nb = compact.nb as unknown[][];
+    while (bytes > WAVE65_ROYALTY_MAX_PERSIST_BYTES && nb.length > 1) {
+      let dropIdx = -1;
+      let lowestScore = Infinity;
+      for (let i = 0; i < nb.length; i += 1) {
+        const cid = String(nb[i]?.[0] ?? '');
+        if (opts.keepColonistId && cid === opts.keepColonistId) continue;
+        const score = Number(nb[i]?.[2] ?? 0) * 100 + Number(nb[i]?.[3] ?? 0);
+        if (score < lowestScore) {
+          lowestScore = score;
+          dropIdx = i;
+        }
+      }
+      if (dropIdx < 0) break;
+      nb.splice(dropIdx, 1);
+      bytes = measure();
+    }
+  }
+
+  const host = state as StateWithWave65Royalty;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.royaltyPsycasts = compact;
+  return bytes;
+}
+
+function buildWave65DefaultCourtVm(
+  record: Readonly<RoyaltyColonistRecord> | null
+): Wave65RoyaltyCourtVm {
+  if (!record || record.title === 'none') {
+    return {
+      hasTitle: false,
+      statusLabel: 'Commoner',
+      totalRoyaltyMoodDelta: 0,
+      moodDeltaLabel: '0 Commoner',
+      throneRoomSatisfied: true,
+      throneRoomMoodDelta: 0,
+      throneRoomSummary: 'No Throne Room required until crowned Yeoman.',
+      bedroomSatisfied: true,
+      bedroomMoodDelta: 0,
+      royalBedSummary: 'Standard quarters accepted before Knight rank.',
+      apparelSatisfied: true,
+      apparelMoodDelta: 0,
+      apparelSummary: 'No Imperial Crown or Prestige Armor required yet.',
+      missingApparelLabels: [],
+      throneMeditationBonusPct: 0,
+      unmetReasons: [],
+    };
+  }
+
+  const evalCourt = evaluateNobleCourtExpectations(record);
+  const spec = IMPERIAL_TITLE_CATALOG[record.title];
+  const rooms = record.courtRooms;
+
+  const missingApparelLabels = evalCourt.missingApparel.map(
+    (aid) => NOBLE_APPAREL_CATALOG[aid].label
+  );
+  const reqApparelLabels = spec.requiredApparel.map((aid) => NOBLE_APPAREL_CATALOG[aid].label);
+
+  const throneRoomSummary = evalCourt.throneRoomSatisfied
+    ? `Satisfied · Imp. ${Math.round(rooms.throneRoomImpressiveness)}/${spec.minThroneImpressiveness} · ${rooms.throneRoomAreaTiles}/${spec.minThroneAreaTiles} tiles (+${evalCourt.throneRoomMoodDelta} Majesty)`
+    : `${rooms.hasThrone ? 'Throne Present' : 'Throne Missing'} · Imp. ${Math.round(rooms.throneRoomImpressiveness)}/${spec.minThroneImpressiveness} (${spec.minThroneTierLabel}) · ${rooms.throneRoomAreaTiles}/${spec.minThroneAreaTiles} tiles (${evalCourt.throneRoomMoodDelta} Discontent)`;
+
+  const royalBedSummary = evalCourt.bedroomSatisfied
+    ? `${spec.requiresRoyalBed ? 'Royal Bed Installed' : 'Noble Quarters Ready'} · Imp. ${Math.round(rooms.bedroomImpressiveness)}/${spec.minBedroomImpressiveness} · ${rooms.bedroomAreaTiles}/${spec.minBedroomAreaTiles} tiles`
+    : `${spec.requiresRoyalBed && !rooms.hasRoyalBed ? 'Royal Bed Required' : 'Bedroom Below Rank'} · Imp. ${Math.round(rooms.bedroomImpressiveness)}/${spec.minBedroomImpressiveness} · ${rooms.bedroomAreaTiles}/${spec.minBedroomAreaTiles} tiles (${evalCourt.bedroomMoodDelta} Mood)`;
+
+  const apparelSummary = evalCourt.apparelSatisfied
+    ? `Equipped: ${reqApparelLabels.join(' & ')}`
+    : `Missing: ${missingApparelLabels.join(' & ')} (${evalCourt.apparelMoodDelta} Mood)`;
+
+  const sign = evalCourt.totalRoyaltyMoodDelta > 0 ? '+' : '';
+  const moodDeltaLabel = `${sign}${evalCourt.totalRoyaltyMoodDelta} ${evalCourt.statusLabel}`;
+
+  return {
+    hasTitle: true,
+    statusLabel: evalCourt.statusLabel,
+    totalRoyaltyMoodDelta: evalCourt.totalRoyaltyMoodDelta,
+    moodDeltaLabel,
+    throneRoomSatisfied: evalCourt.throneRoomSatisfied,
+    throneRoomMoodDelta: evalCourt.throneRoomMoodDelta,
+    throneRoomSummary,
+    bedroomSatisfied: evalCourt.bedroomSatisfied,
+    bedroomMoodDelta: evalCourt.bedroomMoodDelta,
+    royalBedSummary,
+    apparelSatisfied: evalCourt.apparelSatisfied,
+    apparelMoodDelta: evalCourt.apparelMoodDelta,
+    apparelSummary,
+    missingApparelLabels,
+    throneMeditationBonusPct: evalCourt.throneMeditationBonusPct,
+    unmetReasons: evalCourt.unmetReasons.map((r) =>
+      sanitizeRoyaltyPlainEnglishLabel(r, 'Unmet court expectation.', 140)
+    ),
+  };
+}
+
+/**
+ * Pure zero-mutation Wave 65 Royalty & Tactical Psycasts ViewModel for CharacterProfileModal.
+ * Reads state.livingExpansion?.royaltyPsycasts across all wire formats (compact object,
+ * { p } wrapper, JSON string, full state, or empty/legacy sparse state) with ZERO mutation.
+ */
+export function buildWave65RoyaltyPsycastViewModel(
+  state: GameState | null | undefined,
+  pawnId: string
+): Wave65RoyaltyPsycastViewModel {
+  const pawns = Array.isArray(state?.pawns) ? state!.pawns : [];
+  const pawn = pawns.find((p) => p && p.id === pawnId) ?? null;
+  const colonistName = sanitizeRoyaltyPlainEnglishLabel(
+    pawn?.name ?? 'Frontier Settler',
+    'Frontier Settler',
+    28
+  );
+  const day = Math.max(1, Math.floor(wave62SafeNum(state?.day, 1)));
+  const availableSilver = Math.max(0, Math.floor(wave62SafeNum(state?.resources?.silver, 0)));
+
+  const { royalty, persistedPresent } = readWave65RoyaltyState(state);
+  const record = royalty.colonists.find((c) => c.id === pawnId) ?? null;
+  const isTracked = record !== null;
+
+  const title: NobleRankId = record?.title ?? 'none';
+  const titleLabel = isTracked ? getRankLabel(title) : 'Untracked';
+  const nextTitleId = getNextImperialTitle(title);
+  const nextTitleSpec = nextTitleId ? IMPERIAL_TITLE_CATALOG[nextTitleId] : null;
+  const nextTitleLabel = nextTitleSpec ? nextTitleSpec.label : null;
+  const nextTitleHonorCost = nextTitleSpec ? nextTitleSpec.honorCost : 0;
+
+  const honor = record ? Math.max(0, Math.floor(record.honor)) : 0;
+  const lifetimeHonorEarned = record ? Math.max(0, Math.floor(record.lifetimeHonorEarned)) : 0;
+  const honorProgressPct = nextTitleSpec
+    ? Math.max(0, Math.min(100, Math.round((honor / Math.max(1, nextTitleHonorCost)) * 100)))
+    : 100;
+  const honorProgressLabel = nextTitleSpec
+    ? `${honor} / ${nextTitleHonorCost} Honor for ${nextTitleSpec.label}`
+    : `${honor} Honor · Supreme Rank Reached (Count)`;
+
+  const psylinkLevel = record ? Math.max(0, Math.min(6, Math.floor(record.psylinkLevel))) : 0;
+  const meditationFocus: MeditationFocusType = record?.meditationFocus ?? 'natural';
+  const meditationFocusLabel = MEDITATION_FOCUS_CATALOG[meditationFocus].label;
+
+  const psyfocusPct = record ? Math.max(0, Math.min(100, Math.round(record.psyfocus))) : 0;
+  const neuralHeat = record ? Math.round(Math.max(0, record.neuralHeat) * 10) / 10 : 0;
+  const maxNeuralHeat = record
+    ? computeMaxNeuralHeat(
+        record.psylinkLevel,
+        record.psychicSensitivity,
+        record.wearingCrown,
+        record.wearingPrestigeArmor
+      )
+    : 0;
+  const neuralHeatPct =
+    maxNeuralHeat > 0 ? Math.min(150, Math.round((neuralHeat / maxNeuralHeat) * 100)) : 0;
+  const psychicSensitivityPct = record ? Math.round(record.psychicSensitivity * 100) : 100;
+
+  const psychicComaDays = record ? Math.max(0, Math.floor(record.psychicComaDays)) : 0;
+  const inPsychicComa = psychicComaDays > 0;
+  const psychicHeatstrokeActive = Boolean(record?.psychicHeatstrokeActive);
+  const highNeuralHeatWarning = !inPsychicComa && maxNeuralHeat > 0 && neuralHeatPct >= 75;
+
+  let comaWarningText: string | null = null;
+  if (inPsychicComa) {
+    comaWarningText = `Psychic Coma Active: ${colonistName} is incapacitated for ${psychicComaDays} more day${psychicComaDays === 1 ? '' : 's'} (${PSYCHIC_COMA_MOOD_PENALTY} Mood). Casting, ceremonies, and permits are suspended until recovery.`;
+  } else if (highNeuralHeatWarning) {
+    comaWarningText = `High Neural Heat Warning (${neuralHeat}/${maxNeuralHeat} · ${neuralHeatPct}%): Exceeding maximum Neural Heat triggers Psychic Heatstroke and a 2 to 4 day Psychic Coma.`;
+  }
+
+  const court = buildWave65DefaultCourtVm(record);
+
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const isAliveAtCamp = Boolean(
+    pawn && pawn.faction === 'colony' && !pawn.dead && !pawn.awayOnExpeditionId
+  );
+
+  // 1. Pay Honor Tribute control
+  let tributeDisabledReason: string | null = null;
+  if (campaignLocked) {
+    tributeDisabledReason = 'Campaign ended';
+  } else if (!isAliveAtCamp) {
+    tributeDisabledReason = pawn?.dead
+      ? 'Colonist deceased'
+      : pawn?.awayOnExpeditionId
+        ? 'Away on expedition'
+        : 'Colonist unavailable';
+  } else if (availableSilver < WAVE65_DEFAULT_TRIBUTE_SILVER) {
+    tributeDisabledReason = `Need ${WAVE65_DEFAULT_TRIBUTE_SILVER} Silver (${availableSilver} on hand)`;
+  }
+
+  const payHonorTribute: Wave65RoyaltyControlVm = {
+    canExecute: tributeDisabledReason === null,
+    disabledReason: tributeDisabledReason,
+    costLabel: `${WAVE65_DEFAULT_TRIBUTE_SILVER} Silver -> +1 Honor`,
+    detailLine:
+      tributeDisabledReason ??
+      `Deliver ${WAVE65_DEFAULT_TRIBUTE_SILVER} Silver to Imperial Tribute Collector for +1 Honor`,
+  };
+
+  // 2. Hold Bestowing Ceremony control
+  let bestowDisabledReason: string | null = null;
+  if (campaignLocked) {
+    bestowDisabledReason = 'Campaign ended';
+  } else if (!isAliveAtCamp) {
+    bestowDisabledReason = pawn?.dead ? 'Colonist deceased' : 'Colonist unavailable';
+  } else if (inPsychicComa) {
+    bestowDisabledReason = `Psychic Coma (${psychicComaDays}d left)`;
+  } else if (!nextTitleSpec) {
+    bestowDisabledReason = 'Max Rank Reached (Count)';
+  } else if (!isTracked || honor < nextTitleHonorCost) {
+    bestowDisabledReason = `Need ${nextTitleHonorCost} Honor (${honor} held)`;
+  }
+
+  const bestowingCeremony: Wave65RoyaltyControlVm = {
+    canExecute: bestowDisabledReason === null,
+    disabledReason: bestowDisabledReason,
+    costLabel: nextTitleSpec
+      ? `${nextTitleHonorCost} Honor -> ${nextTitleSpec.label} (Lv ${nextTitleSpec.psylinkLevel})`
+      : 'Supreme Title Held',
+    detailLine:
+      bestowDisabledReason ??
+      `Ascend to ${nextTitleSpec!.label} & Psylink Level ${nextTitleSpec!.psylinkLevel} for ${nextTitleHonorCost} Honor`,
+  };
+
+  // 3. Meditate for Psyfocus control
+  let meditateDisabledReason: string | null = null;
+  if (campaignLocked) {
+    meditateDisabledReason = 'Campaign ended';
+  } else if (!isAliveAtCamp) {
+    meditateDisabledReason = pawn?.dead ? 'Colonist deceased' : 'Colonist unavailable';
+  } else if (inPsychicComa) {
+    meditateDisabledReason = `Psychic Coma (${psychicComaDays}d left)`;
+  } else if (psylinkLevel <= 0) {
+    meditateDisabledReason = 'Requires Psylink Level 1 (Yeoman)';
+  } else if (psyfocusPct >= 100 && neuralHeat <= 0) {
+    meditateDisabledReason = 'Psyfocus full & Neural Heat clear';
+  }
+
+  const meditatePsyfocus: Wave65RoyaltyControlVm = {
+    canExecute: meditateDisabledReason === null,
+    disabledReason: meditateDisabledReason,
+    costLabel: `${WAVE65_DEFAULT_MEDITATION_HOURS}h · ${meditationFocusLabel}`,
+    detailLine:
+      meditateDisabledReason ??
+      `Meditate ${WAVE65_DEFAULT_MEDITATION_HOURS}h via ${meditationFocusLabel} to restore Psyfocus & cool Heat`,
+  };
+
+  // 4. All 8 Tactical Psycasts
+  const unlockedSet = new Set<PsycastId>(record?.unlockedPsycasts ?? []);
+  const psycasts: Wave65PsycastButtonVm[] = PSYCAST_IDS.map((pid) => {
+    const spec = PSYCAST_CATALOG[pid];
+    const unlocked = psylinkLevel >= spec.minPsylinkLevel && unlockedSet.has(pid);
+    const projectedHeat = Math.round((neuralHeat + spec.neuralHeatGain) * 10) / 10;
+    const wouldOverload = maxNeuralHeat > 0 && projectedHeat > maxNeuralHeat;
+
+    let disabledReason: string | null = null;
+    if (campaignLocked) {
+      disabledReason = 'Campaign ended';
+    } else if (!isAliveAtCamp) {
+      disabledReason = 'Colonist unavailable';
+    } else if (inPsychicComa) {
+      disabledReason = `Psychic Coma (${psychicComaDays}d)`;
+    } else if (!unlocked) {
+      disabledReason = `Requires Psylink Lv ${spec.minPsylinkLevel}`;
+    } else if (psyfocusPct < spec.psyfocusCost) {
+      disabledReason = `Need ${spec.psyfocusCost}% Psyfocus (${psyfocusPct}%)`;
+    } else if (wouldOverload) {
+      disabledReason = `Neural Heat limit (${projectedHeat}/${maxNeuralHeat})`;
+    }
+
+    return {
+      id: pid,
+      label: spec.label,
+      minPsylinkLevel: spec.minPsylinkLevel,
+      psyfocusCost: spec.psyfocusCost,
+      neuralHeatGain: spec.neuralHeatGain,
+      rangeTiles: spec.rangeTiles,
+      radiusTiles: spec.radiusTiles,
+      durationSeconds: spec.durationSeconds,
+      description: spec.description,
+      unlocked,
+      wouldOverload,
+      canCast: disabledReason === null,
+      disabledReason,
+      costReadout: `${spec.psyfocusCost}% Focus · +${spec.neuralHeatGain} Heat`,
+    };
+  });
+
+  // 5. All 3 Imperial Permits (45d cooldown readout)
+  const permits: Wave65ImperialPermitButtonVm[] = IMPERIAL_PERMIT_IDS.map((permitId) => {
+    const spec = IMPERIAL_PERMIT_CATALOG[permitId];
+    const requiredTitleLabel = IMPERIAL_TITLE_CATALOG[spec.requiredTitle].label;
+    const unlocked = isTracked && isPermitUnlockedForRank(title, permitId);
+    const remainingCooldownDays = record
+      ? Math.max(0, Math.floor(record.permitCooldowns[permitId] ?? 0))
+      : 0;
+    const onCooldown = remainingCooldownDays > 0;
+    const canCallFree = unlocked && !onCooldown && !inPsychicComa && isAliveAtCamp && !campaignLocked;
+    const canCallEmergency =
+      unlocked &&
+      onCooldown &&
+      honor >= spec.emergencyHonorCost &&
+      !inPsychicComa &&
+      isAliveAtCamp &&
+      !campaignLocked;
+
+    let disabledReason: string | null = null;
+    if (campaignLocked) {
+      disabledReason = 'Campaign ended';
+    } else if (!isAliveAtCamp) {
+      disabledReason = 'Colonist unavailable';
+    } else if (inPsychicComa) {
+      disabledReason = `Psychic Coma (${psychicComaDays}d)`;
+    } else if (!unlocked) {
+      disabledReason = `Requires ${requiredTitleLabel} Rank`;
+    } else if (onCooldown && honor < spec.emergencyHonorCost) {
+      disabledReason = `Cooldown ${remainingCooldownDays}d · Emergency needs ${spec.emergencyHonorCost} Honor`;
+    }
+
+    const cooldownReadout = !unlocked
+      ? `Locked · ${requiredTitleLabel} (${spec.cooldownDays}d Cooldown)`
+      : onCooldown
+        ? `Cooldown: ${remainingCooldownDays}d / ${spec.cooldownDays}d · Emergency: ${spec.emergencyHonorCost} Honor`
+        : `Ready · ${spec.cooldownDays}d Cooldown`;
+
+    return {
+      id: permitId,
+      label: spec.label,
+      requiredTitle: spec.requiredTitle,
+      requiredTitleLabel,
+      cooldownDays: spec.cooldownDays,
+      remainingCooldownDays,
+      emergencyHonorCost: spec.emergencyHonorCost,
+      unlocked,
+      onCooldown,
+      canCallFree,
+      canCallEmergency,
+      canCall: disabledReason === null,
+      disabledReason,
+      cooldownReadout,
+      description: spec.description,
+    };
+  });
+
+  const activeEffects: Wave65ActivePsycastEffectVm[] = royalty.activeEffects
+    .filter((e) => e.casterId === pawnId && e.remainingSeconds > 0)
+    .map((e) => ({
+      psycastId: e.psycastId,
+      psycastLabel: PSYCAST_CATALOG[e.psycastId]?.label ?? 'Psycast',
+      remainingSeconds: Math.round(e.remainingSeconds),
+      affectedCount: e.affectedCount,
+      dayCast: e.dayCast,
+      overloadTriggered: e.overloadTriggered,
+    }));
+
+  return {
+    pawnId,
+    colonistName,
+    day,
+    persistedPresent,
+    isTracked,
+    title,
+    titleLabel,
+    nextTitleId,
+    nextTitleLabel,
+    nextTitleHonorCost,
+    honor,
+    lifetimeHonorEarned,
+    honorProgressPct,
+    honorProgressLabel,
+    psylinkLevel,
+    meditationFocus,
+    meditationFocusLabel,
+    psyfocusPct,
+    neuralHeat,
+    maxNeuralHeat,
+    neuralHeatPct,
+    psychicSensitivityPct,
+    inPsychicComa,
+    psychicComaDays,
+    psychicHeatstrokeActive,
+    highNeuralHeatWarning,
+    comaWarningText,
+    availableSilver,
+    court,
+    payHonorTribute,
+    bestowingCeremony,
+    meditatePsyfocus,
+    psycasts,
+    unlockedPsycastCount: psycasts.filter((p) => p.unlocked).length,
+    permits,
+    unlockedPermitCount: permits.filter((pm) => pm.unlocked).length,
+    activeEffects,
+  };
+}
+
+export function executeWave65PayHonorTribute(
+  state: GameState,
+  pawnId: string,
+  silverAmount = WAVE65_DEFAULT_TRIBUTE_SILVER
+): Wave65PayHonorTributeResult {
+  const fail = (
+    code: Wave65PayHonorTributeResult['code'],
+    summary: string
+  ): Wave65PayHonorTributeResult => ({
+    ok: false,
+    code,
+    colonistId: pawnId,
+    silverSpent: 0,
+    honorGained: 0,
+    honorTotal: 0,
+    persistedBytes: 0,
+    summary: sanitizeRoyaltyPlainEnglishLabel(summary, 'Honor tribute cancelled.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot pay Imperial Honor tribute after the campaign has ended.');
+  }
+
+  const pawn = Array.isArray(state.pawns) ? state.pawns.find((p) => p && p.id === pawnId) : null;
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead || pawn.awayOnExpeditionId) {
+    return fail('pawn_unavailable', 'Colonist must be alive at camp to pay Imperial Honor tribute.');
+  }
+
+  const requested = Math.max(0, Math.floor(wave62SafeNum(silverAmount, WAVE65_DEFAULT_TRIBUTE_SILVER)));
+  const availSilver = Math.max(0, Math.floor(wave62SafeNum(state.resources?.silver, 0)));
+  if (requested < SILVER_PER_HONOR || availSilver < requested) {
+    return fail(
+      'insufficient_silver',
+      `Imperial Honor tribute requires at least ${Math.max(SILVER_PER_HONOR, requested)} Silver (${availSilver} on hand).`
+    );
+  }
+
+  const { royalty, rawMeta } = readWave65RoyaltyState(state);
+  const working = cloneWave65RoyaltyState(royalty);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave62SafeNum(state.day, 1))));
+
+  const exec = awardImperialHonor(working, {
+    colonistId: pawn.id,
+    colonistName: pawn.name,
+    source: 'tribute_silver',
+    amount: requested,
+    tributeCollectorPresent: true,
+  });
+
+  if (!exec.result.ok || exec.result.honorGained <= 0 || exec.result.resourceSpent <= 0) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  state.resources.silver = Math.max(0, availSilver - exec.result.resourceSpent);
+  const persistedBytes = persistWave65RoyaltyCompact(state, exec.state, rawMeta, {
+    keepColonistId: pawn.id,
+  });
+
+  return {
+    ok: true,
+    code: 'ok',
+    colonistId: pawn.id,
+    silverSpent: exec.result.resourceSpent,
+    honorGained: exec.result.honorGained,
+    honorTotal: exec.result.honorTotal,
+    persistedBytes,
+    summary: sanitizeRoyaltyPlainEnglishLabel(
+      exec.result.summary,
+      `${pawn.name} paid ${exec.result.resourceSpent} Silver for +${exec.result.honorGained} Honor.`,
+      180
+    ),
+  };
+}
+
+export function executeWave65HoldBestowingCeremony(
+  state: GameState,
+  pawnId: string
+): Wave65BestowingCeremonyResult {
+  const vm = buildWave65RoyaltyPsycastViewModel(state, pawnId);
+  const fail = (
+    code: Wave65BestowingCeremonyResult['code'],
+    summary: string
+  ): Wave65BestowingCeremonyResult => ({
+    ok: false,
+    code,
+    colonistId: pawnId,
+    previousTitle: vm.title,
+    newTitle: vm.title,
+    newTitleLabel: vm.titleLabel,
+    honorSpent: 0,
+    honorRemaining: vm.honor,
+    newPsylinkLevel: vm.psylinkLevel,
+    newlyUnlockedPsycasts: [],
+    newlyUnlockedPermit: null,
+    persistedBytes: 0,
+    summary: sanitizeRoyaltyPlainEnglishLabel(summary, 'Bestowing Ceremony cancelled.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot hold a Bestowing Ceremony after the campaign has ended.');
+  }
+
+  const pawn = Array.isArray(state.pawns) ? state.pawns.find((p) => p && p.id === pawnId) : null;
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead || pawn.awayOnExpeditionId) {
+    return fail('pawn_unavailable', 'Colonist must be alive at camp to hold a Bestowing Ceremony.');
+  }
+
+  if (vm.inPsychicComa) {
+    return fail('psychic_coma', `${pawn.name} cannot hold a Bestowing Ceremony while in Psychic Coma.`);
+  }
+  if (!vm.nextTitleId) {
+    return fail('max_rank', `${pawn.name} already holds the supreme title of Count.`);
+  }
+  if (!vm.isTracked || vm.honor < vm.nextTitleHonorCost) {
+    return fail(
+      'insufficient_honor',
+      `Bestowing Ceremony for ${vm.nextTitleLabel} requires ${vm.nextTitleHonorCost} Honor (${vm.honor} held).`
+    );
+  }
+
+  const { royalty, rawMeta } = readWave65RoyaltyState(state);
+  const working = cloneWave65RoyaltyState(royalty);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave62SafeNum(state.day, 1))));
+
+  const exec = conductBestowingCeremony(working, {
+    colonistId: pawn.id,
+    bestowerPresent: true,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  const persistedBytes = persistWave65RoyaltyCompact(state, exec.state, rawMeta, {
+    keepColonistId: pawn.id,
+  });
+
+  return {
+    ok: true,
+    code: 'ok',
+    colonistId: pawn.id,
+    previousTitle: exec.result.previousTitle,
+    newTitle: exec.result.newTitle,
+    newTitleLabel: exec.result.newTitleLabel,
+    honorSpent: exec.result.honorSpent,
+    honorRemaining: exec.result.honorRemaining,
+    newPsylinkLevel: exec.result.newPsylinkLevel,
+    newlyUnlockedPsycasts: exec.result.newlyUnlockedPsycasts,
+    newlyUnlockedPermit: exec.result.newlyUnlockedPermit,
+    persistedBytes,
+    summary: sanitizeRoyaltyPlainEnglishLabel(
+      exec.result.summary,
+      `${pawn.name} ascended to ${exec.result.newTitleLabel}.`,
+      180
+    ),
+  };
+}
+
+export function executeWave65MeditateForPsyfocus(
+  state: GameState,
+  pawnId: string,
+  opts: { hours?: number; focusType?: MeditationFocusType } = {}
+): Wave65MeditatePsyfocusResult {
+  const vm = buildWave65RoyaltyPsycastViewModel(state, pawnId);
+  const focusType = opts.focusType ?? vm.meditationFocus;
+  const focusLabel = MEDITATION_FOCUS_CATALOG[focusType].label;
+
+  const fail = (
+    code: Wave65MeditatePsyfocusResult['code'],
+    summary: string
+  ): Wave65MeditatePsyfocusResult => ({
+    ok: false,
+    code,
+    colonistId: pawnId,
+    focusType,
+    focusLabel,
+    hoursMeditated: 0,
+    psyfocusBefore: vm.psyfocusPct,
+    psyfocusAfter: vm.psyfocusPct,
+    psyfocusGained: 0,
+    neuralHeatCooled: 0,
+    persistedBytes: 0,
+    summary: sanitizeRoyaltyPlainEnglishLabel(summary, 'Meditation cancelled.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot meditate after the campaign has ended.');
+  }
+  const pawn = Array.isArray(state.pawns) ? state.pawns.find((p) => p && p.id === pawnId) : null;
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead || pawn.awayOnExpeditionId) {
+    return fail('pawn_unavailable', 'Colonist must be alive at camp to meditate for Psyfocus.');
+  }
+  if (vm.inPsychicComa) {
+    return fail('psychic_coma', `${pawn.name} cannot meditate while recovering from Psychic Coma.`);
+  }
+  if (vm.psylinkLevel <= 0) {
+    return fail('no_psylink', `${pawn.name} needs Psylink Level 1 before meditating for Psyfocus.`);
+  }
+
+  const hours = wave62SafeNum(opts.hours, WAVE65_DEFAULT_MEDITATION_HOURS);
+  if (hours <= 0) {
+    return fail('rejected', 'Positive meditation hours are required to gather Psyfocus.');
+  }
+
+  const { royalty, rawMeta } = readWave65RoyaltyState(state);
+  const working = cloneWave65RoyaltyState(royalty);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave62SafeNum(state.day, 1))));
+
+  const sculptureBeauty = Array.isArray(state.sculptures)
+    ? Math.min(
+        100,
+        state.sculptures.reduce((acc, sc) => acc + Math.max(0, wave62SafeNum(sc?.beauty, 12)), 0)
+      )
+    : 20;
+
+  const exec = meditateForPsyfocus(working, {
+    colonistId: pawn.id,
+    focusType,
+    hours,
+    artBeautyScore: sculptureBeauty,
+    sarcophagiCount: Array.isArray(state.memorials) ? Math.min(6, state.memorials.length) : 0,
+    naturalShrineNearby: true,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  const persistedBytes = persistWave65RoyaltyCompact(state, exec.state, rawMeta, {
+    keepColonistId: pawn.id,
+  });
+
+  return {
+    ok: true,
+    code: 'ok',
+    colonistId: pawn.id,
+    focusType: exec.result.focusType,
+    focusLabel: exec.result.focusLabel,
+    hoursMeditated: exec.result.hoursMeditated,
+    psyfocusBefore: exec.result.psyfocusBefore,
+    psyfocusAfter: exec.result.psyfocusAfter,
+    psyfocusGained: exec.result.psyfocusGained,
+    neuralHeatCooled: exec.result.neuralHeatCooled,
+    persistedBytes,
+    summary: sanitizeRoyaltyPlainEnglishLabel(
+      exec.result.summary,
+      `${pawn.name} meditated for ${exec.result.hoursMeditated}h.`,
+      180
+    ),
+  };
+}
+
+export function executeWave65CastPsycast(
+  state: GameState,
+  pawnId: string,
+  psycastId: PsycastId,
+  opts: { allowOverload?: boolean; targetLabel?: string } = {}
+): Wave65CastPsycastResult {
+  const spec = PSYCAST_CATALOG[psycastId];
+  const vm = buildWave65RoyaltyPsycastViewModel(state, pawnId);
+
+  const fail = (
+    code: Wave65CastPsycastResult['code'],
+    summary: string
+  ): Wave65CastPsycastResult => ({
+    ok: false,
+    code,
+    colonistId: pawnId,
+    psycastId,
+    psycastLabel: spec?.label ?? 'Psycast',
+    psyfocusSpent: 0,
+    psyfocusRemaining: vm.psyfocusPct,
+    neuralHeatAdded: 0,
+    neuralHeatAfter: vm.neuralHeat,
+    maxNeuralHeat: vm.maxNeuralHeat,
+    psychicComaTriggered: false,
+    psychicComaDays: vm.psychicComaDays,
+    firesExtinguishedOnMap: 0,
+    persistedBytes: 0,
+    summary: sanitizeRoyaltyPlainEnglishLabel(summary, 'Psycast could not be cast.', 160),
+  });
+
+  if (!spec) {
+    return fail('rejected', 'Requested tactical psycast was not recognized.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot cast tactical psycasts after the campaign has ended.');
+  }
+
+  const pawn = Array.isArray(state.pawns) ? state.pawns.find((p) => p && p.id === pawnId) : null;
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead || pawn.awayOnExpeditionId) {
+    return fail('pawn_unavailable', 'Colonist must be alive at camp to cast tactical psycasts.');
+  }
+
+  const btnVm = vm.psycasts.find((p) => p.id === psycastId);
+  if (vm.inPsychicComa) {
+    return fail('psychic_coma', `${pawn.name} cannot cast ${spec.label} while in Psychic Coma.`);
+  }
+  if (!btnVm || !btnVm.unlocked) {
+    return fail(
+      'locked',
+      `${spec.label} requires Psylink Level ${spec.minPsylinkLevel} (${pawn.name} is Level ${vm.psylinkLevel}).`
+    );
+  }
+  if (vm.psyfocusPct < spec.psyfocusCost) {
+    return fail(
+      'insufficient_psyfocus',
+      `Insufficient Psyfocus for ${spec.label}: needs ${spec.psyfocusCost}% (${vm.psyfocusPct}% available).`
+    );
+  }
+  if (!opts.allowOverload && btnVm.wouldOverload) {
+    return fail(
+      'heat_limited',
+      `Neural Heat limiter blocked ${spec.label} to prevent Psychic Coma (${vm.neuralHeat}/${vm.maxNeuralHeat} heat).`
+    );
+  }
+
+  const { royalty, rawMeta } = readWave65RoyaltyState(state);
+  const working = cloneWave65RoyaltyState(royalty);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave62SafeNum(state.day, 1))));
+
+  const exec = castTacticalPsycast(working, {
+    colonistId: pawn.id,
+    psycastId,
+    targetLabel: opts.targetLabel ?? (spec.targetMode === 'area' ? 'colony perimeter' : 'hostile frontline'),
+    enforceHeatLimiter: !opts.allowOverload,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  // Real tactical world effect for Waterskip: extinguish active map tile fires
+  let firesExtinguishedOnMap = 0;
+  if (psycastId === 'waterskip' && Array.isArray(state.tiles)) {
+    const cap = Math.max(1, exec.result.effect?.firesExtinguished ?? 4);
+    for (let y = 0; y < state.tiles.length && firesExtinguishedOnMap < cap; y += 1) {
+      const row = state.tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length && firesExtinguishedOnMap < cap; x += 1) {
+        const t = row[x];
+        if (t && wave62SafeNum(t.fire, 0) > 0) {
+          t.fire = 0;
+          firesExtinguishedOnMap += 1;
+        }
+      }
+    }
+  }
+
+  const persistedBytes = persistWave65RoyaltyCompact(state, exec.state, rawMeta, {
+    keepColonistId: pawn.id,
+  });
+
+  return {
+    ok: true,
+    code: 'ok',
+    colonistId: pawn.id,
+    psycastId,
+    psycastLabel: spec.label,
+    psyfocusSpent: exec.result.psyfocusSpent,
+    psyfocusRemaining: exec.result.psyfocusRemaining,
+    neuralHeatAdded: exec.result.neuralHeatAdded,
+    neuralHeatAfter: exec.result.neuralHeatAfter,
+    maxNeuralHeat: exec.result.maxNeuralHeat,
+    psychicComaTriggered: exec.result.psychicComaTriggered,
+    psychicComaDays: exec.result.psychicComaDays,
+    firesExtinguishedOnMap,
+    persistedBytes,
+    summary: sanitizeRoyaltyPlainEnglishLabel(
+      exec.result.summary,
+      `${pawn.name} cast ${spec.label}.`,
+      180
+    ),
+  };
+}
+
+export function executeWave65CallImperialPermit(
+  state: GameState,
+  pawnId: string,
+  permitId: ImperialPermitId,
+  opts: { payHonorForEmergencyReuse?: boolean; targetLabel?: string } = {}
+): Wave65CallPermitResult {
+  const spec = IMPERIAL_PERMIT_CATALOG[permitId];
+  const vm = buildWave65RoyaltyPsycastViewModel(state, pawnId);
+
+  const fail = (
+    code: Wave65CallPermitResult['code'],
+    summary: string
+  ): Wave65CallPermitResult => ({
+    ok: false,
+    code,
+    colonistId: pawnId,
+    permitId,
+    permitLabel: spec?.label ?? 'Imperial Permit',
+    usedEmergencyHonor: false,
+    honorSpent: 0,
+    honorRemaining: vm.honor,
+    cooldownDaysSet: 0,
+    mealsDropped: 0,
+    troopsDeployed: 0,
+    shellsFired: 0,
+    persistedBytes: 0,
+    summary: sanitizeRoyaltyPlainEnglishLabel(summary, 'Imperial permit call rejected.', 160),
+  });
+
+  if (!spec) {
+    return fail('rejected', 'Requested Imperial Permit was not recognized.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot call Imperial Permits after the campaign has ended.');
+  }
+
+  const pawn = Array.isArray(state.pawns) ? state.pawns.find((p) => p && p.id === pawnId) : null;
+  if (!pawn || pawn.faction !== 'colony' || pawn.dead || pawn.awayOnExpeditionId) {
+    return fail('pawn_unavailable', 'Colonist must be alive at camp to invoke Imperial Permits.');
+  }
+
+  const permitVm = vm.permits.find((pm) => pm.id === permitId);
+  if (vm.inPsychicComa) {
+    return fail('psychic_coma', `${pawn.name} cannot call ${spec.label} while in Psychic Coma.`);
+  }
+  if (!permitVm || !permitVm.unlocked) {
+    return fail(
+      'locked',
+      `${spec.label} requires ${IMPERIAL_TITLE_CATALOG[spec.requiredTitle].label} rank or higher.`
+    );
+  }
+
+  const wantEmergency = opts.payHonorForEmergencyReuse ?? permitVm.onCooldown;
+  if (permitVm.onCooldown && !wantEmergency) {
+    return fail(
+      'on_cooldown',
+      `${spec.label} is on cooldown (${permitVm.remainingCooldownDays}d left).`
+    );
+  }
+  if (permitVm.onCooldown && vm.honor < spec.emergencyHonorCost) {
+    return fail(
+      'insufficient_honor',
+      `Emergency ${spec.label} requires ${spec.emergencyHonorCost} Honor (${vm.honor} held).`
+    );
+  }
+
+  const { royalty, rawMeta } = readWave65RoyaltyState(state);
+  const working = cloneWave65RoyaltyState(royalty);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave62SafeNum(state.day, 1))));
+
+  const exec = callImperialPermit(working, {
+    colonistId: pawn.id,
+    permitId,
+    payHonorForEmergencyReuse: wantEmergency,
+    targetLabel: opts.targetLabel ?? 'colony perimeter',
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  // Zero-arbitrage real supply drop for Imperial Food Drop (45d cooldown or 4 Honor = 1000 Silver equiv)
+  if (exec.result.mealsDropped > 0 && state.resources) {
+    state.resources.meal =
+      Math.max(0, Math.floor(wave62SafeNum(state.resources.meal, 0))) + exec.result.mealsDropped;
+  }
+
+  const persistedBytes = persistWave65RoyaltyCompact(state, exec.state, rawMeta, {
+    keepColonistId: pawn.id,
+  });
+
+  return {
+    ok: true,
+    code: 'ok',
+    colonistId: pawn.id,
+    permitId,
+    permitLabel: spec.label,
+    usedEmergencyHonor: exec.result.usedEmergencyHonor,
+    honorSpent: exec.result.honorSpent,
+    honorRemaining: exec.result.honorRemaining,
+    cooldownDaysSet: exec.result.cooldownDaysSet,
+    mealsDropped: exec.result.mealsDropped,
+    troopsDeployed: exec.result.troopsDeployed,
+    shellsFired: exec.result.shellsFired,
+    persistedBytes,
+    summary: sanitizeRoyaltyPlainEnglishLabel(
+      exec.result.summary,
+      `${pawn.name} invoked ${spec.label} (${IMPERIAL_PERMIT_COOLDOWN_DAYS}d cooldown).`,
+      180
+    ),
+  };
+}
+
 export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   state,
   pawnId,
@@ -4334,6 +5713,11 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     text: string;
   } | null>(null);
   const [wave62MedMoodTick, setWave62MedMoodTick] = useState(0);
+  const [wave65RoyaltyFeedback, setWave65RoyaltyFeedback] = useState<{
+    tone: 'good' | 'warn';
+    text: string;
+  } | null>(null);
+  const [wave65RoyaltyTick, setWave65RoyaltyTick] = useState(0);
 
   useEffect(() => {
     setActiveTab(initialTab ?? 'overview');
@@ -4354,6 +5738,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     setHelmetFeedback(null);
     setTownFestivalFeedback(null);
     setWave62Feedback(null);
+    setWave65RoyaltyFeedback(null);
   }, [pawn?.id]);
 
   // Keyboard shortcuts: Escape to close, Left/Right to cycle living colonists
@@ -4448,6 +5833,58 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     });
     setWave62MedMoodTick((t) => t + 1);
     if (res.ok || res.costPaid.steel > 0 || res.injuryDamage > 0) onMutate();
+  };
+
+  const wave65RoyaltyVm = useMemo(
+    () => buildWave65RoyaltyPsycastViewModel(state, pawn.id),
+    [state, pawn.id, wave65RoyaltyTick]
+  );
+  const handleWave65PayTribute = () => {
+    const res = executeWave65PayHonorTribute(state, pawn.id, WAVE65_DEFAULT_TRIBUTE_SILVER);
+    setWave65RoyaltyFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setWave65RoyaltyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+  const handleWave65BestowCeremony = () => {
+    const res = executeWave65HoldBestowingCeremony(state, pawn.id);
+    setWave65RoyaltyFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setWave65RoyaltyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+  const handleWave65Meditate = () => {
+    const res = executeWave65MeditateForPsyfocus(state, pawn.id, {
+      hours: WAVE65_DEFAULT_MEDITATION_HOURS,
+    });
+    setWave65RoyaltyFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setWave65RoyaltyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+  const handleWave65CastPsycast = (psycastId: PsycastId) => {
+    const res = executeWave65CastPsycast(state, pawn.id, psycastId);
+    setWave65RoyaltyFeedback({
+      tone: res.ok && !res.psychicComaTriggered ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setWave65RoyaltyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+  const handleWave65CallPermit = (permitId: ImperialPermitId) => {
+    const res = executeWave65CallImperialPermit(state, pawn.id, permitId);
+    setWave65RoyaltyFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setWave65RoyaltyTick((t) => t + 1);
+    if (res.ok) onMutate();
   };
 
   const hasHealthAlert =
@@ -4804,6 +6241,436 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
           ))}
         </div>
       </div>
+    );
+  };
+
+  const renderWave65RoyaltyPsycastsCard = (cardTestId = 'wave65-royalty-psycasts-card') => {
+    const r = wave65RoyaltyVm;
+    const court = r.court;
+    return (
+      <section
+        data-testid={cardTestId}
+        className="rounded-2xl bg-[#1C282D] border border-[#E8AD55]/45 p-3.5 space-y-3.5 min-w-0"
+      >
+        {/* Header */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="min-w-0">
+            <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5 min-w-0">
+              <Crown className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden="true" />
+              <span className="min-w-0 break-words">
+                Imperial Title, Throne Court &amp; Tactical Psycasts
+              </span>
+            </h3>
+            <p className="text-[11px] text-[#AEC0C1] break-words mt-0.5">
+              Imperial rank progression (Untracked to Yeoman through Count), Throne Court expectations, Psyfocus, and Permits.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <span
+              data-testid="wave65-royalty-title-badge"
+              className="px-2.5 py-1 rounded-full border text-[11px] font-bold bg-[#282112] border-[#E8AD55]/60 text-[#FFD08A] rf-nums"
+            >
+              {r.titleLabel} · Psylink Lv {r.psylinkLevel}
+            </span>
+            <span
+              data-testid="wave65-royalty-mood-badge"
+              className={`px-2.5 py-1 rounded-full border text-[11px] font-bold rf-nums ${
+                r.inPsychicComa
+                  ? 'bg-rose-950/90 border-rose-400/65 text-rose-200'
+                  : court.totalRoyaltyMoodDelta > 0
+                    ? 'bg-emerald-950/85 border-emerald-400/55 text-emerald-200'
+                    : court.totalRoyaltyMoodDelta < 0
+                      ? 'bg-rose-950/85 border-rose-400/55 text-rose-200'
+                      : 'bg-slate-800/90 border-slate-600/60 text-slate-200'
+              }`}
+            >
+              {court.moodDeltaLabel}
+            </span>
+          </div>
+        </div>
+
+        {/* Action Feedback Banner */}
+        {wave65RoyaltyFeedback && (
+          <div
+            role="status"
+            data-testid="wave65-royalty-feedback"
+            className={`rounded-xl border px-3 py-2 text-xs font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 ${
+              wave65RoyaltyFeedback.tone === 'good'
+                ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-100'
+                : 'bg-amber-950/75 border-amber-400/50 text-amber-100'
+            }`}
+          >
+            <span className="min-w-0 break-words">{wave65RoyaltyFeedback.text}</span>
+            <button
+              type="button"
+              onClick={() => setWave65RoyaltyFeedback(null)}
+              className="min-h-[44px] px-3 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-slate-600/60 text-xs font-bold text-[#F1EDE2] shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Psychic Coma / High Neural Heat Warning */}
+        {r.comaWarningText && (
+          <div
+            data-testid="wave65-psychic-coma-warning"
+            className={`rounded-xl border px-3 py-2.5 flex items-start gap-2 min-w-0 ${
+              r.inPsychicComa
+                ? 'bg-rose-950/80 border-rose-400/70 text-rose-100'
+                : 'bg-amber-950/75 border-amber-400/65 text-amber-100'
+            }`}
+          >
+            <AlertTriangle
+              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                r.inPsychicComa ? 'text-rose-300' : 'text-amber-300'
+              }`}
+              aria-hidden="true"
+            />
+            <p className="text-xs font-semibold break-words leading-snug">{r.comaWarningText}</p>
+          </div>
+        )}
+
+        {/* 1. Honor Progression, Psyfocus % & Neural Heat % Meters */}
+        <div
+          data-testid="wave65-royalty-meters"
+          className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 min-w-0"
+        >
+          <div className="rounded-xl bg-[#11191C]/85 border border-white/10 p-2.5 space-y-1.5 min-w-0">
+            <div className="flex items-center justify-between gap-1 text-[11px] font-bold min-w-0">
+              <span className="text-[#E8AD55] truncate">Imperial Honor</span>
+              <span className="text-[#F1EDE2] rf-nums shrink-0">{r.honor} Honor</span>
+            </div>
+            <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-[#E8AD55]"
+                style={{ width: `${r.honorProgressPct}%` }}
+              />
+            </div>
+            <p className="text-[11px] text-[#CBD8D9] rf-nums break-words">{r.honorProgressLabel}</p>
+          </div>
+
+          <div className="rounded-xl bg-[#11191C]/85 border border-white/10 p-2.5 space-y-1.5 min-w-0">
+            <div className="flex items-center justify-between gap-1 text-[11px] font-bold min-w-0">
+              <span className="text-cyan-300 truncate">Psyfocus</span>
+              <span className="text-[#F1EDE2] rf-nums shrink-0">{r.psyfocusPct}%</span>
+            </div>
+            <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-cyan-400"
+                style={{ width: `${r.psyfocusPct}%` }}
+              />
+            </div>
+            <p className="text-[11px] text-[#CBD8D9] break-words">
+              Focus: {r.meditationFocusLabel} · Sensitivity {r.psychicSensitivityPct}%
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-[#11191C]/85 border border-white/10 p-2.5 space-y-1.5 min-w-0">
+            <div className="flex items-center justify-between gap-1 text-[11px] font-bold min-w-0">
+              <span
+                className={
+                  r.inPsychicComa || r.highNeuralHeatWarning
+                    ? 'text-rose-300 truncate'
+                    : 'text-amber-300 truncate'
+                }
+              >
+                Neural Heat
+              </span>
+              <span className="text-[#F1EDE2] rf-nums shrink-0">
+                {r.neuralHeat}/{r.maxNeuralHeat} ({r.neuralHeatPct}%)
+              </span>
+            </div>
+            <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full ${
+                  r.inPsychicComa || r.neuralHeatPct >= 75 ? 'bg-rose-500' : 'bg-amber-400'
+                }`}
+                style={{ width: `${Math.min(100, r.neuralHeatPct)}%` }}
+              />
+            </div>
+            <p className="text-[11px] text-[#CBD8D9] break-words">
+              {r.inPsychicComa
+                ? `Psychic Coma (${r.psychicComaDays}d recovery)`
+                : r.maxNeuralHeat > 0
+                  ? `Entropy limit ${r.maxNeuralHeat} heat`
+                  : 'Unlock Psylink Lv 1 for Neural Heat capacity'}
+            </p>
+          </div>
+        </div>
+
+        {/* 2. Throne Room, Royal Bed & Noble Apparel Court Expectations */}
+        <div
+          data-testid="wave65-throne-court-section"
+          className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+            <h4 className="rim-display text-xs font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5 min-w-0">
+              <Shield className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="break-words">Throne Court Expectations &amp; Mood Delta</span>
+            </h4>
+            <span className="text-[11px] font-bold rf-nums text-[#CBD8D9] shrink-0">
+              {court.throneMeditationBonusPct > 0
+                ? `+${court.throneMeditationBonusPct}% Throne Meditation Boost`
+                : `Status: ${court.statusLabel}`}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+            <div
+              className={`rounded-lg border p-2 space-y-1 min-w-0 ${
+                court.throneRoomSatisfied
+                  ? 'bg-emerald-950/35 border-emerald-400/40'
+                  : 'bg-rose-950/40 border-rose-400/50'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[11px] font-bold">
+                <span className="text-[#F1EDE2]">Throne Room</span>
+                <span
+                  className={
+                    court.throneRoomSatisfied ? 'text-emerald-300' : 'text-rose-300'
+                  }
+                >
+                  {court.throneRoomSatisfied ? 'Satisfied' : 'Unmet'}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#CBD8D9] break-words leading-snug">
+                {court.throneRoomSummary}
+              </p>
+            </div>
+
+            <div
+              className={`rounded-lg border p-2 space-y-1 min-w-0 ${
+                court.bedroomSatisfied
+                  ? 'bg-emerald-950/35 border-emerald-400/40'
+                  : 'bg-rose-950/40 border-rose-400/50'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[11px] font-bold">
+                <span className="text-[#F1EDE2]">Royal Bed &amp; Quarters</span>
+                <span
+                  className={
+                    court.bedroomSatisfied ? 'text-emerald-300' : 'text-rose-300'
+                  }
+                >
+                  {court.bedroomSatisfied ? 'Satisfied' : 'Unmet'}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#CBD8D9] break-words leading-snug">
+                {court.royalBedSummary}
+              </p>
+            </div>
+
+            <div
+              className={`rounded-lg border p-2 space-y-1 min-w-0 ${
+                court.apparelSatisfied
+                  ? 'bg-emerald-950/35 border-emerald-400/40'
+                  : 'bg-rose-950/40 border-rose-400/50'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 text-[11px] font-bold">
+                <span className="text-[#F1EDE2]">Noble Apparel</span>
+                <span
+                  className={
+                    court.apparelSatisfied ? 'text-emerald-300' : 'text-rose-300'
+                  }
+                >
+                  {court.apparelSatisfied ? 'Satisfied' : 'Unmet'}
+                </span>
+              </div>
+              <p className="text-[11px] text-[#CBD8D9] break-words leading-snug">
+                {court.apparelSummary}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* 3. Primary 1-Tap Atomic Paid Controls */}
+        <div
+          data-testid="wave65-royalty-controls"
+          className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0"
+        >
+          <button
+            type="button"
+            data-testid="wave65-btn-pay-tribute"
+            disabled={!r.payHonorTribute.canExecute}
+            title={r.payHonorTribute.detailLine}
+            onClick={handleWave65PayTribute}
+            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+          >
+            <span className="flex items-center gap-1.5">
+              <Award className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Pay Honor Tribute</span>
+            </span>
+            <span className="text-[10px] font-semibold break-words rf-nums">
+              {r.payHonorTribute.disabledReason ??
+                `${r.payHonorTribute.costLabel} · Bank: ${r.availableSilver}`}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="wave65-btn-bestow-ceremony"
+            disabled={!r.bestowingCeremony.canExecute}
+            title={r.bestowingCeremony.detailLine}
+            onClick={handleWave65BestowCeremony}
+            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-purple-900/80 hover:bg-purple-800/90 border border-purple-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+          >
+            <span className="flex items-center gap-1.5">
+              <Crown className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Hold Bestowing Ceremony</span>
+            </span>
+            <span className="text-[10px] font-semibold break-words rf-nums">
+              {r.bestowingCeremony.disabledReason ?? r.bestowingCeremony.costLabel}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="wave65-btn-meditate-psyfocus"
+            disabled={!r.meditatePsyfocus.canExecute}
+            title={r.meditatePsyfocus.detailLine}
+            onClick={handleWave65Meditate}
+            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-cyan-900/80 hover:bg-cyan-800/90 border border-cyan-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+          >
+            <span className="flex items-center gap-1.5">
+              <Brain className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>Meditate for Psyfocus</span>
+            </span>
+            <span className="text-[10px] font-semibold break-words rf-nums">
+              {r.meditatePsyfocus.disabledReason ?? r.meditatePsyfocus.costLabel}
+            </span>
+          </button>
+        </div>
+
+        {/* 4. Tactical Psycasts Deck (All 8 Psycasts) */}
+        <div
+          data-testid="wave65-psycasts-section"
+          className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+            <h4 className="rim-display text-xs font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5 min-w-0">
+              <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="break-words">Tactical Psycasts (8 Powers)</span>
+            </h4>
+            <span className="text-[11px] font-bold rf-nums text-[#CBD8D9] shrink-0">
+              {r.unlockedPsycastCount} / {r.psycasts.length} Unlocked
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+            {r.psycasts.map((pc) => (
+              <div
+                key={pc.id}
+                data-testid={`wave65-psycast-row-${pc.id.replace(/_/g, '-')}`}
+                className={`rounded-lg border p-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 ${
+                  pc.unlocked
+                    ? 'bg-[#17242C] border-cyan-400/40'
+                    : 'bg-[#121A20] border-white/10'
+                }`}
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <strong className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                      {pc.label}
+                    </strong>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-cyan-200 border border-cyan-500/35 rf-nums">
+                      Lv {pc.minPsylinkLevel}
+                    </span>
+                    <span className="text-[10px] font-semibold text-[#AEC0C1] rf-nums">
+                      {pc.costReadout}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#CBD8D9] leading-snug break-words">
+                    {pc.description}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid={`wave65-psycast-btn-${pc.id.replace(/_/g, '-')}`}
+                  disabled={!pc.canCast}
+                  title={pc.disabledReason ?? `Cast ${pc.label} (${pc.costReadout})`}
+                  onClick={() => handleWave65CastPsycast(pc.id)}
+                  className="min-h-[44px] w-full sm:w-auto sm:min-w-[116px] shrink-0 px-3 py-2 rounded-xl bg-cyan-900/85 hover:bg-cyan-800/90 border border-cyan-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                >
+                  <span>Cast {pc.label}</span>
+                  {pc.disabledReason && (
+                    <span className="text-[10px] font-semibold break-words">
+                      {pc.disabledReason}
+                    </span>
+                  )}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* 5. Imperial Permits Deck (All 3 Permits with 45d Cooldown Readout) */}
+        <div
+          data-testid="wave65-permits-section"
+          className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+            <h4 className="rim-display text-xs font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5 min-w-0">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span className="break-words">Imperial Permits ({IMPERIAL_PERMIT_COOLDOWN_DAYS}d Cooldown)</span>
+            </h4>
+            <span className="text-[11px] font-bold rf-nums text-[#CBD8D9] shrink-0">
+              {r.unlockedPermitCount} / {r.permits.length} Unlocked
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+            {r.permits.map((pm) => (
+              <div
+                key={pm.id}
+                data-testid={`wave65-permit-card-${pm.id.replace(/_/g, '-')}`}
+                className={`rounded-lg border p-2.5 flex flex-col justify-between gap-2 min-w-0 ${
+                  pm.unlocked
+                    ? 'bg-[#1D242B] border-[#E8AD55]/45'
+                    : 'bg-[#121A20] border-white/10'
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                    <strong className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                      {pm.label}
+                    </strong>
+                    <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-[#FFD08A] border border-[#E8AD55]/40 self-start sm:self-auto shrink-0">
+                      {pm.requiredTitleLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-200 font-semibold rf-nums break-words">
+                    {pm.cooldownReadout}
+                  </p>
+                  <p className="text-[11px] text-[#CBD8D9] leading-snug break-words">
+                    {pm.description}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  data-testid={`wave65-permit-btn-${pm.id.replace(/_/g, '-')}`}
+                  disabled={!pm.canCall}
+                  title={pm.disabledReason ?? `Invoke ${pm.label}`}
+                  onClick={() => handleWave65CallPermit(pm.id)}
+                  className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/85 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                >
+                  <span>
+                    {pm.onCooldown && pm.canCallEmergency
+                      ? `Emergency ${pm.label} (${pm.emergencyHonorCost} Honor)`
+                      : pm.label}
+                  </span>
+                  {pm.disabledReason && (
+                    <span className="text-[10px] font-semibold break-words">
+                      {pm.disabledReason}
+                    </span>
+                  )}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
     );
   };
 
@@ -5811,6 +7678,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
               {/* Wave 62: RimWorld Clinic, Bionic Organs, Mental State & Inspirations */}
               {renderWave62MedMoodCard()}
+
+              {/* Wave 65: Imperial Title, Throne Court & Tactical Psycasts Deck */}
+              {renderWave65RoyaltyPsycastsCard()}
 
               {/* Wave 53 Quick Jump: Life-Story Memoirs & Town Festivals */}
               <div
@@ -8307,6 +10177,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
 
                 {/* Wave 62: Mental Health, Break Risk, Catharsis, 7-Kind Joy Variety & Inspirations */}
                 {renderWave62MentalJoyBlock('wave62-mind-mood-card')}
+
+                {/* Wave 65: Imperial Title, Throne Court & Tactical Psycasts Deck */}
+                {renderWave65RoyaltyPsycastsCard('wave65-mind-royalty-psycasts-card')}
 
                 {/* 3. All 8 CK3 Personality Vector Bidirectional Bars (-100..+100) */}
                 <div

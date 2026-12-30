@@ -13,6 +13,8 @@ import { getActiveObjective } from './activeObjective';
 import {
   BiomeType,
   Blueprint,
+  BodyPartSlot,
+  BodyPartState,
   ColonyMemorial,
   DesignationType,
   DirectorId,
@@ -1126,6 +1128,270 @@ function compactRimworldAgriForSave(raw: unknown, aggressivePrune: boolean): unk
   return trimRimworldAgriPayloadObject(obj, aggressivePrune);
 }
 
+function trimMechClustersPayloadObject(
+  obj: Record<string, unknown>,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const byteLimit = aggressivePrune ? 460 : 850;
+  const clArr = Array.isArray(obj.cl) ? obj.cl : [];
+  const activeCl = clArr.filter((c) => Array.isArray(c) && Number(c[2]) !== 2);
+  const clearedCl = aggressivePrune
+    ? []
+    : clArr.filter((c) => Array.isArray(c) && Number(c[2]) === 2).slice(-1);
+  const keptCl = [...activeCl, ...clearedCl].slice(0, aggressivePrune ? 2 : 3).map((c) =>
+    Array.isArray(c)
+      ? [
+          ...c.slice(0, 10),
+          Array.isArray(c[10]) ? c[10].map((b) => (Array.isArray(b) ? [...b] : b)) : [],
+          Array.isArray(c[11]) ? c[11].map((u) => (Array.isArray(u) ? [...u] : u)) : [],
+        ]
+      : c
+  );
+
+  const wkArr = Array.isArray(obj.wk) ? obj.wk : [];
+  const pendingWk = wkArr.filter((w) => Array.isArray(w) && Number(w[5]) === 0);
+  const doneWk = aggressivePrune
+    ? []
+    : wkArr.filter((w) => Array.isArray(w) && Number(w[5]) === 1).slice(-1);
+  const keptWk = [...pendingWk, ...doneWk].slice(0, aggressivePrune ? 4 : 8).map((w) =>
+    Array.isArray(w) ? [...w] : w
+  );
+
+  // NEVER truncate 32-char colonistId (inj[0])!
+  const inArr = Array.isArray(obj.in)
+    ? obj.in.slice(-(aggressivePrune ? 2 : 4)).map((inj) => (Array.isArray(inj) ? [...inj] : inj))
+    : [];
+
+  const chArr = Array.isArray(obj.ch)
+    ? obj.ch.slice(-(aggressivePrune ? 1 : 2)).map((e) =>
+        Array.isArray(e) && typeof e[2] === 'string' && e[2].length > (aggressivePrune ? 36 : 52)
+          ? [e[0], e[1], e[2].slice(0, aggressivePrune ? 36 : 52).trim()]
+          : Array.isArray(e)
+            ? [...e]
+            : e
+      )
+    : [];
+
+  const next: Record<string, unknown> = {
+    ...obj,
+    cl: keptCl,
+    wk: keptWk,
+    in: inArr,
+    ch: chArr,
+  };
+
+  let bytes = getByteLength(JSON.stringify(next));
+  while (bytes > byteLimit && (next.ch as unknown[]).length > 0) {
+    (next.ch as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit) {
+    const wks = next.wk as unknown[];
+    const disIdx = wks.findIndex((w) => Array.isArray(w) && Number(w[5]) === 1);
+    if (disIdx < 0) break;
+    wks.splice(disIdx, 1);
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit) {
+    const cls = next.cl as unknown[];
+    const clrIdx = cls.findIndex((c) => Array.isArray(c) && Number(c[2]) === 2);
+    if (clrIdx < 0) break;
+    cls.splice(clrIdx, 1);
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && (next.in as unknown[]).length > 1) {
+    (next.in as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && (next.wk as unknown[]).length > 2) {
+    (next.wk as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (bytes > byteLimit) {
+    for (const c of next.cl as unknown[]) {
+      if (!Array.isArray(c)) continue;
+      if (typeof c[1] === 'string' && c[1].length > 10) c[1] = c[1].slice(0, 10).trim();
+      if (Array.isArray(c[10])) c[10] = c[10].filter((b) => Array.isArray(b) && Number(b[2]) > 0);
+      if (Array.isArray(c[11])) c[11] = c[11].filter((u) => Array.isArray(u) && Number(u[2]) > 0);
+    }
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > 850 && (next.in as unknown[]).length > 0) {
+    (next.in as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > 850 && (next.wk as unknown[]).length > 0) {
+    (next.wk as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > 850 && (next.cl as unknown[]).length > 1) {
+    (next.cl as unknown[]).pop();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (Array.isArray(next.wk) && next.wk.length === 0) delete next.wk;
+  if (Array.isArray(next.in) && next.in.length === 0) delete next.in;
+  if (Array.isArray(next.ch) && next.ch.length === 0) delete next.ch;
+  return next;
+}
+
+function compactMechClustersForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p !== undefined) {
+    let innerObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsedInner = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) innerObj = parsedInner;
+      } catch {
+        return undefined;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      innerObj = obj.p as Record<string, unknown>;
+    }
+    if (!innerObj) return undefined;
+    const inner = trimMechClustersPayloadObject(innerObj, aggressivePrune);
+    if (typeof obj.d === 'number' && Number.isFinite(obj.d) && inner.ld === undefined) {
+      inner.ld = Math.max(0, Math.floor(obj.d));
+    }
+    if (typeof obj.ls === 'number' && Number.isFinite(obj.ls) && inner.ls === undefined) {
+      inner.ls = Math.max(0, Math.floor(obj.ls));
+    }
+    return inner;
+  }
+  return trimMechClustersPayloadObject(obj, aggressivePrune);
+}
+
+function trimRoyaltyPsycastsPayloadObject(
+  obj: Record<string, unknown>,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const byteLimit = aggressivePrune ? 460 : 850;
+  // Preserve FULL 32-char colonistId (nb[i][0], ef[i][0])!
+  const nbArr = Array.isArray(obj.nb)
+    ? obj.nb
+        .filter((row) => Array.isArray(row))
+        .slice(0, aggressivePrune ? 4 : 6)
+        .map((row) => (Array.isArray(row) ? [...row] : row))
+    : [];
+  const efArr = Array.isArray(obj.ef)
+    ? obj.ef.slice(-(aggressivePrune ? 2 : 4)).map((row) => (Array.isArray(row) ? [...row] : row))
+    : [];
+  const cqArr = Array.isArray(obj.cq) ? obj.cq.slice(-(aggressivePrune ? 4 : 8)) : [];
+  const chArr = Array.isArray(obj.ch)
+    ? obj.ch.slice(-(aggressivePrune ? 1 : 2)).map((e) =>
+        Array.isArray(e) && typeof e[2] === 'string' && e[2].length > (aggressivePrune ? 36 : 52)
+          ? [e[0], e[1], e[2].slice(0, aggressivePrune ? 36 : 52).trim()]
+          : Array.isArray(e)
+            ? [...e]
+            : e
+      )
+    : [];
+
+  const next: Record<string, unknown> = {
+    ...obj,
+    nb: nbArr,
+    ef: efArr,
+    cq: cqArr,
+    ch: chArr,
+  };
+
+  let bytes = getByteLength(JSON.stringify(next));
+  while (bytes > byteLimit && (next.ch as unknown[]).length > 0) {
+    (next.ch as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && (next.ef as unknown[]).length > 1) {
+    (next.ef as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && (next.cq as unknown[]).length > 2) {
+    (next.cq as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (bytes > byteLimit) {
+    for (const row of next.nb as unknown[]) {
+      if (Array.isArray(row) && typeof row[1] === 'string' && row[1].length > 8) {
+        row[1] = row[1].slice(0, 8).trim();
+      }
+    }
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && (next.ef as unknown[]).length > 0) {
+    (next.ef as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && (next.cq as unknown[]).length > 0) {
+    (next.cq as unknown[]).shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > 850 && (next.nb as unknown[]).length > 1) {
+    (next.nb as unknown[]).pop();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (Array.isArray(next.ef) && next.ef.length === 0) delete next.ef;
+  if (Array.isArray(next.cq) && next.cq.length === 0) delete next.cq;
+  if (Array.isArray(next.ch) && next.ch.length === 0) delete next.ch;
+  if (
+    Array.isArray(next.nb) &&
+    next.nb.length === 0 &&
+    Number(next.q ?? 0) === 0 &&
+    Array.isArray(next.st) &&
+    next.st.every((n) => Number(n) === 0)
+  ) {
+    delete next.q;
+    delete next.st;
+  }
+  return next;
+}
+
+function compactRoyaltyPsycastsForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p !== undefined) {
+    let innerObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsedInner = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) innerObj = parsedInner;
+      } catch {
+        return undefined;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      innerObj = obj.p as Record<string, unknown>;
+    }
+    if (!innerObj) return undefined;
+    const inner = trimRoyaltyPsycastsPayloadObject(innerObj, aggressivePrune);
+    if (typeof obj.d === 'number' && Number.isFinite(obj.d) && inner.ld === undefined) {
+      inner.ld = Math.max(0, Math.floor(obj.d));
+    }
+    return inner;
+  }
+  return trimRoyaltyPsycastsPayloadObject(obj, aggressivePrune);
+}
+
 function compactRuntimeBridgeMetadata(
   state: GameState,
   aggressivePrune: boolean
@@ -1169,43 +1435,54 @@ function compactRuntimeBridgeMetadata(
       : eb.sariArcs;
     out.everydayBonds16 = {
       ...eb,
-      gatherings: tailCap(eb.gatherings, aggressivePrune ? 4 : 12),
-      openingArcs: tailCap(eb.openingArcs, 4),
+      gatherings: tailCap(eb.gatherings, aggressivePrune ? 2 : 12),
+      openingArcs: tailCap(eb.openingArcs, aggressivePrune ? 2 : 4),
       sariArcs,
-      bedContentions: tailCap(eb.bedContentions, aggressivePrune ? 4 : 12),
-      portionMisunderstandings: tailCap(eb.portionMisunderstandings, aggressivePrune ? 4 : 12),
-      diningRecords: tailCap(eb.diningRecords, aggressivePrune ? 6 : 16),
-      lifeWeb: tailCap(eb.lifeWeb, aggressivePrune ? 6 : 24),
-      onboardings: tailCap(eb.onboardings, aggressivePrune ? 6 : 12),
-      householdFavors: tailCap(eb.householdFavors, aggressivePrune ? 6 : 16),
-      leanSeasonHistory: tailCap(eb.leanSeasonHistory, aggressivePrune ? 4 : 12),
-      behavioralReports: tailCap(eb.behavioralReports, aggressivePrune ? 4 : 12),
-      breakthroughs: tailCap(eb.breakthroughs, aggressivePrune ? 6 : 12),
-      culturalTensions: tailCap(eb.culturalTensions, aggressivePrune ? 4 : 12),
-      spaceAssessments: tailCap(eb.spaceAssessments, aggressivePrune ? 4 : 12),
+      bedContentions: tailCap(eb.bedContentions, aggressivePrune ? 2 : 12),
+      portionMisunderstandings: tailCap(eb.portionMisunderstandings, aggressivePrune ? 2 : 12),
+      diningRecords: tailCap(eb.diningRecords, aggressivePrune ? 3 : 16),
+      lifeWeb: tailCap(eb.lifeWeb, aggressivePrune ? 3 : 24),
+      onboardings: tailCap(eb.onboardings, aggressivePrune ? 3 : 12),
+      householdFavors: tailCap(eb.householdFavors, aggressivePrune ? 3 : 16),
+      leanSeasonHistory: tailCap(eb.leanSeasonHistory, aggressivePrune ? 2 : 12),
+      behavioralReports: tailCap(eb.behavioralReports, aggressivePrune ? 2 : 12),
+      breakthroughs: tailCap(eb.breakthroughs, aggressivePrune ? 3 : 12),
+      culturalTensions: tailCap(eb.culturalTensions, aggressivePrune ? 2 : 12),
+      spaceAssessments: tailCap(eb.spaceAssessments, aggressivePrune ? 2 : 12),
     };
   }
 
   const cp = raw.civicPolitics16 as Record<string, unknown> | undefined;
   if (cp && typeof cp === 'object' && !Array.isArray(cp)) {
+    const boundedGriefs =
+      aggressivePrune && Array.isArray(cp.griefRecords)
+        ? cp.griefRecords.slice(-1).map((gr) => {
+            if (!gr || typeof gr !== 'object' || Array.isArray(gr)) return gr;
+            const g = gr as Record<string, unknown>;
+            return {
+              ...g,
+              ...(Array.isArray(g.entries) ? { entries: g.entries.slice(-2) } : {}),
+            };
+          })
+        : tailCap(cp.griefRecords, 12);
     out.civicPolitics16 = {
       ...cp,
-      commitments: tailCap(cp.commitments, aggressivePrune ? 8 : 16),
-      griefRecords: tailCap(cp.griefRecords, aggressivePrune ? 6 : 12),
-      votes: tailCap(cp.votes, aggressivePrune ? 6 : 12),
-      voluntaryAids: tailCap(cp.voluntaryAids, aggressivePrune ? 6 : 12),
-      betrayals: tailCap(cp.betrayals, aggressivePrune ? 6 : 12),
-      tributeMemories: tailCap(cp.tributeMemories, aggressivePrune ? 6 : 12),
-      hvacPromises: tailCap(cp.hvacPromises, aggressivePrune ? 6 : 12),
-      patronageDebts: tailCap(cp.patronageDebts, aggressivePrune ? 6 : 16),
-      enterpriseLedger: tailCap(cp.enterpriseLedger, aggressivePrune ? 5 : 16),
-      apprenticeships: tailCap(cp.apprenticeships, aggressivePrune ? 6 : 12),
-      lifeStageTransitions: tailCap(cp.lifeStageTransitions, aggressivePrune ? 6 : 16),
+      commitments: tailCap(cp.commitments, aggressivePrune ? 4 : 16),
+      griefRecords: boundedGriefs,
+      votes: tailCap(cp.votes, aggressivePrune ? 3 : 12),
+      voluntaryAids: tailCap(cp.voluntaryAids, aggressivePrune ? 3 : 12),
+      betrayals: tailCap(cp.betrayals, aggressivePrune ? 3 : 12),
+      tributeMemories: tailCap(cp.tributeMemories, aggressivePrune ? 3 : 12),
+      hvacPromises: tailCap(cp.hvacPromises, aggressivePrune ? 3 : 12),
+      patronageDebts: tailCap(cp.patronageDebts, aggressivePrune ? 3 : 16),
+      enterpriseLedger: tailCap(cp.enterpriseLedger, aggressivePrune ? 3 : 16),
+      apprenticeships: tailCap(cp.apprenticeships, aggressivePrune ? 3 : 12),
+      lifeStageTransitions: tailCap(cp.lifeStageTransitions, aggressivePrune ? 3 : 16),
       ...(Array.isArray(cp.festivalHistory)
-        ? { festivalHistory: tailCap(cp.festivalHistory, aggressivePrune ? 3 : 8) }
+        ? { festivalHistory: tailCap(cp.festivalHistory, aggressivePrune ? 2 : 8) }
         : {}),
       ...(Array.isArray(cp.hearingHistory)
-        ? { hearingHistory: tailCap(cp.hearingHistory, aggressivePrune ? 3 : 6) }
+        ? { hearingHistory: tailCap(cp.hearingHistory, aggressivePrune ? 2 : 6) }
         : {}),
     };
   }
@@ -1214,10 +1491,10 @@ function compactRuntimeBridgeMetadata(
   if (cs && typeof cs === 'object' && !Array.isArray(cs)) {
     out.civicSystems14 = {
       ...cs,
-      schoolSessions: tailCap(cs.schoolSessions, aggressivePrune ? 6 : 12),
-      utilityNodes: tailCap(cs.utilityNodes, aggressivePrune ? 8 : 24),
-      utilityConduits: tailCap(cs.utilityConduits, aggressivePrune ? 8 : 24),
-      discoveries: tailCap(cs.discoveries, aggressivePrune ? 10 : 24),
+      schoolSessions: tailCap(cs.schoolSessions, aggressivePrune ? 4 : 12),
+      utilityNodes: tailCap(cs.utilityNodes, aggressivePrune ? 6 : 24),
+      utilityConduits: tailCap(cs.utilityConduits, aggressivePrune ? 6 : 24),
+      discoveries: tailCap(cs.discoveries, aggressivePrune ? 6 : 24),
     };
   }
 
@@ -1247,17 +1524,17 @@ function compactRuntimeBridgeMetadata(
   const geo = raw.geopoliticsLegacy17 as Record<string, unknown> | undefined;
   if (geo && typeof geo === 'object' && !Array.isArray(geo)) {
     const cities = Array.isArray(geo.autonomousCities)
-      ? geo.autonomousCities.slice(-(aggressivePrune ? 5 : 8)).map((city) => {
+      ? geo.autonomousCities.slice(-(aggressivePrune ? 4 : 8)).map((city) => {
           if (!city || typeof city !== 'object' || Array.isArray(city)) return city;
           const c = city as Record<string, unknown>;
           return {
             ...c,
-            leadershipHistory: tailCap(c.leadershipHistory, aggressivePrune ? 2 : 6),
+            leadershipHistory: tailCap(c.leadershipHistory, aggressivePrune ? 1 : 6),
           };
         })
       : geo.autonomousCities;
     let guests: unknown = geo.lodgingGuests;
-    if (Array.isArray(geo.lodgingGuests) && geo.lodgingGuests.length > 16) {
+    if (Array.isArray(geo.lodgingGuests) && geo.lodgingGuests.length > (aggressivePrune ? 6 : 16)) {
       const staying = geo.lodgingGuests.filter(
         (g) => g && typeof g === 'object' && (g as Record<string, unknown>).status === 'staying'
       );
@@ -1265,11 +1542,11 @@ function compactRuntimeBridgeMetadata(
         .filter(
           (g) => !g || typeof g !== 'object' || (g as Record<string, unknown>).status !== 'staying'
         )
-        .slice(-8);
+        .slice(-(aggressivePrune ? 2 : 8));
       guests = [...staying, ...departed];
     }
     const histfigs = Array.isArray(geo.histfigs)
-      ? geo.histfigs.slice(-(aggressivePrune ? 4 : 8)).map((fig) => {
+      ? geo.histfigs.slice(-(aggressivePrune ? 3 : 8)).map((fig) => {
           if (!fig || typeof fig !== 'object' || Array.isArray(fig)) return fig;
           const f = fig as Record<string, unknown>;
           return {
@@ -1286,23 +1563,35 @@ function compactRuntimeBridgeMetadata(
       for (const [fk, fv] of Object.entries(rawFavorLedger)) {
         nextLedger[fk] =
           fv && typeof fv === 'object' && !Array.isArray(fv)
-            ? { ...fv, recentEvents: tailCap(fv.recentEvents, aggressivePrune ? 2 : 5) }
+            ? { ...fv, recentEvents: tailCap(fv.recentEvents, aggressivePrune ? 1 : 5) }
             : fv;
       }
       favorLedger = nextLedger;
     }
+    const rawPreLanding = geo.preLandingHistory as Record<string, unknown> | undefined;
+    const boundedPreLanding =
+      aggressivePrune && rawPreLanding && typeof rawPreLanding === 'object' && !Array.isArray(rawPreLanding)
+        ? {
+            ...rawPreLanding,
+            ...(Array.isArray(rawPreLanding.figures) ? { figures: rawPreLanding.figures.slice(0, 2) } : {}),
+            ...(Array.isArray(rawPreLanding.events) ? { events: rawPreLanding.events.slice(-2) } : {}),
+            ...(Array.isArray(rawPreLanding.wars) ? { wars: rawPreLanding.wars.slice(-1) } : {}),
+            ...(Array.isArray(rawPreLanding.artifacts) ? { artifacts: rawPreLanding.artifacts.slice(0, 2) } : {}),
+          }
+        : rawPreLanding;
     out.geopoliticsLegacy17 = {
       ...geo,
-      historicalArcs: tailCap(geo.historicalArcs, aggressivePrune ? 3 : 12),
-      followUpEvents: tailCap(geo.followUpEvents, aggressivePrune ? 3 : 12),
-      regionalTradeHistory: tailCap(geo.regionalTradeHistory, aggressivePrune ? 4 : 16),
-      eyewitnessIntel: tailCap(geo.eyewitnessIntel, aggressivePrune ? 3 : 12),
-      compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, aggressivePrune ? 3 : 12),
+      historicalArcs: tailCap(geo.historicalArcs, aggressivePrune ? 2 : 12),
+      followUpEvents: tailCap(geo.followUpEvents, aggressivePrune ? 2 : 12),
+      regionalTradeHistory: tailCap(geo.regionalTradeHistory, aggressivePrune ? 2 : 16),
+      eyewitnessIntel: tailCap(geo.eyewitnessIntel, aggressivePrune ? 2 : 12),
+      compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, aggressivePrune ? 2 : 12),
       ...(Array.isArray(geo.frontlineEvents) ? { frontlineEvents: tailCap(geo.frontlineEvents, aggressivePrune ? 2 : 6) } : {}),
       autonomousCities: cities,
       lodgingGuests: guests,
       ...(histfigs !== undefined ? { histfigs } : {}),
       ...(favorLedger !== undefined ? { favorLedger } : {}),
+      ...(boundedPreLanding !== undefined ? { preLandingHistory: boundedPreLanding } : {}),
     };
   }
 
@@ -1318,8 +1607,8 @@ function compactRuntimeBridgeMetadata(
         ? {
             maritime: {
               ...maritime,
-              islandNewsLog: tailCap(maritime.islandNewsLog, 12),
-              quarantineHistory: tailCap(maritime.quarantineHistory, 12),
+              islandNewsLog: tailCap(maritime.islandNewsLog, aggressivePrune ? 4 : 12),
+              quarantineHistory: tailCap(maritime.quarantineHistory, aggressivePrune ? 4 : 12),
             },
           }
         : {}),
@@ -1327,7 +1616,7 @@ function compactRuntimeBridgeMetadata(
         ? {
             aviation: {
               ...aviation,
-              evacuationRecords: tailCap(aviation.evacuationRecords, 12),
+              evacuationRecords: tailCap(aviation.evacuationRecords, aggressivePrune ? 4 : 12),
             },
           }
         : {}),
@@ -1335,18 +1624,18 @@ function compactRuntimeBridgeMetadata(
         ? {
             orbital: {
               ...orbital,
-              staticTests: tailCap(orbital.staticTests, 12),
-              launchDecisionHistory: tailCap(orbital.launchDecisionHistory, 12),
+              staticTests: tailCap(orbital.staticTests, aggressivePrune ? 4 : 12),
+              launchDecisionHistory: tailCap(orbital.launchDecisionHistory, aggressivePrune ? 4 : 12),
             },
           }
         : {}),
-      siteEncounters: tailCap(to.siteEncounters, 16),
+      siteEncounters: tailCap(to.siteEncounters, aggressivePrune ? 4 : 16),
       ...(causal && typeof causal === 'object' && !Array.isArray(causal)
         ? {
             causalLedger: {
               ...causal,
-              evidence: tailCap(causal.evidence, 24),
-              encounters: tailCap(causal.encounters, 16),
+              evidence: tailCap(causal.evidence, aggressivePrune ? 6 : 24),
+              encounters: tailCap(causal.encounters, aggressivePrune ? 4 : 16),
             },
           }
         : {}),
@@ -1363,7 +1652,7 @@ function compactRuntimeBridgeMetadata(
 
   const sl = raw.societyLegacy16 as Record<string, unknown> | undefined;
   if (sl && typeof sl === 'object' && !Array.isArray(sl)) {
-    const cap = aggressivePrune ? 6 : 14;
+    const cap = aggressivePrune ? 3 : 14;
     let boundedSecretHooks: unknown = sl.secretHooks;
     if (aggressivePrune && Array.isArray(sl.secretHooks) && sl.secretHooks.length > 4) {
       const activeHooks = sl.secretHooks.filter(
@@ -1660,6 +1949,18 @@ function compactRuntimeBridgeMetadata(
         compactedLe.rimworldAgri = compactAg;
       }
     }
+    if (le.mechClusters !== undefined) {
+      const compactMc = compactMechClustersForSave(le.mechClusters, aggressivePrune);
+      if (compactMc !== undefined) {
+        compactedLe.mechClusters = compactMc;
+      }
+    }
+    if (le.royaltyPsycasts !== undefined) {
+      const compactRp = compactRoyaltyPsycastsForSave(le.royaltyPsycasts, aggressivePrune);
+      if (compactRp !== undefined) {
+        compactedLe.royaltyPsycasts = compactRp;
+      }
+    }
 
     // Wave 56 Track 3 + Wave 62 Track 1: Enforce strict < 9.6 KB (< 10 KB) livingExpansion save budget across all 22+ subsystems
     let leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -1783,6 +2084,12 @@ function compactRuntimeBridgeMetadata(
       }
       if (compactedLe.rimworldAgri !== undefined) {
         compactedLe.rimworldAgri = compactRimworldAgriForSave(compactedLe.rimworldAgri, true);
+      }
+      if (compactedLe.mechClusters !== undefined) {
+        compactedLe.mechClusters = compactMechClustersForSave(compactedLe.mechClusters, true);
+      }
+      if (compactedLe.royaltyPsycasts !== undefined) {
+        compactedLe.royaltyPsycasts = compactRoyaltyPsycastsForSave(compactedLe.royaltyPsycasts, true);
       }
 
       leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -1947,6 +2254,25 @@ function compactRuntimeBridgeMetadata(
             ...(Array.isArray(ag.tx) ? { tx: txArr } : {}),
           };
         }
+        if (compactedLe.mechClusters && typeof compactedLe.mechClusters === 'object' && !Array.isArray(compactedLe.mechClusters)) {
+          const mc = compactedLe.mechClusters as Record<string, unknown>;
+          compactedLe.mechClusters = {
+            ...mc,
+            ...(Array.isArray(mc.cl) ? { cl: mc.cl.filter((c) => Array.isArray(c) && Number(c[2]) !== 2) } : {}),
+            ...(Array.isArray(mc.wk) ? { wk: mc.wk.filter((w) => Array.isArray(w) && Number(w[5]) === 0).slice(0, 5) } : {}),
+            ...(Array.isArray(mc.in) ? { in: tailCap(mc.in, 2) } : {}),
+            ...(Array.isArray(mc.ch) ? { ch: tailCap(mc.ch, 1) } : {}),
+          };
+        }
+        if (compactedLe.royaltyPsycasts && typeof compactedLe.royaltyPsycasts === 'object' && !Array.isArray(compactedLe.royaltyPsycasts)) {
+          const rp = compactedLe.royaltyPsycasts as Record<string, unknown>;
+          compactedLe.royaltyPsycasts = {
+            ...rp,
+            ...(Array.isArray(rp.ef) ? { ef: tailCap(rp.ef, 2) } : {}),
+            ...(Array.isArray(rp.cq) ? { cq: tailCap(rp.cq, 4) } : {}),
+            ...(Array.isArray(rp.ch) ? { ch: tailCap(rp.ch, 1) } : {}),
+          };
+        }
         leBytes = getByteLength(JSON.stringify(compactedLe));
       }
 
@@ -1963,7 +2289,9 @@ function compactRuntimeBridgeMetadata(
           },
           () => {
             const stObj = compactedLe.storyteller as { p?: Record<string, unknown> } | undefined;
-            if (stObj?.p && Array.isArray(stObj.p.ch)) compactedLe.storyteller = { ...stObj, p: { ...stObj.p, ch: [] } };
+            if (stObj?.p && Array.isArray(stObj.p.ch) && stObj.p.ch.length > 1) {
+              compactedLe.storyteller = { ...stObj, p: { ...stObj.p, ch: tailCap(stObj.p.ch, 1) } };
+            }
           },
           () => {
             const mpObj = compactedLe.maritimePolitics as { p?: Record<string, unknown> } | undefined;
@@ -2071,6 +2399,29 @@ function compactRuntimeBridgeMetadata(
                 ...(Array.isArray(agObj.tx)
                   ? { tx: agObj.tx.filter((row) => Array.isArray(row) && Number(row[2]) > 0).slice(0, 1) }
                   : {}),
+              };
+            }
+          },
+          () => {
+            const mcObj = compactedLe.mechClusters as Record<string, unknown> | undefined;
+            if (mcObj && typeof mcObj === 'object') {
+              compactedLe.mechClusters = {
+                ...mcObj,
+                ch: [],
+                ...(Array.isArray(mcObj.cl) ? { cl: mcObj.cl.filter((c) => Array.isArray(c) && Number(c[2]) !== 2) } : {}),
+                ...(Array.isArray(mcObj.wk) ? { wk: mcObj.wk.filter((w) => Array.isArray(w) && Number(w[5]) === 0).slice(0, 3) } : {}),
+                ...(Array.isArray(mcObj.in) ? { in: tailCap(mcObj.in, 1) } : {}),
+              };
+            }
+          },
+          () => {
+            const rpObj = compactedLe.royaltyPsycasts as Record<string, unknown> | undefined;
+            if (rpObj && typeof rpObj === 'object') {
+              compactedLe.royaltyPsycasts = {
+                ...rpObj,
+                ch: [],
+                ...(Array.isArray(rpObj.ef) ? { ef: tailCap(rpObj.ef, 1) } : {}),
+                ...(Array.isArray(rpObj.cq) ? { cq: tailCap(rpObj.cq, 2) } : {}),
               };
             }
           },
@@ -2266,6 +2617,40 @@ function compactRuntimeBridgeMetadata(
             }
           },
           () => {
+            const mcObj = compactedLe.mechClusters as Record<string, unknown> | undefined;
+            if (mcObj && typeof mcObj === 'object') {
+              compactedLe.mechClusters = {
+                ...mcObj,
+                ch: [],
+                in: [],
+                ...(Array.isArray(mcObj.cl)
+                  ? { cl: mcObj.cl.filter((c) => Array.isArray(c) && Number(c[2]) !== 2).slice(0, 1) }
+                  : {}),
+                ...(Array.isArray(mcObj.wk)
+                  ? { wk: mcObj.wk.filter((w) => Array.isArray(w) && Number(w[5]) === 0).slice(0, 2) }
+                  : {}),
+              };
+            }
+          },
+          () => {
+            const rpObj = compactedLe.royaltyPsycasts as Record<string, unknown> | undefined;
+            if (rpObj && typeof rpObj === 'object') {
+              compactedLe.royaltyPsycasts = {
+                ...rpObj,
+                ch: [],
+                cq: [],
+                ...(Array.isArray(rpObj.ef) ? { ef: tailCap(rpObj.ef, 1) } : {}),
+                ...(Array.isArray(rpObj.nb)
+                  ? {
+                      nb: rpObj.nb
+                        .filter((r) => Array.isArray(r) && (Number(r[2]) > 0 || Number(r[3]) > 0 || Number(r[12]) > 0))
+                        .slice(0, 3),
+                    }
+                  : {}),
+              };
+            }
+          },
+          () => {
             const di = compactedLe.dynastyInnov as { m?: unknown[]; c?: Array<{ st?: number; ap?: string; ad?: number }> } | undefined;
             if (di && Array.isArray(di.c) && di.c.length > 1 && (!Array.isArray(di.m) || di.m.length === 0)) {
               const currentDay = Math.max(1, Math.floor(state.day ?? 1));
@@ -2281,25 +2666,103 @@ function compactRuntimeBridgeMetadata(
           () => {
             const mqObj = compactedLe.rimworldMedQual as Record<string, unknown> | undefined;
             if (mqObj && typeof mqObj === 'object') {
-              compactedLe.rimworldMedQual = { ...mqObj, aw: [], ev: [], ft: [] };
+              const nextMq: Record<string, unknown> = { ...mqObj };
+              delete nextMq.aw;
+              delete nextMq.ev;
+              delete nextMq.ft;
+              if (Array.isArray(nextMq.ac) && nextMq.ac.length === 0) delete nextMq.ac;
+              if (Array.isArray(nextMq.bi) && nextMq.bi.length === 0) delete nextMq.bi;
+              compactedLe.rimworldMedQual = nextMq;
+            }
+            const mmObj = compactedLe.rimworldMoodMental as Record<string, unknown> | undefined;
+            if (mmObj && typeof mmObj === 'object') {
+              const nextMm: Record<string, unknown> = { ...mmObj };
+              delete nextMm.ch;
+              delete nextMm.rm;
+              compactedLe.rimworldMoodMental = nextMm;
             }
             const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
             if (tmObj?.p) {
-              compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, lm: [], mh: [] } };
-            }
-            const ncObj = compactedLe.norlandCourt as Record<string, unknown> | undefined;
-            if (ncObj && Array.isArray(ncObj.b) && ncObj.b.length > 0) {
-              compactedLe.norlandCourt = { ...ncObj, b: [] };
+              compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, lm: [] } };
             }
             const agObj = compactedLe.rimworldAgri as Record<string, unknown> | undefined;
             if (agObj && typeof agObj === 'object') {
-              compactedLe.rimworldAgri = {
+              const nextAg: Record<string, unknown> = {
                 ...agObj,
-                ch: [],
-                tx: [],
                 ...(Array.isArray(agObj.pl) ? { pl: agObj.pl.slice(0, 1) } : {}),
-                ...(Array.isArray(agObj.qs) ? { qs: agObj.qs.slice(0, 1) } : {}),
               };
+              delete nextAg.ch;
+              delete nextAg.tx;
+              if (Array.isArray(agObj.qs)) {
+                const q = agObj.qs.slice(0, 1);
+                if (q.length > 0) nextAg.qs = q;
+                else delete nextAg.qs;
+              }
+              if (Array.isArray(nextAg.hz) && nextAg.hz.length === 0) delete nextAg.hz;
+              if (Array.isArray(nextAg.gr) && nextAg.gr.length === 0) delete nextAg.gr;
+              if (Array.isArray(nextAg.cv) && nextAg.cv.length === 0) delete nextAg.cv;
+              if (Array.isArray(nextAg.an) && nextAg.an.length === 0) delete nextAg.an;
+              compactedLe.rimworldAgri = nextAg;
+            }
+            const mcObj = compactedLe.mechClusters as Record<string, unknown> | undefined;
+            if (mcObj && typeof mcObj === 'object') {
+              const nextMc: Record<string, unknown> = {
+                ...mcObj,
+                ...(Array.isArray(mcObj.cl)
+                  ? { cl: mcObj.cl.filter((c) => Array.isArray(c) && Number(c[2]) !== 2).slice(0, 1) }
+                  : {}),
+              };
+              const keptWk = Array.isArray(mcObj.wk)
+                ? mcObj.wk.filter((w) => Array.isArray(w) && Number(w[5]) === 0).slice(0, 2)
+                : [];
+              if (keptWk.length > 0) nextMc.wk = keptWk;
+              else delete nextMc.wk;
+              delete nextMc.ch;
+              delete nextMc.in;
+              compactedLe.mechClusters = nextMc;
+            }
+            const rpObj = compactedLe.royaltyPsycasts as Record<string, unknown> | undefined;
+            if (rpObj && typeof rpObj === 'object') {
+              const keptNb = Array.isArray(rpObj.nb) ? rpObj.nb.slice(0, 3) : [];
+              const nextRp: Record<string, unknown> = {
+                ...rpObj,
+                nb: keptNb,
+              };
+              delete nextRp.ch;
+              delete nextRp.cq;
+              delete nextRp.ef;
+              if (
+                keptNb.length === 0 &&
+                Number(nextRp.q ?? 0) === 0 &&
+                Array.isArray(nextRp.st) &&
+                nextRp.st.every((n) => Number(n) === 0)
+              ) {
+                delete nextRp.q;
+                delete nextRp.st;
+              }
+              compactedLe.royaltyPsycasts = nextRp;
+            }
+            const rgObj = compactedLe.rivalGeopolitics as { p?: Record<string, unknown> } | undefined;
+            if (rgObj?.p && typeof rgObj.p === 'object') {
+              const rgP: Record<string, unknown> = { ...rgObj.p };
+              if (Array.isArray(rgP.r)) {
+                rgP.r = rgP.r.filter((row) => Array.isArray(row) && Number(row[7]) !== 1);
+              }
+              if (Array.isArray(rgP.b)) {
+                rgP.b = rgP.b.slice(-1).map((row) =>
+                  Array.isArray(row) && typeof row[6] === 'string' && row[6].length > 16
+                    ? [...row.slice(0, 6), row[6].slice(0, 16).trim()]
+                    : row
+                );
+              }
+              compactedLe.rivalGeopolitics = { ...rgObj, p: rgP };
+            }
+            const mpObj = compactedLe.maritimePolitics as { p?: Record<string, unknown> } | undefined;
+            if (mpObj?.p && typeof mpObj.p === 'object' && Array.isArray(mpObj.p.g)) {
+              const g = [...mpObj.p.g];
+              if (typeof g[1] === 'string' && g[1].length > 12) g[1] = g[1].slice(0, 12).trim();
+              if (typeof g[2] === 'string' && g[2].length > 12) g[2] = g[2].slice(0, 12).trim();
+              compactedLe.maritimePolitics = { ...mpObj, p: { ...mpObj.p, g } };
             }
           },
           () => {
@@ -2307,12 +2770,32 @@ function compactRuntimeBridgeMetadata(
             if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [] };
             const fObj = compactedLe.federation as Record<string, unknown> | undefined;
             if (fObj) compactedLe.federation = { ...fObj, rc: [] };
+            const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
+            if (tmObj?.p && Array.isArray(tmObj.p.mh) && tmObj.p.mh.length > 1) {
+              compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, mh: tmObj.p.mh.slice(-1) } };
+            }
+            const ncObj = compactedLe.norlandCourt as Record<string, unknown> | undefined;
+            if (ncObj && Array.isArray(ncObj.b) && ncObj.b.length > 1) {
+              compactedLe.norlandCourt = { ...ncObj, b: ncObj.b.slice(0, 1) };
+            }
           },
           () => {
             const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
             if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [], fc: [], pm: [] };
             const fObj = compactedLe.federation as Record<string, unknown> | undefined;
             if (fObj) compactedLe.federation = { ...fObj, rc: [], vt: [] };
+            const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
+            if (tmObj?.p) {
+              compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, lm: [], mh: [] } };
+            }
+            const ncObj = compactedLe.norlandCourt as Record<string, unknown> | undefined;
+            if (ncObj) {
+              compactedLe.norlandCourt = {
+                ...ncObj,
+                b: [],
+                ...(Array.isArray(ncObj.n) && ncObj.n.length > 1 ? { n: ncObj.n.slice(0, 1) } : {}),
+              };
+            }
           },
         ];
         const stopLeBytes = aggressivePrune ? 7900 : 8750;
@@ -2358,9 +2841,71 @@ function compactRuntimeBridgeMetadata(
       out.wave63RimworldAgri = undefined;
       out.rimworldAgri = undefined;
     }
+    if (compactedLe.mechClusters) {
+      out.wave64MechClusters = undefined;
+      out.wave65MechClusters = undefined;
+      out.mechClusters = undefined;
+    }
+    if (compactedLe.royaltyPsycasts) {
+      out.wave64RoyaltyPsycasts = undefined;
+      out.wave65RoyaltyPsycasts = undefined;
+      out.royaltyPsycasts = undefined;
+    }
   }
 
   return out;
+}
+
+const STORAGE_BODY_PART_WEIGHTS: Readonly<Record<BodyPartSlot, number>> = {
+  head: 0.25,
+  torso: 0.4,
+  left_arm: 0.22,
+  right_arm: 0.22,
+  left_leg: 0.25,
+  right_leg: 0.25,
+};
+
+function isDefaultHealthyBodyParts(
+  parts: Record<BodyPartSlot, BodyPartState> | undefined,
+  maxHp: number
+): boolean {
+  if (!parts || typeof parts !== 'object') return false;
+  const slots = Object.keys(STORAGE_BODY_PART_WEIGHTS) as BodyPartSlot[];
+  if (Object.keys(parts).length !== slots.length) return false;
+  for (const slot of slots) {
+    const bp = parts[slot];
+    if (!bp || typeof bp !== 'object') return false;
+    const partMax = Math.max(15, Math.round(maxHp * STORAGE_BODY_PART_WEIGHTS[slot]));
+    if (
+      bp.slot !== slot ||
+      bp.hp !== partMax ||
+      bp.maxHp !== partMax ||
+      bp.status !== 'healthy' ||
+      bp.bleeding !== 0 ||
+      bp.treated !== true ||
+      bp.injuryLabel !== undefined ||
+      Object.keys(bp).length !== 6
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function restoreDefaultHealthyBodyParts(maxHp = 100): Record<BodyPartSlot, BodyPartState> {
+  const parts = {} as Record<BodyPartSlot, BodyPartState>;
+  (Object.keys(STORAGE_BODY_PART_WEIGHTS) as BodyPartSlot[]).forEach((slot) => {
+    const partMax = Math.max(15, Math.round(maxHp * STORAGE_BODY_PART_WEIGHTS[slot]));
+    parts[slot] = {
+      slot,
+      hp: partMax,
+      maxHp: partMax,
+      status: 'healthy',
+      bleeding: 0,
+      treated: true,
+    };
+  });
+  return parts;
 }
 
 function buildCompactPayload(state: GameState, aggressivePrune: boolean): CompactColonyPayloadV3 {
@@ -2517,6 +3062,9 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
           social: round1(p.social),
           comfort: round1(p.comfort),
           roles: activeRoles,
+          ...(aggressivePrune && isDefaultHealthyBodyParts(p.bodyParts, p.maxHp)
+            ? { bodyParts: undefined }
+            : {}),
           lastDecisionTrace: undefined,
           thoughts: [],
           memories: [],
@@ -2572,6 +3120,7 @@ function buildCompactPayload(state: GameState, aggressivePrune: boolean): Compac
               social: round1(p.social) as number,
               comfort: round1(p.comfort) as number,
               bleeding: round2(p.bleeding) as number,
+              ...(isDefaultHealthyBodyParts(p.bodyParts, p.maxHp) ? { bodyParts: undefined } : {}),
             }
           : {}),
         path: [],
@@ -2854,7 +3403,12 @@ export function migrateGameState(parsed: GameState): GameState {
     }
   }
 
-  for (const p of parsed.pawns) freezeAppearance(p);
+  for (const p of parsed.pawns) {
+    if (!p.bodyParts) {
+      p.bodyParts = restoreDefaultHealthyBodyParts(p.maxHp);
+    }
+    freezeAppearance(p);
+  }
   normalizeBonds(parsed);
   reconcileLeadership(parsed);
   if (parsed.campLife?.version !== 1 || !Array.isArray(parsed.campLife.meals) ||

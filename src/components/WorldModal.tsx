@@ -52,7 +52,9 @@ import {
   TrendingUp,
   Truck,
   Users,
+  Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { BASE_UNIT_PRICES, COLONY_EDICTS, SECONDS_PER_DAY, WEAPONS } from '../game/constants';
 import { focusProject, requestPlan } from '../game/ai/projects';
@@ -474,6 +476,36 @@ import {
   type WorldQuestStatus,
   type WorldQuestType,
 } from '../game/systems/rimworldAgriTamingCaravans';
+import {
+  ASSAULT_TACTIC_LABELS,
+  CLUSTER_ACTIVATOR_LABELS,
+  CLUSTER_BUILDING_CATALOG,
+  CLUSTER_BUILDING_TYPES,
+  CLUSTER_STATUS_LABELS,
+  CLUSTER_WAKE_REASON_LABELS,
+  EMP_DELIVERY_CATALOG,
+  MECHANOID_UNIT_CATALOG,
+  assaultMechanoidCluster,
+  computeColonyClusterEffects,
+  createMechanoidClustersState,
+  deserializeMechanoidClustersFromSave,
+  disassembleMechWreckage,
+  fireEmpStrikeOnCluster,
+  getMechanoidClustersDigest,
+  sanitizePlainEnglishLabel as sanitizeMechPlainEnglishLabel,
+  serializeMechanoidClustersForSave,
+  type AssaultSquadMemberInput,
+  type AssaultTactic,
+  type ClusterBuildingType,
+  type ClusterStatus,
+  type ClusterWakeReason,
+  type ColonyClusterEffectsSnapshot,
+  type EmpDeliveryMode,
+  type MechanoidCluster,
+  type MechanoidClustersState,
+  type MechanoidUnitType,
+  type SalvageYield,
+} from '../game/systems/rimworldMechanoidClusters';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -12585,6 +12617,1362 @@ export function executeWave63ResolveQuest(
   };
 }
 
+// ============================================================================
+// Wave 65 Track 2: Mobile Mechanoid Cluster Tactical Radar & Strike Deck
+// Pure zero-mutation view-model + atomic paid EMP Strike / Squad Assault /
+// Mech Wreckage Disassembly executors persisting <= 850 B compact wire format
+// under livingExpansion.mechClusters (ZERO bridge imports, ZERO non-seeded RNG).
+// ============================================================================
+
+export const WAVE65_MECH_MAX_PERSIST_BYTES = 850;
+export const WAVE65_ASSAULT_STEEL_COST = 15;
+export const WAVE65_ASSAULT_SILVER_COST = 25;
+
+export const WAVE65_CLUSTER_STRUCTURE_LABELS: Readonly<Record<ClusterBuildingType, string>> =
+  Object.freeze({
+    auto_mortar: 'Auto-Mortar',
+    high_shield: 'High Bullet Shield',
+    low_shield: 'Low Bullet Shield',
+    psychic_suppressor: 'Psychic Suppressor',
+    defoliator_ship: 'Defoliator Ship',
+    toxic_spewer: 'Toxic Spewer',
+  });
+
+type StateWithWave65MechClusters = GameState & {
+  livingExpansion?: {
+    mechClusters?: unknown;
+    [key: string]: unknown;
+  };
+};
+
+export interface Wave65ClusterBuildingVm {
+  id: string;
+  type: ClusterBuildingType;
+  label: string;
+  hp: number;
+  maxHp: number;
+  hpPct: number;
+  shieldHp: number;
+  maxShieldHp: number;
+  shieldActive: boolean;
+  empDisabled: boolean;
+  empDisabledDaysLeft: number;
+  destroyed: boolean;
+  defoliatorRadiusTiles: number;
+  totalShellsFired: number;
+  statusBadge: string;
+  effectNote: string;
+}
+
+export interface Wave65ClusterStructureRadarRowVm {
+  type: ClusterBuildingType;
+  label: string;
+  detectedCount: number;
+  intactCount: number;
+  empDisabledCount: number;
+  destroyedCount: number;
+  status: 'active' | 'emp_disabled' | 'dormant' | 'destroyed' | 'clear';
+  statusLabel: string;
+  detailLine: string;
+}
+
+export interface Wave65MechUnitVm {
+  id: string;
+  type: MechanoidUnitType;
+  label: string;
+  roleLabel: string;
+  weaponLabel: string;
+  hp: number;
+  maxHp: number;
+  hpPct: number;
+  alive: boolean;
+  empStunned: boolean;
+  empStunDays: number;
+  empAdapted: boolean;
+  empAdaptedUntilDay: number;
+  empStunCount: number;
+  statusBadge: string;
+}
+
+export interface Wave65MechClusterCardVm {
+  id: string;
+  name: string;
+  status: ClusterStatus;
+  statusLabel: string;
+  spawnedDay: number;
+  awakenedDay: number | null;
+  wakeReason: ClusterWakeReason;
+  wakeReasonLabel: string;
+  hasProximityActivator: boolean;
+  proximityRadiusTiles: number;
+  hasCountdownActivator: boolean;
+  countdownDaysRemaining: number;
+  distanceFromColonyTiles: number;
+  activatorWarnings: string[];
+  buildings: Wave65ClusterBuildingVm[];
+  units: Wave65MechUnitVm[];
+  intactBuildingCount: number;
+  aliveUnitCount: number;
+}
+
+export interface Wave65MechWreckageVm {
+  id: string;
+  unitType: MechanoidUnitType;
+  unitLabel: string;
+  clusterId: string;
+  defeatedDay: number;
+  integrityPct: number;
+  toolingCostSilver: number;
+  canDisassemble: boolean;
+  disabledReason: string | null;
+  yieldPreview: string;
+}
+
+export interface Wave65MechActionControlVm {
+  canExecute: boolean;
+  disabledReason: string | null;
+  costLabel: string;
+  detailLine: string;
+}
+
+export interface Wave65MechClusterViewModel {
+  day: number;
+  persistedPresent: boolean;
+  hasActiveCluster: boolean;
+  hasAwakenedCluster: boolean;
+  hasDormantCluster: boolean;
+  effects: ColonyClusterEffectsSnapshot;
+  activeCluster: Wave65MechClusterCardVm | null;
+  clusters: Wave65MechClusterCardVm[];
+  structureRadar: Wave65ClusterStructureRadarRowVm[];
+  activeRoster: Wave65MechUnitVm[];
+  pendingWreckages: Wave65MechWreckageVm[];
+  pendingWreckageCount: number;
+  totalWreckagesDisassembled: number;
+  availableSteel: number;
+  availableComponents: number;
+  availableSilver: number;
+  availableEmpShells: number;
+  readySquadCount: number;
+  readySquadNames: string[];
+  empDeliveryMode: EmpDeliveryMode;
+  empDeliveryLabel: string;
+  empStrike: Wave65MechActionControlVm;
+  squadAssault: Wave65MechActionControlVm;
+  salvageWreckage: Wave65MechActionControlVm & {
+    targetWreckageId: string | null;
+    toolingCostSilver: number;
+  };
+  auraWarnings: string[];
+  headline: string;
+  threatSummary: string;
+  auraSummary: string;
+  empSummary: string;
+  salvageSummary: string;
+  alerts: string[];
+  recentChronicle: string[];
+}
+
+export interface Wave65EmpStrikeActionResult {
+  ok: boolean;
+  code: 'ok' | 'campaign_ended' | 'no_active_cluster' | 'insufficient_resources' | 'rejected';
+  clusterId: string;
+  deliveryMode: EmpDeliveryMode;
+  deliveryLabel: string;
+  componentsSpent: number;
+  silverSpent: number;
+  empShellsSpent: number;
+  highShieldsPopped: number;
+  lowShieldsPopped: number;
+  autoMortarsPaused: number;
+  stunnedCount: number;
+  adaptedResistedCount: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave65SquadAssaultActionResult {
+  ok: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'no_active_cluster'
+    | 'insufficient_colonists'
+    | 'insufficient_resources'
+    | 'rejected';
+  clusterId: string;
+  tactic: AssaultTactic;
+  steelSpent: number;
+  silverSpent: number;
+  clusterCleared: boolean;
+  buildingsDestroyedCount: number;
+  unitsDestroyedCount: number;
+  wreckagesCreatedCount: number;
+  totalColonistDamageTaken: number;
+  colonistsDowned: number;
+  colonistsKilled: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave65DisassembleWreckageActionResult {
+  ok: boolean;
+  code: 'ok' | 'campaign_ended' | 'no_wreckage' | 'insufficient_silver' | 'rejected';
+  wreckageId: string;
+  unitType: MechanoidUnitType | null;
+  toolingCostSilver: number;
+  yield: SalvageYield;
+  arbitrageValid: boolean;
+  persistedBytes: number;
+  summary: string;
+}
+
+const WAVE65_MECH_CORE_KEYS = new Set(['v', 's', 'd', 'st', 'cl', 'wk', 'in', 'ch', 'p']);
+
+function cloneWave65MechClustersState(
+  src: Readonly<MechanoidClustersState>
+): MechanoidClustersState {
+  return {
+    seed: src.seed,
+    day: src.day,
+    seq: src.seq,
+    stockpile: { ...src.stockpile },
+    clusters: Array.isArray(src.clusters)
+      ? src.clusters.map((c) => ({
+          ...c,
+          buildings: Array.isArray(c.buildings) ? c.buildings.map((b) => ({ ...b })) : [],
+          units: Array.isArray(c.units) ? c.units.map((u) => ({ ...u })) : [],
+        }))
+      : [],
+    wreckages: Array.isArray(src.wreckages) ? src.wreckages.map((w) => ({ ...w })) : [],
+    recentInjuries: Array.isArray(src.recentInjuries)
+      ? src.recentInjuries.map((inj) => ({ ...inj }))
+      : [],
+    chronicle: Array.isArray(src.chronicle) ? src.chronicle.map((e) => ({ ...e })) : [],
+    totalClustersSpawned: src.totalClustersSpawned,
+    totalClustersCleared: src.totalClustersCleared,
+    totalAutoMortarShellsLanded: src.totalAutoMortarShellsLanded,
+    totalColonyStructureDamage: src.totalColonyStructureDamage,
+    totalColonyToxicAccumulated: src.totalColonyToxicAccumulated,
+    totalEmpStrikesFired: src.totalEmpStrikesFired,
+    totalShieldsPopped: src.totalShieldsPopped,
+    totalMechsDestroyed: src.totalMechsDestroyed,
+    totalWreckagesDisassembled: src.totalWreckagesDisassembled,
+    totalColonistCasualties: src.totalColonistCasualties,
+  };
+}
+
+function extractWave65MechMeta(obj: Record<string, unknown>): Record<string, number | boolean> {
+  const meta: Record<string, number | boolean> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (WAVE65_MECH_CORE_KEYS.has(k)) continue;
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      meta[k] = Math.round(v * 100) / 100;
+    } else if (typeof v === 'boolean') {
+      meta[k] = v;
+    }
+  }
+  return meta;
+}
+
+function readWave65MechClustersState(state: GameState | null | undefined): {
+  mech: MechanoidClustersState;
+  persistedPresent: boolean;
+  rawMeta: Record<string, number | boolean>;
+} {
+  const safeDay = Math.max(1, Math.floor(wave50SafeNum(state?.day, 1)));
+  const fallback = (): {
+    mech: MechanoidClustersState;
+    persistedPresent: boolean;
+    rawMeta: Record<string, number | boolean>;
+  } => ({
+    mech: createMechanoidClustersState({
+      seed: wave50DeriveSeed(state ?? ({} as GameState)),
+      day: safeDay,
+    }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  const host = state as StateWithWave65MechClusters | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.mechClusters;
+  if (!candidate) return fallback();
+
+  let rawMeta: Record<string, number | boolean> = {};
+  if (typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate)) {
+    rawMeta = extractWave65MechMeta(candidate as Record<string, unknown>);
+  }
+
+  const parseFullOrCompactObject = (
+    obj: Record<string, unknown>
+  ): MechanoidClustersState | null => {
+    if (Array.isArray(obj.clusters) && Array.isArray(obj.wreckages)) {
+      return cloneWave65MechClustersState(obj as unknown as MechanoidClustersState);
+    }
+    if (
+      Array.isArray(obj.cl) ||
+      Array.isArray(obj.wk) ||
+      Array.isArray(obj.st) ||
+      Array.isArray(obj.in) ||
+      Array.isArray(obj.ch)
+    ) {
+      return deserializeMechanoidClustersFromSave(obj);
+    }
+    return null;
+  };
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return fallback();
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const parsedObj = parsed as Record<string, unknown>;
+        const decoded = parseFullOrCompactObject(parsedObj);
+        if (decoded) {
+          return { mech: decoded, persistedPresent: true, rawMeta };
+        }
+      }
+      return {
+        mech: deserializeMechanoidClustersFromSave(trimmed),
+        persistedPresent: true,
+        rawMeta,
+      };
+    } catch {
+      return fallback();
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') {
+          const innerTrimmed = inner.trim();
+          if (innerTrimmed.startsWith('{')) {
+            const parsedInner = JSON.parse(innerTrimmed) as unknown;
+            if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) {
+              const decoded = parseFullOrCompactObject(parsedInner as Record<string, unknown>);
+              if (decoded) {
+                return { mech: decoded, persistedPresent: true, rawMeta };
+              }
+            }
+          }
+          return {
+            mech: deserializeMechanoidClustersFromSave(inner),
+            persistedPresent: true,
+            rawMeta,
+          };
+        }
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const decoded = parseFullOrCompactObject(inner as Record<string, unknown>);
+          if (decoded) {
+            return { mech: decoded, persistedPresent: true, rawMeta };
+          }
+        }
+      } catch {
+        return fallback();
+      }
+    }
+
+    try {
+      const decoded = parseFullOrCompactObject(obj);
+      if (decoded) {
+        return { mech: decoded, persistedPresent: true, rawMeta };
+      }
+    } catch {
+      return fallback();
+    }
+  }
+
+  return fallback();
+}
+
+function persistWave65MechClustersCompact(
+  state: GameState,
+  next: Readonly<MechanoidClustersState>,
+  rawMeta: Record<string, number | boolean>,
+  opts: { keepClusterId?: string; keepWreckageId?: string } = {}
+): number {
+  const compact = JSON.parse(serializeMechanoidClustersForSave(next)) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (!WAVE65_MECH_CORE_KEYS.has(k)) {
+      compact[k] = v;
+    }
+  }
+
+  const measure = (): number => wave63Utf8ByteLength(JSON.stringify(compact));
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first (NEVER truncate 32-char IDs!)
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.ch)) {
+    const ch = compact.ch as unknown[];
+    while (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && ch.length > 0) {
+      ch.shift();
+      bytes = measure();
+    }
+  }
+
+  // 2. Drop already-disassembled wreckages
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.wk)) {
+    const wk = compact.wk as unknown[][];
+    for (let i = wk.length - 1; i >= 0 && bytes > WAVE65_MECH_MAX_PERSIST_BYTES; i -= 1) {
+      if (Number(wk[i]?.[5] ?? 0) === 1 && String(wk[i]?.[0] ?? '') !== opts.keepWreckageId) {
+        wk.splice(i, 1);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 3. Trim oldest injury records
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.in)) {
+    const inj = compact.in as unknown[];
+    while (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && inj.length > 0) {
+      inj.shift();
+      bytes = measure();
+    }
+  }
+
+  // 4. Drop cleared clusters not protected
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.cl)) {
+    const cl = compact.cl as unknown[][];
+    for (let i = cl.length - 1; i >= 0 && bytes > WAVE65_MECH_MAX_PERSIST_BYTES; i -= 1) {
+      if (Number(cl[i]?.[2] ?? 0) === 2 && String(cl[i]?.[0] ?? '') !== opts.keepClusterId) {
+        cl.splice(i, 1);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 5. Shorten display names gently while preserving full 32-char IDs
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.cl)) {
+    for (const row of compact.cl as unknown[][]) {
+      if (typeof row[1] === 'string') row[1] = row[1].slice(0, 12);
+    }
+    bytes = measure();
+  }
+
+  // 6. Drop dead mechanoid units from clusters & excess non-protected wreckages if still over budget
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.cl)) {
+    for (const row of compact.cl as unknown[][]) {
+      const units = Array.isArray(row[11]) ? (row[11] as unknown[][]) : [];
+      for (let i = units.length - 1; i >= 0 && bytes > WAVE65_MECH_MAX_PERSIST_BYTES; i -= 1) {
+        if (Number(units[i]?.[2] ?? 0) <= 0) {
+          units.splice(i, 1);
+          bytes = measure();
+        }
+      }
+    }
+  }
+
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.wk)) {
+    const wk = compact.wk as unknown[][];
+    while (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && wk.length > 2) {
+      const idx = wk.findIndex((w) => String(w?.[0] ?? '') !== opts.keepWreckageId);
+      if (idx < 0) break;
+      wk.splice(idx, 1);
+      bytes = measure();
+    }
+  }
+
+  // 7. Extreme synthetic stress fallback: drop non-protected clusters, then destroyed buildings, then excess wreckages
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.cl)) {
+    const cl = compact.cl as unknown[][];
+    while (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && cl.length > 1) {
+      const idx = cl.findIndex((c) => String(c?.[0] ?? '') !== opts.keepClusterId);
+      if (idx < 0) break;
+      cl.splice(idx, 1);
+      bytes = measure();
+    }
+    for (const row of cl) {
+      const bldgs = Array.isArray(row[10]) ? (row[10] as unknown[][]) : [];
+      for (let i = bldgs.length - 1; i >= 0 && bytes > WAVE65_MECH_MAX_PERSIST_BYTES; i -= 1) {
+        if (Number(bldgs[i]?.[2] ?? 0) <= 0) {
+          bldgs.splice(i, 1);
+          bytes = measure();
+        }
+      }
+    }
+  }
+
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.wk)) {
+    const wk = compact.wk as unknown[][];
+    while (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && wk.length > 0) {
+      const idx = wk.findIndex((w) => String(w?.[0] ?? '') !== opts.keepWreckageId);
+      wk.splice(idx >= 0 ? idx : 0, 1);
+      bytes = measure();
+    }
+  }
+
+  if (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && Array.isArray(compact.cl)) {
+    for (const row of compact.cl as unknown[][]) {
+      const units = Array.isArray(row[11]) ? (row[11] as unknown[][]) : [];
+      while (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && units.length > 1) {
+        units.pop();
+        bytes = measure();
+      }
+      const bldgs = Array.isArray(row[10]) ? (row[10] as unknown[][]) : [];
+      while (bytes > WAVE65_MECH_MAX_PERSIST_BYTES && bldgs.length > 1) {
+        bldgs.pop();
+        bytes = measure();
+      }
+    }
+  }
+
+  const host = state as StateWithWave65MechClusters;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.mechClusters = compact;
+  return bytes;
+}
+
+function hasWave65MachiningBench(state: GameState | null | undefined): boolean {
+  const tiles = state?.tiles;
+  if (!Array.isArray(tiles)) return false;
+  for (let y = 0; y < tiles.length; y += 1) {
+    const row = tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 0; x < row.length; x += 1) {
+      const st = row[x]?.structure;
+      if (!st || st.hp <= 0) continue;
+      if (st.type === 'machining_table' || st.type === 'forge') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pickWave65EmpDeliveryMode(
+  mech: Readonly<MechanoidClustersState>,
+  requested?: EmpDeliveryMode
+): EmpDeliveryMode {
+  if (requested && requested in EMP_DELIVERY_CATALOG) {
+    return requested;
+  }
+  if (mech.stockpile.empShells >= EMP_DELIVERY_CATALOG.emp_shell.costEmpShells) {
+    return 'emp_shell';
+  }
+  return 'emp_launcher';
+}
+
+function buildWave65ClusterCardVm(
+  cluster: Readonly<MechanoidCluster>,
+  day: number
+): Wave65MechClusterCardVm {
+  const activatorWarnings: string[] = [];
+  if (cluster.status === 'dormant') {
+    if (cluster.hasProximityActivator) {
+      activatorWarnings.push(
+        `${CLUSTER_ACTIVATOR_LABELS.proximity_activator}: wakes immediately within ${cluster.proximityRadiusTiles} tiles`
+      );
+    }
+    if (cluster.hasCountdownActivator) {
+      activatorWarnings.push(
+        `${CLUSTER_ACTIVATOR_LABELS.countdown_activator}: auto-awakens in ${cluster.countdownDaysRemaining}d`
+      );
+    }
+  } else if (cluster.status === 'awakened') {
+    activatorWarnings.push(
+      `Awakened (${CLUSTER_WAKE_REASON_LABELS[cluster.wakeReason]}) on Day ${cluster.awakenedDay ?? day}`
+    );
+  }
+
+  const buildings: Wave65ClusterBuildingVm[] = cluster.buildings.map((b) => {
+    const spec = CLUSTER_BUILDING_CATALOG[b.type];
+    const label = WAVE65_CLUSTER_STRUCTURE_LABELS[b.type] ?? spec.label;
+    const empDisabledDaysLeft =
+      !b.destroyed && b.empDisabledUntilDay > day
+        ? wave63Round2(b.empDisabledUntilDay - day)
+        : 0;
+    const empDisabled = empDisabledDaysLeft > 0;
+    const shieldActive = !b.destroyed && b.maxShieldHp > 0 && b.shieldHp > 0 && !empDisabled;
+    const hpPct = b.maxHp > 0 ? Math.max(0, Math.min(100, Math.round((b.hp / b.maxHp) * 100))) : 0;
+
+    let statusBadge = 'Active';
+    if (b.destroyed || b.hp <= 0) statusBadge = 'Destroyed';
+    else if (empDisabled) statusBadge = `EMP Disabled (${empDisabledDaysLeft}d)`;
+    else if (cluster.status === 'dormant') statusBadge = 'Dormant';
+    else if (b.maxShieldHp > 0 && b.shieldHp <= 0) statusBadge = 'Shield Down';
+
+    let effectNote = spec.description;
+    if (b.type === 'auto_mortar') {
+      effectNote = empDisabled
+        ? `Paused by EMP for ${empDisabledDaysLeft}d`
+        : `Fires 1 shell/day (${b.totalShellsFired} fired)`;
+    } else if (b.type === 'high_shield') {
+      effectNote = shieldActive
+        ? `Blocks mortar & orbital fire (${b.shieldHp}/${b.maxShieldHp} Shield)`
+        : empDisabled
+          ? `Overhead dome knocked offline by EMP (${empDisabledDaysLeft}d)`
+          : 'Overhead dome depleted';
+    } else if (b.type === 'low_shield') {
+      effectNote = shieldActive
+        ? `Blocks direct gunfire (${b.shieldHp}/${b.maxShieldHp} Shield)`
+        : empDisabled
+          ? `Ballistic dome knocked offline by EMP (${empDisabledDaysLeft}d)`
+          : 'Perimeter dome depleted';
+    } else if (b.type === 'psychic_suppressor') {
+      effectNote = '-35% Consciousness & Work Speed · -10 Mood until destroyed';
+    } else if (b.type === 'defoliator_ship') {
+      effectNote = `Plant-killing dead zone: ${wave63Round2(b.defoliatorRadiusTiles)}t (+2.5t/day)`;
+    } else if (b.type === 'toxic_spewer') {
+      effectNote = 'Toxic smog: -15% Outdoor Work · -6 Mood until destroyed';
+    }
+
+    return {
+      id: b.id,
+      type: b.type,
+      label,
+      hp: b.hp,
+      maxHp: b.maxHp,
+      hpPct,
+      shieldHp: b.shieldHp,
+      maxShieldHp: b.maxShieldHp,
+      shieldActive,
+      empDisabled,
+      empDisabledDaysLeft,
+      destroyed: b.destroyed || b.hp <= 0,
+      defoliatorRadiusTiles: wave63Round2(b.defoliatorRadiusTiles),
+      totalShellsFired: b.totalShellsFired,
+      statusBadge,
+      effectNote,
+    };
+  });
+
+  const units: Wave65MechUnitVm[] = cluster.units.map((u) => {
+    const spec = MECHANOID_UNIT_CATALOG[u.type];
+    const hpPct = u.maxHp > 0 ? Math.max(0, Math.min(100, Math.round((u.hp / u.maxHp) * 100))) : 0;
+    const empStunned = u.alive && u.empStunDays > 0;
+    const empAdapted = u.alive && u.empAdaptedUntilDay > day;
+    let statusBadge = 'Active Hostile';
+    if (!u.alive || u.hp <= 0) statusBadge = 'Destroyed';
+    else if (empStunned) statusBadge = `EMP Stunned (${wave63Round2(u.empStunDays)}d)`;
+    else if (empAdapted) statusBadge = `EMP Adapted (Day ${Math.ceil(u.empAdaptedUntilDay)})`;
+    else if (cluster.status === 'dormant') statusBadge = 'Dormant';
+
+    return {
+      id: u.id,
+      type: u.type,
+      label: spec.label,
+      roleLabel: spec.roleLabel,
+      weaponLabel: spec.weaponLabel,
+      hp: u.hp,
+      maxHp: u.maxHp,
+      hpPct,
+      alive: u.alive && u.hp > 0,
+      empStunned,
+      empStunDays: wave63Round2(u.empStunDays),
+      empAdapted,
+      empAdaptedUntilDay: wave63Round2(u.empAdaptedUntilDay),
+      empStunCount: u.empStunCount,
+      statusBadge,
+    };
+  });
+
+  return {
+    id: cluster.id,
+    name: sanitizeMechPlainEnglishLabel(cluster.name, 'Mechanoid Cluster', 28),
+    status: cluster.status,
+    statusLabel: CLUSTER_STATUS_LABELS[cluster.status] ?? 'Dormant',
+    spawnedDay: cluster.spawnedDay,
+    awakenedDay: cluster.awakenedDay,
+    wakeReason: cluster.wakeReason,
+    wakeReasonLabel: CLUSTER_WAKE_REASON_LABELS[cluster.wakeReason] ?? 'Inactive',
+    hasProximityActivator: cluster.hasProximityActivator,
+    proximityRadiusTiles: cluster.proximityRadiusTiles,
+    hasCountdownActivator: cluster.hasCountdownActivator,
+    countdownDaysRemaining: wave63Round2(cluster.countdownDaysRemaining),
+    distanceFromColonyTiles: wave63Round2(cluster.distanceFromColonyTiles),
+    activatorWarnings,
+    buildings,
+    units,
+    intactBuildingCount: buildings.filter((b) => !b.destroyed).length,
+    aliveUnitCount: units.filter((u) => u.alive).length,
+  };
+}
+
+export function buildWave65MechClusterViewModel(
+  state: GameState | null | undefined
+): Wave65MechClusterViewModel {
+  const { mech, persistedPresent } = readWave65MechClustersState(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, mech.day)));
+  const effDay = Math.max(mech.day, day);
+  const effects = computeColonyClusterEffects(mech);
+  const digest = getMechanoidClustersDigest(mech);
+
+  const availableSteel = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.steel, 0)));
+  const availableComponents = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.component, 0)));
+  const availableSilver = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.silver, 0)));
+  const availableEmpShells = Math.max(0, Math.floor(mech.stockpile.empShells));
+
+  const readyAdults = getWave63LivingCampAdults(state);
+  const readySquadCount = readyAdults.length;
+  const readySquadNames = readyAdults
+    .slice(0, 4)
+    .map((p) => sanitizeMechPlainEnglishLabel(p.name, 'Settler', 20));
+
+  const clusters = mech.clusters.map((c) => buildWave65ClusterCardVm(c, effDay));
+  const activeCluster =
+    clusters.find((c) => c.status === 'awakened') ??
+    clusters.find((c) => c.status === 'dormant') ??
+    null;
+
+  const hasActiveCluster = activeCluster !== null;
+  const hasAwakenedCluster = clusters.some((c) => c.status === 'awakened');
+  const hasDormantCluster = clusters.some((c) => c.status === 'dormant');
+
+  const structureRadar: Wave65ClusterStructureRadarRowVm[] = CLUSTER_BUILDING_TYPES.map((bType) => {
+    const label = WAVE65_CLUSTER_STRUCTURE_LABELS[bType];
+    const matching = activeCluster
+      ? activeCluster.buildings.filter((b) => b.type === bType)
+      : [];
+    const intact = matching.filter((b) => !b.destroyed);
+    const empDisabled = intact.filter((b) => b.empDisabled);
+    const destroyed = matching.filter((b) => b.destroyed);
+
+    let status: Wave65ClusterStructureRadarRowVm['status'] = 'clear';
+    let statusLabel = 'Not Detected';
+    let detailLine = 'No active signature on perimeter scan.';
+
+    if (matching.length > 0) {
+      if (intact.length === 0) {
+        status = 'destroyed';
+        statusLabel = 'Destroyed';
+        detailLine = `${destroyed.length} neutralized in sector.`;
+      } else if (empDisabled.length === intact.length) {
+        status = 'emp_disabled';
+        statusLabel = `EMP Disabled (${empDisabled[0].empDisabledDaysLeft}d)`;
+        detailLine = empDisabled[0].effectNote;
+      } else if (activeCluster?.status === 'dormant') {
+        status = 'dormant';
+        statusLabel = `Dormant (${intact[0].hp}/${intact[0].maxHp} HP)`;
+        detailLine = intact[0].effectNote;
+      } else {
+        status = 'active';
+        statusLabel =
+          intact[0].maxShieldHp > 0
+            ? `Active (${intact[0].shieldHp}/${intact[0].maxShieldHp} Shield)`
+            : `Active (${intact[0].hp}/${intact[0].maxHp} HP)`;
+        detailLine = intact[0].effectNote;
+      }
+    }
+
+    return {
+      type: bType,
+      label,
+      detectedCount: matching.length,
+      intactCount: intact.length,
+      empDisabledCount: empDisabled.length,
+      destroyedCount: destroyed.length,
+      status,
+      statusLabel,
+      detailLine,
+    };
+  });
+
+  const activeRoster: Wave65MechUnitVm[] = activeCluster ? activeCluster.units : [];
+
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const pendingWreckages: Wave65MechWreckageVm[] = mech.wreckages
+    .filter((w) => !w.disassembled)
+    .map((w) => {
+      const spec = MECHANOID_UNIT_CATALOG[w.unitType];
+      const toolingCostSilver = spec.salvage.disassemblyToolingSilver;
+      let disabledReason: string | null = null;
+      if (campaignLocked) {
+        disabledReason = 'Campaign ended';
+      } else if (availableSilver < toolingCostSilver) {
+        disabledReason = `Need ${toolingCostSilver} Silver (${availableSilver} on hand)`;
+      }
+      return {
+        id: w.id,
+        unitType: w.unitType,
+        unitLabel: spec.label,
+        clusterId: w.clusterId,
+        defeatedDay: w.defeatedDay,
+        integrityPct: w.integrityPct,
+        toolingCostSilver,
+        canDisassemble: disabledReason === null,
+        disabledReason,
+        yieldPreview: `Up to ${spec.salvage.maxSteel} Steel, ${spec.salvage.maxComponents} Comp, ${spec.salvage.maxPlasteel} Plasteel`,
+      };
+    });
+
+  const empDeliveryMode = pickWave65EmpDeliveryMode(mech);
+  const empSpec = EMP_DELIVERY_CATALOG[empDeliveryMode];
+  const empCostParts: string[] = [];
+  if (empSpec.costEmpShells > 0) empCostParts.push(`${empSpec.costEmpShells} EMP Shell`);
+  if (empSpec.costComponents > 0) {
+    empCostParts.push(`${empSpec.costComponents} Comp`);
+  }
+  if (empSpec.costSilver > 0) empCostParts.push(`${empSpec.costSilver} Silver`);
+  const empCostLabel = empCostParts.join(' · ');
+
+  let empDisabledReason: string | null = null;
+  if (campaignLocked) {
+    empDisabledReason = 'Campaign ended';
+  } else if (!activeCluster) {
+    empDisabledReason = 'No active mechanoid cluster';
+  } else if (availableEmpShells < empSpec.costEmpShells) {
+    empDisabledReason = `Need ${empSpec.costEmpShells} EMP Shell (${availableEmpShells} on hand)`;
+  } else if (availableComponents < empSpec.costComponents) {
+    empDisabledReason = `Need ${empSpec.costComponents} Components (${availableComponents} on hand)`;
+  } else if (availableSilver < empSpec.costSilver) {
+    empDisabledReason = `Need ${empSpec.costSilver} Silver (${availableSilver} on hand)`;
+  }
+
+  const empStrike: Wave65MechActionControlVm = {
+    canExecute: empDisabledReason === null,
+    disabledReason: empDisabledReason,
+    costLabel: empCostLabel,
+    detailLine: empDisabledReason ?? `${empSpec.label} (${empCostLabel}) — drops shields & pauses mortars`,
+  };
+
+  const assaultCostLabel = `${WAVE65_ASSAULT_STEEL_COST} Steel · ${WAVE65_ASSAULT_SILVER_COST} Silver`;
+  let assaultDisabledReason: string | null = null;
+  if (campaignLocked) {
+    assaultDisabledReason = 'Campaign ended';
+  } else if (!activeCluster) {
+    assaultDisabledReason = 'No active mechanoid cluster';
+  } else if (readySquadCount < 1) {
+    assaultDisabledReason = 'Need 1 healthy armed settler';
+  } else if (availableSteel < WAVE65_ASSAULT_STEEL_COST) {
+    assaultDisabledReason = `Need ${WAVE65_ASSAULT_STEEL_COST} Steel (${availableSteel} on hand)`;
+  } else if (availableSilver < WAVE65_ASSAULT_SILVER_COST) {
+    assaultDisabledReason = `Need ${WAVE65_ASSAULT_SILVER_COST} Silver (${availableSilver} on hand)`;
+  }
+
+  const squadAssault: Wave65MechActionControlVm = {
+    canExecute: assaultDisabledReason === null,
+    disabledReason: assaultDisabledReason,
+    costLabel: assaultCostLabel,
+    detailLine:
+      assaultDisabledReason ??
+      `${Math.min(readySquadCount, 6)} Settler Strike Squad (${assaultCostLabel}) · Real casualty risk`,
+  };
+
+  const primaryWreckage = pendingWreckages[0] ?? null;
+  let salvageDisabledReason: string | null = null;
+  if (campaignLocked) {
+    salvageDisabledReason = 'Campaign ended';
+  } else if (!primaryWreckage) {
+    salvageDisabledReason = 'No pending mechanoid wreckage';
+  } else if (primaryWreckage.disabledReason) {
+    salvageDisabledReason = primaryWreckage.disabledReason;
+  }
+
+  const salvageWreckage = {
+    canExecute: salvageDisabledReason === null,
+    disabledReason: salvageDisabledReason,
+    targetWreckageId: primaryWreckage?.id ?? null,
+    toolingCostSilver: primaryWreckage?.toolingCostSilver ?? 0,
+    costLabel: primaryWreckage ? `${primaryWreckage.toolingCostSilver} Silver Tooling` : 'No Hulks Ready',
+    detailLine:
+      salvageDisabledReason ??
+      `Strip ${primaryWreckage!.unitLabel} hulk (${primaryWreckage!.toolingCostSilver} Silver) for Steel & Components`,
+  };
+
+  const auraWarnings: string[] = [];
+  if (effects.activeAutoMortars > 0) {
+    auraWarnings.push(
+      `Auto-Mortar Battery Online (${effects.activeAutoMortars} active — daily unnerfed artillery shells)`
+    );
+  }
+  if (effects.psychicSuppressorActive) {
+    auraWarnings.push(
+      `Psychic Suppressor Active (-${effects.consciousnessPenaltyPct}% Consciousness & Work Speed · ${effects.moodPenalty} Mood)`
+    );
+  }
+  if (effects.defoliatorActive) {
+    auraWarnings.push(
+      `Defoliator Ship Active (${effects.maxDefoliatorRadiusTiles}t dead zone, expanding +2.5t/day)`
+    );
+  }
+  if (effects.toxicSpewerActive) {
+    auraWarnings.push(
+      `Toxic Spewer Online (+${effects.toxicSmogDailyPct}%/day smog · -15% Outdoor Work · -6 Mood)`
+    );
+  }
+
+  return {
+    day: effDay,
+    persistedPresent,
+    hasActiveCluster,
+    hasAwakenedCluster,
+    hasDormantCluster,
+    effects,
+    activeCluster,
+    clusters,
+    structureRadar,
+    activeRoster,
+    pendingWreckages,
+    pendingWreckageCount: pendingWreckages.length,
+    totalWreckagesDisassembled: mech.totalWreckagesDisassembled,
+    availableSteel,
+    availableComponents,
+    availableSilver,
+    availableEmpShells,
+    readySquadCount,
+    readySquadNames,
+    empDeliveryMode,
+    empDeliveryLabel: empSpec.label,
+    empStrike,
+    squadAssault,
+    salvageWreckage,
+    auraWarnings,
+    headline: sanitizeMechPlainEnglishLabel(
+      digest.headline,
+      'Mechanoid Cluster Tactical Radar',
+      120
+    ),
+    threatSummary: sanitizeMechPlainEnglishLabel(
+      digest.threatSummary,
+      'Sector perimeter clear of active mechanoid clusters.',
+      150
+    ),
+    auraSummary: sanitizeMechPlainEnglishLabel(
+      digest.auraSummary,
+      'No mechanoid environmental hazards detected.',
+      150
+    ),
+    empSummary: sanitizeMechPlainEnglishLabel(
+      digest.empSummary,
+      'EMP countermeasure readiness standing by.',
+      140
+    ),
+    salvageSummary: sanitizeMechPlainEnglishLabel(
+      digest.salvageSummary,
+      'No mechanoid wreckages awaiting disassembly.',
+      140
+    ),
+    alerts: digest.alerts.map((a) =>
+      sanitizeMechPlainEnglishLabel(a, 'Mechanoid tactical warning.', 140)
+    ),
+    recentChronicle: digest.recentChronicle.map((c) =>
+      sanitizeMechPlainEnglishLabel(c, 'Mechanoid radar update.', 120)
+    ),
+  };
+}
+
+export function executeWave65EmpStrike(
+  state: GameState,
+  opts: { clusterId?: string; deliveryMode?: EmpDeliveryMode } = {}
+): Wave65EmpStrikeActionResult {
+  const { mech, rawMeta } = readWave65MechClustersState(state);
+  const deliveryMode = pickWave65EmpDeliveryMode(mech, opts.deliveryMode);
+  const empSpec = EMP_DELIVERY_CATALOG[deliveryMode];
+
+  const fail = (
+    code: Wave65EmpStrikeActionResult['code'],
+    clusterId: string,
+    summary: string
+  ): Wave65EmpStrikeActionResult => ({
+    ok: false,
+    code,
+    clusterId,
+    deliveryMode,
+    deliveryLabel: empSpec.label,
+    componentsSpent: 0,
+    silverSpent: 0,
+    empShellsSpent: 0,
+    highShieldsPopped: 0,
+    lowShieldsPopped: 0,
+    autoMortarsPaused: 0,
+    stunnedCount: 0,
+    adaptedResistedCount: 0,
+    persistedBytes: 0,
+    summary: sanitizeMechPlainEnglishLabel(summary, 'EMP strike aborted.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', '', 'Cannot fire EMP strike after the campaign has ended.');
+  }
+
+  const working = cloneWave65MechClustersState(mech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+
+  const targetCluster =
+    (opts.clusterId
+      ? working.clusters.find((c) => c.id === opts.clusterId && c.status !== 'cleared')
+      : undefined) ??
+    working.clusters.find((c) => c.status === 'awakened') ??
+    working.clusters.find((c) => c.status === 'dormant') ??
+    null;
+
+  if (!targetCluster) {
+    return fail('no_active_cluster', opts.clusterId ?? '', 'No active mechanoid cluster detected in sector.');
+  }
+
+  const availComponents = Math.max(0, Math.floor(wave50SafeNum(state.resources?.component, 0)));
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  const availEmpShells = Math.max(0, Math.floor(working.stockpile.empShells));
+
+  if (
+    availEmpShells < empSpec.costEmpShells ||
+    availComponents < empSpec.costComponents ||
+    availSilver < empSpec.costSilver
+  ) {
+    return fail(
+      'insufficient_resources',
+      targetCluster.id,
+      `Insufficient supplies for ${empSpec.label}: requires ${empSpec.costEmpShells} EMP shell(s), ${empSpec.costComponents} Components, and ${empSpec.costSilver} Silver.`
+    );
+  }
+
+  // Sync real colony supplies onto cloned state before atomic execution
+  working.stockpile.components = availComponents;
+  working.stockpile.silver = availSilver;
+  const shooter = getWave63LivingCampAdults(state)[0] ?? null;
+
+  const exec = fireEmpStrikeOnCluster(working, {
+    clusterId: targetCluster.id,
+    deliveryMode,
+    shooterColonistId: shooter?.id,
+    shooterName: shooter?.name ?? 'Colony Artillery',
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', targetCluster.id, exec.result.summary);
+  }
+
+  // Atomic commit: deduct real colony Components & Silver, persist <= 850 B
+  state.resources.component = Math.max(0, availComponents - exec.result.costPaid.components);
+  state.resources.silver = Math.max(0, availSilver - exec.result.costPaid.silver);
+
+  const persistedBytes = persistWave65MechClustersCompact(state, exec.state, rawMeta, {
+    keepClusterId: targetCluster.id,
+  });
+
+  const cleanSummary = sanitizeMechPlainEnglishLabel(
+    exec.result.summary,
+    `${empSpec.label} hit ${targetCluster.name}.`,
+    180
+  );
+  recordGrandAtlasChronicle(state, null, 'Mechanoid EMP Strike', cleanSummary, 'good');
+
+  return {
+    ok: true,
+    code: 'ok',
+    clusterId: targetCluster.id,
+    deliveryMode,
+    deliveryLabel: empSpec.label,
+    componentsSpent: exec.result.costPaid.components,
+    silverSpent: exec.result.costPaid.silver,
+    empShellsSpent: exec.result.costPaid.empShells,
+    highShieldsPopped: exec.result.highShieldsPopped,
+    lowShieldsPopped: exec.result.lowShieldsPopped,
+    autoMortarsPaused: exec.result.autoMortarsPaused,
+    stunnedCount: exec.result.stunnedUnitIds.length,
+    adaptedResistedCount: exec.result.adaptedResistedUnitIds.length,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
+export function executeWave65SquadAssault(
+  state: GameState,
+  opts: {
+    clusterId?: string;
+    tactic?: AssaultTactic;
+    priorityBuildingType?: ClusterBuildingType;
+  } = {}
+): Wave65SquadAssaultActionResult {
+  const tactic: AssaultTactic =
+    opts.tactic && opts.tactic in ASSAULT_TACTIC_LABELS ? opts.tactic : 'combined_arms';
+
+  const fail = (
+    code: Wave65SquadAssaultActionResult['code'],
+    clusterId: string,
+    summary: string
+  ): Wave65SquadAssaultActionResult => ({
+    ok: false,
+    code,
+    clusterId,
+    tactic,
+    steelSpent: 0,
+    silverSpent: 0,
+    clusterCleared: false,
+    buildingsDestroyedCount: 0,
+    unitsDestroyedCount: 0,
+    wreckagesCreatedCount: 0,
+    totalColonistDamageTaken: 0,
+    colonistsDowned: 0,
+    colonistsKilled: 0,
+    persistedBytes: 0,
+    summary: sanitizeMechPlainEnglishLabel(summary, 'Squad assault aborted.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', '', 'Cannot launch a squad assault after the campaign has ended.');
+  }
+
+  const { mech, rawMeta } = readWave65MechClustersState(state);
+  const working = cloneWave65MechClustersState(mech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+
+  const targetCluster =
+    (opts.clusterId
+      ? working.clusters.find((c) => c.id === opts.clusterId && c.status !== 'cleared')
+      : undefined) ??
+    working.clusters.find((c) => c.status === 'awakened') ??
+    working.clusters.find((c) => c.status === 'dormant') ??
+    null;
+
+  if (!targetCluster) {
+    return fail('no_active_cluster', opts.clusterId ?? '', 'No active mechanoid cluster available to assault.');
+  }
+
+  const campAdults = getWave63LivingCampAdults(state);
+  if (campAdults.length < 1) {
+    return fail(
+      'insufficient_colonists',
+      targetCluster.id,
+      'Squad assault requires at least 1 healthy adult colonist at camp.'
+    );
+  }
+
+  const availSteel = Math.max(0, Math.floor(wave50SafeNum(state.resources?.steel, 0)));
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  if (availSteel < WAVE65_ASSAULT_STEEL_COST || availSilver < WAVE65_ASSAULT_SILVER_COST) {
+    return fail(
+      'insufficient_resources',
+      targetCluster.id,
+      `Squad assault requires ${WAVE65_ASSAULT_STEEL_COST} Steel and ${WAVE65_ASSAULT_SILVER_COST} Silver (${availSteel} Steel, ${availSilver} Silver on hand).`
+    );
+  }
+
+  // Pick up to 6 best combat settlers, preserving FULL 32-char colonist IDs
+  const sortedFighters = [...campAdults]
+    .sort((a, b) => {
+      const scoreB = Math.max(b.skills?.shooting ?? 0, b.skills?.melee ?? 0);
+      const scoreA = Math.max(a.skills?.shooting ?? 0, a.skills?.melee ?? 0);
+      return scoreB - scoreA;
+    })
+    .slice(0, 6);
+
+  const squad: AssaultSquadMemberInput[] = sortedFighters.map((p) => {
+    const weaponDef = WEAPONS[p.weapon ?? 'fists'] ?? WEAPONS.fists;
+    const ranged = isRangedWeapon(p.weapon);
+    const baseDmg = Math.max(10, Math.round(wave50SafeNum(weaponDef?.damage, 18)));
+    return {
+      colonistId: p.id,
+      name: sanitizeMechPlainEnglishLabel(p.name, 'Settler', 22),
+      shootingSkill: Math.max(0, Math.min(20, Math.round(wave50SafeNum(p.skills?.shooting, 6)))),
+      meleeSkill: Math.max(0, Math.min(20, Math.round(wave50SafeNum(p.skills?.melee, 6)))),
+      weaponDamage: baseDmg,
+      weaponDamageType: ranged ? 'sharp' : 'blunt',
+      weaponArmorPenetration: ranged ? 0.34 : 0.24,
+      armorSharp: p.hasArmor ? 0.55 : 0.24,
+      armorBlunt: p.hasArmor ? 0.28 : 0.14,
+      armorHeat: p.hasArmor ? 0.35 : 0.18,
+      hp: Math.max(10, Math.round(wave50SafeNum(p.hp, p.maxHp || 100))),
+      isMelee: !ranged || tactic === 'melee_breach',
+    };
+  });
+
+  const exec = assaultMechanoidCluster(working, {
+    clusterId: targetCluster.id,
+    tactic,
+    squad,
+    focusTarget: 'balanced',
+    priorityBuildingType: opts.priorityBuildingType,
+    rounds: 2,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', targetCluster.id, exec.result.summary);
+  }
+
+  // Atomic commit: deduct real assault Steel & Silver and apply real combat wounds/casualties
+  state.resources.steel = Math.max(0, availSteel - WAVE65_ASSAULT_STEEL_COST);
+  state.resources.silver = Math.max(0, availSilver - WAVE65_ASSAULT_SILVER_COST);
+
+  for (const outcome of exec.result.colonistOutcomes) {
+    const pawn = state.pawns.find((p) => p.id === outcome.colonistId);
+    if (!pawn) continue;
+    if (outcome.damageTaken > 0) {
+      pawn.hp = Math.max(outcome.killed ? 0 : 1, Math.round(outcome.endingHp));
+      if (outcome.killed) {
+        pawn.dead = true;
+        pawn.downed = true;
+      } else if (outcome.downed) {
+        pawn.downed = true;
+      }
+    }
+  }
+
+  const persistedBytes = persistWave65MechClustersCompact(state, exec.state, rawMeta, {
+    keepClusterId: targetCluster.id,
+  });
+
+  const cleanSummary = sanitizeMechPlainEnglishLabel(
+    exec.result.summary,
+    `Squad assault struck ${targetCluster.name}.`,
+    180
+  );
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    exec.result.clusterCleared ? 'Mechanoid Cluster Cleared' : 'Mechanoid Cluster Assault',
+    cleanSummary,
+    exec.result.clusterCleared ? 'good' : 'danger'
+  );
+
+  return {
+    ok: true,
+    code: 'ok',
+    clusterId: targetCluster.id,
+    tactic,
+    steelSpent: WAVE65_ASSAULT_STEEL_COST,
+    silverSpent: WAVE65_ASSAULT_SILVER_COST,
+    clusterCleared: exec.result.clusterCleared,
+    buildingsDestroyedCount: exec.result.buildingsDestroyed.length,
+    unitsDestroyedCount: exec.result.unitsDestroyed.length,
+    wreckagesCreatedCount: exec.result.wreckagesCreatedIds.length,
+    totalColonistDamageTaken: exec.result.totalColonistDamageTaken,
+    colonistsDowned: exec.result.colonistsDowned,
+    colonistsKilled: exec.result.colonistsKilled,
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
+export function executeWave65DisassembleWreckage(
+  state: GameState,
+  opts: { wreckageId?: string } = {}
+): Wave65DisassembleWreckageActionResult {
+  const emptyYield: SalvageYield = { steel: 0, components: 0, plasteel: 0, subcores: 0 };
+  const fail = (
+    code: Wave65DisassembleWreckageActionResult['code'],
+    wreckageId: string,
+    unitType: MechanoidUnitType | null,
+    summary: string
+  ): Wave65DisassembleWreckageActionResult => ({
+    ok: false,
+    code,
+    wreckageId,
+    unitType,
+    toolingCostSilver: 0,
+    yield: emptyYield,
+    arbitrageValid: false,
+    persistedBytes: 0,
+    summary: sanitizeMechPlainEnglishLabel(summary, 'Wreckage disassembly cancelled.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail(
+      'campaign_ended',
+      opts.wreckageId ?? '',
+      null,
+      'Cannot disassemble mechanoid wreckage after the campaign has ended.'
+    );
+  }
+
+  const { mech, rawMeta } = readWave65MechClustersState(state);
+  const working = cloneWave65MechClustersState(mech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+
+  const target =
+    (opts.wreckageId
+      ? working.wreckages.find((w) => w.id === opts.wreckageId && !w.disassembled)
+      : undefined) ??
+    working.wreckages.find((w) => !w.disassembled) ??
+    null;
+
+  if (!target) {
+    return fail(
+      'no_wreckage',
+      opts.wreckageId ?? '',
+      null,
+      'No pending mechanoid wreckage hulks are available for disassembly.'
+    );
+  }
+
+  const spec = MECHANOID_UNIT_CATALOG[target.unitType];
+  const toolingCostSilver = spec.salvage.disassemblyToolingSilver;
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+
+  if (availSilver < toolingCostSilver) {
+    return fail(
+      'insufficient_silver',
+      target.id,
+      target.unitType,
+      `Disassembling ${spec.label} hulk requires ${toolingCostSilver} Silver tooling (${availSilver} Silver on hand).`
+    );
+  }
+
+  working.stockpile.silver = availSilver;
+
+  const adults = getWave63LivingCampAdults(state);
+  const bestCrafter =
+    [...adults].sort((a, b) => {
+      const skillB = Math.max(b.skills?.construction ?? 0, b.skills?.intellectual ?? 0);
+      const skillA = Math.max(a.skills?.construction ?? 0, a.skills?.intellectual ?? 0);
+      return skillB - skillA;
+    })[0] ?? null;
+
+  const craftingSkill = bestCrafter
+    ? Math.max(
+        4,
+        Math.min(
+          20,
+          Math.round(
+            Math.max(
+              wave50SafeNum(bestCrafter.skills?.construction, 6),
+              wave50SafeNum(bestCrafter.skills?.intellectual, 6)
+            )
+          )
+        )
+      )
+    : 8;
+
+  const exec = disassembleMechWreckage(working, {
+    wreckageId: target.id,
+    crafterColonistId: bestCrafter?.id,
+    crafterName: bestCrafter?.name ?? 'Colony Machinist',
+    craftingSkill,
+    hasMachiningTable: hasWave65MachiningBench(state),
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', target.id, target.unitType, exec.result.summary);
+  }
+
+  // Atomic commit: deduct Silver tooling and credit real Steel & Components (zero arbitrage)
+  state.resources.silver = Math.max(0, availSilver - exec.result.toolingCostSilver);
+  state.resources.steel =
+    Math.max(0, Math.floor(wave50SafeNum(state.resources?.steel, 0))) + exec.result.yield.steel;
+  state.resources.component =
+    Math.max(0, Math.floor(wave50SafeNum(state.resources?.component, 0))) +
+    exec.result.yield.components;
+
+  const persistedBytes = persistWave65MechClustersCompact(state, exec.state, rawMeta, {
+    keepWreckageId: target.id,
+  });
+
+  const cleanSummary = sanitizeMechPlainEnglishLabel(
+    exec.result.summary,
+    `Disassembled ${spec.label} hulk.`,
+    180
+  );
+  recordGrandAtlasChronicle(state, null, 'Mechanoid Wreckage Salvaged', cleanSummary, 'good');
+
+  return {
+    ok: true,
+    code: 'ok',
+    wreckageId: target.id,
+    unitType: exec.result.unitType,
+    toolingCostSilver: exec.result.toolingCostSilver,
+    yield: exec.result.yield,
+    arbitrageValid: Boolean(exec.result.arbitrageAudit?.valid),
+    persistedBytes,
+    summary: cleanSummary,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -13584,6 +14972,50 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     if (res.ok) onMutate();
   };
 
+  const [wave65MechOpen, setWave65MechOpen] = useState(true);
+  const [wave65MechFeedback, setWave65MechFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const wave65MechVm = useMemo(
+    () => buildWave65MechClusterViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleWave65EmpStrike = (clusterId?: string) => {
+    const res = executeWave65EmpStrike(state, { clusterId });
+    setWave65MechFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave65SquadAssault = (clusterId?: string) => {
+    const res = executeWave65SquadAssault(state, { clusterId });
+    setWave65MechFeedback({
+      tone: res.ok ? (res.clusterCleared ? 'good' : 'info') : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave65DisassembleWreckage = (wreckageId?: string) => {
+    const res = executeWave65DisassembleWreckage(state, { wreckageId });
+    setWave65MechFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
   const project = focusProject(state);
   const hasPoliticsAlert =
     state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
@@ -13599,7 +15031,8 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         rivalGeoVm.activeUltimatums.length > 0 ||
         rivalGeoVm.activeRaidAlerts.length > 0 ||
         wave63CaravansVm.hasActiveHazard ||
-        wave63CaravansVm.caravans.some((c) => c.canResolveNow)
+        wave63CaravansVm.caravans.some((c) => c.canResolveNow) ||
+        wave65MechVm.hasActiveCluster
           ? true
           : undefined,
     },
@@ -17522,6 +18955,446 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                             </p>
                           )}
                         </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* ============================================================== */}
+                  {/* WAVE 65 DECK: MECHANOID CLUSTER TACTICAL RADAR & STRIKE DECK   */}
+                  {/* ============================================================== */}
+                  <section
+                    data-testid="wave65-mech-cluster-panel"
+                    className="rounded-2xl bg-[#101822] border border-cyan-400/35 p-3 sm:p-4 space-y-3 min-w-0"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Cpu className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
+                          <h3 className="text-sm sm:text-base font-extrabold text-[#F1EDE2] min-w-0 break-words">
+                            Mechanoid Cluster Tactical Radar &amp; Strike Deck
+                          </h3>
+                        </div>
+                        <p className="text-[11px] text-[#AEC0C1] break-words">
+                          {wave65MechVm.threatSummary}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          data-testid="wave65-cluster-status-badge"
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold border rf-nums ${
+                            wave65MechVm.hasAwakenedCluster
+                              ? 'bg-rose-950/90 text-rose-200 border-rose-400/65'
+                              : wave65MechVm.hasDormantCluster
+                                ? 'bg-amber-950/85 text-amber-200 border-amber-400/55'
+                                : 'bg-emerald-950/80 text-emerald-200 border-emerald-400/45'
+                          }`}
+                        >
+                          {wave65MechVm.activeCluster
+                            ? wave65MechVm.activeCluster.statusLabel
+                            : 'Sector Clear'}
+                        </span>
+                        <span
+                          data-testid="wave65-wreckage-count-badge"
+                          className="px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-slate-900/90 text-cyan-200 border border-cyan-400/45 rf-nums"
+                        >
+                          {wave65MechVm.pendingWreckageCount} Wreckage
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="wave65-mech-toggle"
+                          aria-expanded={wave65MechOpen}
+                          aria-label={
+                            wave65MechOpen
+                              ? 'Collapse Mechanoid Cluster Tactical Radar deck'
+                              : 'Expand Mechanoid Cluster Tactical Radar deck'
+                          }
+                          onClick={() => setWave65MechOpen((v) => !v)}
+                          className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 border border-slate-500/60 text-xs font-bold text-[#F1EDE2] flex items-center justify-center shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          {wave65MechOpen ? (
+                            <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {wave65MechFeedback && (
+                      <div
+                        role="status"
+                        data-testid="wave65-mech-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 ${
+                          wave65MechFeedback.tone === 'good'
+                            ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-100'
+                            : wave65MechFeedback.tone === 'info'
+                              ? 'bg-cyan-950/75 border-cyan-400/50 text-cyan-100'
+                              : 'bg-amber-950/75 border-amber-400/50 text-amber-100'
+                        }`}
+                      >
+                        <span className="min-w-0 break-words">{wave65MechFeedback.text}</span>
+                        <button
+                          type="button"
+                          onClick={() => setWave65MechFeedback(null)}
+                          className="min-h-[44px] px-3 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-slate-600/60 text-xs font-bold text-[#F1EDE2] shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+
+                    {wave65MechOpen && (
+                      <div className="space-y-3 min-w-0">
+                        {/* 1. Active Cluster Banner & Proximity / Countdown Activator Warnings */}
+                        {wave65MechVm.activeCluster ? (
+                          <div
+                            data-testid="wave65-active-cluster-banner"
+                            className={`rounded-xl border p-3 space-y-2 min-w-0 ${
+                              wave65MechVm.activeCluster.status === 'awakened'
+                                ? 'bg-rose-950/60 border-rose-400/60'
+                                : 'bg-amber-950/55 border-amber-400/55'
+                            }`}
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Radio
+                                  className={`w-4 h-4 shrink-0 ${
+                                    wave65MechVm.activeCluster.status === 'awakened'
+                                      ? 'text-rose-300'
+                                      : 'text-amber-300'
+                                  }`}
+                                  aria-hidden="true"
+                                />
+                                <strong className="text-xs sm:text-sm font-extrabold text-[#F1EDE2] min-w-0 break-words">
+                                  {wave65MechVm.activeCluster.name} ({wave65MechVm.activeCluster.statusLabel})
+                                </strong>
+                              </div>
+                              <span className="px-2 py-0.5 rounded-full text-[11px] font-extrabold bg-slate-950/80 text-cyan-200 border border-cyan-400/45 rf-nums self-start sm:self-auto shrink-0">
+                                {wave65MechVm.activeCluster.distanceFromColonyTiles} tiles away ·{' '}
+                                {wave65MechVm.activeCluster.intactBuildingCount} Structures ·{' '}
+                                {wave65MechVm.activeCluster.aliveUnitCount} Mechs
+                              </span>
+                            </div>
+
+                            {wave65MechVm.activeCluster.activatorWarnings.length > 0 && (
+                              <div
+                                data-testid="wave65-activator-warning"
+                                className="rounded-lg bg-slate-950/75 border border-amber-400/45 px-2.5 py-2 space-y-1 min-w-0"
+                              >
+                                {wave65MechVm.activeCluster.activatorWarnings.map((warn, idx) => (
+                                  <div
+                                    key={`act-${idx}`}
+                                    className="flex items-start gap-1.5 text-xs font-semibold text-amber-100 min-w-0"
+                                  >
+                                    <AlertTriangle
+                                      className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5"
+                                      aria-hidden="true"
+                                    />
+                                    <span className="min-w-0 break-words">{warn}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {wave65MechVm.auraWarnings.length > 0 && (
+                              <div
+                                data-testid="wave65-aura-warnings"
+                                className="space-y-1 min-w-0"
+                              >
+                                {wave65MechVm.auraWarnings.map((aura, idx) => (
+                                  <p
+                                    key={`aura-${idx}`}
+                                    className="text-[11px] font-semibold text-rose-200 break-words"
+                                  >
+                                    Threat Aura: {aura}
+                                  </p>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div
+                            data-testid="wave65-sector-clear-strip"
+                            className="rounded-xl bg-[#14222D] border border-slate-700/75 px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0"
+                          >
+                            <span className="text-xs font-bold text-emerald-200 break-words">
+                              Sector Perimeter Clear · No Dormant or Awakened Mechanoid Cluster Detected
+                            </span>
+                            <span className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+                              {wave65MechVm.pendingWreckageCount} Pending Wreckage ·{' '}
+                              {wave65MechVm.totalWreckagesDisassembled} Salvaged
+                            </span>
+                          </div>
+                        )}
+
+                        {/* 2. Strike Reserves & Readiness Strip */}
+                        <div
+                          data-testid="wave65-mech-reserves-strip"
+                          className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs min-w-0"
+                        >
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Steel &amp; Comp
+                            </div>
+                            <div className="text-sm font-extrabold text-[#F1EDE2] rf-nums break-words">
+                              {wave65MechVm.availableSteel} Steel · {wave65MechVm.availableComponents} Comp
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Treasury &amp; EMP
+                            </div>
+                            <div className="text-sm font-extrabold text-amber-200 rf-nums break-words">
+                              {wave65MechVm.availableSilver} Silver · {wave65MechVm.availableEmpShells} EMP
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Strike Squad
+                            </div>
+                            <div className="text-sm font-extrabold text-emerald-200 rf-nums break-words">
+                              {wave65MechVm.readySquadCount} Ready Settlers
+                            </div>
+                          </div>
+                          <div className="rounded-xl bg-[#14202C] border border-slate-700/70 p-2 min-w-0">
+                            <div className="text-[10px] uppercase tracking-wider text-[#AEC0C1] font-bold">
+                              Mech Wreckage
+                            </div>
+                            <div className="text-sm font-extrabold text-cyan-200 rf-nums break-words">
+                              {wave65MechVm.pendingWreckageCount} Pending · {wave65MechVm.totalWreckagesDisassembled} Done
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* 3. All 6 Cluster Structures Tactical Radar Grid */}
+                        <div
+                          data-testid="wave65-cluster-structures-grid"
+                          className="rounded-xl bg-[#141F2B] border border-slate-700/75 p-3 space-y-2 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                            <h4 className="text-xs font-extrabold text-[#F1EDE2] flex items-center gap-1.5 min-w-0">
+                              <ShieldAlert className="w-3.5 h-3.5 text-cyan-300 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 break-words">Cluster Structures Radar (6 Threat Classes)</span>
+                            </h4>
+                            <span className="text-[11px] font-bold text-cyan-200 rf-nums shrink-0">
+                              {wave65MechVm.effects.activeHighShields} High Shield ·{' '}
+                              {wave65MechVm.effects.activeLowShields} Low Shield ·{' '}
+                              {wave65MechVm.effects.activeAutoMortars} Mortar
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 min-w-0">
+                            {wave65MechVm.structureRadar.map((st) => (
+                              <div
+                                key={st.type}
+                                data-testid={`wave65-structure-${st.type.replace(/_/g, '-')}`}
+                                className={`rounded-xl border p-2.5 space-y-1 min-w-0 ${
+                                  st.status === 'active'
+                                    ? 'bg-rose-950/45 border-rose-400/55'
+                                    : st.status === 'emp_disabled'
+                                      ? 'bg-cyan-950/45 border-cyan-400/55'
+                                      : st.status === 'dormant'
+                                        ? 'bg-amber-950/40 border-amber-400/45'
+                                        : 'bg-[#0F1822] border-slate-700/70'
+                                }`}
+                              >
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                                  <strong className="text-xs font-extrabold text-[#F1EDE2] min-w-0 break-words">
+                                    {st.label}
+                                  </strong>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border self-start sm:self-auto shrink-0 rf-nums ${
+                                      st.status === 'active'
+                                        ? 'bg-rose-950/90 text-rose-200 border-rose-400/60'
+                                        : st.status === 'emp_disabled'
+                                          ? 'bg-cyan-950/90 text-cyan-200 border-cyan-400/60'
+                                          : st.status === 'dormant'
+                                            ? 'bg-amber-950/85 text-amber-200 border-amber-400/55'
+                                            : st.status === 'destroyed'
+                                              ? 'bg-emerald-950/80 text-emerald-200 border-emerald-400/50'
+                                              : 'bg-slate-800 text-slate-300 border-slate-600/60'
+                                    }`}
+                                  >
+                                    {st.statusLabel}
+                                  </span>
+                                </div>
+                                <p className="text-[11px] text-[#CBD8D9] break-words leading-snug">
+                                  {st.detailLine}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* 4. Active Mechanoid Roster */}
+                        <div
+                          data-testid="wave65-mech-roster-section"
+                          className="rounded-xl bg-[#141F2B] border border-slate-700/75 p-3 space-y-2 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                            <h4 className="text-xs font-extrabold text-[#F1EDE2] flex items-center gap-1.5 min-w-0">
+                              <Crosshair className="w-3.5 h-3.5 text-rose-300 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 break-words">Active Mechanoid Roster</span>
+                            </h4>
+                            <span className="text-[11px] font-bold text-rose-200 rf-nums shrink-0">
+                              {wave65MechVm.effects.activeHostileMechs} Active ·{' '}
+                              {wave65MechVm.effects.stunnedHostileMechs} EMP Stunned ·{' '}
+                              {wave65MechVm.effects.empAdaptedHostileMechs} EMP Adapted
+                            </span>
+                          </div>
+                          {wave65MechVm.activeRoster.length > 0 ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                              {wave65MechVm.activeRoster.map((unit) => (
+                                <article
+                                  key={unit.id}
+                                  data-testid={`wave65-mech-unit-${unit.type.replace(/_/g, '-')}`}
+                                  className="rounded-xl bg-[#0F1822] border border-slate-700/75 p-2.5 space-y-1.5 min-w-0"
+                                >
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                                    <div className="min-w-0">
+                                      <strong className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                        {unit.label}
+                                      </strong>
+                                      <span className="block text-[10px] text-[#AEC0C1] break-words">
+                                        {unit.roleLabel} · {unit.weaponLabel}
+                                      </span>
+                                    </div>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border self-start sm:self-auto shrink-0 rf-nums ${
+                                        !unit.alive
+                                          ? 'bg-emerald-950/80 text-emerald-200 border-emerald-400/50'
+                                          : unit.empStunned
+                                            ? 'bg-cyan-950/90 text-cyan-200 border-cyan-400/60'
+                                            : unit.empAdapted
+                                              ? 'bg-amber-950/90 text-amber-200 border-amber-400/60'
+                                              : 'bg-rose-950/85 text-rose-200 border-rose-400/55'
+                                      }`}
+                                    >
+                                      {unit.statusBadge}
+                                    </span>
+                                  </div>
+                                  <div className="space-y-0.5 min-w-0">
+                                    <div className="flex justify-between text-[10px] font-bold rf-nums text-[#CBD8D9]">
+                                      <span>Chassis Integrity</span>
+                                      <span>
+                                        {unit.hp} / {unit.maxHp} HP ({unit.hpPct}%)
+                                      </span>
+                                    </div>
+                                    <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full ${
+                                          !unit.alive
+                                            ? 'bg-slate-600'
+                                            : unit.empStunned
+                                              ? 'bg-cyan-400'
+                                              : 'bg-rose-400'
+                                        }`}
+                                        style={{ width: `${unit.hpPct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                </article>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-[#AEC0C1] break-words">
+                              No active Pikeman, Scyther, Lancer, or Centipede Blaster units detected in range.
+                            </p>
+                          )}
+                        </div>
+
+                        {/* 5. 1-Tap Atomic Paid Strike & Salvage Deck */}
+                        <div
+                          data-testid="wave65-mech-actions-deck"
+                          className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0"
+                        >
+                          <button
+                            type="button"
+                            data-testid="wave65-btn-emp-strike"
+                            disabled={!wave65MechVm.empStrike.canExecute}
+                            title={wave65MechVm.empStrike.detailLine}
+                            onClick={() => handleWave65EmpStrike(wave65MechVm.activeCluster?.id)}
+                            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-cyan-900/85 hover:bg-cyan-800/90 border border-cyan-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>Fire EMP Strike</span>
+                            </span>
+                            <span className="text-[10px] font-semibold break-words rf-nums">
+                              {wave65MechVm.empStrike.disabledReason ?? wave65MechVm.empStrike.costLabel}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            data-testid="wave65-btn-squad-assault"
+                            disabled={!wave65MechVm.squadAssault.canExecute}
+                            title={wave65MechVm.squadAssault.detailLine}
+                            onClick={() => handleWave65SquadAssault(wave65MechVm.activeCluster?.id)}
+                            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-rose-900/85 hover:bg-rose-800/90 border border-rose-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Swords className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>Launch Squad Assault</span>
+                            </span>
+                            <span className="text-[10px] font-semibold break-words rf-nums">
+                              {wave65MechVm.squadAssault.disabledReason ?? wave65MechVm.squadAssault.costLabel}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            data-testid="wave65-btn-disassemble-wreckage"
+                            disabled={!wave65MechVm.salvageWreckage.canExecute}
+                            title={wave65MechVm.salvageWreckage.detailLine}
+                            onClick={() =>
+                              handleWave65DisassembleWreckage(
+                                wave65MechVm.salvageWreckage.targetWreckageId ?? undefined
+                              )
+                            }
+                            className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/85 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                              <span>Disassemble Mech Wreckage</span>
+                            </span>
+                            <span className="text-[10px] font-semibold break-words rf-nums">
+                              {wave65MechVm.salvageWreckage.disabledReason ??
+                                `${wave65MechVm.pendingWreckageCount} Hulk · ${wave65MechVm.salvageWreckage.costLabel}`}
+                            </span>
+                          </button>
+                        </div>
+
+                        {/* 6. Pending Wreckage Salvage Queue */}
+                        {wave65MechVm.pendingWreckages.length > 0 && (
+                          <div
+                            data-testid="wave65-wreckage-list"
+                            className="rounded-xl bg-[#141F2B] border border-slate-700/75 p-2.5 space-y-1.5 min-w-0"
+                          >
+                            <div className="text-[11px] font-extrabold text-amber-200 uppercase tracking-wider">
+                              Salvageable Mechanoid Hulks ({wave65MechVm.pendingWreckageCount})
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0">
+                              {wave65MechVm.pendingWreckages.map((wk) => (
+                                <div
+                                  key={wk.id}
+                                  className="rounded-lg bg-[#0F1822] border border-slate-700/70 px-2.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-bold text-[#F1EDE2] break-words">
+                                      {wk.unitLabel} Hulk ({wk.integrityPct}% intact)
+                                    </div>
+                                    <div className="text-[10px] text-[#AEC0C1] break-words">
+                                      {wk.yieldPreview} · Fee: {wk.toolingCostSilver} Silver
+                                    </div>
+                                  </div>
+                                  <span className="text-[10px] font-bold text-amber-200 rf-nums shrink-0">
+                                    Day {wk.defeatedDay}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </section>

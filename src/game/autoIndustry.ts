@@ -20,7 +20,7 @@ import {
   stepIndoorWardrobeAndArmoryPickup, TATTERED_COAT_THRESHOLD,
   type KitKind, type Pattern, type Tailoring,
 } from './character/wardrobe';
-import { getColonyIndex, isTileEnclosed } from './colonyIndex';
+import { getColonyIndex, isTileEnclosed, markGridDirty } from './colonyIndex';
 import { SECONDS_PER_DAY, STRUCTURES, TECH_TREE, WEAPONS } from './constants';
 import {
   addThought,
@@ -255,6 +255,40 @@ import {
   type WorldQuest,
   type WorldQuestType,
 } from './systems/rimworldAgriTamingCaravans';
+import {
+  EMP_DELIVERY_CATALOG,
+  MECHANOID_UNIT_CATALOG,
+  assaultMechanoidCluster,
+  createMechanoidClustersState,
+  deserializeMechanoidClustersFromSave,
+  disassembleMechWreckage,
+  fireEmpStrikeOnCluster,
+  serializeMechanoidClustersForSave,
+  type AssaultSquadMemberInput,
+  type EmpDeliveryMode,
+  type MechanoidCluster,
+  type MechanoidClustersState,
+  type MechanoidUnitType,
+} from './systems/rimworldMechanoidClusters';
+import {
+  IMPERIAL_TITLE_CATALOG,
+  MEDITATION_FOCUS_CATALOG,
+  PSYCAST_CATALOG,
+  castTacticalPsycast,
+  computeMaxNeuralHeat,
+  conductBestowingCeremony,
+  createRimworldRoyaltyPsycastsState,
+  deserializeRoyaltyPsycastsFromSave,
+  getNextImperialTitle,
+  meditateForPsyfocus,
+  serializeRoyaltyPsycastsForSave,
+  type ImperialTitleId,
+  type MeditationFocusType,
+  type NobleRankId,
+  type PsycastId,
+  type RimworldRoyaltyPsycastsState,
+  type RoyaltyColonistRecord,
+} from './systems/rimworldRoyaltyPsycasts';
 import type { GameState, Pawn, Tile, RoleType, StructureType, TechId, WeaponType } from './types';
 
 type Tool=KitKind;
@@ -342,6 +376,12 @@ const bionicSurgeryCooldown=new WeakMap<GameState,number>();
 const blightQuarantineCooldown=new WeakMap<GameState,number>();
 const animalTrainCooldown=new WeakMap<GameState,number>();
 const questCaravanCooldown=new WeakMap<GameState,number>();
+const mechEmpCooldown=new WeakMap<GameState,number>();
+const mechAssaultCooldown=new WeakMap<GameState,number>();
+const mechSalvageCooldown=new WeakMap<GameState,number>();
+const royaltyBestowCooldown=new WeakMap<GameState,number>();
+const royaltyPsycastCooldown=new WeakMap<GameState,number>();
+const royaltyMeditateCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -437,6 +477,12 @@ export function releaseIndustry(s:GameState) {
   blightQuarantineCooldown.delete(s);
   animalTrainCooldown.delete(s);
   questCaravanCooldown.delete(s);
+  mechEmpCooldown.delete(s);
+  mechAssaultCooldown.delete(s);
+  mechSalvageCooldown.delete(s);
+  royaltyBestowCooldown.delete(s);
+  royaltyPsycastCooldown.delete(s);
+  royaltyMeditateCooldown.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -8869,6 +8915,1492 @@ export function stepAutopilotAgriCaravanCare(s: GameState): AutoAgriCaravanCareR
   return { acted: false, reason: blockedByCooldown ? 'cooldown' : 'no_agri_caravan_action' };
 }
 
+// ── Wave 65 Track 3: Autopilot Mechanoid Cluster Defense & Imperial Royalty / Psycast Care ──
+
+export const AUTO_MECH_ROYALTY_MIN_DAY = 10;
+export const AUTO_MECH_EMP_MIN_STEEL = 40;
+export const AUTO_MECH_EMP_MIN_COMPONENTS = 2;
+export const AUTO_MECH_EMP_MIN_SILVER = 40;
+export const AUTO_MECH_EMP_SHELL_FABRICATE_STEEL = 15;
+export const AUTO_MECH_EMP_COOLDOWN_SEC = 35;
+export const AUTO_MECH_ASSAULT_MIN_SQUAD = 3;
+export const AUTO_MECH_ASSAULT_MIN_HP_RATIO = 0.7;
+export const AUTO_MECH_ASSAULT_COOLDOWN_SEC = 90;
+export const AUTO_MECH_SALVAGE_MIN_SILVER = 60;
+export const AUTO_MECH_SALVAGE_COOLDOWN_SEC = 30;
+export const AUTO_ROYALTY_MIN_DAY = 12;
+export const AUTO_ROYALTY_BESTOW_MIN_SILVER = 80;
+export const AUTO_ROYALTY_BESTOW_MIN_MEALS = 16;
+export const AUTO_ROYALTY_BESTOW_COOLDOWN_SEC = 120;
+export const AUTO_ROYALTY_PSYCAST_MIN_PSYFOCUS = 25;
+export const AUTO_ROYALTY_PSYCAST_MAX_HEAT_RATIO = 0.75;
+export const AUTO_ROYALTY_PSYCAST_COOLDOWN_SEC = 18;
+export const AUTO_ROYALTY_MEDITATE_LOW_PSYFOCUS = 45;
+export const AUTO_ROYALTY_MEDITATE_HOURS = 2;
+export const AUTO_ROYALTY_MEDITATE_COOLDOWN_SEC = 60;
+export const AUTO_WAVE65_COMPACT_MAX_BYTES = 850;
+
+export interface AutoMechRoyaltyCareResult {
+  acted: boolean;
+  kind?:
+    | 'mech_emp_strike'
+    | 'mech_squad_assault'
+    | 'mech_salvage'
+    | 'royalty_bestow'
+    | 'royalty_psycast'
+    | 'royalty_meditate';
+  clusterId?: string;
+  clusterName?: string;
+  deliveryMode?: EmpDeliveryMode;
+  steelSpent?: number;
+  componentsSpent?: number;
+  silverSpent?: number;
+  highShieldsPopped?: number;
+  lowShieldsPopped?: number;
+  autoMortarsPaused?: number;
+  stunnedCount?: number;
+  adaptedCount?: number;
+  squadIds?: string[];
+  clusterCleared?: boolean;
+  buildingsDestroyed?: number;
+  unitsDestroyed?: number;
+  wreckagesCreated?: number;
+  totalColonistDamageTaken?: number;
+  colonistsDowned?: number;
+  colonistsKilled?: number;
+  wreckageId?: string;
+  unitType?: MechanoidUnitType;
+  steelGained?: number;
+  componentsGained?: number;
+  plasteelGained?: number;
+  subcoresGained?: number;
+  colonistId?: string;
+  colonistName?: string;
+  previousTitle?: NobleRankId;
+  newTitle?: ImperialTitleId;
+  newTitleLabel?: string;
+  honorSpent?: number;
+  newPsylinkLevel?: number;
+  psycastId?: PsycastId;
+  firesExtinguished?: number;
+  psyfocusBefore?: number;
+  psyfocusAfter?: number;
+  psyfocusGained?: number;
+  neuralHeatAfter?: number;
+  maxNeuralHeat?: number;
+  focusType?: MeditationFocusType;
+  note?: string;
+  reason?: string;
+}
+
+type AutoWave65BridgeMeta = {
+  ld?: number;
+  hd?: number;
+  sd?: number;
+  ls?: number;
+  cd?: number;
+};
+
+function extractAutoWave65BridgeMeta(obj: Record<string, unknown>): AutoWave65BridgeMeta {
+  const meta: AutoWave65BridgeMeta = {};
+  if (typeof obj.ld === 'number' && Number.isFinite(obj.ld)) meta.ld = Math.floor(obj.ld);
+  if (typeof obj.hd === 'number' && Number.isFinite(obj.hd)) meta.hd = Math.floor(obj.hd);
+  if (typeof obj.sd === 'number' && Number.isFinite(obj.sd)) meta.sd = Math.floor(obj.sd);
+  if (typeof obj.ls === 'number' && Number.isFinite(obj.ls)) meta.ls = Math.floor(obj.ls);
+  if (typeof obj.cd === 'number' && Number.isFinite(obj.cd)) meta.cd = Math.floor(obj.cd);
+  return meta;
+}
+
+function attachAutoWave65BridgeMeta(
+  payload: Record<string, unknown>,
+  meta?: AutoWave65BridgeMeta,
+): void {
+  if (!meta) return;
+  if (meta.ld !== undefined) payload.ld = meta.ld;
+  if (meta.hd !== undefined) payload.hd = meta.hd;
+  if (meta.sd !== undefined) payload.sd = meta.sd;
+  if (meta.ls !== undefined) payload.ls = meta.ls;
+  if (meta.cd !== undefined) payload.cd = meta.cd;
+}
+
+/** Pure read-only decoder for `livingExpansion.mechClusters` (supports JSON string, `{ p }` wrapper, compact obj, or full state). */
+function readAutoMechClustersState(s: GameState): {
+  state: MechanoidClustersState;
+  persisted: boolean;
+  bridgeMeta: AutoWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6401));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.mechClusters;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeMechanoidClustersFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAutoWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeMechanoidClustersFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.cl) || Array.isArray(obj.wk) || typeof obj.v === 'number')) {
+      return {
+        state: deserializeMechanoidClustersFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.clusters)) {
+      const base = createMechanoidClustersState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: MechanoidClustersState = {
+        ...base,
+        ...(obj as Partial<MechanoidClustersState>),
+        stockpile:
+          obj.stockpile && typeof obj.stockpile === 'object'
+            ? { ...base.stockpile, ...(obj.stockpile as Partial<MechanoidClustersState['stockpile']>) }
+            : base.stockpile,
+        clusters: (obj.clusters as MechanoidClustersState['clusters']).map((c) => ({
+          ...c,
+          buildings: Array.isArray(c.buildings) ? c.buildings.map((b) => ({ ...b })) : [],
+          units: Array.isArray(c.units) ? c.units.map((u) => ({ ...u })) : [],
+        })),
+        wreckages: Array.isArray(obj.wreckages)
+          ? (obj.wreckages as MechanoidClustersState['wreckages']).map((w) => ({ ...w }))
+          : [],
+        recentInjuries: Array.isArray(obj.recentInjuries)
+          ? (obj.recentInjuries as MechanoidClustersState['recentInjuries']).map((inj) => ({ ...inj }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as MechanoidClustersState['chronicle']).map((e) => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeMechanoidClustersFromSave(serializeMechanoidClustersForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createMechanoidClustersState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 850 B` UTF-8) under `livingExpansion.mechClusters`, preserving full 32-char IDs and bridge metadata. */
+function persistAutoMechClustersState(
+  s: GameState,
+  nextSt: MechanoidClustersState,
+  bridgeMeta?: AutoWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(serializeMechanoidClustersForSave(nextSt)) as Record<string, unknown>;
+  attachAutoWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first (NEVER truncate 32-char colonist/cluster/wreckage IDs!)
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  // 2. Drop already-disassembled wreckages (flag === 1)
+  if (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk)) {
+    payloadObj.wk = (payloadObj.wk as Array<unknown[]>).filter((w) => !Array.isArray(w) || Number(w[5]) === 0);
+    bytes = measure();
+  }
+  // 3. Shorten display names cleanly (NEVER touch 32-char IDs at index 0!)
+  if (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES) {
+    if (Array.isArray(payloadObj.cl)) {
+      for (const row of payloadObj.cl as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 12);
+      }
+    }
+    if (Array.isArray(payloadObj.in)) {
+      for (const row of payloadObj.in as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    bytes = measure();
+  }
+  // 4. Drop cleared clusters (status index === 2)
+  if (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl)) {
+    payloadObj.cl = (payloadObj.cl as Array<unknown[]>).filter((c) => !Array.isArray(c) || Number(c[2]) !== 2);
+    bytes = measure();
+  }
+  // 5. Trim oldest injury rows beyond 2 (keep newest 32-char colonist injury records)
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.in) && payloadObj.in.length > 2) {
+    payloadObj.in.shift();
+    bytes = measure();
+  }
+  // 6. Drop destroyed buildings (hp <= 0) & dead units (hp <= 0) inside clusters
+  if (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl)) {
+    for (const c of payloadObj.cl as Array<unknown[]>) {
+      if (!Array.isArray(c)) continue;
+      if (Array.isArray(c[10])) {
+        c[10] = (c[10] as Array<unknown[]>).filter((b) => !Array.isArray(b) || Number(b[2]) > 0);
+      }
+      if (Array.isArray(c[11])) {
+        c[11] = (c[11] as Array<unknown[]>).filter((u) => !Array.isArray(u) || Number(u[2]) > 0);
+      }
+    }
+    bytes = measure();
+  }
+  // 7. Trim oldest remaining injury rows & excess wreckages beyond 2
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.in) && payloadObj.in.length > 1) {
+    payloadObj.in.shift();
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk) && payloadObj.wk.length > 2) {
+    payloadObj.wk.shift();
+    bytes = measure();
+  }
+  // 8. Trim extra dormant clusters from tail, keeping awakened clusters intact
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl) && payloadObj.cl.length > 1) {
+    const clArr = payloadObj.cl as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = clArr.length - 1; i >= 0; i -= 1) {
+      if (Array.isArray(clArr[i]) && Number(clArr[i][2]) === 0) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) dropIdx = clArr.length - 1;
+    clArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  // 9. Final hard cap safety fallback if ultra-dense synthetic state still exceeds 850 B
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.in) && payloadObj.in.length > 0) {
+    payloadObj.in.shift();
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk) && payloadObj.wk.length > 0) {
+    payloadObj.wk.shift();
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cl) && payloadObj.cl.length > 0) {
+    const first = payloadObj.cl[0] as unknown[];
+    if (Array.isArray(first) && Array.isArray(first[11]) && (first[11] as unknown[]).length > 1) {
+      (first[11] as unknown[]).pop();
+    } else if (Array.isArray(first) && Array.isArray(first[10]) && (first[10] as unknown[]).length > 1) {
+      (first[10] as unknown[]).pop();
+    } else {
+      payloadObj.cl.pop();
+    }
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.mechClusters = payloadObj;
+}
+
+/** Pure read-only decoder for `livingExpansion.royaltyPsycasts` (supports JSON string, `{ p }` wrapper, compact obj, or full state). */
+function readAutoRoyaltyPsycastsState(s: GameState): {
+  state: RimworldRoyaltyPsycastsState;
+  persisted: boolean;
+  bridgeMeta: AutoWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6402));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.royaltyPsycasts;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeRoyaltyPsycastsFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAutoWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeRoyaltyPsycastsFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.nb) || Array.isArray(obj.ef) || typeof obj.v === 'number')) {
+      return {
+        state: deserializeRoyaltyPsycastsFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.colonists)) {
+      const base = createRimworldRoyaltyPsycastsState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: RimworldRoyaltyPsycastsState = {
+        ...base,
+        ...(obj as Partial<RimworldRoyaltyPsycastsState>),
+        colonists: (obj.colonists as RimworldRoyaltyPsycastsState['colonists']).map((c) => ({
+          ...c,
+          unlockedPsycasts: Array.isArray(c.unlockedPsycasts) ? [...c.unlockedPsycasts] : [],
+          courtRooms: { ...c.courtRooms },
+          permitCooldowns: { ...c.permitCooldowns },
+        })),
+        activeEffects: Array.isArray(obj.activeEffects)
+          ? (obj.activeEffects as RimworldRoyaltyPsycastsState['activeEffects']).map((e) => ({ ...e }))
+          : [],
+        claimedQuestIds: Array.isArray(obj.claimedQuestIds)
+          ? [...(obj.claimedQuestIds as string[])]
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as RimworldRoyaltyPsycastsState['chronicle']).map((e) => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeRoyaltyPsycastsFromSave(serializeRoyaltyPsycastsForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createRimworldRoyaltyPsycastsState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 850 B` UTF-8) under `livingExpansion.royaltyPsycasts`, preserving full 32-char colonist IDs & bridge metadata. */
+function persistAutoRoyaltyPsycastsState(
+  s: GameState,
+  nextSt: RimworldRoyaltyPsycastsState,
+  bridgeMeta?: AutoWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(serializeRoyaltyPsycastsForSave(nextSt)) as Record<string, unknown>;
+  attachAutoWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first (NEVER truncate 32-char colonist IDs!)
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  // 2. Trim oldest active psycast effect rows
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ef) && payloadObj.ef.length > 0) {
+    payloadObj.ef.shift();
+    bytes = measure();
+  }
+  // 3. Trim oldest claimed quest IDs
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.cq) && payloadObj.cq.length > 0) {
+    payloadObj.cq.shift();
+    bytes = measure();
+  }
+  // 4. Shorten noble display names (NEVER touch 32-char colonist ID at index 0!) & round decimal psyfocus/heat
+  if (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.nb)) {
+    for (const row of payloadObj.nb as Array<unknown[]>) {
+      if (!Array.isArray(row)) continue;
+      if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      if (typeof row[9] === 'number') row[9] = Math.round(row[9]);
+      if (typeof row[10] === 'number') row[10] = Math.round(row[10]);
+    }
+    bytes = measure();
+  }
+  // 5. Drop untracked commoners (rank 0, honor 0, psylink 0) before titled nobles
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.nb)) {
+    const nbArr = payloadObj.nb as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = nbArr.length - 1; i >= 0; i -= 1) {
+      if (
+        Array.isArray(nbArr[i]) &&
+        Number(nbArr[i][2]) === 0 &&
+        Number(nbArr[i][3]) === 0 &&
+        Number(nbArr[i][6]) === 0
+      ) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    nbArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  // 6. Final hard cap safety fallback: drop lowest-rank/lowest-honor excess noble row while preserving full 32-char IDs of remaining nobles
+  while (bytes > AUTO_WAVE65_COMPACT_MAX_BYTES && Array.isArray(payloadObj.nb) && payloadObj.nb.length > 1) {
+    const nbArr = payloadObj.nb as Array<unknown[]>;
+    let dropIdx = nbArr.length - 1;
+    let lowestScore = Infinity;
+    for (let i = 0; i < nbArr.length; i += 1) {
+      const row = nbArr[i];
+      if (!Array.isArray(row)) continue;
+      const score = Number(row[2]) * 1000 + Number(row[6]) * 100 + Number(row[3]);
+      if (score <= lowestScore) {
+        lowestScore = score;
+        dropIdx = i;
+      }
+    }
+    nbArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.royaltyPsycasts = payloadObj;
+}
+
+function isAutoClusterShieldOperational(
+  cluster: Readonly<MechanoidCluster>,
+  shieldType: 'high_shield' | 'low_shield',
+  evalDay: number,
+): boolean {
+  return cluster.buildings.some(
+    (b) =>
+      !b.destroyed &&
+      b.hp > 0 &&
+      b.type === shieldType &&
+      b.shieldHp > 0 &&
+      evalDay >= b.empDisabledUntilDay,
+  );
+}
+
+function hasAutoClusterActiveAutoMortar(
+  cluster: Readonly<MechanoidCluster>,
+  evalDay: number,
+): boolean {
+  return cluster.buildings.some(
+    (b) => !b.destroyed && b.hp > 0 && b.type === 'auto_mortar' && evalDay >= b.empDisabledUntilDay,
+  );
+}
+
+function areAutoClusterMechsAllEmpAdapted(
+  cluster: Readonly<MechanoidCluster>,
+  evalDay: number,
+): boolean {
+  const living = cluster.units.filter((u) => u.alive && u.hp > 0);
+  return living.length > 0 && living.every((u) => evalDay < u.empAdaptedUntilDay);
+}
+
+function buildAutoAssaultSquadMember(p: Pawn): AssaultSquadMemberInput {
+  const wDef = WEAPONS[p.weapon] ?? WEAPONS.fists;
+  const isMelee = Boolean(wDef.melee);
+  const weaponDamage =
+    p.weapon === 'charge_rifle'
+      ? 34
+      : p.weapon === 'rifle'
+        ? 25
+        : p.weapon === 'smg'
+          ? 22
+          : p.weapon === 'pistol'
+            ? 16
+            : p.weapon === 'bow'
+              ? 14
+              : p.weapon === 'knife'
+                ? 15
+                : p.weapon === 'club'
+                  ? 13
+                  : 7;
+  const weaponArmorPenetration =
+    p.weapon === 'charge_rifle'
+      ? 0.42
+      : p.weapon === 'rifle'
+        ? 0.34
+        : p.weapon === 'smg'
+          ? 0.24
+          : p.weapon === 'pistol'
+            ? 0.18
+            : p.weapon === 'bow'
+              ? 0.14
+              : p.weapon === 'knife'
+                ? 0.18
+                : 0.14;
+  const weaponDamageType: 'sharp' | 'blunt' = p.weapon === 'club' ? 'blunt' : 'sharp';
+  const helmetBonus = p.helmet && p.helmet.condition > 20 ? 0.12 : 0;
+  const armorSharp = Math.min(1.2, (p.hasArmor ? 0.52 : 0.18) + helmetBonus);
+  const armorBlunt = Math.min(1.0, (p.hasArmor ? 0.32 : 0.12) + helmetBonus * 0.5);
+  const armorHeat = Math.min(1.0, (p.hasArmor ? 0.38 : 0.14) + helmetBonus * 0.5);
+
+  return {
+    colonistId: p.id,
+    name: sanitizeAutoPlainEnglish(p.name, 22) || 'Colonist',
+    shootingSkill: Math.max(0, Math.min(20, Math.floor(p.skills.shooting ?? 6))),
+    meleeSkill: Math.max(0, Math.min(20, Math.floor(p.skills.melee ?? 5))),
+    weaponDamage,
+    weaponDamageType,
+    weaponArmorPenetration,
+    armorSharp,
+    armorBlunt,
+    armorHeat,
+    hp: Math.max(10, Math.min(200, Math.round(p.hp || 100))),
+    isMelee,
+  };
+}
+
+/**
+ * Wave 65 Track 3 — Autopilot Mechanoid Cluster Defense, Zero-Arbitrage Mech Salvage & Imperial Royalty / Tactical Psycasts Care.
+ * Strictly Day 1-9 untouched (`AUTO_MECH_ROYALTY_MIN_DAY = 10`), respects Autopilot (`permitted(s)`), `!s.care?.active` (Suite 61),
+ * active raid/fire/unsafe shields, and `weaponQueue` shields (Suites 106/110/295/304/358/364) with ZERO freebies, ZERO enemy nerfs,
+ * ZERO non-seeded RNG, full 32-char colonist IDs, `<= 850 B` compact persistence, and 100% plain English:
+ *
+ * - Emergency Psycast (Day 12+, active fire or hostile raid): if an eligible psycaster has Psyfocus >= 25% (0.25) and
+ *   Neural Heat < 75% max (staying safely under max heat), casts `waterskip` (extinguishing active fires) or `stun` (hostile raider).
+ * - Priority 1 (Day 10+): Awakened Mechanoid Cluster Defense — fires paid EMP Strike (`steel >= 40`, `component >= 2`, `silver >= 40`)
+ *   against active High/Low Shields or active Auto-Mortar (explicitly skipping if shields are down & mechs are already EMP-adapted!).
+ *   When cluster shields are down and `>= 3` healthy armed colony pawns are available, launches Squad Assault (genuine wound risk, zero nerfs).
+ * - Priority 2 (Day 10+): Paid Zero-Arbitrage Mech Wreckage Salvage — when wreckage awaits and `silver >= 60`, disassembles wreckage
+ *   for real tooling silver and credits real `steel`/`component` to `s.resources`.
+ * - Priority 3 (Day 12+): Royalty Bestowing Ceremony & Calm Meditation — holds earned Bestowing Ceremony when a colonist holds enough
+ *   Honor with safe silver (`>= 80`) & meal (`>= 16`) reserves; during calm periods with low Psyfocus (`< 45%`), triggers meditation.
+ */
+export function stepAutopilotMechAndRoyaltyCare(s: GameState): AutoMechRoyaltyCareResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_MECH_ROYALTY_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (s.care?.active) {
+    return { acted: false, reason: 'care_active' };
+  }
+  if (s.pendingEvent || s.pendingRaidNegotiation || s.shipLaunch?.active) {
+    return { acted: false, reason: 'pending_modal' };
+  }
+
+  const readMech = readAutoMechClustersState(s);
+  const readRoyalty = readAutoRoyaltyPsycastsState(s);
+  if (!readMech.persisted && !readRoyalty.persisted) {
+    return { acted: false, reason: 'no_mech_royalty_state' };
+  }
+
+  const idx = getColonyIndex(s);
+  const activeFireTiles = idx.fireTiles.filter((t) => (t.fire ?? 0) > 0.05);
+  const activeHostileRaiders = s.pawns.filter(
+    (p) => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && p.faction === 'raider',
+  );
+  const activeRaiderThreat = Boolean(s.defense) || activeHostileRaiders.length > 0;
+
+  const localCrew = s.pawns.filter(local);
+  const localById = new Map<string, Pawn>(localCrew.map((p) => [p.id, p]));
+  const combatCapableCrew = localCrew.filter(
+    (p) => !p.downed && p.mentalBreakUntil <= s.gameTime,
+  );
+  const capableCrew = combatCapableCrew.filter((p) => !p.drafted);
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  let blockedByCooldown = false;
+  let skipReason: string | undefined;
+
+  // ── Priority 3 (Emergency Branch, Day 12+): Tactical Psycast during active fire (`waterskip`) or hostile raid (`stun`) ──
+  if (
+    dayInt >= AUTO_ROYALTY_MIN_DAY &&
+    readRoyalty.persisted &&
+    (activeFireTiles.length > 0 || activeRaiderThreat) &&
+    combatCapableCrew.length > 0
+  ) {
+    const desiredPsycast: PsycastId = activeFireTiles.length > 0 ? 'waterskip' : 'stun';
+    const pSpec = PSYCAST_CATALOG[desiredPsycast];
+    const eligibleCasters: Array<{
+      record: RoyaltyColonistRecord;
+      pawn: Pawn;
+      maxHeat: number;
+    }> = [];
+
+    for (const rec of readRoyalty.state.colonists) {
+      if (rec.psychicComaDays > 0) continue;
+      if (rec.psylinkLevel < pSpec.minPsylinkLevel) continue;
+      if (!rec.unlockedPsycasts.includes(desiredPsycast)) continue;
+      if (rec.psyfocus < AUTO_ROYALTY_PSYCAST_MIN_PSYFOCUS || rec.psyfocus < pSpec.psyfocusCost) {
+        continue;
+      }
+      const maxHeat = computeMaxNeuralHeat(
+        rec.psylinkLevel,
+        rec.psychicSensitivity,
+        rec.wearingCrown,
+        rec.wearingPrestigeArmor,
+      );
+      if (maxHeat <= 0) continue;
+      if (rec.neuralHeat >= maxHeat * AUTO_ROYALTY_PSYCAST_MAX_HEAT_RATIO) continue;
+      if (rec.neuralHeat + pSpec.neuralHeatGain > maxHeat) continue;
+      const pawn = localById.get(rec.id);
+      if (!pawn || pawn.downed || pawn.mentalBreakUntil > s.gameTime) continue;
+      eligibleCasters.push({ record: rec, pawn, maxHeat });
+    }
+
+    eligibleCasters.sort(
+      (a, b) =>
+        b.record.psyfocus - a.record.psyfocus ||
+        a.record.neuralHeat - b.record.neuralHeat ||
+        a.record.id.localeCompare(b.record.id),
+    );
+
+    if (eligibleCasters.length > 0) {
+      if (s.gameTime < (royaltyPsycastCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const chosen = eligibleCasters[0];
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevRoyaltyEntry = aug.livingExpansion?.royaltyPsycasts;
+        const savedFires: Array<{ tile: Tile; fire: number }> = [];
+        let stunnedRaider: Pawn | null = null;
+        let stunnedRaiderWaitBefore: number | undefined;
+
+        const rollbackPsycast = () => {
+          for (const sf of savedFires) {
+            sf.tile.fire = sf.fire;
+          }
+          if (savedFires.length > 0) markGridDirty(s);
+          if (stunnedRaider) {
+            stunnedRaider.idleWaitUntil = stunnedRaiderWaitBefore;
+          }
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevRoyaltyEntry === undefined) {
+                if ('royaltyPsycasts' in aug.livingExpansion) delete aug.livingExpansion.royaltyPsycasts;
+              } else if (aug.livingExpansion.royaltyPsycasts !== prevRoyaltyEntry) {
+                aug.livingExpansion.royaltyPsycasts = prevRoyaltyEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; tile fires and raider timers restored above.
+          }
+        };
+
+        try {
+          const workingRoyalty: RimworldRoyaltyPsycastsState = {
+            ...readRoyalty.state,
+            day: Math.max(readRoyalty.state.day, dayInt),
+          };
+          const sortedRaiders = [...activeHostileRaiders].sort(
+            (a, b) => b.hp - a.hp || a.id.localeCompare(b.id),
+          );
+          const targetRaider = desiredPsycast === 'stun' ? sortedRaiders[0] ?? null : null;
+          const targetLabel =
+            desiredPsycast === 'waterskip'
+              ? 'Colony Fire'
+              : targetRaider
+                ? sanitizeAutoPlainEnglish(targetRaider.name, 20) || 'Hostile Raider'
+                : 'Raider Vanguard';
+
+          const castRes = castTacticalPsycast(workingRoyalty, {
+            colonistId: chosen.record.id,
+            psycastId: desiredPsycast,
+            targetKind: desiredPsycast === 'waterskip' ? 'area' : 'hostile',
+            targetLabel,
+            targetCount: desiredPsycast === 'waterskip' ? Math.min(3, activeFireTiles.length) : 1,
+            enforceHeatLimiter: true,
+          });
+          if (!castRes.result.ok) {
+            rollbackPsycast();
+          } else {
+            let firesExtinguished = 0;
+            if (desiredPsycast === 'waterskip' && activeFireTiles.length > 0) {
+              const orderedFires = [...activeFireTiles].sort((a, b) => {
+                const da = Math.hypot(a.x - chosen.pawn.x, a.y - chosen.pawn.y);
+                const db = Math.hypot(b.x - chosen.pawn.x, b.y - chosen.pawn.y);
+                if (Math.abs(da - db) > 1e-6) return da - db;
+                return a.y - b.y || a.x - b.x;
+              });
+              const extCap = Math.max(1, castRes.result.effect?.firesExtinguished ?? 3);
+              for (const ft of orderedFires.slice(0, extCap)) {
+                savedFires.push({ tile: ft, fire: ft.fire ?? 0 });
+                ft.fire = 0;
+                firesExtinguished += 1;
+              }
+              if (firesExtinguished > 0) markGridDirty(s);
+            } else if (desiredPsycast === 'stun' && targetRaider) {
+              stunnedRaider = targetRaider;
+              stunnedRaiderWaitBefore = targetRaider.idleWaitUntil;
+              // Strictly temporary disruption without nerfing base hostile combat stats
+              targetRaider.idleWaitUntil = Math.max(
+                targetRaider.idleWaitUntil ?? 0,
+                s.gameTime + Math.max(2, pSpec.durationSeconds),
+              );
+            }
+
+            castRes.state.day = Math.max(castRes.state.day, dayInt);
+            persistAutoRoyaltyPsycastsState(s, castRes.state, readRoyalty.bridgeMeta);
+            royaltyPsycastCooldown.set(s, s.gameTime + AUTO_ROYALTY_PSYCAST_COOLDOWN_SEC);
+
+            const casterClean = sanitizeAutoPlainEnglish(chosen.pawn.name, 20) || 'Psycaster';
+            const note =
+              desiredPsycast === 'waterskip'
+                ? `${casterClean} cast Waterskip to extinguish ${firesExtinguished} burning tile${firesExtinguished === 1 ? '' : 's'} (${Math.round(castRes.result.psyfocusRemaining)}% Psyfocus, ${Math.round(castRes.result.neuralHeatAfter)}/${Math.round(castRes.result.maxNeuralHeat)} heat).`
+                : `${casterClean} cast Stun on ${targetLabel} for ${pSpec.durationSeconds}s (${Math.round(castRes.result.psyfocusRemaining)}% Psyfocus, ${Math.round(castRes.result.neuralHeatAfter)}/${Math.round(castRes.result.maxNeuralHeat)} heat).`;
+
+            if (s.living) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: chosen.pawn.id,
+                plan: `auto-psycast-${desiredPsycast.replace(/_/g, '-')}-d${dayInt}`,
+                decision: `Tactical Psycast: ${pSpec.label}`,
+                action: 'cast_tactical_psycast',
+                text: note,
+                before: `${Math.round(chosen.record.psyfocus)}% Psyfocus`,
+                after: `${Math.round(castRes.result.psyfocusRemaining)}% Psyfocus`,
+                x: Math.floor(chosen.pawn.x),
+                y: Math.floor(chosen.pawn.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'royalty_psycast',
+              colonistId: chosen.record.id,
+              colonistName: casterClean,
+              psycastId: desiredPsycast,
+              firesExtinguished,
+              psyfocusBefore: chosen.record.psyfocus,
+              psyfocusAfter: castRes.result.psyfocusRemaining,
+              neuralHeatAfter: castRes.result.neuralHeatAfter,
+              maxNeuralHeat: castRes.result.maxNeuralHeat,
+              note,
+            };
+          }
+        } catch {
+          rollbackPsycast();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+  }
+
+  // Active raid / fire / biome-safety shields protect all non-emergency ops
+  if (activeRaiderThreat) {
+    return { acted: false, reason: blockedByCooldown ? 'cooldown' : 'active_raid' };
+  }
+  if (activeFireTiles.length > 0) {
+    return { acted: false, reason: blockedByCooldown ? 'cooldown' : 'active_fire' };
+  }
+  if (unsafeForBiomeResilience(s)) {
+    return { acted: false, reason: blockedByCooldown ? 'cooldown' : 'unsafe' };
+  }
+
+  // Suite 106/110/358/364 shield: active weapon forging blocks paid cluster ops, salvage & ceremonies
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  if (capableCrew.length === 0) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const steelBefore = Number(s.resources.steel ?? 0);
+  const compBefore = Number(s.resources.component ?? 0);
+  const silverBefore = Number(s.resources.silver ?? 0);
+  const mealBefore = Number(s.resources.meal ?? 0);
+  const availSteel = Math.max(0, Math.floor(steelBefore));
+  const availComp = Math.max(0, Math.floor(compBefore));
+  const availSilver = Math.max(0, Math.floor(silverBefore));
+  const availMeal = Math.max(0, Math.floor(mealBefore));
+
+  const mechEvalDay = Math.max(readMech.state.day, dayInt);
+  const awakenedClusters = readMech.persisted
+    ? readMech.state.clusters
+        .filter(
+          (c) =>
+            c.status === 'awakened' &&
+            (c.buildings.some((b) => !b.destroyed && b.hp > 0) || c.units.some((u) => u.alive && u.hp > 0)),
+        )
+        .sort((a, b) => {
+          const aScore =
+            (hasAutoClusterActiveAutoMortar(a, mechEvalDay) ? 4 : 0) +
+            (isAutoClusterShieldOperational(a, 'high_shield', mechEvalDay) ? 2 : 0) +
+            (isAutoClusterShieldOperational(a, 'low_shield', mechEvalDay) ? 1 : 0);
+          const bScore =
+            (hasAutoClusterActiveAutoMortar(b, mechEvalDay) ? 4 : 0) +
+            (isAutoClusterShieldOperational(b, 'high_shield', mechEvalDay) ? 2 : 0) +
+            (isAutoClusterShieldOperational(b, 'low_shield', mechEvalDay) ? 1 : 0);
+          if (bScore !== aScore) return bScore - aScore;
+          return a.id.localeCompare(b.id);
+        })
+    : [];
+
+  // ── Priority 1 (Day 10+): Awakened Mechanoid Cluster Defense (EMP Strike -> Squad Assault) ──
+  if (awakenedClusters.length > 0) {
+    const targetCluster = awakenedClusters[0];
+    const hasHighShield = isAutoClusterShieldOperational(targetCluster, 'high_shield', mechEvalDay);
+    const hasLowShield = isAutoClusterShieldOperational(targetCluster, 'low_shield', mechEvalDay);
+    const hasActiveShield = hasHighShield || hasLowShield;
+    const hasActiveMortar = hasAutoClusterActiveAutoMortar(targetCluster, mechEvalDay);
+    const allMechsAdapted = areAutoClusterMechsAllEmpAdapted(targetCluster, mechEvalDay);
+
+    // Priority 1A: Paid EMP Strike (skipping if shields are already down and mechs are already EMP-adapted!)
+    const shouldFireEmp = hasActiveShield || (hasActiveMortar && !allMechsAdapted);
+    if (!hasActiveShield && allMechsAdapted) {
+      skipReason = 'emp_adapted_skip';
+    }
+
+    if (shouldFireEmp) {
+      if (
+        availSteel < AUTO_MECH_EMP_MIN_STEEL ||
+        availComp < AUTO_MECH_EMP_MIN_COMPONENTS ||
+        availSilver < AUTO_MECH_EMP_MIN_SILVER
+      ) {
+        skipReason = 'insufficient_reserves';
+      } else if (s.gameTime < (mechEmpCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const hasStockShell = readMech.state.stockpile.empShells >= 1;
+        let deliveryMode: EmpDeliveryMode;
+        let fabricateShellSteelCost = 0;
+
+        if (hasStockShell) {
+          deliveryMode = 'emp_shell';
+        } else if (hasHighShield) {
+          if (availComp >= 3 && availSilver >= EMP_DELIVERY_CATALOG.emp_launcher.costSilver) {
+            deliveryMode = 'emp_launcher';
+          } else {
+            deliveryMode = 'emp_shell';
+            fabricateShellSteelCost = AUTO_MECH_EMP_SHELL_FABRICATE_STEEL;
+          }
+        } else {
+          deliveryMode = 'emp_grenade';
+        }
+
+        const empSpec = EMP_DELIVERY_CATALOG[deliveryMode];
+        if (
+          availSteel >= fabricateShellSteelCost &&
+          availComp >= empSpec.costComponents &&
+          availSilver >= empSpec.costSilver
+        ) {
+          const prevLivingExisted = Boolean(aug.livingExpansion);
+          const prevMechEntry = aug.livingExpansion?.mechClusters;
+
+          const rollbackEmp = () => {
+            s.resources.steel = steelBefore;
+            s.resources.component = compBefore;
+            s.resources.silver = silverBefore;
+            try {
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevMechEntry === undefined) {
+                  if ('mechClusters' in aug.livingExpansion) delete aug.livingExpansion.mechClusters;
+                } else if (aug.livingExpansion.mechClusters !== prevMechEntry) {
+                  aug.livingExpansion.mechClusters = prevMechEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                delete aug.livingExpansion;
+              }
+            } catch {
+              // Persisted slot already threw; colony resources restored above.
+            }
+          };
+
+          try {
+            const shooter = [...capableCrew].sort(
+              (a, b) => (b.skills.shooting ?? 0) - (a.skills.shooting ?? 0) || a.id.localeCompare(b.id),
+            )[0];
+            const shooterClean = sanitizeAutoPlainEnglish(shooter.name, 20) || 'Colony Gunner';
+            const workingMech: MechanoidClustersState = {
+              ...readMech.state,
+              day: mechEvalDay,
+              stockpile: {
+                ...readMech.state.stockpile,
+                empShells: readMech.state.stockpile.empShells + (fabricateShellSteelCost > 0 ? 1 : 0),
+                components: availComp,
+                silver: availSilver,
+                steel: Math.max(0, availSteel - fabricateShellSteelCost),
+              },
+            };
+
+            const empRes = fireEmpStrikeOnCluster(workingMech, {
+              clusterId: targetCluster.id,
+              deliveryMode,
+              shooterColonistId: shooter.id,
+              shooterName: shooterClean,
+            });
+            if (!empRes.result.ok) {
+              rollbackEmp();
+            } else {
+              const compSpent = empRes.result.costPaid.components;
+              const silvSpent = empRes.result.costPaid.silver;
+              s.resources.steel = Math.max(0, Math.round((steelBefore - fabricateShellSteelCost) * 100) / 100);
+              s.resources.component = Math.max(0, Math.round((compBefore - compSpent) * 100) / 100);
+              s.resources.silver = Math.max(0, Math.round((silverBefore - silvSpent) * 100) / 100);
+              empRes.state.stockpile.steel = Math.max(0, Math.floor(s.resources.steel));
+              empRes.state.stockpile.components = Math.max(0, Math.floor(s.resources.component ?? 0));
+              empRes.state.stockpile.silver = Math.max(0, Math.floor(s.resources.silver));
+
+              persistAutoMechClustersState(s, empRes.state, readMech.bridgeMeta);
+              mechEmpCooldown.set(s, s.gameTime + AUTO_MECH_EMP_COOLDOWN_SEC);
+
+              const clusterClean = sanitizeAutoPlainEnglish(targetCluster.name, 22) || 'Mechanoid Cluster';
+              const steelClause = fabricateShellSteelCost > 0 ? `-${fabricateShellSteelCost} Steel, ` : '';
+              const note = `${shooterClean} fired ${empSpec.label} at ${clusterClean} (${steelClause}-${compSpent} Comp, -${silvSpent} Silver; popped ${empRes.result.highShieldsPopped + empRes.result.lowShieldsPopped} shields, paused ${empRes.result.autoMortarsPaused} mortars, stunned ${empRes.result.stunnedUnitIds.length}).`;
+
+              if (s.living) {
+                emitLiving(s, {
+                  kind: 'effect',
+                  actor: shooter.id,
+                  plan: `auto-mech-emp-${targetCluster.id.replace(/_/g, '-')}-d${dayInt}`,
+                  decision: `Mechanoid EMP Strike: ${empSpec.label}`,
+                  action: 'emp_strike_mech_cluster',
+                  text: note,
+                  before: `${hasActiveShield ? 'Shields active' : 'Auto-Mortar active'}`,
+                  after: `EMP deployed (${empRes.result.stunnedUnitIds.length} stunned)`,
+                  x: Math.floor(shooter.x),
+                  y: Math.floor(shooter.y),
+                });
+              }
+
+              return {
+                acted: true,
+                kind: 'mech_emp_strike',
+                clusterId: targetCluster.id,
+                clusterName: clusterClean,
+                deliveryMode,
+                steelSpent: fabricateShellSteelCost,
+                componentsSpent: compSpent,
+                silverSpent: silvSpent,
+                highShieldsPopped: empRes.result.highShieldsPopped,
+                lowShieldsPopped: empRes.result.lowShieldsPopped,
+                autoMortarsPaused: empRes.result.autoMortarsPaused,
+                stunnedCount: empRes.result.stunnedUnitIds.length,
+                adaptedCount: empRes.result.adaptedResistedUnitIds.length,
+                note,
+              };
+            }
+          } catch {
+            rollbackEmp();
+            return { acted: false, reason: 'persist_failed_rollback' };
+          }
+        }
+      }
+    }
+
+    // Priority 1B: Squad Assault (when cluster shields are down & >= 3 healthy armed colony pawns available, genuine wound risk, zero nerfs)
+    if (!hasActiveShield) {
+      const healthyArmed = capableCrew
+        .filter(
+          (p) =>
+            !p.isYouth &&
+            (p.age ?? 18) >= 18 &&
+            p.weapon !== 'fists' &&
+            p.hp >= Math.round((p.maxHp || 100) * AUTO_MECH_ASSAULT_MIN_HP_RATIO) &&
+            p.bleeding <= 0.05 &&
+            p.food >= 28 &&
+            p.rest >= 35,
+        )
+        .sort((a, b) => {
+          const aScore = (a.skills.shooting ?? 0) + (a.skills.melee ?? 0) + (a.hasArmor ? 6 : 0);
+          const bScore = (b.skills.shooting ?? 0) + (b.skills.melee ?? 0) + (b.hasArmor ? 6 : 0);
+          if (bScore !== aScore) return bScore - aScore;
+          return a.id.localeCompare(b.id);
+        });
+
+      if (healthyArmed.length < AUTO_MECH_ASSAULT_MIN_SQUAD) {
+        if (!skipReason) skipReason = 'insufficient_squad';
+      } else if (s.gameTime < (mechAssaultCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const strikePawns = healthyArmed.slice(0, 6);
+        const pawnSnapshots = strikePawns.map((p) => ({
+          pawn: p,
+          hp: p.hp,
+          bleeding: p.bleeding,
+          downed: p.downed,
+          dead: p.dead,
+          rest: p.rest,
+        }));
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevMechEntry = aug.livingExpansion?.mechClusters;
+
+        const rollbackAssault = () => {
+          for (const snap of pawnSnapshots) {
+            snap.pawn.hp = snap.hp;
+            snap.pawn.bleeding = snap.bleeding;
+            snap.pawn.downed = snap.downed;
+            snap.pawn.dead = snap.dead;
+            snap.pawn.rest = snap.rest;
+          }
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevMechEntry === undefined) {
+                if ('mechClusters' in aug.livingExpansion) delete aug.livingExpansion.mechClusters;
+              } else if (aug.livingExpansion.mechClusters !== prevMechEntry) {
+                aug.livingExpansion.mechClusters = prevMechEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; squad pawn states restored above.
+          }
+        };
+
+        try {
+          const workingMech: MechanoidClustersState = {
+            ...readMech.state,
+            day: mechEvalDay,
+          };
+          const squadInput = strikePawns.map(buildAutoAssaultSquadMember);
+          const assaultRes = assaultMechanoidCluster(workingMech, {
+            clusterId: targetCluster.id,
+            tactic: 'combined_arms',
+            squad: squadInput,
+            focusTarget: 'balanced',
+            rounds: 2,
+          });
+          if (!assaultRes.result.ok) {
+            rollbackAssault();
+          } else {
+            // Apply genuine unnerfed combat wounds, downed status, and exertion back to real colony pawns
+            for (const out of assaultRes.result.colonistOutcomes) {
+              const pawn = localById.get(out.colonistId);
+              if (!pawn) continue;
+              pawn.rest = Math.max(5, Math.round((pawn.rest - 8) * 100) / 100);
+              if (out.killed) {
+                pawn.hp = 0;
+                pawn.downed = true;
+                pawn.dead = true;
+              } else if (out.downed) {
+                pawn.hp = Math.max(1, Math.min(pawn.maxHp, out.endingHp));
+                pawn.downed = true;
+                pawn.bleeding = Math.max(pawn.bleeding, 0.25);
+              } else if (out.damageTaken > 0) {
+                pawn.hp = Math.max(1, Math.min(pawn.maxHp, out.endingHp));
+                pawn.bleeding = Math.max(pawn.bleeding, out.damageTaken >= 20 ? 0.12 : 0.04);
+              }
+            }
+
+            persistAutoMechClustersState(s, assaultRes.state, readMech.bridgeMeta);
+            mechAssaultCooldown.set(s, s.gameTime + AUTO_MECH_ASSAULT_COOLDOWN_SEC);
+
+            const clusterClean = sanitizeAutoPlainEnglish(targetCluster.name, 22) || 'Mechanoid Cluster';
+            const outcomeSummary = assaultRes.result.clusterCleared
+              ? `cleared ${clusterClean}`
+              : `destroyed ${assaultRes.result.buildingsDestroyed.length} structures and ${assaultRes.result.unitsDestroyed.length} mechanoids at ${clusterClean}`;
+            const woundSummary =
+              assaultRes.result.totalColonistDamageTaken > 0
+                ? ` (squad took ${assaultRes.result.totalColonistDamageTaken} damage, ${assaultRes.result.colonistsDowned} downed)`
+                : ' (squad escaped unscathed)';
+            const note = `Strike squad (${strikePawns.length} armed settlers) ${outcomeSummary}${woundSummary}.`;
+            const leadPawn = strikePawns[0];
+
+            if (s.living && leadPawn) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: leadPawn.id,
+                plan: `auto-mech-assault-${targetCluster.id.replace(/_/g, '-')}-d${dayInt}`,
+                decision: 'Mechanoid Cluster Squad Assault',
+                action: 'assault_mech_cluster',
+                text: note,
+                before: `${targetCluster.units.filter((u) => u.alive).length} mechanoids active`,
+                after: assaultRes.result.clusterCleared ? 'Cluster cleared' : 'Assault exchange complete',
+                x: Math.floor(leadPawn.x),
+                y: Math.floor(leadPawn.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'mech_squad_assault',
+              clusterId: targetCluster.id,
+              clusterName: clusterClean,
+              squadIds: strikePawns.map((p) => p.id),
+              clusterCleared: assaultRes.result.clusterCleared,
+              buildingsDestroyed: assaultRes.result.buildingsDestroyed.length,
+              unitsDestroyed: assaultRes.result.unitsDestroyed.length,
+              wreckagesCreated: assaultRes.result.wreckagesCreatedIds.length,
+              totalColonistDamageTaken: assaultRes.result.totalColonistDamageTaken,
+              colonistsDowned: assaultRes.result.colonistsDowned,
+              colonistsKilled: assaultRes.result.colonistsKilled,
+              note,
+            };
+          }
+        } catch {
+          rollbackAssault();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+  }
+
+  // ── Priority 2 (Day 10+, silver >= 60): Paid Zero-Arbitrage Mech Wreckage Salvage Disassembly ──
+  if (readMech.persisted) {
+    const pendingWreckages = readMech.state.wreckages
+      .filter((w) => !w.disassembled)
+      .sort((a, b) => {
+        const valA = MECHANOID_UNIT_CATALOG[a.unitType].salvage.maxComponents * 30 + MECHANOID_UNIT_CATALOG[a.unitType].salvage.maxSteel;
+        const valB = MECHANOID_UNIT_CATALOG[b.unitType].salvage.maxComponents * 30 + MECHANOID_UNIT_CATALOG[b.unitType].salvage.maxSteel;
+        if (valB !== valA) return valB - valA;
+        return a.id.localeCompare(b.id);
+      });
+
+    if (pendingWreckages.length > 0) {
+      const targetWreck = pendingWreckages[0];
+      const uSpec = MECHANOID_UNIT_CATALOG[targetWreck.unitType];
+      const toolingSilver = uSpec.salvage.disassemblyToolingSilver;
+
+      if (availSilver < AUTO_MECH_SALVAGE_MIN_SILVER || availSilver < toolingSilver) {
+        if (!skipReason) skipReason = 'insufficient_silver';
+      } else if (s.gameTime < (mechSalvageCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevMechEntry = aug.livingExpansion?.mechClusters;
+
+        const rollbackSalvage = () => {
+          s.resources.silver = silverBefore;
+          s.resources.steel = steelBefore;
+          s.resources.component = compBefore;
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevMechEntry === undefined) {
+                if ('mechClusters' in aug.livingExpansion) delete aug.livingExpansion.mechClusters;
+              } else if (aug.livingExpansion.mechClusters !== prevMechEntry) {
+                aug.livingExpansion.mechClusters = prevMechEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; colony resources restored above.
+          }
+        };
+
+        try {
+          const machinist = [...capableCrew].sort((a, b) => {
+            const aSk = Math.max(a.skills.construction ?? 0, a.skills.intellectual ?? 0);
+            const bSk = Math.max(b.skills.construction ?? 0, b.skills.intellectual ?? 0);
+            if (bSk !== aSk) return bSk - aSk;
+            return a.id.localeCompare(b.id);
+          })[0];
+          const machinistClean = sanitizeAutoPlainEnglish(machinist.name, 20) || 'Colony Machinist';
+          const craftingSkill = Math.max(
+            0,
+            Math.min(20, Math.floor(Math.max(machinist.skills.construction ?? 6, machinist.skills.intellectual ?? 6))),
+          );
+          const hasMachiningTable =
+            (idx.structureCounts.fabrication_bench ?? 0) > 0 ||
+            (idx.structureCounts.forge ?? 0) > 0 ||
+            (idx.structureCounts.electric_smelter ?? 0) > 0 ||
+            (idx.structureCounts.table ?? 0) > 0;
+
+          const workingMech: MechanoidClustersState = {
+            ...readMech.state,
+            day: mechEvalDay,
+            stockpile: {
+              ...readMech.state.stockpile,
+              silver: availSilver,
+              steel: availSteel,
+              components: availComp,
+            },
+          };
+          const disRes = disassembleMechWreckage(workingMech, {
+            wreckageId: targetWreck.id,
+            crafterColonistId: machinist.id,
+            crafterName: machinistClean,
+            craftingSkill,
+            hasMachiningTable,
+          });
+          if (!disRes.result.ok || !disRes.result.arbitrageAudit?.valid) {
+            rollbackSalvage();
+          } else {
+            const spent = disRes.result.toolingCostSilver;
+            const steelGain = disRes.result.yield.steel;
+            const compGain = disRes.result.yield.components;
+            s.resources.silver = Math.max(0, Math.round((silverBefore - spent) * 100) / 100);
+            s.resources.steel = Math.round((steelBefore + steelGain) * 100) / 100;
+            s.resources.component = Math.round((compBefore + compGain) * 100) / 100;
+            disRes.state.stockpile.silver = Math.max(0, Math.floor(s.resources.silver));
+            disRes.state.stockpile.steel = Math.max(0, Math.floor(s.resources.steel));
+            disRes.state.stockpile.components = Math.max(0, Math.floor(s.resources.component ?? 0));
+
+            persistAutoMechClustersState(s, disRes.state, readMech.bridgeMeta);
+            mechSalvageCooldown.set(s, s.gameTime + AUTO_MECH_SALVAGE_COOLDOWN_SEC);
+
+            const note = `${machinistClean} salvaged ${uSpec.label} wreckage (-${spent} Silver tooling) for +${steelGain} Steel and +${compGain} Components.`;
+
+            if (s.living) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: machinist.id,
+                plan: `auto-mech-salvage-${targetWreck.id.replace(/_/g, '-')}-d${dayInt}`,
+                decision: 'Paid Mechanoid Wreckage Salvage',
+                action: 'disassemble_mech_wreckage',
+                text: note,
+                before: `${uSpec.label} hulk intact`,
+                after: `+${steelGain} Steel, +${compGain} Components`,
+                x: Math.floor(machinist.x),
+                y: Math.floor(machinist.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'mech_salvage',
+              wreckageId: targetWreck.id,
+              unitType: targetWreck.unitType,
+              silverSpent: spent,
+              steelGained: steelGain,
+              componentsGained: compGain,
+              plasteelGained: disRes.result.yield.plasteel,
+              subcoresGained: disRes.result.yield.subcores,
+              note,
+            };
+          }
+        } catch {
+          rollbackSalvage();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+  }
+
+  // ── Priority 3 (Day 12+): Royalty Bestowing Ceremony & Calm Meditation ──
+  if (dayInt >= AUTO_ROYALTY_MIN_DAY && readRoyalty.persisted) {
+    // 3A: Earned Honor Bestowing Ceremony (requires safe silver & meal reserves)
+    const bestowCandidates: Array<{
+      record: RoyaltyColonistRecord;
+      pawn: Pawn;
+      nextTitle: ImperialTitleId;
+    }> = [];
+
+    for (const rec of readRoyalty.state.colonists) {
+      if (rec.psychicComaDays > 0) continue;
+      const nextTitle = getNextImperialTitle(rec.title);
+      if (!nextTitle) continue;
+      const spec = IMPERIAL_TITLE_CATALOG[nextTitle];
+      if (rec.honor < spec.honorCost) continue;
+      const pawn = localById.get(rec.id);
+      if (!pawn || pawn.downed || pawn.drafted || pawn.mentalBreakUntil > s.gameTime) continue;
+      bestowCandidates.push({ record: rec, pawn, nextTitle });
+    }
+
+    bestowCandidates.sort(
+      (a, b) =>
+        b.record.honor - a.record.honor ||
+        a.record.id.localeCompare(b.record.id),
+    );
+
+    if (bestowCandidates.length > 0) {
+      if (availSilver < AUTO_ROYALTY_BESTOW_MIN_SILVER || availMeal < AUTO_ROYALTY_BESTOW_MIN_MEALS) {
+        if (!skipReason) skipReason = 'insufficient_reserves';
+      } else if (s.gameTime < (royaltyBestowCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const chosen = bestowCandidates[0];
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevRoyaltyEntry = aug.livingExpansion?.royaltyPsycasts;
+        const moodBefore = chosen.pawn.mood;
+        const thoughtsBefore = chosen.pawn.thoughts.map((th) => ({ ...th }));
+
+        const rollbackBestow = () => {
+          chosen.pawn.mood = moodBefore;
+          chosen.pawn.thoughts = thoughtsBefore;
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevRoyaltyEntry === undefined) {
+                if ('royaltyPsycasts' in aug.livingExpansion) delete aug.livingExpansion.royaltyPsycasts;
+              } else if (aug.livingExpansion.royaltyPsycasts !== prevRoyaltyEntry) {
+                aug.livingExpansion.royaltyPsycasts = prevRoyaltyEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; pawn mood/thoughts restored above.
+          }
+        };
+
+        try {
+          const workingRoyalty: RimworldRoyaltyPsycastsState = {
+            ...readRoyalty.state,
+            day: Math.max(readRoyalty.state.day, dayInt),
+          };
+          const bRes = conductBestowingCeremony(workingRoyalty, {
+            colonistId: chosen.record.id,
+            bestowerPresent: true,
+          });
+          if (!bRes.result.ok || bRes.result.newTitle === 'none') {
+            rollbackBestow();
+          } else {
+            if (bRes.result.courtEvaluation) {
+              const delta = bRes.result.courtEvaluation.throneRoomMoodDelta;
+              if (delta !== 0) {
+                chosen.pawn.mood = Math.max(0, Math.min(100, Math.round((chosen.pawn.mood ?? 65) + delta)));
+                addThought(
+                  chosen.pawn,
+                  delta > 0 ? 'royal_majesty_throne' : 'royal_discontent_throne',
+                  delta > 0 ? 'Royal Majesty' : 'Royal Discontent',
+                  delta,
+                  SECONDS_PER_DAY * 2.0,
+                  s.gameTime,
+                );
+              }
+            }
+
+            bRes.state.day = Math.max(bRes.state.day, dayInt);
+            persistAutoRoyaltyPsycastsState(s, bRes.state, readRoyalty.bridgeMeta);
+            royaltyBestowCooldown.set(s, s.gameTime + AUTO_ROYALTY_BESTOW_COOLDOWN_SEC);
+
+            const nobleClean = sanitizeAutoPlainEnglish(chosen.pawn.name, 20) || 'Settler';
+            const note = `${nobleClean} completed Bestowing Ceremony to ${bRes.result.newTitleLabel} (Psylink Level ${bRes.result.newPsylinkLevel}, -${bRes.result.honorSpent} earned Honor).`;
+
+            if (s.living) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: chosen.pawn.id,
+                plan: `auto-royalty-bestow-${chosen.record.id.replace(/_/g, '-')}-d${dayInt}`,
+                decision: `Imperial Bestowing Ceremony: ${bRes.result.newTitleLabel}`,
+                action: 'bestow_imperial_title',
+                text: note,
+                before: `${chosen.record.honor} Honor held`,
+                after: `${bRes.result.newTitleLabel} (Psylink Lv ${bRes.result.newPsylinkLevel})`,
+                x: Math.floor(chosen.pawn.x),
+                y: Math.floor(chosen.pawn.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'royalty_bestow',
+              colonistId: chosen.record.id,
+              colonistName: nobleClean,
+              previousTitle: bRes.result.previousTitle,
+              newTitle: bRes.result.newTitle,
+              newTitleLabel: bRes.result.newTitleLabel,
+              honorSpent: bRes.result.honorSpent,
+              newPsylinkLevel: bRes.result.newPsylinkLevel,
+              note,
+            };
+          }
+        } catch {
+          rollbackBestow();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+
+    // 3B: Calm Meditation when a psycaster has low Psyfocus (< 45%) and no awakened clusters threaten camp
+    if (awakenedClusters.length === 0) {
+      const meditateCandidates: Array<{
+        record: RoyaltyColonistRecord;
+        pawn: Pawn;
+      }> = [];
+
+      for (const rec of readRoyalty.state.colonists) {
+        if (rec.psylinkLevel <= 0 || rec.psychicComaDays > 0) continue;
+        if (rec.psyfocus >= AUTO_ROYALTY_MEDITATE_LOW_PSYFOCUS) continue;
+        const pawn = localById.get(rec.id);
+        if (!pawn || pawn.downed || pawn.drafted || pawn.mentalBreakUntil > s.gameTime || pawn.rest < 35) {
+          continue;
+        }
+        meditateCandidates.push({ record: rec, pawn });
+      }
+
+      meditateCandidates.sort(
+        (a, b) => a.record.psyfocus - b.record.psyfocus || a.record.id.localeCompare(b.record.id),
+      );
+
+      if (meditateCandidates.length > 0) {
+        if (s.gameTime < (royaltyMeditateCooldown.get(s) ?? -Infinity)) {
+          blockedByCooldown = true;
+        } else {
+          const chosen = meditateCandidates[0];
+          const prevLivingExisted = Boolean(aug.livingExpansion);
+          const prevRoyaltyEntry = aug.livingExpansion?.royaltyPsycasts;
+
+          const rollbackMeditate = () => {
+            try {
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevRoyaltyEntry === undefined) {
+                  if ('royaltyPsycasts' in aug.livingExpansion) delete aug.livingExpansion.royaltyPsycasts;
+                } else if (aug.livingExpansion.royaltyPsycasts !== prevRoyaltyEntry) {
+                  aug.livingExpansion.royaltyPsycasts = prevRoyaltyEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                delete aug.livingExpansion;
+              }
+            } catch {
+              // Persisted slot already threw; no colony resources were modified.
+            }
+          };
+
+          try {
+            const workingRoyalty: RimworldRoyaltyPsycastsState = {
+              ...readRoyalty.state,
+              day: Math.max(readRoyalty.state.day, dayInt),
+            };
+            const focusType = chosen.record.meditationFocus;
+            const medRes = meditateForPsyfocus(workingRoyalty, {
+              colonistId: chosen.record.id,
+              focusType,
+              hours: AUTO_ROYALTY_MEDITATE_HOURS,
+              naturalShrineNearby: focusType === 'natural',
+            });
+            if (!medRes.result.ok) {
+              rollbackMeditate();
+            } else {
+              medRes.state.day = Math.max(medRes.state.day, dayInt);
+              persistAutoRoyaltyPsycastsState(s, medRes.state, readRoyalty.bridgeMeta);
+              royaltyMeditateCooldown.set(s, s.gameTime + AUTO_ROYALTY_MEDITATE_COOLDOWN_SEC);
+
+              const casterClean = sanitizeAutoPlainEnglish(chosen.pawn.name, 20) || 'Psycaster';
+              const focusLabel = MEDITATION_FOCUS_CATALOG[focusType].label;
+              const note = `${casterClean} meditated via ${focusLabel} for ${AUTO_ROYALTY_MEDITATE_HOURS}h (+${Math.round(medRes.result.psyfocusGained)}% Psyfocus -> ${Math.round(medRes.result.psyfocusAfter)}%).`;
+
+              if (s.living) {
+                emitLiving(s, {
+                  kind: 'effect',
+                  actor: chosen.pawn.id,
+                  plan: `auto-royalty-meditate-${chosen.record.id.replace(/_/g, '-')}-d${dayInt}`,
+                  decision: `Calm Psyfocus Meditation: ${focusLabel}`,
+                  action: 'meditate_for_psyfocus',
+                  text: note,
+                  before: `${Math.round(medRes.result.psyfocusBefore)}% Psyfocus`,
+                  after: `${Math.round(medRes.result.psyfocusAfter)}% Psyfocus`,
+                  x: Math.floor(chosen.pawn.x),
+                  y: Math.floor(chosen.pawn.y),
+                });
+              }
+
+              return {
+                acted: true,
+                kind: 'royalty_meditate',
+                colonistId: chosen.record.id,
+                colonistName: casterClean,
+                focusType,
+                psyfocusBefore: medRes.result.psyfocusBefore,
+                psyfocusAfter: medRes.result.psyfocusAfter,
+                psyfocusGained: medRes.result.psyfocusGained,
+                note,
+              };
+            }
+          } catch {
+            rollbackMeditate();
+            return { acted: false, reason: 'persist_failed_rollback' };
+          }
+        }
+      }
+    }
+  }
+
+  return { acted: false, reason: blockedByCooldown ? 'cooldown' : (skipReason ?? 'no_mech_royalty_action') };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafeForBiomeResilience);
@@ -8903,6 +10435,10 @@ export function stepAutoIndustry(s:GameState) {
   const siegeResp=stepAutonomousSiegeResponse(s);
   if(siegeResp.acted && siegeResp.note){
     r.note=siegeResp.note;
+  }
+  const mechRoyaltyCare=stepAutopilotMechAndRoyaltyCare(s);
+  if(mechRoyaltyCare.acted && mechRoyaltyCare.note){
+    r.note=mechRoyaltyCare.note;
   }
   if(unsafeForBiomeResilience(s))return;
   const machineMaint=stepAutonomousMachineMaintenance(s);
