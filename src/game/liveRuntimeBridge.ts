@@ -1206,6 +1206,120 @@ import {
   type SacredRelicId,
   type SacredRelicProgress,
 } from './systems/rimworldIdeologyPrecepts';
+import {
+  APOCRITON_PSYCHIC_HATE_MOOD_PENALTY,
+  BIOTECH_COMBAT_GENES,
+  BOSS_CHIP_CATALOG,
+  BOSS_CHIP_IDS,
+  BOSS_EMP_DELIVERY_CATALOG,
+  BOSS_ESCORT_UNIT_CATALOG,
+  BOSS_TACTICAL_PSYCAST_CATALOG,
+  CROSS_DLC_MAX_ID_LENGTH,
+  DIABOLUS_HELLFIRE_AOE_DAMAGE,
+  DIABOLUS_HELLFIRE_DOUSED_SPLASH_DAMAGE,
+  FRIENDLY_COMBAT_MECH_CATALOG,
+  MECHANOID_BOSS_CATALOG,
+  MECHANOID_BOSS_IDS,
+  SCHISM_RESOLUTION_CATALOG,
+  VOID_WARD_BIOFERRITE_COST,
+  VOID_WARD_COOLDOWN_DAYS,
+  VOID_WARD_DURATION_DAYS,
+  VOID_WARD_SILVER_COST,
+  createCrossDlcSynergyState,
+  deployBossTacticalPsycast,
+  deserializeCrossDlcSynergyFromSave,
+  engageMechanoidBossAssault,
+  evaluateColonistCrossDlcCombatSynergy,
+  evaluateCourtRoyaltyIdeologySynergy,
+  evaluateVoidPsychicResonance,
+  getCrossDlcSynergyDigest,
+  performPsychicWardConsecration,
+  registerCourtSchismCrisis,
+  resolveCourtSchismCrisis,
+  salvageBossWreckage,
+  serializeCrossDlcSynergyForSave,
+  stepCrossDlcSynergyDaily,
+  strikeBossWithEmp,
+  summonMechanoidBoss,
+  type ActiveCourtSchismState,
+  type ActiveMechanoidBossState,
+  type BionicOrganId,
+  type BiotechCombatGeneId,
+  type BossAssaultColonistInput,
+  type BossAssaultFriendlyMechInput,
+  type BossChipId,
+  type BossChipInventory,
+  type BossEmpDeliveryMode,
+  type BossSalvageArbitrageAudit,
+  type BossSalvageYield,
+  type BossTacticalPsycastId,
+  type BossTierUnlocks,
+  type BossWreckageRecord,
+  type ColonistBossCombatOutcome,
+  type CombatRoleKind,
+  type CourtNobleSynergyInput,
+  type CourtRoyaltyIdeologyEvaluation,
+  type CourtRoyaltyIdeologyInput,
+  type CourtSchismKind,
+  type CourtSchismResolutionId,
+  type CrossDlcCounters,
+  type CrossDlcRoyaltyRank,
+  type CrossDlcSynergyDigest,
+  type CrossDlcSynergyState,
+  type FriendlyMechCombatOutcome,
+  type FriendlyCombatMechType,
+  type GearQualityTier,
+  type HonorDuelOutcome,
+  type MechanoidBossId,
+  type PowerArmorTier,
+  type PsychicWardConsecrationState,
+  type VoidPsychicResonanceEvaluation,
+  type VoidPsychicResonanceInput,
+  type VoidResonanceMemeId,
+} from './systems/rimworldCrossDlcSynergy';
+import {
+  MAX_COLONIST_ID_LEN as SIM_MINDS_MAX_COLONIST_ID_LEN,
+  SIM_CAREER_STAGE_LABELS,
+  SIM_CIVIC_FACTION_CATALOG,
+  SIM_CIVIC_FACTION_IDS,
+  SIM_COLONY_ERA_LABELS,
+  SIM_DEBATE_STANCE_LABELS,
+  SIM_LIFE_GOAL_CATALOG,
+  SIM_LIFE_GOAL_IDS,
+  SIM_PROPOSAL_CATALOG,
+  SIM_PROPOSAL_KINDS,
+  SIM_PROPOSAL_STATUS_LABELS,
+  UNMET_AMBITION_DRIFT_DAYS,
+  assignOrEvolveColonistLifeGoal,
+  createFreeThinkingSimMindsState,
+  deliberateProposalAmongSims,
+  deserializeFreeThinkingSimMindsFromSave,
+  evaluateColonistAmbitionModifiers,
+  generateAutonomousSimProposal,
+  getCivicFactionBreakdown,
+  getFreeThinkingSimMindsDigest,
+  resolveSimProposalAutonomously,
+  serializeFreeThinkingSimMindsForSave,
+  stepFreeThinkingSimMindsDaily,
+  type CivicFactionBreakdownEntry,
+  type FreeThinkingSimMindsDigest,
+  type FreeThinkingSimMindsState,
+  type SimCareerStage,
+  type SimCivicFactionId,
+  type SimColonistMind,
+  type SimColonistProfileInput,
+  type SimColonyEra,
+  type SimColonyProposal,
+  type SimColonyTreasury,
+  type SimCombatRole,
+  type SimCouncilDialogueLine,
+  type SimDebateStance,
+  type SimLeaderDecision,
+  type SimLifeGoalId,
+  type SimProposalCost,
+  type SimProposalKind,
+  type SimProposalStatus,
+} from './systems/freeThinkingSimMinds';
 
 // ============================================================================
 // Public Snapshot Types (Read-Only UI View Model)
@@ -1381,6 +1495,10 @@ export interface LivingExpansionStorage {
   biotechXeno?: CompactLiveBiotechXenoSave;
   /** Compact Live RimWorld Deep Ideology Precepts, 8 Memes, Moral Guide, 5 Altar Rituals & 3 Sacred Relics save (strictly Day 10+, <= 850 B). */
   ideologyPrecepts?: CompactLiveIdeologyPreceptsSave;
+  /** Compact Live RimWorld Cross-DLC Synergy & 3 Unnerfed Mechanoid Bosses save (strictly Day 10+, <= 850 B). */
+  crossDlcSynergy?: CompactLiveCrossDlcSynergySave;
+  /** Compact Live Free-Thinking Individual Sim Minds, 8 Ambitions & 4 Civic Factions save (strictly Day 10+, <= 850 B). */
+  freeSimMinds?: CompactLiveFreeSimMindsSave;
 }
 
 export interface CompactWave32LifeSave {
@@ -4976,6 +5094,26 @@ function applyLivingExpansionBudgetDiet(
         );
       }
     }
+    if (target.crossDlcSynergy) {
+      const decoded = decodeCompactCrossDlcSynergyFromSave(target.crossDlcSynergy);
+      if (decoded) {
+        target.crossDlcSynergy = encodeCompactCrossDlcSynergyForSave(
+          decoded.state,
+          { lastEvalDay: decoded.lastEvalDay },
+          true
+        );
+      }
+    }
+    if (target.freeSimMinds) {
+      const decoded = decodeCompactFreeSimMindsFromSave(target.freeSimMinds);
+      if (decoded) {
+        target.freeSimMinds = encodeCompactFreeSimMindsForSave(
+          decoded.state,
+          { lastEvalDay: decoded.lastEvalDay },
+          true
+        );
+      }
+    }
     bytes = getLivingExpansionByteLength(target);
   }
 
@@ -5200,6 +5338,12 @@ function applyLivingExpansionBudgetDiet(
     if (target.ideologyPrecepts && typeof target.ideologyPrecepts === 'object') {
       target.ideologyPrecepts = trimCompactIdeologyPreceptsStage2(target.ideologyPrecepts, false);
     }
+    if (target.crossDlcSynergy && typeof target.crossDlcSynergy === 'object') {
+      target.crossDlcSynergy = trimCompactCrossDlcSynergyStage2(target.crossDlcSynergy, false);
+    }
+    if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
+      target.freeSimMinds = trimCompactFreeSimMindsStage2(target.freeSimMinds, false);
+    }
     bytes = getLivingExpansionByteLength(target);
   }
 
@@ -5318,6 +5462,16 @@ function applyLivingExpansionBudgetDiet(
       () => {
         if (target.ideologyPrecepts && typeof target.ideologyPrecepts === 'object') {
           target.ideologyPrecepts = trimCompactIdeologyPreceptsStage2(target.ideologyPrecepts, true);
+        }
+      },
+      () => {
+        if (target.crossDlcSynergy && typeof target.crossDlcSynergy === 'object') {
+          target.crossDlcSynergy = trimCompactCrossDlcSynergyStage2(target.crossDlcSynergy, true);
+        }
+      },
+      () => {
+        if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
+          target.freeSimMinds = trimCompactFreeSimMindsStage2(target.freeSimMinds, true);
         }
       },
       () => {
@@ -5565,6 +5719,18 @@ function applyLivingExpansionBudgetDiet(
         }
       },
       () => {
+        // Trim cross-DLC synergy idle caches/dead escorts before touching dynasty children, townMemoirs, norlandCourt, Comms, or Federation
+        if (target.crossDlcSynergy && typeof target.crossDlcSynergy === 'object') {
+          target.crossDlcSynergy = trimCompactCrossDlcSynergyExtreme(target.crossDlcSynergy);
+        }
+      },
+      () => {
+        // Trim free-thinking sim minds resolved proposals/idle caches before touching dynasty children, townMemoirs, norlandCourt, Comms, or Federation
+        if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
+          target.freeSimMinds = trimCompactFreeSimMindsExtreme(target.freeSimMinds);
+        }
+      },
+      () => {
         // Only if still over budget after all prose chronicles & calm mood entries are cleared AND marriage list is empty
         // (so pruning graduated records cannot trigger extra re-births): prune old already-graduated adult
         // history entries (graduated >= 3 days ago) while preserving 100% of active non-graduated children,
@@ -5642,6 +5808,12 @@ function applyLivingExpansionBudgetDiet(
         if (target.ideologyPrecepts && typeof target.ideologyPrecepts === 'object') {
           target.ideologyPrecepts = trimCompactIdeologyPreceptsExtreme(target.ideologyPrecepts);
         }
+        if (target.crossDlcSynergy && typeof target.crossDlcSynergy === 'object') {
+          target.crossDlcSynergy = trimCompactCrossDlcSynergyExtreme(target.crossDlcSynergy);
+        }
+        if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
+          target.freeSimMinds = trimCompactFreeSimMindsExtreme(target.freeSimMinds);
+        }
         if (target.rivalGeopolitics?.p && typeof target.rivalGeopolitics.p === 'object') {
           const rgP = { ...target.rivalGeopolitics.p } as Record<string, unknown>;
           if (Array.isArray(rgP.r)) {
@@ -5710,6 +5882,7 @@ function applyLivingExpansionBudgetDiet(
       },
       () => {
         // Absolute final Day-300 + Exoplanet floor (< 9.6 KB with 25+ live subsystems)
+        if (bytes <= 9450) return;
         if (target.commsOrbital) {
           const co = target.commsOrbital as unknown as Record<string, unknown>;
           target.commsOrbital = { ...co, tr: [], fc: [], pm: [] } as unknown as CompactCommsOrbitalPodsSave;
@@ -5732,6 +5905,74 @@ function applyLivingExpansionBudgetDiet(
               ? { m: target.norlandCourt.m.filter((md) => md.e >= target.norlandCourt!.d) }
               : {}),
           };
+        }
+        if (target.freeSimMinds && typeof target.freeSimMinds === 'object') {
+          const fm = { ...(target.freeSimMinds as unknown as Record<string, unknown>) };
+          if (Array.isArray(fm.pr) && fm.pr.length > 1) {
+            fm.pr = fm.pr.slice(-1);
+          }
+          if (Array.isArray(fm.co) && fm.co.length > 2) {
+            fm.co = fm.co.slice(0, 2);
+          }
+          delete fm.ch;
+          target.freeSimMinds = fm as unknown as CompactLiveFreeSimMindsSave;
+        }
+        if (target.crossDlcSynergy && typeof target.crossDlcSynergy === 'object') {
+          const cd = { ...(target.crossDlcSynergy as unknown as Record<string, unknown>) };
+          delete cd.ch;
+          if (Array.isArray(cd.bw) && cd.bw.length > 1) cd.bw = cd.bw.slice(-1);
+          target.crossDlcSynergy = cd as unknown as CompactLiveCrossDlcSynergySave;
+        }
+        if (target.townMemoirs?.p && Array.isArray(target.townMemoirs.p.bg) && target.townMemoirs.p.bg.length > 2) {
+          target.townMemoirs = {
+            ...target.townMemoirs,
+            p: { ...target.townMemoirs.p, bg: target.townMemoirs.p.bg.slice(-2) },
+          };
+        }
+        if (target.anomalyOdyssey && typeof target.anomalyOdyssey === 'object') {
+          const ao = target.anomalyOdyssey as unknown as {
+            m?: unknown[];
+            b?: number;
+            c?: unknown[];
+            g?: { md?: number[]; h?: number; f?: number; ax?: unknown };
+            l?: Array<[unknown, number, number, unknown]>;
+            inc?: unknown[];
+            exp?: unknown[];
+          };
+          const pristineAo =
+            Array.isArray(ao.m) &&
+            Number(ao.m[0] ?? 0) === 0 &&
+            Number(ao.m[2] ?? 0) === 0 &&
+            Number(ao.b ?? 0) === 0 &&
+            (!Array.isArray(ao.c) || ao.c.length === 0) &&
+            (!ao.g ||
+              ((!Array.isArray(ao.g.md) || ao.g.md.every((v) => v === 0)) &&
+                Number(ao.g.h ?? 0) === 0 &&
+                Number(ao.g.f ?? 0) === 0 &&
+                ao.g.ax == null)) &&
+            (!Array.isArray(ao.l) || ao.l.every((lm) => Number(lm[1] ?? 0) === 0 && Number(lm[2] ?? 0) === 0)) &&
+            (!Array.isArray(ao.inc) || ao.inc.length === 0) &&
+            (!Array.isArray(ao.exp) || ao.exp.length === 0);
+          if (pristineAo) {
+            delete target.anomalyOdyssey;
+          }
+        }
+        if (
+          getLivingExpansionByteLength(target) > 9450 &&
+          target.cityQuarters &&
+          typeof target.cityQuarters === 'object'
+        ) {
+          const cq = target.cityQuarters;
+          const allZeroQuarters =
+            cq.os === 0 &&
+            cq.ct === 0 &&
+            cq.tp === 0 &&
+            cq.tm === 0 &&
+            Array.isArray(cq.q) &&
+            cq.q.every((q) => q.sc === 0 && q.t === 0 && q.ht === 0 && q.st === 0 && q.rm === 0);
+          if (allZeroQuarters) {
+            delete target.cityQuarters;
+          }
         }
       },
     ];
@@ -5952,6 +6193,26 @@ export function compactLivingExpansionMetadata(
     const decoded = decodeCompactIdeologyPreceptsFromSave(exp.ideologyPrecepts);
     if (decoded) {
       out.ideologyPrecepts = encodeCompactIdeologyPreceptsForSave(
+        decoded.state,
+        { lastEvalDay: decoded.lastEvalDay },
+        aggressivePrune
+      );
+    }
+  }
+  if (exp.crossDlcSynergy) {
+    const decoded = decodeCompactCrossDlcSynergyFromSave(exp.crossDlcSynergy);
+    if (decoded) {
+      out.crossDlcSynergy = encodeCompactCrossDlcSynergyForSave(
+        decoded.state,
+        { lastEvalDay: decoded.lastEvalDay },
+        aggressivePrune
+      );
+    }
+  }
+  if (exp.freeSimMinds) {
+    const decoded = decodeCompactFreeSimMindsFromSave(exp.freeSimMinds);
+    if (decoded) {
+      out.freeSimMinds = encodeCompactFreeSimMindsForSave(
         decoded.state,
         { lastEvalDay: decoded.lastEvalDay },
         aggressivePrune
@@ -39338,6 +39599,3951 @@ export function getLiveIdeologyPreceptsSnapshot(s: GameState): LiveIdeologyPrece
 }
 
 // ============================================================================
+// Wave 68 Track 1 — Live Cross-DLC Synergy & 3 Unnerfed Mechanoid Bosses +
+// Free-Thinking Individual Sim Minds, 8 Ambitions & 4 Civic Factions Bridge
+// (Strict Day 1-9 Zero-Touch Isolation, Day 10+ Live APIs, Full 32-Char
+// Colonist IDs, <= 850 B Each / <= 60 B Idle, 2-Way AI Mind Dialogues,
+// Zero Non-Seeded RNG, Zero Freebies, Zero Enemy Nerfs, Zero Raw snake_case,
+// Exact 30Hz === 60Hz Parity)
+// ============================================================================
+
+export const LIVE_CROSS_DLC_SYNERGY_START_DAY = 10;
+export const LIVE_CROSS_DLC_SYNERGY_MAX_SAVE_BYTES = 850;
+
+export const LIVE_FREE_SIM_MINDS_START_DAY = 10;
+export const LIVE_FREE_SIM_MINDS_MAX_SAVE_BYTES = 850;
+
+export interface CompactLiveCrossDlcSynergySave {
+  v: number;
+  w?: 1 | 0;
+  s?: number;
+  d: number;
+  st?: number[];
+  ab?: unknown[];
+  wk?: unknown[][];
+  sc?: unknown[];
+  vw?: unknown[];
+  ca?: unknown[][];
+  ch?: unknown[][];
+  /** Last integer day evaluated for O(1) 30Hz === 60Hz idempotency. */
+  ld?: number;
+}
+
+export interface CompactLiveFreeSimMindsSave {
+  v: number;
+  m?: 'c' | 'r';
+  s?: number;
+  d: number;
+  t?: number;
+  sq?: number;
+  lp?: number;
+  st?: number[];
+  co?: unknown[][];
+  pr?: unknown[][];
+  ch?: unknown[][];
+  /** Last integer day evaluated for O(1) 30Hz === 60Hz idempotency. */
+  ld?: number;
+}
+
+export interface LiveSummonMechanoidBossOptions {
+  bossId: MechanoidBossId;
+  mechanitorId?: string;
+  hasCommsConsoleOverride?: boolean;
+  hasXenoLabOverride?: boolean;
+}
+
+export interface LiveSummonMechanoidBossResult {
+  ok: boolean;
+  reason?: string;
+  rolledBack: boolean;
+  bossId: MechanoidBossId;
+  bossLabel: string;
+  activeBossId: string | null;
+  escortCount: number;
+  steelDeducted: number;
+  componentsDeducted: number;
+  silverDeducted: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveStrikeBossWithEmpOptions {
+  deliveryMode?: BossEmpDeliveryMode;
+  operatorId?: string;
+}
+
+export interface LiveStrikeBossWithEmpResult {
+  ok: boolean;
+  reason?: string;
+  rolledBack: boolean;
+  deliveryMode: BossEmpDeliveryMode;
+  deliveryLabel: string;
+  bossStunned: boolean;
+  bossResistedByAdaptation: boolean;
+  bossEmpAdaptedUntilDay: number;
+  escortsStunned: number;
+  escortsResistedByAdaptation: number;
+  steelDeducted: number;
+  componentsDeducted: number;
+  silverDeducted: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveDeployBossTacticalPsycastOptions {
+  psycastId: BossTacticalPsycastId;
+  casterId?: string;
+  allowEntropyOverload?: boolean;
+}
+
+export interface LiveDeployBossTacticalPsycastResult {
+  ok: boolean;
+  reason?: string;
+  rolledBack: boolean;
+  psycastId: BossTacticalPsycastId;
+  psycastLabel: string;
+  casterId: string;
+  casterName: string;
+  psyfocusSpent: number;
+  neuralHeatAdded: number;
+  casterPsyfocusAfter: number;
+  casterNeuralHeatAfter: number;
+  entropyOverloaded: boolean;
+  hellfireDoused: boolean;
+  escortsAffected: number;
+  berserkFriendlyFireDamage: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveEngageBossAssaultOptions {
+  colonistIds?: readonly string[];
+  squadSize?: number;
+  rounds?: number;
+  includeBiotechCombatMechs?: boolean;
+}
+
+export interface LiveEngageBossAssaultResult {
+  ok: boolean;
+  reason?: string;
+  bossId: MechanoidBossId | null;
+  bossLabel: string;
+  roundsFought: number;
+  bossDefeated: boolean;
+  bossHpRemaining: number;
+  escortsDefeatedCount: number;
+  escortsRemainingCount: number;
+  totalDamageDealtToBoss: number;
+  totalDamageDealtToEscorts: number;
+  hellfireFired: boolean;
+  hellfireWasDoused: boolean;
+  hellfireRawAoEDamage: number;
+  warUrchinsSpawned: number;
+  warUrchinWaveSuppressedByEmp: boolean;
+  escortsResurrectedByApocriton: number;
+  psychicHateMoodPenaltyApplied: number;
+  droppedChip: BossChipId | null;
+  droppedChipLabel: string | null;
+  unlockedFeatureLabel: string | null;
+  wreckageIdCreated: string | null;
+  colonistOutcomes: ColonistBossCombatOutcome[];
+  friendlyMechOutcomes: FriendlyMechCombatOutcome[];
+  colonistsDowned: number;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveSalvageBossWreckageOptions {
+  wreckageId?: string;
+  crafterId?: string;
+}
+
+export interface LiveSalvageBossWreckageResult {
+  ok: boolean;
+  reason?: string;
+  rolledBack: boolean;
+  wreckageId: string | null;
+  bossId: MechanoidBossId | null;
+  silverDeducted: number;
+  steelCredited: number;
+  componentsCredited: number;
+  plasteelCredited: number;
+  yield: BossSalvageYield;
+  arbitrageAudit: BossSalvageArbitrageAudit | null;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveResolveCourtSchismOptions {
+  resolution: CourtSchismResolutionId;
+  issuerColonistId?: string;
+  championId?: string;
+  schemerCombatPower?: number;
+  courtInputOverride?: CourtRoyaltyIdeologyInput;
+}
+
+export interface LiveResolveCourtSchismResult {
+  ok: boolean;
+  reason?: string;
+  rolledBack: boolean;
+  resolution: CourtSchismResolutionId;
+  resolutionLabel: string;
+  crisisCleared: boolean;
+  issuerColonistId: string | null;
+  silverDeducted: number;
+  honorDeducted: number;
+  certaintyAfterPct: number;
+  edictCalmDaysGranted: number;
+  majestyBonusGranted: number;
+  duelOutcome: HonorDuelOutcome | null;
+  championDamageTaken: number;
+  championDowned: boolean;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LivePerformPsychicWardOptions {
+  moralGuideId?: string;
+}
+
+export interface LivePerformPsychicWardResult {
+  ok: boolean;
+  reason?: string;
+  rolledBack: boolean;
+  moralGuideId: string;
+  moralGuideName: string;
+  silverDeducted: number;
+  bioferriteDeducted: number;
+  durationDays: number;
+  containmentStabilityBonusPct: number;
+  voidDreadCalmed: boolean;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveStepCrossDlcSynergyDailyOptions {
+  courtInputOverride?: CourtRoyaltyIdeologyInput;
+  voidInputOverride?: Omit<
+    VoidPsychicResonanceInput,
+    'wardConsecratedDaysRemaining' | 'wardContainmentBonusPct'
+  >;
+  forceStep?: boolean;
+}
+
+export interface LiveCrossDlcSynergyDailyStepResult {
+  day: number;
+  initializedNow: boolean;
+  bossTickEvents: string[];
+  warUrchinsSpawnedDaily: number;
+  psychicHateMoodPenalty: number;
+  schismOpened: boolean;
+  schismCoupProgressPct: number;
+  voidWardExpired: boolean;
+  voidResonance: VoidPsychicResonanceEvaluation;
+  colonistsSynced: number;
+  saveBytes: number;
+}
+
+export interface LiveCrossDlcSynergySnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  headline: string;
+  activeBoss: ActiveMechanoidBossState | null;
+  bossWreckages: BossWreckageRecord[];
+  chips: BossChipInventory;
+  unlocks: BossTierUnlocks;
+  activeSchism: ActiveCourtSchismState | null;
+  courtEdictCalmDaysRemaining: number;
+  voidWard: PsychicWardConsecrationState;
+  courtEvaluation: CourtRoyaltyIdeologyEvaluation;
+  voidResonance: VoidPsychicResonanceEvaluation;
+  counters: CrossDlcCounters;
+  digest: CrossDlcSynergyDigest;
+  saveBytes: number;
+}
+
+export interface LiveSyncSimLifeAmbitionsOptions {
+  colonistIds?: readonly string[];
+  preferredGoalsByColonistId?: Record<string, SimLifeGoalId>;
+  progressDeltasByColonistId?: Record<string, number>;
+  idleDaysDeltasByColonistId?: Record<string, number>;
+  goalActionColonistIds?: readonly string[];
+}
+
+export interface LiveSyncSimLifeAmbitionsResult {
+  ok: boolean;
+  reason?: string;
+  syncedCount: number;
+  createdCount: number;
+  evolvedCount: number;
+  stageAdvancements: number;
+  minds: SimColonistMind[];
+  factions: CivicFactionBreakdownEntry[];
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveGenerateSimProposalOptions {
+  proposerId?: string;
+  preferredKind?: SimProposalKind;
+  eraOverride?: SimColonyEra;
+}
+
+export interface LiveGenerateSimProposalResult {
+  ok: boolean;
+  reason?: string;
+  created: boolean;
+  proposal: SimColonyProposal | null;
+  era: SimColonyEra;
+  eraLabel: string;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveDeliberateSimProposalOptions {
+  proposalId?: string;
+  participantIds?: readonly string[];
+  survivalStressOverride?: number;
+}
+
+export interface LiveDeliberateSimProposalResult {
+  ok: boolean;
+  reason?: string;
+  debated: boolean;
+  proposal: SimColonyProposal | null;
+  endorserIds: string[];
+  questionerIds: string[];
+  opposerIds: string[];
+  stancesByColonistId: Record<string, SimDebateStance>;
+  transcript: SimCouncilDialogueLine[];
+  consensusScore: number;
+  factionSplit: boolean;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveResolveSimProposalOptions {
+  proposalId?: string;
+  mode?: 'autonomous' | 'manual';
+  manualDecision?: 'approve' | 'defer' | 'veto';
+  reserveFloors?: Partial<SimColonyTreasury>;
+  survivalStressOverride?: number;
+}
+
+export interface LiveResolveSimProposalResult {
+  ok: boolean;
+  reason?: string;
+  rolledBack: boolean;
+  decision: SimLeaderDecision;
+  proposal: SimColonyProposal | null;
+  costsDeducted: SimProposalCost;
+  shortfalls: string[];
+  proposerProgressDelta: number;
+  proposerMoodDelta: number;
+  supporterMoodDelta: number;
+  opposerMoodDelta: number;
+  factionTensionDelta: number;
+  rationale: string;
+  summary: string;
+  saveBytes: number;
+}
+
+export interface LiveStepSimMindsDailyOptions {
+  syncColonists?: boolean;
+  activeGoalColonistIds?: readonly string[];
+  progressByColonistId?: Record<string, number>;
+  autoProposeAndResolve?: boolean;
+  reserveFloors?: Partial<SimColonyTreasury>;
+  eraOverride?: SimColonyEra;
+  forceStep?: boolean;
+}
+
+export interface LiveFreeSimMindsDailyStepResult {
+  day: number;
+  initializedNow: boolean;
+  trackedColonists: number;
+  stageAdvancements: Array<{
+    colonistId: string;
+    colonistName: string;
+    goalLabel: string;
+    newStage: SimCareerStage;
+  }>;
+  restlessColonistIds: string[];
+  generatedProposalId: string | null;
+  resolvedProposalId: string | null;
+  leaderDecision: SimLeaderDecision | null;
+  costsDeducted: SimProposalCost;
+  colonistsSynced: number;
+  saveBytes: number;
+}
+
+export interface LiveFreeSimMindsSnapshot {
+  initialized: boolean;
+  unlocked: boolean;
+  unlockDay: number;
+  day: number;
+  era: SimColonyEra;
+  eraLabel: string;
+  headline: string;
+  factionTension: number;
+  minds: Array<{
+    id: string;
+    name: string;
+    lifeGoalId: SimLifeGoalId;
+    lifeGoalLabel: string;
+    civicFaction: SimCivicFactionId;
+    civicFactionLabel: string;
+    progress: number;
+    stage: SimCareerStage;
+    stageLabel: string;
+    unmetDays: number;
+    ambitionMoodModifier: number;
+    ambitionWorkModifier: number;
+    proposalMoodDelta: number;
+    totalMoodModifier: number;
+    statusLabel: string;
+    isRestless: boolean;
+    isFulfilled: boolean;
+  }>;
+  factions: CivicFactionBreakdownEntry[];
+  proposals: SimColonyProposal[];
+  counts: {
+    trackedColonists: number;
+    fulfilledCount: number;
+    restlessCount: number;
+    activeProposals: number;
+    totalProposalsApproved: number;
+    totalProposalsDeferred: number;
+    totalProposalsVetoed: number;
+    totalDebatesHeld: number;
+  };
+  digest: FreeThinkingSimMindsDigest;
+  saveBytes: number;
+}
+
+const WAVE68_SNAKE_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  diabolus_boss: 'Diabolus Command Strider',
+  warqueen_boss: 'Warqueen Siege Carrier',
+  apocriton_boss: 'Apocriton Psychic Dreadnought',
+  signal_chip: 'Signal Chip',
+  powerfocus_chip: 'Powerfocus Chip',
+  nano_structuring_chip: 'Nano Structuring Chip',
+  emp_shell: 'EMP Mortar Shell',
+  emp_launcher: 'EMP Launcher Burst',
+  emp_grenade: 'EMP Grenade Pack',
+  centipede_blaster: 'Centipede Blaster',
+  war_urchin: 'War Urchin',
+  succession_intrigue: 'Succession Intrigue',
+  heretic_schism: 'Heretic Schism',
+  succession_heresy_schism: 'Succession Intrigue and Heretic Schism',
+  moral_inquisition: 'Moral Inquisition',
+  throne_edict: 'Imperial Throne Edict',
+  honor_duel: 'Sanctioned Honor Duel',
+  champion_victory: 'Champion Victory',
+  pyrrhic_victory: 'Pyrrhic Victory',
+  champion_defeated: 'Champion Defeated',
+  void_dread: 'Void Dread',
+  eldritch_fascination: 'Eldritch Fascination',
+  ward_calmed: 'Psychic Ward Calm',
+  flesh_purity: 'Flesh Purity',
+  void_worship: 'Void Worship',
+  tree_connection: 'Tree Connection',
+  high_life: 'High Life',
+  bionic_eye: 'Bionic Eye',
+  bionic_arm: 'Bionic Arm',
+  bionic_heart: 'Bionic Heart',
+  archotech_spine: 'Archotech Spine',
+  strong_melee: 'Strong Melee',
+  very_fast_runner: 'Very Fast Runner',
+  great_shooting: 'Great Shooting',
+  super_immune: 'Super Immune',
+  psychic_hypersensitive: 'Psychic Hypersensitive',
+  heat_super_tolerance: 'Heat Super Tolerance',
+  master_architect: 'Master Architect',
+  grand_artisan: 'Grand Artisan',
+  imperial_diplomat: 'Imperial Diplomat',
+  biotech_pioneer: 'Biotech Pioneer',
+  void_scholar: 'Void Scholar',
+  frontier_marshal: 'Frontier Marshal',
+  dynasty_founder: 'Dynasty Founder',
+  star_voyager: 'Star-Voyager Navigator',
+  expand_hydroponics_wing: 'Expand Hydroponics Wing',
+  commission_alien_xeno_forge: 'Commission Alien Xeno-Forge',
+  host_lantern_festival: 'Host Lantern Festival',
+  summon_diabolus_boss: 'Summon Diabolus Boss',
+  found_daughter_colony: 'Found Daughter Colony',
+  build_dyson_collector: 'Build Dyson Collector',
+  fund_schoolhouse_expansion: 'Fund Schoolhouse Expansion',
+  reinforce_bastion_defenses: 'Reinforce Bastion Defenses',
+  locked_early_days: 'Unlocks on Day 10',
+});
+
+function toPlainWave68English(raw: string, maxLen = 170): string {
+  const cleaned = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b/g, (token) => {
+      const mapped = WAVE68_SNAKE_LABELS[token];
+      if (mapped) return mapped;
+      return token
+        .split('_')
+        .filter((part) => part.length > 0)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(' ');
+    })
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, Math.max(8, maxLen - 1)).trim()}…` : cleaned;
+}
+
+function deriveCrossDlcSynergySeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x68a7c101) >>> 0) || 6801;
+}
+
+function deriveFreeSimMindsSeed(s: GameState): number {
+  return ((deriveWorldSeed(s) ^ 0x68b8d202) >>> 0) || 6802;
+}
+
+function recordWave68ThoughtAndChronicle(
+  s: GameState,
+  opts: {
+    day: number;
+    actorId: 'cross-dlc-war-marshal' | 'sim-minds-council-envoy';
+    actorName: string;
+    aiCategory: AiThoughtCategory;
+    emitChronicle: boolean;
+    newsCategory?: NewsCategory;
+    title: string;
+    headline: string;
+    plan: string;
+    situation: string;
+    decision: string;
+    outcome: string;
+    actorPawn?: Pawn | null;
+  }
+): void {
+  const day = Math.max(1, Math.floor(opts.day));
+  const hour = Math.max(0, Math.min(23, Math.floor(Number.isFinite(s.hour) ? s.hour : 12)));
+  const mayor = resolveCurrentMayor(s);
+  const leaderName = toPlainWave68English(mayor.name ?? 'Colony Steward', 24);
+  const cleanTitle = toPlainWave68English(opts.title, 92);
+  const cleanHeadline = toPlainWave68English(opts.headline, 180);
+  const cleanSituation = toPlainWave68English(opts.situation, 160);
+  const cleanDecision = toPlainWave68English(opts.decision, 128);
+  const cleanOutcome = toPlainWave68English(opts.outcome, 160);
+
+  let stream = getLiveAiMindStream(s);
+  stream = recordAiThought(stream, {
+    day,
+    hour,
+    actorId: opts.actorId,
+    actorName: opts.actorName,
+    actorRole: 'steward',
+    brainSource: 'tactical_brain',
+    category: opts.aiCategory,
+    situation: cleanSituation,
+    optionsConsidered: [
+      { label: cleanDecision, score: 95, chosen: true },
+      {
+        label: 'Hold colony initiative until the next council briefing',
+        score: 22,
+        rejectedReason: 'Timely tactical coordination and civic cohesion safeguard colony survival',
+      },
+    ],
+    decision: cleanDecision,
+    actionTaken: cleanHeadline,
+    outcome: cleanOutcome,
+  });
+  const linkedDecisionId = stream.thoughts[stream.thoughts.length - 1]?.id;
+  // Critical Suite 238 invariant: ALWAYS emit BOTH report AND approval (2 dialogues per thought, NEVER order!)
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: opts.actorId,
+    speakerName: opts.actorName,
+    speakerRole: opts.actorName,
+    targetName: leaderName,
+    intent: 'report',
+    message: cleanHeadline,
+    linkedDecisionId,
+  });
+  stream = recordInterAiDialogue(stream, {
+    day,
+    hour,
+    speakerId: 'colony-leader',
+    speakerName: leaderName,
+    speakerRole: 'Colony Leader',
+    targetName: opts.actorName,
+    intent: 'approval',
+    message: `Acknowledged: ${cleanDecision}.`,
+    linkedDecisionId,
+  });
+  setLiveAiMindStream(s, stream);
+
+  if (opts.emitChronicle) {
+    announceWave32Chronicle(
+      s,
+      cleanTitle,
+      cleanHeadline,
+      opts.newsCategory ?? 'house',
+      opts.plan,
+      opts.actorPawn
+    );
+  }
+}
+
+// ── WAVE 68 COMPACT WIRE CODEC: CROSS-DLC SYNERGY (<= 850 B, IDLE <= 60 B) ──
+
+function isCrossDlcStDefaultIdle(st: unknown): boolean {
+  if (!Array.isArray(st) || st.length === 0) return true;
+  return st.every((n) => Number(n) === 0);
+}
+
+function stripCrossDlcIdleFields(lean: Record<string, unknown>): void {
+  if (Array.isArray(lean.wk) && lean.wk.length === 0) delete lean.wk;
+  if (Array.isArray(lean.ca) && lean.ca.length === 0) delete lean.ca;
+  if (Array.isArray(lean.ch) && lean.ch.length === 0) delete lean.ch;
+  if (lean.ab === null) delete lean.ab;
+  if (lean.sc === null) delete lean.sc;
+  if (lean.vw === null) delete lean.vw;
+  if (typeof lean.ld === 'number' && typeof lean.d === 'number' && lean.ld === lean.d) {
+    delete lean.ld;
+  }
+  if (!lean.ab && !lean.wk && !lean.sc && !lean.vw && isCrossDlcStDefaultIdle(lean.st)) {
+    delete lean.st;
+    delete lean.w;
+    delete lean.s;
+  }
+}
+
+function decodeCompactCrossDlcSynergyFromSave(
+  saved: unknown,
+  fallbackSeed?: number
+): { state: CrossDlcSynergyState; lastEvalDay: number } | null {
+  if (!saved) return null;
+  try {
+    let rawObj: Record<string, unknown> | null = null;
+    if (typeof saved === 'string') {
+      if (!saved.trim().startsWith('{')) return null;
+      const parsed = JSON.parse(saved) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawObj = parsed;
+    } else if (typeof saved === 'object' && !Array.isArray(saved)) {
+      rawObj = saved as Record<string, unknown>;
+    }
+    if (!rawObj) return null;
+
+    let payloadObj: Record<string, unknown> = rawObj;
+    let outerDay: number | null = null;
+
+    if ('p' in rawObj && rawObj.p !== undefined) {
+      if (typeof rawObj.d === 'number' && Number.isFinite(rawObj.d)) {
+        outerDay = Math.max(0, Math.floor(rawObj.d));
+      }
+      if (typeof rawObj.p === 'string') {
+        const inner = JSON.parse(rawObj.p) as Record<string, unknown>;
+        if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null;
+        payloadObj = inner;
+      } else if (rawObj.p && typeof rawObj.p === 'object' && !Array.isArray(rawObj.p)) {
+        payloadObj = rawObj.p as Record<string, unknown>;
+      } else {
+        return null;
+      }
+    }
+
+    let state: CrossDlcSynergyState;
+    if (
+      typeof payloadObj.v === 'number' &&
+      (Array.isArray(payloadObj.st) || typeof payloadObj.d === 'number')
+    ) {
+      const hydrated =
+        typeof payloadObj.s === 'number' || fallbackSeed === undefined
+          ? payloadObj
+          : { ...payloadObj, s: fallbackSeed };
+      state = deserializeCrossDlcSynergyFromSave(hydrated);
+    } else if (
+      payloadObj.chips &&
+      typeof payloadObj.chips === 'object' &&
+      payloadObj.unlocks &&
+      typeof payloadObj.unlocks === 'object' &&
+      payloadObj.counters &&
+      typeof payloadObj.counters === 'object'
+    ) {
+      state = deserializeCrossDlcSynergyFromSave(
+        serializeCrossDlcSynergyForSave(payloadObj as unknown as CrossDlcSynergyState, {
+          mode: 'rich',
+        })
+      );
+    } else {
+      return null;
+    }
+
+    const lastEvalDay =
+      typeof payloadObj.ld === 'number' && Number.isFinite(payloadObj.ld)
+        ? Math.max(0, Math.floor(payloadObj.ld))
+        : typeof rawObj.ld === 'number' && Number.isFinite(rawObj.ld)
+          ? Math.max(0, Math.floor(rawObj.ld))
+          : outerDay !== null
+            ? outerDay
+            : Math.floor(state.day);
+
+    return { state, lastEvalDay };
+  } catch {
+    return null;
+  }
+}
+
+function encodeCompactCrossDlcSynergyForSave(
+  core: Readonly<CrossDlcSynergyState>,
+  meta: { lastEvalDay: number },
+  aggressivePrune = false
+): CompactLiveCrossDlcSynergySave {
+  const byteLimit = aggressivePrune ? 450 : 835;
+  const trimmed: CrossDlcSynergyState = {
+    ...core,
+    day: Math.max(1, Math.floor(core.day)),
+    // Live silver/honor/steel/component/plasteel/bioferrite live in s.resources & royaltyPsycasts
+    resources: {
+      silver: 0,
+      honor: 0,
+      steel: 0,
+      component: 0,
+      plasteel: 0,
+      empShells: 0,
+      bioferrite: 0,
+    },
+    chips: { ...core.chips },
+    unlocks: { ...core.unlocks },
+    activeBoss: core.activeBoss
+      ? {
+          ...core.activeBoss,
+          escorts: (aggressivePrune
+            ? core.activeBoss.escorts.filter((e) => e.alive)
+            : core.activeBoss.escorts
+          ).map((e) => ({ ...e })),
+        }
+      : null,
+    bossWreckages: core.bossWreckages
+      .filter((w) => !w.salvaged)
+      .slice(-(aggressivePrune ? 1 : 3))
+      .map((w) => ({ ...w })),
+    activeSchism: core.activeSchism
+      ? {
+          ...core.activeSchism,
+          instigatorId: core.activeSchism.instigatorId.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+        }
+      : null,
+    voidWard: {
+      ...core.voidWard,
+      moralGuideId: core.voidWard.moralGuideId.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+    },
+    recentCasualties: [],
+    counters: { ...core.counters },
+    chronicle: [],
+  };
+
+  const payload = JSON.parse(
+    serializeCrossDlcSynergyForSave(trimmed, { compact: true })
+  ) as CompactLiveCrossDlcSynergySave;
+  payload.ld = Math.max(0, Math.floor(meta.lastEvalDay));
+
+  const lean = payload as unknown as Record<string, unknown>;
+  stripCrossDlcIdleFields(lean);
+
+  const measure = (): number => getLivingExpansionByteLength(payload);
+  let bytes = measure();
+
+  // Deterministic <= 850 B trim cascade (NEVER truncates 32-char instigatorId / moralGuideId!)
+  if (bytes > byteLimit && Array.isArray(payload.ab) && Array.isArray(payload.ab[10])) {
+    payload.ab[10] = (payload.ab[10] as unknown[]).filter(
+      (e) => Array.isArray(e) && (Number(e[4]) & 1) !== 0
+    );
+    bytes = measure();
+  }
+  while (bytes > byteLimit && Array.isArray(payload.wk) && payload.wk.length > 1) {
+    payload.wk.shift();
+    bytes = measure();
+  }
+  if (bytes > LIVE_CROSS_DLC_SYNERGY_MAX_SAVE_BYTES && Array.isArray(payload.wk)) {
+    delete lean.wk;
+    bytes = measure();
+  }
+  if (bytes > LIVE_CROSS_DLC_SYNERGY_MAX_SAVE_BYTES && Array.isArray(payload.ab) && Array.isArray(payload.ab[10])) {
+    payload.ab[10] = (payload.ab[10] as unknown[]).slice(0, 6);
+    bytes = measure();
+  }
+
+  stripCrossDlcIdleFields(lean);
+  return payload;
+}
+
+function trimCompactCrossDlcSynergyStage2(
+  src: CompactLiveCrossDlcSynergySave,
+  clearAllHistory: boolean
+): CompactLiveCrossDlcSynergySave {
+  const out = { ...src } as unknown as Record<string, unknown>;
+  delete out.ch;
+  delete out.ca;
+  if (Array.isArray(src.ab) && Array.isArray(src.ab[10])) {
+    const abCopy = [...src.ab];
+    abCopy[10] = (src.ab[10] as unknown[]).filter(
+      (e) => Array.isArray(e) && (Number(e[4]) & 1) !== 0
+    );
+    out.ab = abCopy;
+  }
+  if (Array.isArray(src.wk)) {
+    const keptWk = clearAllHistory ? src.wk.slice(-1) : src.wk.slice(-2);
+    if (keptWk.length > 0) out.wk = keptWk;
+    else delete out.wk;
+  }
+  stripCrossDlcIdleFields(out);
+  return out as unknown as CompactLiveCrossDlcSynergySave;
+}
+
+function trimCompactCrossDlcSynergyExtreme(
+  src: CompactLiveCrossDlcSynergySave
+): CompactLiveCrossDlcSynergySave {
+  const out = trimCompactCrossDlcSynergyStage2(src, true) as unknown as Record<string, unknown>;
+  if (Array.isArray(out.wk) && out.wk.length > 1) {
+    out.wk = out.wk.slice(-1);
+  }
+  stripCrossDlcIdleFields(out);
+  return out as unknown as CompactLiveCrossDlcSynergySave;
+}
+
+function persistLiveCrossDlcSynergy(
+  s: GameState,
+  core: CrossDlcSynergyState,
+  meta: { lastEvalDay: number }
+): CompactLiveCrossDlcSynergySave {
+  const compact = encodeCompactCrossDlcSynergyForSave(core, meta, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.crossDlcSynergy = compact;
+  return compact;
+}
+
+// ── WAVE 68 COMPACT WIRE CODEC: FREE-THINKING SIM MINDS (<= 850 B, IDLE <= 60 B)
+
+function stripFreeSimMindsIdleFields(lean: Record<string, unknown>): void {
+  if (Array.isArray(lean.ch) && lean.ch.length === 0) delete lean.ch;
+  if (Array.isArray(lean.pr) && lean.pr.length === 0) delete lean.pr;
+  if (Array.isArray(lean.st) && lean.st.every((n) => Number(n) === 0)) delete lean.st;
+  if (typeof lean.sq === 'number' && lean.sq === 0) delete lean.sq;
+  if (typeof lean.lp === 'number' && lean.lp === 0) delete lean.lp;
+  if (typeof lean.t === 'number' && lean.t === 12) delete lean.t;
+  if (typeof lean.ld === 'number' && typeof lean.d === 'number' && lean.ld === lean.d) {
+    delete lean.ld;
+  }
+  if (
+    (!Array.isArray(lean.co) || lean.co.length === 0) &&
+    !lean.pr &&
+    !lean.st &&
+    lean.sq === undefined &&
+    lean.lp === undefined &&
+    lean.t === undefined
+  ) {
+    delete lean.co;
+    delete lean.m;
+    delete lean.s;
+  }
+}
+
+function decodeCompactFreeSimMindsFromSave(
+  saved: unknown,
+  fallbackSeed?: number
+): { state: FreeThinkingSimMindsState; lastEvalDay: number } | null {
+  if (!saved) return null;
+  try {
+    let rawObj: Record<string, unknown> | null = null;
+    if (typeof saved === 'string') {
+      if (!saved.trim().startsWith('{')) return null;
+      const parsed = JSON.parse(saved) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) rawObj = parsed;
+    } else if (typeof saved === 'object' && !Array.isArray(saved)) {
+      rawObj = saved as Record<string, unknown>;
+    }
+    if (!rawObj) return null;
+
+    let payloadObj: Record<string, unknown> = rawObj;
+    let outerDay: number | null = null;
+
+    if ('p' in rawObj && rawObj.p !== undefined) {
+      if (typeof rawObj.d === 'number' && Number.isFinite(rawObj.d)) {
+        outerDay = Math.max(0, Math.floor(rawObj.d));
+      }
+      if (typeof rawObj.p === 'string') {
+        const inner = JSON.parse(rawObj.p) as Record<string, unknown>;
+        if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return null;
+        payloadObj = inner;
+      } else if (rawObj.p && typeof rawObj.p === 'object' && !Array.isArray(rawObj.p)) {
+        payloadObj = rawObj.p as Record<string, unknown>;
+      } else {
+        return null;
+      }
+    }
+
+    let state: FreeThinkingSimMindsState;
+    if (
+      typeof payloadObj.v === 'number' &&
+      (payloadObj.m === 'c' ||
+        payloadObj.m === 'r' ||
+        Array.isArray(payloadObj.co) ||
+        typeof payloadObj.d === 'number')
+    ) {
+      const hydrated =
+        typeof payloadObj.s === 'number' || fallbackSeed === undefined
+          ? payloadObj
+          : { ...payloadObj, s: fallbackSeed };
+      state = deserializeFreeThinkingSimMindsFromSave(hydrated);
+    } else if (
+      Array.isArray(payloadObj.minds) &&
+      Array.isArray(payloadObj.proposals) &&
+      typeof payloadObj.factionTension === 'number'
+    ) {
+      state = deserializeFreeThinkingSimMindsFromSave(
+        serializeFreeThinkingSimMindsForSave(payloadObj as unknown as FreeThinkingSimMindsState, {
+          mode: 'rich',
+        })
+      );
+    } else {
+      return null;
+    }
+
+    const lastEvalDay =
+      typeof payloadObj.ld === 'number' && Number.isFinite(payloadObj.ld)
+        ? Math.max(0, Math.floor(payloadObj.ld))
+        : typeof rawObj.ld === 'number' && Number.isFinite(rawObj.ld)
+          ? Math.max(0, Math.floor(rawObj.ld))
+          : outerDay !== null
+            ? outerDay
+            : Math.floor(state.day);
+
+    return { state, lastEvalDay };
+  } catch {
+    return null;
+  }
+}
+
+function encodeCompactFreeSimMindsForSave(
+  core: Readonly<FreeThinkingSimMindsState>,
+  meta: { lastEvalDay: number },
+  aggressivePrune = false
+): CompactLiveFreeSimMindsSave {
+  const byteLimit = aggressivePrune ? 430 : 825;
+  const maxProposals = aggressivePrune ? 1 : 3;
+  const activeProps = core.proposals.filter(
+    (p) => p.status === 'proposed' || p.status === 'debated' || p.status === 'deferred'
+  );
+  const resolvedProps = aggressivePrune
+    ? []
+    : core.proposals.filter((p) => p.status === 'approved' || p.status === 'vetoed').slice(-1);
+  const keptProposals = [...activeProps, ...resolvedProps].slice(-maxProposals);
+  const protectedIds = activeProps.map((p) => p.proposerId);
+
+  const trimmed: FreeThinkingSimMindsState = {
+    ...core,
+    day: Math.max(1, Math.floor(core.day)),
+    minds: core.minds.map((m) => ({
+      ...m,
+      id: m.id.slice(0, SIM_MINDS_MAX_COLONIST_ID_LEN),
+      name: toPlainWave68English(m.name, aggressivePrune ? 10 : 14),
+      ideologyMemes: [...m.ideologyMemes],
+      relations: {},
+    })),
+    proposals: keptProposals.map((p) => ({
+      ...p,
+      cost: { ...p.cost },
+      endorserIds: [...p.endorserIds],
+      questionerIds: [...p.questionerIds],
+      opposerIds: [...p.opposerIds],
+      transcript: [],
+    })),
+    chronicle: [],
+  };
+
+  const payload = JSON.parse(
+    serializeFreeThinkingSimMindsForSave(trimmed, {
+      mode: 'compact',
+      maxBytes: byteLimit,
+      protectedColonistIds: protectedIds,
+    })
+  ) as CompactLiveFreeSimMindsSave;
+  payload.ld = Math.max(0, Math.floor(meta.lastEvalDay));
+
+  const lean = payload as unknown as Record<string, unknown>;
+  stripFreeSimMindsIdleFields(lean);
+
+  const measure = (): number => getLivingExpansionByteLength(payload);
+  let bytes = measure();
+
+  // Hard <= 850 B safety pass (NEVER truncates 32-char colonistId!)
+  while (bytes > LIVE_FREE_SIM_MINDS_MAX_SAVE_BYTES && Array.isArray(payload.pr) && payload.pr.length > 1) {
+    const resIdx = payload.pr.findIndex((row) => Array.isArray(row) && (Number(row[3]) === 2 || Number(row[3]) === 4));
+    if (resIdx >= 0) payload.pr.splice(resIdx, 1);
+    else payload.pr.shift();
+    stripFreeSimMindsIdleFields(lean);
+    bytes = measure();
+  }
+  while (bytes > LIVE_FREE_SIM_MINDS_MAX_SAVE_BYTES && Array.isArray(payload.co) && payload.co.length > 1) {
+    payload.co.pop();
+    bytes = measure();
+  }
+  stripFreeSimMindsIdleFields(lean);
+  return payload;
+}
+
+function trimCompactFreeSimMindsStage2(
+  src: CompactLiveFreeSimMindsSave,
+  clearAllHistory: boolean
+): CompactLiveFreeSimMindsSave {
+  const out = { ...src } as unknown as Record<string, unknown>;
+  delete out.ch;
+  if (Array.isArray(src.pr)) {
+    const active = src.pr.filter(
+      (row) => Array.isArray(row) && Number(row[3]) !== 2 && Number(row[3]) !== 4
+    );
+    const resolved = clearAllHistory
+      ? []
+      : src.pr.filter((row) => Array.isArray(row) && (Number(row[3]) === 2 || Number(row[3]) === 4)).slice(-1);
+    const kept = [...active, ...resolved].slice(-(clearAllHistory ? 1 : 2));
+    if (kept.length > 0) out.pr = kept;
+    else delete out.pr;
+  }
+  stripFreeSimMindsIdleFields(out);
+  return out as unknown as CompactLiveFreeSimMindsSave;
+}
+
+function trimCompactFreeSimMindsExtreme(
+  src: CompactLiveFreeSimMindsSave
+): CompactLiveFreeSimMindsSave {
+  const out = trimCompactFreeSimMindsStage2(src, true) as unknown as Record<string, unknown>;
+  if (Array.isArray(out.co) && out.co.length > 4) {
+    const activeProposerRefs = new Set<unknown>();
+    if (Array.isArray(out.pr)) {
+      for (const p of out.pr) {
+        if (Array.isArray(p)) activeProposerRefs.add(p[4]);
+      }
+    }
+    const kept: unknown[] = [];
+    for (let i = 0; i < out.co.length && kept.length < 4; i++) {
+      const row = out.co[i];
+      if (activeProposerRefs.has(i) || (Array.isArray(row) && activeProposerRefs.has(row[0]))) {
+        kept.push(row);
+      }
+    }
+    for (const row of out.co) {
+      if (kept.length >= 4) break;
+      if (!kept.includes(row)) kept.push(row);
+    }
+    out.co = kept;
+  }
+  stripFreeSimMindsIdleFields(out);
+  return out as unknown as CompactLiveFreeSimMindsSave;
+}
+
+function persistLiveFreeSimMinds(
+  s: GameState,
+  core: FreeThinkingSimMindsState,
+  meta: { lastEvalDay: number }
+): CompactLiveFreeSimMindsSave {
+  const compact = encodeCompactFreeSimMindsForSave(core, meta, false);
+  const exp = ensureLivingExpansionStorage(s);
+  exp.freeSimMinds = compact;
+  return compact;
+}
+
+// ── WAVE 68 PART A: LIVE CROSS-DLC SYNERGY & 3 UNNERFED MECHANOID BOSSES ────
+
+function readLiveCrossDlcBioferrite(s: GameState): number {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const raw = ext.bioferrite;
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+}
+
+function setLiveCrossDlcBioferrite(s: GameState, value: number): void {
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  ext.bioferrite = Math.max(0, Math.floor(value));
+}
+
+function addLiveCrossDlcPlasteel(s: GameState, delta: number): void {
+  if (delta <= 0) return;
+  const ext = s.resources as unknown as Record<string, number | undefined>;
+  const cur = typeof ext.plasteel === 'number' && Number.isFinite(ext.plasteel) ? ext.plasteel : 0;
+  ext.plasteel = Math.max(0, Math.floor(cur + delta));
+}
+
+function detectLiveCommsOrXenoRelay(s: GameState): { hasCommsConsole: boolean; hasXenoLab: boolean } {
+  const aug = s as BridgeAugmentedState;
+  const idx = getColonyIndex(s);
+  const hasXenoLab = (idx.structureCounts.xeno_lab ?? 0) > 0;
+  let hasCommsConsole = false;
+  const commsPersisted = aug.livingExpansion?.commsOrbital;
+  if (commsPersisted) {
+    try {
+      const commsState = deserializeCommsOrbitalPodsState(commsPersisted);
+      hasCommsConsole = commsState.structures.some((st) => st.id === 'comms_console' && st.hp > 0);
+    } catch {
+      hasCommsConsole = false;
+    }
+  }
+  return { hasCommsConsole, hasXenoLab };
+}
+
+function buildLiveVoidResonanceInput(
+  s: GameState
+): Omit<VoidPsychicResonanceInput, 'wardConsecratedDaysRemaining' | 'wardContainmentBonusPct'> {
+  const aug = s as BridgeAugmentedState;
+  let monolithLevel = 0;
+  let bioferriteHarvesters = 0;
+  const anomalyPersisted = aug.livingExpansion?.anomalyOdyssey ?? aug.wave38AnomalyOdyssey;
+  if (anomalyPersisted) {
+    try {
+      const ao = deserializeAnomalyOdysseyState(anomalyPersisted);
+      monolithLevel = Math.max(0, Math.min(3, Math.floor(ao.monolith.level ?? 0)));
+      bioferriteHarvesters = Math.min(
+        6,
+        ao.cells.filter((cell) => Boolean(cell.hasHarvester)).length
+      );
+    } catch {
+      monolithLevel = 0;
+      bioferriteHarvesters = 0;
+    }
+  }
+
+  let activeMemes: VoidResonanceMemeId[] = [];
+  const ideoDecoded = decodeCompactIdeologyPreceptsFromSave(aug.livingExpansion?.ideologyPrecepts);
+  if (ideoDecoded) {
+    activeMemes = [...ideoDecoded.state.creed.memes] as VoidResonanceMemeId[];
+  }
+
+  return {
+    monolithLevel,
+    bioferriteHarvesters,
+    activeMemes,
+  };
+}
+
+function buildLiveCourtSynergyInput(
+  s: GameState,
+  courtEdictCalmDaysRemaining?: number
+): CourtRoyaltyIdeologyInput {
+  const aug = s as BridgeAugmentedState;
+  const royaltyDecoded = decodeCompactRoyaltyPsycastsFromSave(aug.livingExpansion?.royaltyPsycasts);
+  const ideoDecoded = decodeCompactIdeologyPreceptsFromSave(aug.livingExpansion?.ideologyPrecepts);
+  const nc = aug.livingExpansion?.norlandCourt;
+
+  const enshrinedRelicCount = ideoDecoded
+    ? getEnshrinedRelicBonuses(ideoDecoded.state).enshrinedCount
+    : 0;
+
+  let highestRank: CrossDlcRoyaltyRank = 'none';
+  let highestIdx = 0;
+  const royaltyById = new Map<
+    string,
+    { rank: CrossDlcRoyaltyRank; moodDelta: number; throneRoomSatisfied: boolean; name: string }
+  >();
+
+  if (royaltyDecoded) {
+    for (const noble of royaltyDecoded.state.colonists) {
+      const rank = (noble.title ?? 'none') as CrossDlcRoyaltyRank;
+      const idx = getRankIndex(noble.title);
+      if (idx > highestIdx) {
+        highestIdx = idx;
+        highestRank = rank;
+      }
+      const courtEval = evaluateNobleCourtExpectations(noble);
+      royaltyById.set(noble.id, {
+        rank,
+        moodDelta: courtEval.totalRoyaltyMoodDelta,
+        throneRoomSatisfied: courtEval.throneRoomSatisfied,
+        name: noble.name,
+      });
+    }
+  }
+
+  const certaintyById = new Map<string, number>();
+  if (ideoDecoded) {
+    for (const col of ideoDecoded.state.colonists) {
+      certaintyById.set(col.id, col.certaintyPct);
+    }
+  }
+
+  const nobles: CourtNobleSynergyInput[] = [];
+  const seenIds = new Set<string>();
+  const livingCamp = getLivingAtCampColonists(s);
+
+  if (nc && Array.isArray(nc.n)) {
+    for (const rawNoble of nc.n) {
+      if (rawNoble.ex === 1) continue;
+      // Resolve full 32-char pawn ID cleanly if possible
+      const matchedPawn =
+        livingCamp.find((p) => p.id === rawNoble.i || p.id.startsWith(rawNoble.i)) ?? null;
+      const fullId = (matchedPawn?.id ?? rawNoble.i).slice(0, CROSS_DLC_MAX_ID_LENGTH);
+      if (seenIds.has(fullId)) continue;
+      seenIds.add(fullId);
+
+      const roy = royaltyById.get(fullId);
+      const cert = certaintyById.get(fullId);
+      nobles.push({
+        colonistId: fullId,
+        colonistName: toPlainWave68English(matchedPawn?.name ?? rawNoble.n ?? roy?.name ?? 'Court Noble', 22),
+        royaltyRank: roy?.rank ?? 'none',
+        isSchemer: rawNoble.sc === 1,
+        ideologyCertaintyPct: cert ?? 75,
+        royalDiscontentMoodDelta: roy ? Math.min(0, roy.moodDelta) : 0,
+        loyaltyPct: rawNoble.l,
+        ambitionPct: rawNoble.a,
+        throneRoomSatisfied: roy?.throneRoomSatisfied ?? true,
+      });
+    }
+  }
+
+  // Also include any titled Royalty nobles not listed in norlandCourt
+  for (const [id, roy] of royaltyById.entries()) {
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    const cert = certaintyById.get(id);
+    nobles.push({
+      colonistId: id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+      colonistName: toPlainWave68English(roy.name, 22),
+      royaltyRank: roy.rank,
+      isSchemer: false,
+      ideologyCertaintyPct: cert ?? 75,
+      royalDiscontentMoodDelta: Math.min(0, roy.moodDelta),
+      throneRoomSatisfied: roy.throneRoomSatisfied,
+    });
+  }
+
+  return {
+    highestRoyaltyRank: highestRank,
+    enshrinedRelicCount,
+    throneRoomSatisfied: nobles.every((n) => n.throneRoomSatisfied !== false),
+    nobles,
+    courtEdictCalmDaysRemaining,
+  };
+}
+
+function getLivingAdultColonists(s: GameState): Pawn[] {
+  return getLivingAtCampColonists(s)
+    .filter((p) => !p.isYouth && (p.age === undefined || p.age >= 16))
+    .sort((a, b) => a.id.localeCompare(b.id));
+}
+
+function syncCrossDlcVoidAndBossThoughts(
+  s: GameState,
+  core: Readonly<CrossDlcSynergyState>,
+  voidResonance: Readonly<VoidPsychicResonanceEvaluation>,
+  day: number
+): number {
+  const adults = getLivingAdultColonists(s);
+  const baseTime = quantizedBridgeTimeForDay(s, day);
+  const wardActive = core.voidWard.activeDaysRemaining > 0;
+  const apocritonHateActive = Boolean(
+    core.activeBoss &&
+      core.activeBoss.alive &&
+      core.activeBoss.bossId === 'apocriton_boss' &&
+      core.activeBoss.psychicHateActive
+  );
+
+  for (const pawn of adults) {
+    // 1. Void Monolith x Ideology Resonance thoughts (rw_void_dread, rw_void_fascination, rw_psychic_ward)
+    if (wardActive) {
+      removeLiveThoughtById(pawn, 'rw_void_dread');
+      upsertLiveMedMoodThought(
+        pawn,
+        'rw_psychic_ward',
+        `Psychic Ward Consecrated (${core.voidWard.activeDaysRemaining}d left)`,
+        2,
+        SECONDS_PER_DAY * Math.max(1, core.voidWard.activeDaysRemaining),
+        baseTime
+      );
+    } else {
+      removeLiveThoughtById(pawn, 'rw_psychic_ward');
+    }
+
+    if (voidResonance.faithTensionKind === 'void_dread' && voidResonance.faithTensionMoodDelta < 0) {
+      upsertLiveMedMoodThought(
+        pawn,
+        'rw_void_dread',
+        `Void Monolith Dread (Tier ${voidResonance.monolithLevel})`,
+        voidResonance.faithTensionMoodDelta,
+        SECONDS_PER_DAY * 1.5,
+        baseTime
+      );
+      removeLiveThoughtById(pawn, 'rw_void_fascination');
+    } else if (
+      voidResonance.faithTensionKind === 'eldritch_fascination' &&
+      voidResonance.faithTensionMoodDelta > 0
+    ) {
+      upsertLiveMedMoodThought(
+        pawn,
+        'rw_void_fascination',
+        `Eldritch Fascination (Tier ${voidResonance.monolithLevel})`,
+        voidResonance.faithTensionMoodDelta,
+        SECONDS_PER_DAY * 1.5,
+        baseTime
+      );
+      removeLiveThoughtById(pawn, 'rw_void_dread');
+    } else {
+      removeLiveThoughtById(pawn, 'rw_void_dread');
+      removeLiveThoughtById(pawn, 'rw_void_fascination');
+    }
+
+    // 2. Apocriton Psychic Hate mood thought (-14 until defeated!)
+    if (apocritonHateActive) {
+      upsertLiveMedMoodThought(
+        pawn,
+        'rw_boss_psychic_hate',
+        'Apocriton Psychic Hate Wave',
+        APOCRITON_PSYCHIC_HATE_MOOD_PENALTY,
+        SECONDS_PER_DAY * 1.5,
+        baseTime
+      );
+    } else {
+      removeLiveThoughtById(pawn, 'rw_boss_psychic_hate');
+    }
+  }
+
+  return adults.length;
+}
+
+function mapLivePawnToBossAssaultInput(
+  s: GameState,
+  pawn: Pawn,
+  biotechCore: Readonly<RimworldBiotechXenogeneticsState> | null,
+  royaltyCore: Readonly<RimworldRoyaltyPsycastsState> | null
+): BossAssaultColonistInput {
+  const loadout = getPawnPowerArmorLoadout(s, pawn.id);
+  const implants = getPawnImplants(pawn);
+
+  // Power armor tier & quality
+  let powerArmorTier: PowerArmorTier = pawn.hasArmor ? 'flak' : 'cloth';
+  let armorQuality: GearQualityTier = (pawn.helmet?.quality as GearQualityTier | undefined) ?? 'normal';
+  if (loadout && loadout.armor.length > 0) {
+    const rankArmor = (id: string): PowerArmorTier => {
+      if (id.includes('cataphract')) return 'cataphract';
+      if (id.includes('marine')) return 'marine';
+      if (id.includes('recon')) return 'recon';
+      if (id.includes('flak')) return 'flak';
+      return 'cloth';
+    };
+    const tierOrder: readonly PowerArmorTier[] = ['cloth', 'flak', 'recon', 'marine', 'cataphract'];
+    for (const piece of loadout.armor) {
+      const pieceTier = rankArmor(piece.id);
+      if (tierOrder.indexOf(pieceTier) > tierOrder.indexOf(powerArmorTier)) {
+        powerArmorTier = pieceTier;
+        armorQuality = (piece.quality as GearQualityTier) ?? armorQuality;
+      }
+    }
+  }
+
+  // Weapon quality, damage, AP & combat role
+  const weaponQuality: GearQualityTier =
+    (loadout?.weapon?.quality as GearQualityTier | undefined) ??
+    (pawn.helmet?.quality as GearQualityTier | undefined) ??
+    'normal';
+  const weaponStr = String(pawn.weapon ?? 'bow').toLowerCase();
+  const isMeleeWeapon =
+    weaponStr === 'knife' || weaponStr === 'club' || weaponStr === 'spear' || weaponStr === 'sword' || weaponStr === 'mace';
+  const combatRole: CombatRoleKind = isMeleeWeapon
+    ? 'melee'
+    : (pawn.skills?.shooting ?? 0) >= (pawn.skills?.melee ?? 0)
+      ? 'ranged'
+      : 'hybrid';
+
+  let baseWeaponDamage = 20;
+  let baseArmorPenetration = 0.28;
+  if (weaponStr.includes('sniper') || weaponStr.includes('plasma') || weaponStr.includes('lance')) {
+    baseWeaponDamage = 38;
+    baseArmorPenetration = 0.52;
+  } else if (weaponStr.includes('rifle') || weaponStr.includes('charge')) {
+    baseWeaponDamage = 30;
+    baseArmorPenetration = 0.40;
+  } else if (weaponStr.includes('smg') || weaponStr.includes('shotgun')) {
+    baseWeaponDamage = 26;
+    baseArmorPenetration = 0.32;
+  } else if (isMeleeWeapon) {
+    baseWeaponDamage = 24;
+    baseArmorPenetration = 0.36;
+  }
+  const topCombatSkill = Math.max(pawn.skills?.shooting ?? 5, pawn.skills?.melee ?? 5);
+  baseWeaponDamage = Math.min(52, Math.round(baseWeaponDamage + Math.max(0, topCombatSkill - 6) * 1.2));
+
+  // Bionics
+  const bionics: BionicOrganId[] = [];
+  if (implants.eye === 'bionic_eye') bionics.push('bionic_eye');
+  if (implants.left_arm === 'bionic_arm' || implants.right_arm === 'bionic_arm') {
+    bionics.push('bionic_arm');
+  }
+  if (implants.brain === 'neural_ai_chip') bionics.push('archotech_spine');
+  if (pawn.hasBionic && bionics.length === 0) {
+    bionics.push('bionic_arm', 'bionic_heart');
+  }
+
+  // Biotech combat genes
+  const combatGeneSet = new Set<string>(BIOTECH_COMBAT_GENES);
+  const biotechGenes: BiotechCombatGeneId[] = [];
+  const bioProfile = biotechCore?.colonists.find((c) => c.id === pawn.id);
+  if (bioProfile) {
+    for (const g of [...bioProfile.endogenes, ...bioProfile.xenogenes]) {
+      if (combatGeneSet.has(g) && !biotechGenes.includes(g as BiotechCombatGeneId)) {
+        biotechGenes.push(g as BiotechCombatGeneId);
+      }
+    }
+  }
+
+  // Royalty title, prestige armor, crown & psylink
+  const noble = royaltyCore?.colonists.find((c) => c.id === pawn.id);
+  const royaltyRank: CrossDlcRoyaltyRank = (noble?.title ?? 'none') as CrossDlcRoyaltyRank;
+
+  return {
+    colonistId: pawn.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+    colonistName: toPlainWave68English(pawn.name, 20),
+    weaponQuality,
+    armorQuality,
+    powerArmorTier,
+    bionics,
+    genes: biotechGenes,
+    royaltyRank,
+    hasPrestigeArmor: Boolean(noble?.wearingPrestigeArmor),
+    hasImperialCrown: Boolean(noble?.wearingCrown),
+    combatRole,
+    baseWeaponDamage,
+    baseArmorPenetration,
+    baseHp: Math.max(40, Math.min(160, Math.round(Number.isFinite(pawn.hp) ? pawn.hp : 100))),
+  };
+}
+
+/**
+ * Summons one of the 3 Unnerfed Mechanoid Bosses (`diabolus_boss` -> `warqueen_boss` ->
+ * `apocriton_boss`) on Day 10+ with strict chip progression (`signal_chip` -> `powerfocus_chip`
+ * -> `nano_structuring_chip`), live Comms Console / Xeno Lab relay requirement, and strict
+ * atomic rollback on `steel`/`component`/`silver` shortfall.
+ */
+export function summonLiveMechanoidBoss(
+  s: GameState,
+  opts: LiveSummonMechanoidBossOptions
+): LiveSummonMechanoidBossResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+  const spec = MECHANOID_BOSS_CATALOG[opts.bossId];
+
+  const fail = (reason: string, summary: string, activeBossId: string | null = null): LiveSummonMechanoidBossResult => ({
+    ok: false,
+    reason,
+    rolledBack: true,
+    bossId: opts.bossId,
+    bossLabel: spec ? spec.label : 'Mechanoid Boss',
+    activeBossId,
+    escortCount: 0,
+    steelDeducted: 0,
+    componentsDeducted: 0,
+    silverDeducted: 0,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Mechanoid boss summoning unlocks on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (currently Day ${day}).`
+    );
+  }
+  if (!spec) {
+    return fail('invalid_boss', 'Unknown mechanoid boss tier requested.');
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  let core =
+    decoded?.state ?? createCrossDlcSynergyState({ seed: deriveCrossDlcSynergySeed(s), day });
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+
+  // Snapshot live resources BEFORE any validation or mutation
+  const prevSteel = Number.isFinite(s.resources.steel) ? s.resources.steel : 0;
+  const prevComp = Number.isFinite(s.resources.component) ? (s.resources.component ?? 0) : 0;
+  const prevSilver = Number.isFinite(s.resources.silver) ? s.resources.silver : 0;
+
+  const relay = detectLiveCommsOrXenoRelay(s);
+  const hasCommsConsole =
+    typeof opts.hasCommsConsoleOverride === 'boolean'
+      ? opts.hasCommsConsoleOverride
+      : relay.hasCommsConsole;
+  const hasXenoLab =
+    typeof opts.hasXenoLabOverride === 'boolean' ? opts.hasXenoLabOverride : relay.hasXenoLab;
+
+  const livingCamp = getLivingAdultColonists(s);
+  const mechPawn =
+    (opts.mechanitorId ? livingCamp.find((p) => p.id === opts.mechanitorId) : undefined) ??
+    livingCamp[0] ??
+    null;
+
+  const fundedCore: CrossDlcSynergyState = {
+    ...core,
+    resources: {
+      ...core.resources,
+      steel: Math.max(0, Math.floor(prevSteel)),
+      component: Math.max(0, Math.floor(prevComp)),
+      silver: Math.max(0, Math.floor(prevSilver)),
+    },
+  };
+
+  const res = summonMechanoidBoss(fundedCore, {
+    bossId: opts.bossId,
+    hasCommsConsole,
+    hasXenoLab,
+    mechanitorId: mechPawn?.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+    mechanitorName: mechPawn ? toPlainWave68English(mechPawn.name, 20) : 'Colony Relay',
+  });
+
+  if (!res.result.ok) {
+    s.resources.steel = prevSteel;
+    s.resources.component = prevComp;
+    s.resources.silver = prevSilver;
+    return fail('summon_rejected', res.result.summary, core.activeBoss?.id ?? null);
+  }
+
+  // Commit REAL resource deductions atomically
+  s.resources.steel = Math.max(0, prevSteel - res.result.steelSpent);
+  s.resources.component = Math.max(0, prevComp - res.result.componentSpent);
+  s.resources.silver = Math.max(0, prevSilver - res.result.silverSpent);
+
+  core = res.state;
+  const voidRes = evaluateVoidPsychicResonance({
+    ...buildLiveVoidResonanceInput(s),
+    wardConsecratedDaysRemaining: core.voidWard.activeDaysRemaining,
+    wardContainmentBonusPct: core.voidWard.containmentStabilityBonusPct,
+  });
+  syncCrossDlcVoidAndBossThoughts(s, core, voidRes, day);
+
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.result.summary, 175);
+
+  addAlert(s, `Mechanoid Boss Inbound: ${spec.label}`, headline, 'danger');
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'cross-dlc-war-marshal',
+    actorName: 'Cross-DLC War Marshal AI',
+    aiCategory: 'defense',
+    emitChronicle: true,
+    newsCategory: 'ring',
+    title: `Mechanoid Boss Summoned: ${spec.label}`,
+    headline,
+    plan: `w68-summon-${spec.id}-d${day}-${core.seq}`,
+    situation: `Broadcast boss lure spending ${res.result.steelSpent} steel, ${res.result.componentSpent} components, and ${res.result.silverSpent} silver.`,
+    decision: `Mobilize armored squad, EMP batteries, and tactical psycasters against ${spec.label}`,
+    outcome: getCrossDlcSynergyDigest(core).bossSummary,
+    actorPawn: mechPawn,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    bossId: res.result.bossId,
+    bossLabel: res.result.bossLabel,
+    activeBossId: res.result.activeBossId,
+    escortCount: res.result.escortCount,
+    steelDeducted: res.result.steelSpent,
+    componentsDeducted: res.result.componentSpent,
+    silverDeducted: res.result.silverSpent,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Fires an EMP ordnance strike (`emp_shell` / `emp_launcher` / `emp_grenade`) at an active
+ * Mechanoid Boss & escorts (Day 10+), enforcing real `steel`/`component`/`silver` costs with
+ * atomic rollback and authentic RimWorld EMP Adaptation anti-cheese immunity windows.
+ */
+export function strikeLiveBossWithEmp(
+  s: GameState,
+  opts: LiveStrikeBossWithEmpOptions = {}
+): LiveStrikeBossWithEmpResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const deliveryMode: BossEmpDeliveryMode =
+    opts.deliveryMode && opts.deliveryMode in BOSS_EMP_DELIVERY_CATALOG
+      ? opts.deliveryMode
+      : 'emp_shell';
+  const deliverySpec = BOSS_EMP_DELIVERY_CATALOG[deliveryMode];
+  const steelCost = LIVE_EMP_DELIVERY_STEEL_COSTS[deliveryMode];
+  const compCost = deliverySpec.costComponent;
+  const silverCost = deliverySpec.costSilver;
+
+  const fail = (reason: string, summary: string, adaptedUntil = 0): LiveStrikeBossWithEmpResult => ({
+    ok: false,
+    reason,
+    rolledBack: true,
+    deliveryMode,
+    deliveryLabel: deliverySpec.label,
+    bossStunned: false,
+    bossResistedByAdaptation: false,
+    bossEmpAdaptedUntilDay: adaptedUntil,
+    escortsStunned: 0,
+    escortsResistedByAdaptation: 0,
+    steelDeducted: 0,
+    componentsDeducted: 0,
+    silverDeducted: 0,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Boss EMP strikes unlock on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (currently Day ${day}).`
+    );
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  if (!decoded || !decoded.state.activeBoss || !decoded.state.activeBoss.alive) {
+    return fail('no_active_boss', 'No active mechanoid boss is on the field to target with EMP.');
+  }
+
+  let core = decoded.state;
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded.lastEvalDay;
+
+  const prevSteel = Number.isFinite(s.resources.steel) ? s.resources.steel : 0;
+  const prevComp = Number.isFinite(s.resources.component) ? (s.resources.component ?? 0) : 0;
+  const prevSilver = Number.isFinite(s.resources.silver) ? s.resources.silver : 0;
+
+  if (Math.floor(prevSteel) < steelCost || Math.floor(prevComp) < compCost || Math.floor(prevSilver) < silverCost) {
+    return fail(
+      'insufficient_resources',
+      `${deliverySpec.label} requires ${steelCost} steel, ${compCost} components, and ${silverCost} silver; rolled back atomically.`,
+      core.activeBoss?.empAdaptedUntilDay ?? 0
+    );
+  }
+
+  const livingAwake = getLivingAdultColonists(s).filter((p) => !p.downed);
+  const operatorPawn =
+    (opts.operatorId ? livingAwake.find((p) => p.id === opts.operatorId) : undefined) ??
+    livingAwake[0] ??
+    null;
+
+  const fundedCore: CrossDlcSynergyState = {
+    ...core,
+    resources: {
+      ...core.resources,
+      empShells: deliverySpec.costEmpShells,
+      component: compCost,
+      silver: silverCost,
+    },
+  };
+
+  const res = strikeBossWithEmp(fundedCore, {
+    deliveryMode,
+    operatorId: operatorPawn?.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+    operatorName: operatorPawn ? toPlainWave68English(operatorPawn.name, 20) : 'EMP Battery',
+  });
+
+  if (!res.result.ok) {
+    s.resources.steel = prevSteel;
+    s.resources.component = prevComp;
+    s.resources.silver = prevSilver;
+    return fail('emp_rejected', res.result.summary, core.activeBoss?.empAdaptedUntilDay ?? 0);
+  }
+
+  // Commit REAL ordnance deductions atomically
+  s.resources.steel = Math.max(0, prevSteel - steelCost);
+  s.resources.component = Math.max(0, prevComp - compCost);
+  s.resources.silver = Math.max(0, prevSilver - silverCost);
+
+  core = res.state;
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.result.summary, 175);
+
+  addAlert(
+    s,
+    res.result.bossResistedByAdaptation
+      ? `EMP Adapted: ${deliverySpec.label}`
+      : `Boss EMP Strike: ${deliverySpec.label}`,
+    headline,
+    res.result.bossResistedByAdaptation ? 'warn' : 'good'
+  );
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'cross-dlc-war-marshal',
+    actorName: 'Cross-DLC War Marshal AI',
+    aiCategory: 'defense',
+    emitChronicle: true,
+    newsCategory: 'ring',
+    title: `Boss EMP Strike: ${deliverySpec.label}`,
+    headline,
+    plan: `w68-boss-emp-${deliveryMode}-d${day}-${core.counters.empStrikesFired}`,
+    situation: `Expended ${steelCost} steel, ${compCost} components, and ${silverCost} silver firing ${deliverySpec.label}.`,
+    decision: res.result.bossResistedByAdaptation
+      ? 'Hold repeat EMP shells until boss adaptation clears and rely on psycasts and heavy firepower'
+      : 'Exploit the EMP disable window with concentrated squad and combat mech volleys',
+    outcome: getCrossDlcSynergyDigest(core).bossSummary,
+    actorPawn: operatorPawn,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    deliveryMode,
+    deliveryLabel: deliverySpec.label,
+    bossStunned: res.result.bossStunned,
+    bossResistedByAdaptation: res.result.bossResistedByAdaptation,
+    bossEmpAdaptedUntilDay: res.result.bossEmpAdaptedUntilDay,
+    escortsStunned: res.result.escortsStunned,
+    escortsResistedByAdaptation: res.result.escortsResistedByAdaptation,
+    steelDeducted: steelCost,
+    componentsDeducted: compCost,
+    silverDeducted: silverCost,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Casts a tactical Royalty psycast (`waterskip` / `stun` / `skip` / `berserk`) against an
+ * active Mechanoid Boss encounter (Day 10+), deducting real Psyfocus & adding real Neural Heat
+ * (scaled by active Void Monolith strain) directly on the live `royaltyPsycasts` psycaster
+ * with strict atomic rollback on shortfall.
+ */
+export function deployLiveBossTacticalPsycast(
+  s: GameState,
+  opts: LiveDeployBossTacticalPsycastOptions
+): LiveDeployBossTacticalPsycastResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+  const spec = BOSS_TACTICAL_PSYCAST_CATALOG[opts.psycastId];
+
+  const fail = (
+    reason: string,
+    summary: string,
+    casterId = opts.casterId ?? '',
+    casterName = 'Imperial Psycaster',
+    psyfocus = 0,
+    heat = 0
+  ): LiveDeployBossTacticalPsycastResult => ({
+    ok: false,
+    reason,
+    rolledBack: true,
+    psycastId: opts.psycastId,
+    psycastLabel: spec ? spec.label : 'Tactical Psycast',
+    casterId,
+    casterName,
+    psyfocusSpent: 0,
+    neuralHeatAdded: 0,
+    casterPsyfocusAfter: psyfocus,
+    casterNeuralHeatAfter: heat,
+    entropyOverloaded: false,
+    hellfireDoused: false,
+    escortsAffected: 0,
+    berserkFriendlyFireDamage: 0,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Tactical boss psycasts unlock on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (currently Day ${day}).`
+    );
+  }
+  if (!spec) {
+    return fail('invalid_psycast', 'Unknown tactical boss psycast requested.');
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  if (!decoded || !decoded.state.activeBoss || !decoded.state.activeBoss.alive) {
+    return fail('no_active_boss', 'No active mechanoid boss encounter to target with a psycast.');
+  }
+
+  const royaltyDecoded = decodeCompactRoyaltyPsycastsFromSave(aug.livingExpansion?.royaltyPsycasts);
+  if (!royaltyDecoded || royaltyDecoded.state.colonists.length === 0) {
+    return fail('no_psycaster', 'No titled psycaster with an active Psylink is available.');
+  }
+
+  const royaltyCore: RimworldRoyaltyPsycastsState = {
+    ...royaltyDecoded.state,
+    colonists: royaltyDecoded.state.colonists.map((c) => ({ ...c })),
+  };
+  const livingAwakeIds = new Set(
+    getLivingAdultColonists(s)
+      .filter((p) => !p.downed)
+      .map((p) => p.id)
+  );
+  const targetNoble =
+    (opts.casterId
+      ? royaltyCore.colonists.find((c) => c.id === opts.casterId)
+      : undefined) ??
+    [...royaltyCore.colonists]
+      .filter((c) => c.psylinkLevel > 0 && c.psychicComaDays <= 0 && (livingAwakeIds.size === 0 || livingAwakeIds.has(c.id)))
+      .sort((a, b) => b.psylinkLevel - a.psylinkLevel || b.psyfocus - a.psyfocus || a.id.localeCompare(b.id))[0];
+
+  if (!targetNoble || targetNoble.psylinkLevel <= 0) {
+    return fail('no_psycaster', 'No awake psycaster with an active Psylink was found.');
+  }
+  if (targetNoble.psychicComaDays > 0) {
+    return fail(
+      'caster_in_coma',
+      `${targetNoble.name} is incapacitated by Psychic Coma and cannot cast ${spec.label}.`,
+      targetNoble.id,
+      targetNoble.name,
+      targetNoble.psyfocus,
+      targetNoble.neuralHeat
+    );
+  }
+
+  let core = decoded.state;
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded.lastEvalDay;
+
+  const maxNeuralHeat = Math.max(
+    20,
+    computeMaxNeuralHeat(
+      targetNoble.psylinkLevel,
+      targetNoble.psychicSensitivity,
+      targetNoble.wearingCrown,
+      targetNoble.wearingPrestigeArmor
+    )
+  );
+  const voidRes = evaluateVoidPsychicResonance({
+    ...buildLiveVoidResonanceInput(s),
+    wardConsecratedDaysRemaining: core.voidWard.activeDaysRemaining,
+    wardContainmentBonusPct: core.voidWard.containmentStabilityBonusPct,
+  });
+
+  const res = deployBossTacticalPsycast(core, {
+    psycastId: opts.psycastId,
+    casterId: targetNoble.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+    casterName: toPlainWave68English(targetNoble.name, 20),
+    psylinkLevel: targetNoble.psylinkLevel,
+    casterPsyfocus: targetNoble.psyfocus,
+    casterNeuralHeat: targetNoble.neuralHeat,
+    casterMaxNeuralHeat: maxNeuralHeat,
+    voidNeuralHeatGainMult: voidRes.neuralHeatGainMult,
+    allowEntropyOverload: opts.allowEntropyOverload,
+  });
+
+  if (!res.result.ok) {
+    return fail(
+      'psycast_rejected',
+      res.result.summary,
+      targetNoble.id,
+      targetNoble.name,
+      targetNoble.psyfocus,
+      targetNoble.neuralHeat
+    );
+  }
+
+  // Commit REAL Psyfocus & Neural Heat onto live royaltyPsycasts noble
+  targetNoble.psyfocus = res.result.casterPsyfocusAfter;
+  targetNoble.neuralHeat = res.result.casterNeuralHeatAfter;
+  if (res.result.entropyOverloaded) {
+    targetNoble.psychicHeatstrokeActive = true;
+    if (res.result.casterNeuralHeatAfter > maxNeuralHeat * 1.35) {
+      targetNoble.psychicComaDays = Math.max(targetNoble.psychicComaDays, 1);
+    }
+  }
+  syncRoyaltyMoodAndComaOntoPawns(s, royaltyCore, day);
+  persistLiveRoyaltyPsycasts(s, royaltyCore, { lastEvalDay: royaltyDecoded.lastEvalDay });
+
+  // Waterskip douses active fires on map tiles if any burn near the colony
+  if (res.result.hellfireDoused && Array.isArray(s.tiles)) {
+    let extinguished = 0;
+    outerDouse: for (let y = 0; y < s.height; y++) {
+      const row = s.tiles[y];
+      if (!row) continue;
+      for (let x = 0; x < s.width; x++) {
+        if ((row[x]?.fire ?? 0) > 0) {
+          row[x].fire = 0;
+          extinguished += 1;
+          if (extinguished >= 9) break outerDouse;
+        }
+      }
+    }
+  }
+
+  core = res.state;
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.result.summary, 175);
+  const casterPawn = getLivingAdultColonists(s).find((p) => p.id === targetNoble.id) ?? null;
+
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'cross-dlc-war-marshal',
+    actorName: 'Cross-DLC War Marshal AI',
+    aiCategory: 'defense',
+    emitChronicle: true,
+    newsCategory: 'ring',
+    title: `Boss Counter-Psycast: ${spec.label}`,
+    headline,
+    plan: `w68-boss-psycast-${opts.psycastId}-d${day}-${core.counters.psycastsDeployed}`,
+    situation: `${targetNoble.name} spent ${res.result.psyfocusSpent} Psyfocus (+${res.result.neuralHeatAdded} Neural Heat) against the active boss.`,
+    decision: res.result.hellfireDoused
+      ? 'Press squad advance through the doused Hellfire zone before the cannon recharges'
+      : 'Capitalize on the psychic disruption window to focus down the boss core',
+    outcome: getCrossDlcSynergyDigest(core).bossSummary,
+    actorPawn: casterPawn,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    psycastId: res.result.psycastId,
+    psycastLabel: res.result.psycastLabel,
+    casterId: targetNoble.id,
+    casterName: toPlainWave68English(targetNoble.name, 20),
+    psyfocusSpent: res.result.psyfocusSpent,
+    neuralHeatAdded: res.result.neuralHeatAdded,
+    casterPsyfocusAfter: res.result.casterPsyfocusAfter,
+    casterNeuralHeatAfter: res.result.casterNeuralHeatAfter,
+    entropyOverloaded: res.result.entropyOverloaded,
+    hellfireDoused: res.result.hellfireDoused,
+    escortsAffected: res.result.escortsAffected,
+    berserkFriendlyFireDamage: res.result.berserkFriendlyFireDamage,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Engages the active unnerfed Mechanoid Boss (`diabolus_boss` / `warqueen_boss` / `apocriton_boss`)
+ * with live colonists (combining Quality x Power Armor x Bionics x Biotech Genes x Royalty)
+ * and live Biotech Combat Mechs (Day 10+). Applies REAL unnerfed wound/downed damage onto live
+ * `s.pawns` and live Biotech mechs, and awards progression chips (`signal_chip` ->
+ * `powerfocus_chip` -> `nano_structuring_chip`) on boss defeat.
+ */
+export function engageLiveMechanoidBossAssault(
+  s: GameState,
+  opts: LiveEngageBossAssaultOptions = {}
+): LiveEngageBossAssaultResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const fail = (reason: string, summary: string, bossId: MechanoidBossId | null = null): LiveEngageBossAssaultResult => ({
+    ok: false,
+    reason,
+    bossId,
+    bossLabel: bossId ? MECHANOID_BOSS_CATALOG[bossId].label : 'None',
+    roundsFought: 0,
+    bossDefeated: false,
+    bossHpRemaining: 0,
+    escortsDefeatedCount: 0,
+    escortsRemainingCount: 0,
+    totalDamageDealtToBoss: 0,
+    totalDamageDealtToEscorts: 0,
+    hellfireFired: false,
+    hellfireWasDoused: false,
+    hellfireRawAoEDamage: 0,
+    warUrchinsSpawned: 0,
+    warUrchinWaveSuppressedByEmp: false,
+    escortsResurrectedByApocriton: 0,
+    psychicHateMoodPenaltyApplied: 0,
+    droppedChip: null,
+    droppedChipLabel: null,
+    unlockedFeatureLabel: null,
+    wreckageIdCreated: null,
+    colonistOutcomes: [],
+    friendlyMechOutcomes: [],
+    colonistsDowned: 0,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Mechanoid boss assaults unlock on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (currently Day ${day}).`
+    );
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  if (!decoded || !decoded.state.activeBoss || !decoded.state.activeBoss.alive) {
+    return fail('no_active_boss', 'No active mechanoid boss is present to assault.');
+  }
+
+  let core = decoded.state;
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded.lastEvalDay;
+
+  const livingAwake = getLivingAdultColonists(s).filter((p) => !p.downed);
+  let selectedPawns: Pawn[];
+  if (Array.isArray(opts.colonistIds) && opts.colonistIds.length > 0) {
+    selectedPawns = livingAwake.filter((p) => opts.colonistIds!.includes(p.id));
+  } else {
+    const requestedSize = Math.max(1, Math.min(8, Math.floor(opts.squadSize ?? Math.min(5, livingAwake.length))));
+    selectedPawns = [...livingAwake]
+      .sort(
+        (a, b) =>
+          (b.skills?.shooting ?? 0) +
+            (b.skills?.melee ?? 0) -
+            ((a.skills?.shooting ?? 0) + (a.skills?.melee ?? 0)) ||
+          a.id.localeCompare(b.id)
+      )
+      .slice(0, requestedSize);
+  }
+
+  const biotechDecoded = decodeCompactBiotechXenoFromSave(aug.livingExpansion?.biotechXeno);
+  const royaltyDecoded = decodeCompactRoyaltyPsycastsFromSave(aug.livingExpansion?.royaltyPsycasts);
+
+  const friendlyMechs: BossAssaultFriendlyMechInput[] = [];
+  if (opts.includeBiotechCombatMechs !== false && biotechDecoded) {
+    for (const m of biotechDecoded.state.mechs) {
+      if ((m.status === 'active' || m.status === 'recharging') && m.hpPct > 0) {
+        const mSpec = FRIENDLY_COMBAT_MECH_CATALOG[m.mechType as FriendlyCombatMechType];
+        if (!mSpec) continue;
+        friendlyMechs.push({
+          mechId: m.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+          mechType: mSpec.id,
+          hp: Math.max(15, Math.round((m.hpPct / 100) * mSpec.hp)),
+        });
+      }
+    }
+  }
+
+  if (selectedPawns.length === 0 && friendlyMechs.length === 0) {
+    return fail(
+      'empty_squad',
+      'No awake colonists or active Biotech combat mechs are available to assault the boss.',
+      core.activeBoss?.bossId ?? null
+    );
+  }
+
+  const colonistInputs = selectedPawns.map((p) =>
+    mapLivePawnToBossAssaultInput(s, p, biotechDecoded?.state ?? null, royaltyDecoded?.state ?? null)
+  );
+
+  const res = engageMechanoidBossAssault(core, {
+    colonists: colonistInputs,
+    friendlyMechs,
+    rounds: opts.rounds ?? 1,
+  });
+
+  if (!res.result.ok) {
+    return fail('assault_rejected', res.result.summary, core.activeBoss?.bossId ?? null);
+  }
+
+  // Apply REAL unnerfed wound/bleeding/downed risk directly onto live s.pawns!
+  let colonistsDowned = 0;
+  for (const outcome of res.result.colonistOutcomes) {
+    const pawn = selectedPawns.find((p) => p.id === outcome.colonistId);
+    if (!pawn) continue;
+    if (outcome.damageTaken > 0) {
+      const nextHp = Math.max(1, Math.round(pawn.hp - outcome.damageTaken));
+      pawn.hp = nextHp;
+      pawn.bleeding = Math.max(
+        Number.isFinite(pawn.bleeding) ? pawn.bleeding : 0,
+        outcome.downed ? 0.35 : 0.14
+      );
+      if (outcome.downed || nextHp <= 20) {
+        pawn.downed = true;
+      }
+    } else if (outcome.downed) {
+      pawn.downed = true;
+    }
+    if (outcome.downed) colonistsDowned += 1;
+  }
+
+  // Apply REAL Biotech Combat Mech wear/destruction back onto livingExpansion.biotechXeno!
+  if (biotechDecoded && res.result.friendlyMechOutcomes.length > 0) {
+    let mechChanged = false;
+    const nextMechs = biotechDecoded.state.mechs.map((m) => {
+      const mOut = res.result.friendlyMechOutcomes.find((o) => o.mechId === m.id);
+      if (!mOut) return m;
+      const mSpec = FRIENDLY_COMBAT_MECH_CATALOG[m.mechType as FriendlyCombatMechType];
+      if (!mSpec) return m;
+      mechChanged = true;
+      if (mOut.destroyed) {
+        return { ...m, hpPct: 0, status: 'destroyed' as const };
+      }
+      const hpLossPct = Math.round((mOut.damageTaken / mSpec.hp) * 100);
+      return { ...m, hpPct: Math.max(5, Math.min(100, m.hpPct - hpLossPct)) };
+    });
+    if (mechChanged) {
+      persistLiveBiotechXeno(
+        s,
+        { ...biotechDecoded.state, mechs: nextMechs },
+        { lastEvalDay: biotechDecoded.lastEvalDay }
+      );
+    }
+  }
+
+  core = res.state;
+  const voidRes = evaluateVoidPsychicResonance({
+    ...buildLiveVoidResonanceInput(s),
+    wardConsecratedDaysRemaining: core.voidWard.activeDaysRemaining,
+    wardContainmentBonusPct: core.voidWard.containmentStabilityBonusPct,
+  });
+  syncCrossDlcVoidAndBossThoughts(s, core, voidRes, day);
+
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  // Align wreckageIdCreated with persisted compact wire ID so salvage works identically pre/post reload
+  let persistedWreckageId = res.result.wreckageIdCreated;
+  if (res.result.bossDefeated) {
+    const reDecoded = decodeCompactCrossDlcSynergyFromSave(saved);
+    const unsalvaged = reDecoded?.state.bossWreckages.filter((w) => !w.salvaged) ?? [];
+    if (unsalvaged.length > 0) {
+      persistedWreckageId = unsalvaged[unsalvaged.length - 1].id;
+    }
+  }
+
+  const headline = toPlainWave68English(res.result.summary, 175);
+  addAlert(
+    s,
+    res.result.bossDefeated
+      ? `Boss Defeated: ${res.result.bossLabel}`
+      : `Boss Assault: ${res.result.bossLabel}`,
+    headline,
+    res.result.bossDefeated ? 'good' : colonistsDowned > 0 ? 'danger' : 'warn'
+  );
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'cross-dlc-war-marshal',
+    actorName: 'Cross-DLC War Marshal AI',
+    aiCategory: 'defense',
+    emitChronicle: true,
+    newsCategory: 'ring',
+    title: res.result.bossDefeated
+      ? `Mechanoid Boss Defeated: ${res.result.bossLabel}`
+      : `Mechanoid Boss Assault: ${res.result.bossLabel}`,
+    headline,
+    plan: `w68-boss-assault-${res.result.bossId ?? 'none'}-d${day}-${core.seq}`,
+    situation: `${selectedPawns.length} colonists and ${friendlyMechs.length} combat mechs fought ${res.result.bossLabel} for ${res.result.roundsFought} rounds.`,
+    decision: res.result.bossDefeated
+      ? `Secure ${res.result.droppedChipLabel ?? 'boss chip'}, treat wounded fighters, and schedule zero-arbitrage wreckage salvage`
+      : 'Treat wounded defenders, coordinate EMP or Waterskip counters, and press the next assault volley',
+    outcome: getCrossDlcSynergyDigest(core).chipUnlockSummary,
+    actorPawn: selectedPawns[0] ?? null,
+  });
+
+  return {
+    ok: true,
+    bossId: res.result.bossId,
+    bossLabel: res.result.bossLabel,
+    roundsFought: res.result.roundsFought,
+    bossDefeated: res.result.bossDefeated,
+    bossHpRemaining: res.result.bossHpRemaining,
+    escortsDefeatedCount: res.result.escortsDefeatedCount,
+    escortsRemainingCount: res.result.escortsRemainingCount,
+    totalDamageDealtToBoss: res.result.totalDamageDealtToBoss,
+    totalDamageDealtToEscorts: res.result.totalDamageDealtToEscorts,
+    hellfireFired: res.result.hellfireFired,
+    hellfireWasDoused: res.result.hellfireWasDoused,
+    hellfireRawAoEDamage: res.result.hellfireRawAoEDamage,
+    warUrchinsSpawned: res.result.warUrchinsSpawned,
+    warUrchinWaveSuppressedByEmp: res.result.warUrchinWaveSuppressedByEmp,
+    escortsResurrectedByApocriton: res.result.escortsResurrectedByApocriton,
+    psychicHateMoodPenaltyApplied: res.result.psychicHateMoodPenaltyApplied,
+    droppedChip: res.result.droppedChip,
+    droppedChipLabel: res.result.droppedChipLabel,
+    unlockedFeatureLabel: res.result.unlockedFeatureLabel,
+    wreckageIdCreated: persistedWreckageId,
+    colonistOutcomes: res.result.colonistOutcomes.map((c) => ({ ...c })),
+    friendlyMechOutcomes: res.result.friendlyMechOutcomes.map((m) => ({ ...m })),
+    colonistsDowned,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Paid Zero-Arbitrage Salvage of a defeated Mechanoid Boss hulk (Day 10+):
+ * deducts REAL `silver` tooling fee with strict atomic rollback on shortfall and credits
+ * REAL recovered `steel`, `component`, and `plasteel` directly into `s.resources`.
+ */
+export function salvageLiveBossWreckage(
+  s: GameState,
+  input?: LiveSalvageBossWreckageOptions | string
+): LiveSalvageBossWreckageResult {
+  const opts: LiveSalvageBossWreckageOptions =
+    typeof input === 'string' ? { wreckageId: input } : input ?? {};
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+  const zeroYield: BossSalvageYield = { steel: 0, component: 0, plasteel: 0 };
+
+  const fail = (
+    reason: string,
+    summary: string,
+    wreckageId: string | null = opts.wreckageId ?? null,
+    bossId: MechanoidBossId | null = null
+  ): LiveSalvageBossWreckageResult => ({
+    ok: false,
+    reason,
+    rolledBack: true,
+    wreckageId,
+    bossId,
+    silverDeducted: 0,
+    steelCredited: 0,
+    componentsCredited: 0,
+    plasteelCredited: 0,
+    yield: zeroYield,
+    arbitrageAudit: null,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Boss wreckage salvage unlocks on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (currently Day ${day}).`
+    );
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  if (!decoded) {
+    return fail('no_synergy_state', 'No defeated mechanoid boss wreckage is logged for salvage.');
+  }
+
+  let core = decoded.state;
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded.lastEvalDay;
+
+  const targetWreck =
+    (opts.wreckageId ? core.bossWreckages.find((w) => w.id === opts.wreckageId) : undefined) ??
+    core.bossWreckages.find((w) => !w.salvaged);
+  if (!targetWreck) {
+    return fail('wreckage_not_found', 'No unsalvaged mechanoid boss wreckage is available.');
+  }
+  if (targetWreck.salvaged) {
+    return fail(
+      'already_salvaged',
+      'That mechanoid boss wreckage has already been disassembled.',
+      targetWreck.id,
+      targetWreck.bossId
+    );
+  }
+
+  const spec = MECHANOID_BOSS_CATALOG[targetWreck.bossId];
+  const toolingCost = spec.salvage.toolingSilverCost;
+  const prevSilver = Number.isFinite(s.resources.silver) ? s.resources.silver : 0;
+
+  if (Math.floor(prevSilver) < toolingCost) {
+    return fail(
+      'insufficient_silver',
+      `Salvaging ${spec.label} wreckage requires ${toolingCost} silver tooling fee (available: ${Math.floor(prevSilver)}); rolled back atomically.`,
+      targetWreck.id,
+      targetWreck.bossId
+    );
+  }
+
+  const livingAwake = getLivingAdultColonists(s).filter((p) => !p.downed);
+  const crafterPawn =
+    (opts.crafterId ? livingAwake.find((p) => p.id === opts.crafterId) : undefined) ??
+    [...livingAwake].sort(
+      (a, b) =>
+        Math.max(b.skills?.construction ?? 0, b.skills?.intellectual ?? 0) -
+          Math.max(a.skills?.construction ?? 0, a.skills?.intellectual ?? 0) ||
+        a.id.localeCompare(b.id)
+    )[0] ??
+    null;
+  const craftingSkill = crafterPawn
+    ? Math.max(
+        Math.floor(crafterPawn.skills?.construction ?? 8),
+        Math.floor(crafterPawn.skills?.intellectual ?? 8)
+      )
+    : 10;
+
+  const fundedCore: CrossDlcSynergyState = {
+    ...core,
+    resources: {
+      ...core.resources,
+      silver: toolingCost,
+    },
+  };
+
+  const res = salvageBossWreckage(fundedCore, {
+    wreckageId: targetWreck.id,
+    crafterId: crafterPawn?.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+    crafterName: crafterPawn ? toPlainWave68English(crafterPawn.name, 20) : 'Colony Machinist',
+    craftingSkill,
+  });
+
+  if (!res.result.ok) {
+    s.resources.silver = prevSilver;
+    return fail('salvage_rejected', res.result.summary, targetWreck.id, targetWreck.bossId);
+  }
+
+  // Deduct REAL tooling fee & credit REAL steel/component/plasteel into s.resources!
+  s.resources.silver = Math.max(0, prevSilver - res.result.toolingSilverSpent);
+  s.resources.steel = Math.max(0, Math.floor((s.resources.steel ?? 0) + res.result.yield.steel));
+  s.resources.component = Math.max(
+    0,
+    Math.floor((s.resources.component ?? 0) + res.result.yield.component)
+  );
+  addLiveCrossDlcPlasteel(s, res.result.yield.plasteel);
+
+  core = res.state;
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.result.summary, 175);
+
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'cross-dlc-war-marshal',
+    actorName: 'Cross-DLC War Marshal AI',
+    aiCategory: 'economy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Boss Salvaged: ${spec.label}`,
+    headline,
+    plan: `w68-boss-salvage-${targetWreck.id}-d${day}`,
+    situation: `Paid ${res.result.toolingSilverSpent} silver machining fee to strip ${spec.label} wreckage.`,
+    decision: 'Credit recovered steel, precision components, and plasteel directly to colony stores',
+    outcome: res.result.arbitrageAudit?.summary ?? headline,
+    actorPawn: crafterPawn,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    wreckageId: res.result.wreckageId,
+    bossId: res.result.bossId,
+    silverDeducted: res.result.toolingSilverSpent,
+    steelCredited: res.result.yield.steel,
+    componentsCredited: res.result.yield.component,
+    plasteelCredited: res.result.yield.plasteel,
+    yield: { ...res.result.yield },
+    arbitrageAudit: res.result.arbitrageAudit,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Resolves an active Norland Court x Royalty x Ideology Schism crisis via one of 3 paid paths:
+ * - `moral_inquisition` (80 silver, 1 honor, requires Moral Guide)
+ * - `throne_edict` (120 silver, 2 honor, requires titled Imperial noble)
+ * - `honor_duel` (60 silver, 1 honor, real live champion wound/downed risk)
+ * Strict atomic rollback on any silver, honor, or prerequisite shortfall!
+ */
+export function resolveLiveCourtSchismCrisis(
+  s: GameState,
+  opts: LiveResolveCourtSchismOptions
+): LiveResolveCourtSchismResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+  const spec = SCHISM_RESOLUTION_CATALOG[opts.resolution];
+
+  const fail = (reason: string, summary: string, issuerId: string | null = null): LiveResolveCourtSchismResult => ({
+    ok: false,
+    reason,
+    rolledBack: true,
+    resolution: opts.resolution,
+    resolutionLabel: spec ? spec.label : 'Court Resolution',
+    crisisCleared: false,
+    issuerColonistId: issuerId,
+    silverDeducted: 0,
+    honorDeducted: 0,
+    certaintyAfterPct: 0,
+    edictCalmDaysGranted: 0,
+    majestyBonusGranted: 0,
+    duelOutcome: null,
+    championDamageTaken: 0,
+    championDowned: false,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Court schism resolutions unlock on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (currently Day ${day}).`
+    );
+  }
+  if (!spec) {
+    return fail('invalid_resolution', 'Unknown court schism resolution path requested.');
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  let core =
+    decoded?.state ?? createCrossDlcSynergyState({ seed: deriveCrossDlcSynergySeed(s), day });
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+
+  // Auto-detect live court schism from Norland Court + Royalty + Ideology if not yet opened
+  if (!core.activeSchism) {
+    const courtIn = opts.courtInputOverride ?? buildLiveCourtSynergyInput(s, core.courtEdictCalmDaysRemaining);
+    const reg = registerCourtSchismCrisis(core, courtIn);
+    core = reg.state;
+  }
+  if (!core.activeSchism) {
+    return fail('no_active_schism', 'No active Succession Intrigue or Heretic Schism crisis requires resolution.');
+  }
+
+  const ideoDecoded = decodeCompactIdeologyPreceptsFromSave(aug.livingExpansion?.ideologyPrecepts);
+  const royaltyDecoded = decodeCompactRoyaltyPsycastsFromSave(aug.livingExpansion?.royaltyPsycasts);
+  const livingAdults = getLivingAdultColonists(s);
+
+  const hasMoralGuide = Boolean(
+    ideoDecoded?.state.moralGuideId &&
+      livingAdults.some((p) => p.id === ideoDecoded.state.moralGuideId)
+  );
+  if (opts.resolution === 'moral_inquisition' && !hasMoralGuide) {
+    return fail(
+      'no_moral_guide',
+      'Moral Inquisition requires a living appointed Moral Guide; rolled back atomically.'
+    );
+  }
+
+  const royaltyCore: RimworldRoyaltyPsycastsState | null = royaltyDecoded
+    ? {
+        ...royaltyDecoded.state,
+        colonists: royaltyDecoded.state.colonists.map((c) => ({ ...c })),
+      }
+    : null;
+
+  let issuerNoble: RoyaltyColonistRecord | null = null;
+  if (royaltyCore && royaltyCore.colonists.length > 0) {
+    if (opts.issuerColonistId) {
+      issuerNoble = royaltyCore.colonists.find((c) => c.id === opts.issuerColonistId) ?? null;
+    } else {
+      const sorted = [...royaltyCore.colonists].sort(
+        (a, b) =>
+          (opts.resolution === 'throne_edict'
+            ? getRankIndex(b.title) - getRankIndex(a.title)
+            : 0) ||
+          b.honor - a.honor ||
+          getRankIndex(b.title) - getRankIndex(a.title) ||
+          a.id.localeCompare(b.id)
+      );
+      issuerNoble =
+        sorted.find(
+          (n) =>
+            n.honor >= spec.honorCost &&
+            (opts.resolution !== 'throne_edict' || n.title !== 'none')
+        ) ?? sorted[0];
+    }
+  }
+
+  const issuerRank: CrossDlcRoyaltyRank = (issuerNoble?.title ?? 'none') as CrossDlcRoyaltyRank;
+  if (opts.resolution === 'throne_edict' && issuerRank === 'none') {
+    return fail(
+      'no_imperial_noble',
+      'Imperial Throne Edict requires a titled Imperial noble; rolled back atomically.',
+      issuerNoble?.id ?? null
+    );
+  }
+
+  const prevSilver = Number.isFinite(s.resources.silver) ? s.resources.silver : 0;
+  const availableHonor = Math.max(0, Math.floor(issuerNoble?.honor ?? 0));
+  if (Math.floor(prevSilver) < spec.silverCost || availableHonor < spec.honorCost) {
+    return fail(
+      'insufficient_resources',
+      `${spec.label} requires ${spec.silverCost} silver and ${spec.honorCost} Imperial honor (available: ${Math.floor(prevSilver)} silver, ${availableHonor} honor); rolled back atomically.`,
+      issuerNoble?.id ?? null
+    );
+  }
+
+  // Champion selection & synergy combat power for Honor Duel
+  const awakeAdults = livingAdults.filter((p) => !p.downed);
+  const championPawn =
+    (opts.championId ? awakeAdults.find((p) => p.id === opts.championId) : undefined) ??
+    [...awakeAdults].sort(
+      (a, b) =>
+        (b.skills?.melee ?? 0) +
+          (b.skills?.shooting ?? 0) -
+          ((a.skills?.melee ?? 0) + (a.skills?.shooting ?? 0)) ||
+        a.id.localeCompare(b.id)
+    )[0] ??
+    null;
+
+  let championCombatPower = 115;
+  if (championPawn) {
+    const bioDecoded = decodeCompactBiotechXenoFromSave(aug.livingExpansion?.biotechXeno);
+    const input = mapLivePawnToBossAssaultInput(s, championPawn, bioDecoded?.state ?? null, royaltyCore);
+    const syn = evaluateColonistCrossDlcCombatSynergy(input);
+    championCombatPower = Math.round(
+      (75 + (championPawn.skills?.melee ?? 6) * 4 + (championPawn.skills?.shooting ?? 6) * 2) *
+        syn.damageMult
+    );
+  }
+
+  const instigatorId = core.activeSchism.instigatorId;
+  const fundedCore: CrossDlcSynergyState = {
+    ...core,
+    resources: {
+      ...core.resources,
+      silver: spec.silverCost,
+      honor: spec.honorCost,
+    },
+  };
+
+  const res = resolveCourtSchismCrisis(fundedCore, {
+    resolution: opts.resolution,
+    hasMoralGuide,
+    issuerRank,
+    championId: championPawn?.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+    championName: championPawn ? toPlainWave68English(championPawn.name, 20) : 'Colony Champion',
+    championCombatPower,
+    schemerCombatPower: opts.schemerCombatPower,
+  });
+
+  if (!res.result.ok) {
+    s.resources.silver = prevSilver;
+    return fail('resolution_rejected', res.result.summary, issuerNoble?.id ?? null);
+  }
+
+  // Commit REAL silver & Imperial Honor deductions atomically!
+  s.resources.silver = Math.max(0, prevSilver - res.result.silverSpent);
+  if (issuerNoble && royaltyCore && res.result.honorSpent > 0) {
+    issuerNoble.honor = Math.max(0, issuerNoble.honor - res.result.honorSpent);
+    issuerNoble.lifetimeHonorSpent += res.result.honorSpent;
+    persistLiveRoyaltyPsycasts(s, royaltyCore, { lastEvalDay: royaltyDecoded!.lastEvalDay });
+  }
+
+  // Apply REAL Honor Duel wound / downed risk onto live champion pawn!
+  if (opts.resolution === 'honor_duel' && championPawn && res.result.championDamageTaken > 0) {
+    const nextHp = Math.max(1, Math.round(championPawn.hp - res.result.championDamageTaken));
+    championPawn.hp = nextHp;
+    championPawn.bleeding = Math.max(
+      Number.isFinite(championPawn.bleeding) ? championPawn.bleeding : 0,
+      res.result.championDowned ? 0.35 : 0.14
+    );
+    if (res.result.championDowned || nextHp <= 20) {
+      championPawn.downed = true;
+    }
+  }
+
+  // Apply Moral Inquisition certainty recovery onto live ideologyPrecepts record
+  if (opts.resolution === 'moral_inquisition' && res.result.crisisCleared && ideoDecoded) {
+    const nextCols = ideoDecoded.state.colonists.map((c) =>
+      c.id === instigatorId ? { ...c, certaintyPct: res.result.certaintyAfterPct } : c
+    );
+    persistLiveIdeologyPrecepts(
+      s,
+      { ...ideoDecoded.state, colonists: nextCols },
+      { lastEvalDay: ideoDecoded.lastEvalDay }
+    );
+  }
+
+  core = res.state;
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.result.summary, 175);
+
+  addAlert(
+    s,
+    `Court Resolution: ${spec.label}`,
+    headline,
+    res.result.crisisCleared ? 'good' : 'danger'
+  );
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'cross-dlc-war-marshal',
+    actorName: 'Cross-DLC War Marshal AI',
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Court Resolution: ${spec.label}`,
+    headline,
+    plan: `w68-schism-${opts.resolution}-d${day}-${core.counters.schismsResolved}`,
+    situation: `Expended ${res.result.silverSpent} silver and ${res.result.honorSpent} Imperial honor on ${spec.label}.`,
+    decision: res.result.crisisCleared
+      ? 'Restore noble court order and record imperial stability mandate'
+      : 'Tend the wounded champion and prepare a decisive imperial countermeasure',
+    outcome: getCrossDlcSynergyDigest(core).courtSummary,
+    actorPawn: championPawn,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    resolution: res.result.resolution,
+    resolutionLabel: res.result.resolutionLabel,
+    crisisCleared: res.result.crisisCleared,
+    issuerColonistId: issuerNoble?.id ?? null,
+    silverDeducted: res.result.silverSpent,
+    honorDeducted: res.result.honorSpent,
+    certaintyAfterPct: res.result.certaintyAfterPct,
+    edictCalmDaysGranted: res.result.edictCalmDaysGranted,
+    majestyBonusGranted: res.result.majestyBonusGranted,
+    duelOutcome: res.result.duelOutcome,
+    championDamageTaken: res.result.championDamageTaken,
+    championDowned: res.result.championDowned,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Performs the paid 4-day Psychic Ward Consecration ritual (Day 10+):
+ * requires an active Moral Guide, >= 1 Enshrined Sacred Relic in `ideologyPrecepts`,
+ * 75 `silver`, and 12 `bioferrite` (strict atomic rollback on shortfall). Calms Void Dread
+ * and syncs `rw_psychic_ward` onto live adult colonists!
+ */
+export function performLivePsychicWardConsecration(
+  s: GameState,
+  opts: LivePerformPsychicWardOptions = {}
+): LivePerformPsychicWardResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const fail = (
+    reason: string,
+    summary: string,
+    guideId = '',
+    guideName = 'Moral Guide'
+  ): LivePerformPsychicWardResult => ({
+    ok: false,
+    reason,
+    rolledBack: true,
+    moralGuideId: guideId,
+    moralGuideName: guideName,
+    silverDeducted: 0,
+    bioferriteDeducted: 0,
+    durationDays: 0,
+    containmentStabilityBonusPct: 0,
+    voidDreadCalmed: false,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Psychic Ward Consecration unlocks on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (currently Day ${day}).`
+    );
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  let core =
+    decoded?.state ?? createCrossDlcSynergyState({ seed: deriveCrossDlcSynergySeed(s), day });
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+
+  const ideoDecoded = decodeCompactIdeologyPreceptsFromSave(aug.livingExpansion?.ideologyPrecepts);
+  const livingAdults = getLivingAdultColonists(s);
+  const guideId = (opts.moralGuideId ?? ideoDecoded?.state.moralGuideId ?? '').slice(
+    0,
+    CROSS_DLC_MAX_ID_LENGTH
+  );
+  const guidePawn = guideId ? livingAdults.find((p) => p.id === guideId) ?? null : null;
+  const hasMoralGuide = Boolean(
+    guideId &&
+      ideoDecoded?.state.moralGuideId &&
+      ideoDecoded.state.moralGuideId === guideId &&
+      guidePawn
+  );
+  const guideName = guidePawn
+    ? toPlainWave68English(guidePawn.name, 20)
+    : 'Moral Guide';
+  const enshrinedRelicCount = ideoDecoded
+    ? getEnshrinedRelicBonuses(ideoDecoded.state).enshrinedCount
+    : 0;
+
+  const prevSilver = Number.isFinite(s.resources.silver) ? s.resources.silver : 0;
+  const prevBioferrite = readLiveCrossDlcBioferrite(s);
+  const voidIn = buildLiveVoidResonanceInput(s);
+
+  const fundedCore: CrossDlcSynergyState = {
+    ...core,
+    resources: {
+      ...core.resources,
+      silver: Math.max(0, Math.floor(prevSilver)),
+      bioferrite: prevBioferrite,
+    },
+  };
+
+  const res = performPsychicWardConsecration(fundedCore, {
+    hasMoralGuide,
+    moralGuideId: guideId || 'guide-none',
+    moralGuideName: guideName,
+    enshrinedRelicCount,
+    monolithLevel: voidIn.monolithLevel,
+  });
+
+  if (!res.result.ok) {
+    s.resources.silver = prevSilver;
+    setLiveCrossDlcBioferrite(s, prevBioferrite);
+    return fail('ward_rejected', res.result.summary, guideId, guideName);
+  }
+
+  // Commit REAL silver (75) and bioferrite (12) deductions atomically!
+  s.resources.silver = Math.max(0, prevSilver - res.result.silverSpent);
+  setLiveCrossDlcBioferrite(s, Math.max(0, prevBioferrite - res.result.bioferriteSpent));
+
+  core = res.state;
+  const voidRes = evaluateVoidPsychicResonance({
+    ...voidIn,
+    wardConsecratedDaysRemaining: core.voidWard.activeDaysRemaining,
+    wardContainmentBonusPct: core.voidWard.containmentStabilityBonusPct,
+  });
+  syncCrossDlcVoidAndBossThoughts(s, core, voidRes, day);
+
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.result.summary, 175);
+
+  addAlert(s, 'Psychic Ward Consecrated', headline, 'good');
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'cross-dlc-war-marshal',
+    actorName: 'Cross-DLC War Marshal AI',
+    aiCategory: 'faith',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: 'Psychic Ward Consecrated',
+    headline,
+    plan: `w68-psychic-ward-d${day}-${core.counters.wardsConsecrated}`,
+    situation: `${guideName} consecrated a 4-day Psychic Ward using ${VOID_WARD_SILVER_COST} silver and ${VOID_WARD_BIOFERRITE_COST} bioferrite.`,
+    decision: `Calm colony Void Dread and fortify anomaly containment (+${res.result.containmentStabilityBonusPct}%) for ${VOID_WARD_DURATION_DAYS} days`,
+    outcome: getCrossDlcSynergyDigest(core).voidWardSummary,
+    actorPawn: guidePawn,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    moralGuideId: res.result.moralGuideId,
+    moralGuideName: res.result.moralGuideName,
+    silverDeducted: res.result.silverSpent,
+    bioferriteDeducted: res.result.bioferriteSpent,
+    durationDays: res.result.durationDays,
+    containmentStabilityBonusPct: res.result.containmentStabilityBonusPct,
+    voidDreadCalmed: res.result.voidDreadCalmed,
+    summary: headline,
+    saveBytes,
+  };
+}
+
+/**
+ * Daily deterministic live stepper for Wave 68 Cross-DLC Synergy & 3 Unnerfed Mechanoid Bosses.
+ * - Strictly untouched on Days 1-9 (0 bytes written, 0 state mutations).
+ * - Respects Suite 61 `s.care.active` silence and O(1) integer-day cursor (`30Hz === 60Hz`).
+ * - Syncs Void Monolith x Ideology Resonance thoughts (`rw_void_dread`, `rw_void_fascination`,
+ *   `rw_psychic_ward`) and Apocriton Psychic Hate (`rw_boss_psychic_hate`) onto live adult pawns.
+ */
+export function stepLiveCrossDlcSynergyDaily(
+  s: GameState,
+  opts?: LiveStepCrossDlcSynergyDailyOptions
+): LiveCrossDlcSynergyDailyStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.crossDlcSynergy;
+
+  // 1. Strict Day 1-9 zero-touch isolation
+  if (day < LIVE_CROSS_DLC_SYNERGY_START_DAY && !persisted) {
+    return null;
+  }
+
+  // 2. Suite 61 active care silence guard
+  if (s.care?.active) {
+    return null;
+  }
+
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+
+  // 3. O(1) per-day idempotency guard for exact 30Hz === 60Hz parity
+  if (decoded && day <= decoded.lastEvalDay && !opts?.forceStep) {
+    return null;
+  }
+
+  const initializedNow = !decoded;
+  let core =
+    decoded?.state ??
+    createCrossDlcSynergyState({
+      seed: deriveCrossDlcSynergySeed(s),
+      day: Math.max(1, day - 1),
+    });
+  if (core.day < day - 1) {
+    core = { ...core, day: Math.max(1, day - 1) };
+  }
+
+  const courtInput =
+    opts?.courtInputOverride ?? buildLiveCourtSynergyInput(s, core.courtEdictCalmDaysRemaining);
+  const voidInput = opts?.voidInputOverride ?? buildLiveVoidResonanceInput(s);
+
+  const stepRes = stepCrossDlcSynergyDaily(core, {
+    days: 1,
+    courtInput,
+    voidInput,
+  });
+  core = stepRes.state;
+  const rep = stepRes.report;
+  const voidResonance =
+    rep.voidResonance ??
+    evaluateVoidPsychicResonance({
+      ...voidInput,
+      wardConsecratedDaysRemaining: core.voidWard.activeDaysRemaining,
+      wardContainmentBonusPct: core.voidWard.containmentStabilityBonusPct,
+    });
+
+  // Sync Void Monolith x Ideology Resonance thoughts & Apocriton Psychic Hate onto live adult colonists
+  let colonistsSynced = 0;
+  const shouldSyncThoughts =
+    voidInput.monolithLevel > 0 ||
+    core.voidWard.activeDaysRemaining > 0 ||
+    rep.voidWardExpired ||
+    Boolean(core.activeBoss?.alive);
+  if (shouldSyncThoughts) {
+    colonistsSynced = syncCrossDlcVoidAndBossThoughts(s, core, voidResonance, day);
+  }
+
+  if (rep.schismOpened && core.activeSchism) {
+    const headline = toPlainWave68English(
+      `Court crisis erupted around ${core.activeSchism.instigatorName} (${core.activeSchism.coupProgressPct}% coup momentum).`,
+      170
+    );
+    addAlert(s, 'Noble Court Schism Crisis', headline, 'danger');
+    recordWave68ThoughtAndChronicle(s, {
+      day,
+      actorId: 'cross-dlc-war-marshal',
+      actorName: 'Cross-DLC War Marshal AI',
+      aiCategory: 'diplomacy',
+      emitChronicle: true,
+      newsCategory: 'house',
+      title: 'Noble Court Schism Crisis',
+      headline,
+      plan: `w68-schism-open-d${day}-${core.counters.schismsTriggered}`,
+      situation: `Low ideological certainty or Royal Discontent among court schemers ignited a schism.`,
+      decision: 'Resolve via paid Moral Inquisition, Imperial Throne Edict, or Sanctioned Honor Duel',
+      outcome: getCrossDlcSynergyDigest(core).courtSummary,
+    });
+  } else if (rep.warUrchinsSpawnedDaily > 0) {
+    const headline = toPlainWave68English(
+      `Warqueen Siege Carrier deployed ${rep.warUrchinsSpawnedDaily} War Urchins on Day ${day}.`,
+      170
+    );
+    addAlert(s, 'Warqueen Urchin Swarm', headline, 'warn');
+    recordWave68ThoughtAndChronicle(s, {
+      day,
+      actorId: 'cross-dlc-war-marshal',
+      actorName: 'Cross-DLC War Marshal AI',
+      aiCategory: 'defense',
+      emitChronicle: true,
+      newsCategory: 'ring',
+      title: 'Warqueen Urchin Swarm',
+      headline,
+      plan: `w68-warqueen-swarm-d${day}-${rep.warUrchinsSpawnedDaily}`,
+      situation: `Unsuppressed Warqueen Siege Carrier fabricated fresh War Urchin escorts.`,
+      decision: 'Suppress the Warqueen with EMP or focus heavy fire on its carrier core',
+      outcome: getCrossDlcSynergyDigest(core).bossSummary,
+    });
+  } else if (rep.voidWardExpired) {
+    const headline = toPlainWave68English(
+      `Psychic Ward Consecration faded on Day ${day}; Void Monolith pressure resumed.`,
+      170
+    );
+    recordWave68ThoughtAndChronicle(s, {
+      day,
+      actorId: 'cross-dlc-war-marshal',
+      actorName: 'Cross-DLC War Marshal AI',
+      aiCategory: 'faith',
+      emitChronicle: true,
+      newsCategory: 'house',
+      title: 'Psychic Ward Expired',
+      headline,
+      plan: `w68-void-ward-expire-d${day}`,
+      situation: `The 4-day Psychic Ward Consecration ended after ${VOID_WARD_COOLDOWN_DAYS} days.`,
+      decision: 'Monitor Void Dread mood and renew consecration if containment pressure rises',
+      outcome: voidResonance.summary,
+    });
+  }
+
+  const saved = persistLiveCrossDlcSynergy(s, core, { lastEvalDay: day });
+  const saveBytes = getLivingExpansionByteLength(saved);
+
+  return {
+    day,
+    initializedNow,
+    bossTickEvents: [...rep.bossTickEvents],
+    warUrchinsSpawnedDaily: rep.warUrchinsSpawnedDaily,
+    psychicHateMoodPenalty: rep.psychicHateMoodPenalty,
+    schismOpened: rep.schismOpened,
+    schismCoupProgressPct: rep.schismCoupProgressPct,
+    voidWardExpired: rep.voidWardExpired,
+    voidResonance,
+    colonistsSynced,
+    saveBytes,
+  };
+}
+
+/**
+ * Pure zero-mutation read-only snapshot for Wave 68 Cross-DLC Synergy & 3 Unnerfed Mechanoid Bosses.
+ * Safe on Days 1-9 and sparse/malformed saves without mutating `state`.
+ */
+export function getLiveCrossDlcSynergySnapshot(s: GameState): LiveCrossDlcSynergySnapshot {
+  const day = Math.max(1, Math.floor(s?.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug?.livingExpansion?.crossDlcSynergy;
+  const decoded = decodeCompactCrossDlcSynergyFromSave(persisted, deriveCrossDlcSynergySeed(s));
+  const initialized = Boolean(decoded);
+
+  const core =
+    decoded?.state ??
+    createCrossDlcSynergyState({ seed: deriveCrossDlcSynergySeed(s), day });
+  const courtEvaluation = evaluateCourtRoyaltyIdeologySynergy(
+    buildLiveCourtSynergyInput(s, core.courtEdictCalmDaysRemaining)
+  );
+  const voidResonance = evaluateVoidPsychicResonance({
+    ...buildLiveVoidResonanceInput(s),
+    wardConsecratedDaysRemaining: core.voidWard.activeDaysRemaining,
+    wardContainmentBonusPct: core.voidWard.containmentStabilityBonusPct,
+  });
+  const digest = getCrossDlcSynergyDigest(core);
+  const saveBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const headline = !initialized
+    ? day < LIVE_CROSS_DLC_SYNERGY_START_DAY
+      ? `Cross-DLC Synergy and endgame mechanoid boss chains unlock on Day ${LIVE_CROSS_DLC_SYNERGY_START_DAY} (Day ${day}).`
+      : `Cross-DLC Synergy war room online on Day ${day}.`
+    : digest.headline;
+
+  return {
+    initialized,
+    unlocked: initialized || day >= LIVE_CROSS_DLC_SYNERGY_START_DAY,
+    unlockDay: LIVE_CROSS_DLC_SYNERGY_START_DAY,
+    day,
+    headline: toPlainWave68English(headline, 168),
+    activeBoss: core.activeBoss
+      ? {
+          ...core.activeBoss,
+          escorts: core.activeBoss.escorts.map((e) => ({ ...e })),
+        }
+      : null,
+    bossWreckages: core.bossWreckages.map((w) => ({ ...w })),
+    chips: { ...core.chips },
+    unlocks: { ...core.unlocks },
+    activeSchism: core.activeSchism ? { ...core.activeSchism } : null,
+    courtEdictCalmDaysRemaining: core.courtEdictCalmDaysRemaining,
+    voidWard: { ...core.voidWard },
+    courtEvaluation,
+    voidResonance,
+    counters: { ...core.counters },
+    digest,
+    saveBytes,
+  };
+}
+
+// ── WAVE 68 PART B: LIVE FREE-THINKING INDIVIDUAL SIM MINDS ──────────────────
+
+function deriveLiveColonySimEra(s: GameState, day: number): SimColonyEra {
+  const aug = s as BridgeAugmentedState;
+  const idx = getColonyIndex(s);
+  if (
+    Boolean(s.research?.unlocked?.starship) ||
+    Boolean(aug.livingExpansion?.activeExoplanet) ||
+    day >= 45
+  ) {
+    return 'cosmic';
+  }
+  if (
+    (idx.structureCounts.xeno_lab ?? 0) > 0 ||
+    Boolean(aug.livingExpansion?.biotechXeno && (aug.livingExpansion.biotechXeno.co?.length ?? 0) > 0) ||
+    day >= 25
+  ) {
+    return 'bionic';
+  }
+  if (Boolean(s.research?.unlocked?.electricity) || Boolean(s.research?.unlocked?.metallurgy) || day >= 16) {
+    return 'industrial';
+  }
+  return 'frontier';
+}
+
+function buildLiveSimColonistProfile(
+  s: GameState,
+  pawn: Pawn,
+  opts?: {
+    preferredGoalId?: SimLifeGoalId;
+    progressDelta?: number;
+    idleDaysDelta?: number;
+    goalActionPerformed?: boolean;
+  }
+): SimColonistProfileInput {
+  const aug = s as BridgeAugmentedState;
+  const ideoDecoded = decodeCompactIdeologyPreceptsFromSave(aug.livingExpansion?.ideologyPrecepts);
+  const royaltyDecoded = decodeCompactRoyaltyPsycastsFromSave(aug.livingExpansion?.royaltyPsycasts);
+  const bioDecoded = decodeCompactBiotechXenoFromSave(aug.livingExpansion?.biotechXeno);
+  const dynasty = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+
+  const ideologyMemes = ideoDecoded ? [...ideoDecoded.state.creed.memes] : [];
+  const nobleRec = royaltyDecoded?.state.colonists.find((c) => c.id === pawn.id);
+  const nobleTitle = nobleRec?.title && nobleRec.title !== 'none' ? nobleRec.title : 'untracked';
+  const bioRec = bioDecoded?.state.colonists.find((c) => c.id === pawn.id);
+  const isMechanitor = Boolean(bioRec?.isMechanitor);
+  const implants = getPawnImplants(pawn);
+  const hasBionic =
+    Boolean(pawn.hasBionic) ||
+    Object.values(implants).some((tier) => tier !== 'natural' && tier !== 'missing');
+
+  let combatRole: SimCombatRole = 'civilian';
+  if (pawn.roles?.doctor && (pawn.skills?.medical ?? 0) >= 8) {
+    combatRole = 'medic';
+  } else if ((pawn.skills?.melee ?? 0) >= 10 && (pawn.skills?.melee ?? 0) >= (pawn.skills?.shooting ?? 0)) {
+    combatRole = 'vanguard';
+  } else if ((pawn.skills?.shooting ?? 0) >= 9) {
+    combatRole = 'ranger';
+  } else if (pawn.hasArmor) {
+    combatRole = 'support';
+  }
+
+  const relations: Record<string, number> = {};
+  let married = false;
+  const relMap = s.relationships?.[pawn.id];
+  if (relMap && typeof relMap === 'object') {
+    for (const [otherId, edge] of Object.entries(relMap)) {
+      if (!edge || typeof edge.opinion !== 'number') continue;
+      relations[otherId.slice(0, SIM_MINDS_MAX_COLONIST_ID_LEN)] = Math.round(edge.opinion);
+      if (edge.status === 'spouse') married = true;
+    }
+  }
+  if (!married && dynasty && Array.isArray(dynasty.m)) {
+    married = dynasty.m.some((m) => m.a === pawn.id || m.b === pawn.id);
+  }
+  const childrenCount =
+    dynasty && Array.isArray(dynasty.c)
+      ? dynasty.c.filter((c) => c.pa === pawn.name || c.pb === pawn.name).length
+      : 0;
+
+  const social = getLivePawnSocialSkill(pawn);
+  const construction = Math.max(0, Math.floor(pawn.skills?.construction ?? 0));
+  const intellectual = Math.max(0, Math.floor(pawn.skills?.intellectual ?? 0));
+
+  return {
+    id: pawn.id.slice(0, SIM_MINDS_MAX_COLONIST_ID_LEN),
+    name: toPlainWave68English(pawn.name, 20),
+    trait: pawn.trait,
+    secretTraitId: pawn.secretTrait?.id,
+    skills: {
+      shooting: Math.max(0, Math.floor(pawn.skills?.shooting ?? 0)),
+      melee: Math.max(0, Math.floor(pawn.skills?.melee ?? 0)),
+      construction,
+      mining: Math.max(0, Math.floor(pawn.skills?.mining ?? 0)),
+      growing: Math.max(0, Math.floor(pawn.skills?.growing ?? 0)),
+      cooking: Math.max(0, Math.floor(pawn.skills?.cooking ?? 0)),
+      medical: Math.max(0, Math.floor(pawn.skills?.medical ?? 0)),
+      intellectual,
+      crafting: Math.max(construction, Math.floor((construction + intellectual) * 0.5)),
+      social,
+      artistic: Math.floor((social + construction) * 0.5),
+    },
+    roles: {
+      builder: Boolean(pawn.roles?.builder),
+      miner: Boolean(pawn.roles?.miner),
+      grower: Boolean(pawn.roles?.grower),
+      cook: Boolean(pawn.roles?.cook),
+      doctor: Boolean(pawn.roles?.doctor),
+      hauler: Boolean(pawn.roles?.hauler),
+      researcher: Boolean(pawn.roles?.researcher),
+    },
+    ideologyMemes,
+    nobleTitle,
+    isMayor: Boolean(pawn.isMayor),
+    isMechanitor,
+    hasBionic,
+    combatRole,
+    married,
+    childrenCount,
+    hasStarshipExp: Boolean(s.research?.unlocked?.starship || aug.livingExpansion?.activeExoplanet),
+    preferredGoalId: opts?.preferredGoalId,
+    progressDelta: opts?.progressDelta,
+    idleDaysDelta: opts?.idleDaysDelta,
+    goalActionPerformed: opts?.goalActionPerformed,
+    relations,
+  };
+}
+
+function syncSimAmbitionMoodThoughtsOntoPawns(
+  s: GameState,
+  core: Readonly<FreeThinkingSimMindsState>,
+  day: number
+): number {
+  const adults = getLivingAdultColonists(s);
+  const baseTime = quantizedBridgeTimeForDay(s, day);
+  let synced = 0;
+
+  for (const pawn of adults) {
+    const mind = core.minds.find((m) => m.id === pawn.id);
+    if (!mind) {
+      removeLiveThoughtById(pawn, 'rw_sim_ambition');
+      continue;
+    }
+    const goalSpec = SIM_LIFE_GOAL_CATALOG[mind.lifeGoalId];
+    const mods = evaluateColonistAmbitionModifiers(mind);
+    const moodDelta = Math.max(-10, Math.min(10, Math.round(mind.totalMoodModifier)));
+    if (moodDelta !== 0) {
+      upsertLiveMedMoodThought(
+        pawn,
+        'rw_sim_ambition',
+        toPlainWave68English(`${goalSpec.label}: ${mods.statusLabel}`, 56),
+        moodDelta,
+        SECONDS_PER_DAY * 2,
+        baseTime
+      );
+    } else {
+      removeLiveThoughtById(pawn, 'rw_sim_ambition');
+    }
+    synced += 1;
+  }
+
+  return synced;
+}
+
+function readLiveSimColonyTreasury(s: GameState): SimColonyTreasury {
+  const forecast = computeColonyForecast(s);
+  const foodDays = Number.isFinite(forecast.consumptionRate.daysOfFoodLeft)
+    ? Math.max(0, Math.round(forecast.consumptionRate.daysOfFoodLeft * 10) / 10)
+    : 10;
+  return {
+    silver: Math.max(0, Math.floor(Number.isFinite(s.resources.silver) ? s.resources.silver : 0)),
+    wood: Math.max(0, Math.floor(Number.isFinite(s.resources.wood) ? s.resources.wood : 0)),
+    steel: Math.max(0, Math.floor(Number.isFinite(s.resources.steel) ? s.resources.steel : 0)),
+    component: Math.max(0, Math.floor(Number.isFinite(s.resources.component) ? (s.resources.component ?? 0) : 0)),
+    foodDaysRemaining: foodDays,
+    meal: Math.max(0, Math.floor(Number.isFinite(s.resources.meal) ? s.resources.meal : 0)),
+  };
+}
+
+function isLivePawnActivelyPursuingAmbition(pawn: Pawn, goalId: SimLifeGoalId): boolean {
+  const jt = String(pawn.job?.type ?? 'idle').toLowerCase();
+  if (!jt || jt === 'idle' || jt === 'sleep' || jt === 'eat' || jt === 'wander') return false;
+  switch (goalId) {
+    case 'master_architect':
+      return jt.includes('build') || jt.includes('construct') || jt.includes('mine');
+    case 'grand_artisan':
+      return jt.includes('craft') || jt.includes('cook') || jt.includes('forge') || jt.includes('sew');
+    case 'imperial_diplomat':
+      return jt.includes('trade') || jt.includes('talk') || jt.includes('social') || jt.includes('recruit');
+    case 'biotech_pioneer':
+      return jt.includes('heal') || jt.includes('tend') || jt.includes('research') || jt.includes('doctor');
+    case 'void_scholar':
+      return jt.includes('research') || jt.includes('study');
+    case 'frontier_marshal':
+      return jt.includes('attack') || jt.includes('hunt') || jt.includes('patrol') || jt.includes('guard');
+    case 'dynasty_founder':
+      return jt.includes('farm') || jt.includes('grow') || jt.includes('harvest') || jt.includes('cook');
+    case 'star_voyager':
+      return jt.includes('research') || jt.includes('build') || jt.includes('explore');
+  }
+}
+
+function buildLiveSimContextMetrics(s: GameState, day: number, eraOverride?: SimColonyEra): {
+  era: SimColonyEra;
+  season: 'spring' | 'summer' | 'autumn' | 'winter';
+  foodDaysRemaining: number;
+  threatLevel: number;
+  colonyMoodAvg: number;
+  childrenCount: number;
+  population: number;
+  powerSurplusPct: number;
+  hasAlienArtifacts: boolean;
+  hasMechanitor: boolean;
+  survivalStress: number;
+} {
+  const aug = s as BridgeAugmentedState;
+  const treasury = readLiveSimColonyTreasury(s);
+  const adults = getLivingAdultColonists(s);
+  const colonyMoodAvg =
+    adults.length > 0
+      ? Math.round(
+          adults.reduce((sum, p) => sum + (Number.isFinite(p.mood) ? p.mood : 65), 0) / adults.length
+        )
+      : 68;
+  const activeBoss = decodeCompactCrossDlcSynergyFromSave(aug.livingExpansion?.crossDlcSynergy)?.state.activeBoss;
+  const threatLevel = s.defense ? 85 : activeBoss?.alive ? 80 : 20;
+  const dynasty = aug.livingExpansion?.dynastyInnov ?? aug.wave43DynastyInnov;
+  const childrenCount = dynasty && Array.isArray(dynasty.c) ? dynasty.c.length : 0;
+  const power = getColonyPower(s);
+  const powerSurplusPct =
+    power.demand > 0
+      ? Math.round(((power.generated - power.demand) / Math.max(100, power.demand)) * 100)
+      : power.generated > 0
+        ? 40
+        : 0;
+  const hasAlienArtifacts = Boolean(aug.livingExpansion?.alienAscension);
+  const bioDecoded = decodeCompactBiotechXenoFromSave(aug.livingExpansion?.biotechXeno);
+  const hasMechanitor = Boolean(bioDecoded?.state.colonists.some((c) => c.isMechanitor));
+  const foodDays = treasury.foodDaysRemaining ?? 10;
+  const survivalStress = Math.max(
+    0,
+    Math.min(
+      100,
+      (foodDays < 4 ? 70 : foodDays < 6 ? 35 : 0) +
+        (threatLevel >= 70 ? 55 : 0) +
+        (colonyMoodAvg < 45 ? 25 : 0)
+    )
+  );
+  const season: 'spring' | 'summer' | 'autumn' | 'winter' =
+    s.season === 'summer' || s.season === 'autumn' || s.season === 'winter' ? s.season : 'spring';
+
+  return {
+    era: eraOverride ?? deriveLiveColonySimEra(s, day),
+    season,
+    foodDaysRemaining: foodDays,
+    threatLevel,
+    colonyMoodAvg,
+    childrenCount,
+    population: Math.max(1, adults.length),
+    powerSurplusPct,
+    hasAlienArtifacts,
+    hasMechanitor,
+    survivalStress,
+  };
+}
+
+/**
+ * Syncs all live adult colonists (preserving full 32-char `uid('col')` IDs!) with persistent
+ * 8 Life Ambitions & 4 Civic Factions, and writes real fulfillment joy (`+2..+8`) vs restless
+ * drift (`-2..-6` after 6+ unmet days) directly into live colonist `rw_sim_ambition` mood thoughts.
+ */
+export function syncLiveSimLifeAmbitions(
+  s: GameState,
+  opts: LiveSyncSimLifeAmbitionsOptions = {}
+): LiveSyncSimLifeAmbitionsResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.freeSimMinds;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  if (day < LIVE_FREE_SIM_MINDS_START_DAY && !persisted) {
+    return {
+      ok: false,
+      reason: 'locked_early_days',
+      syncedCount: 0,
+      createdCount: 0,
+      evolvedCount: 0,
+      stageAdvancements: 0,
+      minds: [],
+      factions: [],
+      summary: `Free-thinking sim ambitions unlock on Day ${LIVE_FREE_SIM_MINDS_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactFreeSimMindsFromSave(persisted, deriveFreeSimMindsSeed(s));
+  let core =
+    decoded?.state ?? createFreeThinkingSimMindsState({ seed: deriveFreeSimMindsSeed(s), day });
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+
+  let adults = getLivingAdultColonists(s);
+  if (Array.isArray(opts.colonistIds) && opts.colonistIds.length > 0) {
+    adults = adults.filter((p) => opts.colonistIds!.includes(p.id));
+  }
+  if (adults.length === 0) {
+    return {
+      ok: false,
+      reason: 'no_adult_colonists',
+      syncedCount: 0,
+      createdCount: 0,
+      evolvedCount: 0,
+      stageAdvancements: 0,
+      minds: core.minds.map((m) => ({ ...m })),
+      factions: getCivicFactionBreakdown(core),
+      summary: 'No living adult colonists were found to sync life ambitions.',
+      saveBytes: existingBytes,
+    };
+  }
+
+  const goalActionSet = new Set(opts.goalActionColonistIds ?? []);
+  let createdCount = 0;
+  let evolvedCount = 0;
+  let stageAdvancements = 0;
+
+  for (const pawn of adults) {
+    const profile = buildLiveSimColonistProfile(s, pawn, {
+      preferredGoalId: opts.preferredGoalsByColonistId?.[pawn.id],
+      progressDelta: opts.progressDeltasByColonistId?.[pawn.id],
+      idleDaysDelta: opts.idleDaysDeltasByColonistId?.[pawn.id],
+      goalActionPerformed: goalActionSet.has(pawn.id),
+    });
+    const res = assignOrEvolveColonistLifeGoal(core, profile);
+    core = res.state;
+    if (res.created) createdCount += 1;
+    if (res.evolved) evolvedCount += 1;
+    if (res.stageChanged && !res.created) stageAdvancements += 1;
+  }
+
+  syncSimAmbitionMoodThoughtsOntoPawns(s, core, day);
+  const saved = persistLiveFreeSimMinds(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const digest = getFreeThinkingSimMindsDigest(core);
+  const summary = toPlainWave68English(
+    `Synced ${adults.length} adult colonists (${createdCount} new ambitions, ${evolvedCount} updated, ${stageAdvancements} stage advancements).`,
+    170
+  );
+
+  if (createdCount > 0 || stageAdvancements > 0) {
+    recordWave68ThoughtAndChronicle(s, {
+      day,
+      actorId: 'sim-minds-council-envoy',
+      actorName: 'Colony Sim Minds Council AI',
+      aiCategory: 'diplomacy',
+      emitChronicle: true,
+      newsCategory: 'house',
+      title: 'Colonist Life Ambitions Synced',
+      headline: summary,
+      plan: `w68-sim-sync-d${day}-${core.minds.length}-${stageAdvancements}`,
+      situation: digest.factionSummary,
+      decision: 'Track individual career arcs and civic faction morale across colony council sessions',
+      outcome: digest.ambitionSummary,
+      actorPawn: adults[0] ?? null,
+    });
+  }
+
+  return {
+    ok: true,
+    syncedCount: adults.length,
+    createdCount,
+    evolvedCount,
+    stageAdvancements,
+    minds: core.minds.map((m) => ({ ...m })),
+    factions: getCivicFactionBreakdown(core),
+    summary,
+    saveBytes,
+  };
+}
+
+/**
+ * Generates an era-aware autonomous colony proposal pitched by a free-thinking colonist (Day 10+),
+ * feeding their plain-English pitch into `aiThoughtStream` with a 2-way `report` + `approval` pair.
+ */
+export function generateLiveAutonomousSimProposal(
+  s: GameState,
+  opts: LiveGenerateSimProposalOptions = {}
+): LiveGenerateSimProposalResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.freeSimMinds;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+  const metrics = buildLiveSimContextMetrics(s, day, opts.eraOverride);
+
+  if (day < LIVE_FREE_SIM_MINDS_START_DAY && !persisted) {
+    return {
+      ok: false,
+      reason: 'locked_early_days',
+      created: false,
+      proposal: null,
+      era: metrics.era,
+      eraLabel: SIM_COLONY_ERA_LABELS[metrics.era],
+      summary: `Autonomous sim council proposals unlock on Day ${LIVE_FREE_SIM_MINDS_START_DAY} (currently Day ${day}).`,
+      saveBytes: 0,
+    };
+  }
+
+  const decoded = decodeCompactFreeSimMindsFromSave(persisted, deriveFreeSimMindsSeed(s));
+  let core =
+    decoded?.state ?? createFreeThinkingSimMindsState({ seed: deriveFreeSimMindsSeed(s), day });
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded?.lastEvalDay ?? 0;
+
+  // Ensure live adult colonists are tracked before generating a proposal
+  if (core.minds.length === 0) {
+    for (const pawn of getLivingAdultColonists(s)) {
+      core = assignOrEvolveColonistLifeGoal(core, buildLiveSimColonistProfile(s, pawn)).state;
+    }
+  }
+
+  const treasury = readLiveSimColonyTreasury(s);
+  const res = generateAutonomousSimProposal(core, {
+    day,
+    era: metrics.era,
+    season: metrics.season,
+    foodDaysRemaining: metrics.foodDaysRemaining,
+    threatLevel: metrics.threatLevel,
+    colonyMoodAvg: metrics.colonyMoodAvg,
+    childrenCount: metrics.childrenCount,
+    population: metrics.population,
+    powerSurplusPct: metrics.powerSurplusPct,
+    hasAlienArtifacts: metrics.hasAlienArtifacts,
+    hasMechanitor: metrics.hasMechanitor,
+    proposerId: opts.proposerId,
+    preferredKind: opts.preferredKind,
+    treasury,
+  });
+
+  if (!res.created || !res.proposal) {
+    return {
+      ok: false,
+      reason: 'proposal_not_created',
+      created: false,
+      proposal: null,
+      era: metrics.era,
+      eraLabel: SIM_COLONY_ERA_LABELS[metrics.era],
+      summary: toPlainWave68English(res.summary, 168),
+      saveBytes: existingBytes,
+    };
+  }
+
+  core = res.state;
+  const saved = persistLiveFreeSimMinds(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.proposal.motivation, 175);
+  const proposerPawn = getLivingAdultColonists(s).find((p) => p.id === res.proposal!.proposerId) ?? null;
+
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'sim-minds-council-envoy',
+    actorName: 'Colony Sim Minds Council AI',
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Council Pitch: ${res.proposal.title}`,
+    headline,
+    plan: `w68-sim-pitch-${res.proposal.id}-d${day}`,
+    situation: `${res.proposal.proposerName} (${SIM_CIVIC_FACTION_CATALOG[res.proposal.proposerFaction].label}) pitched ${res.proposal.title} in the ${SIM_COLONY_ERA_LABELS[metrics.era]}.`,
+    decision: `Open multi-sim floor debate on ${res.proposal.title} before treasury review`,
+    outcome: toPlainWave68English(res.summary, 156),
+    actorPawn: proposerPawn,
+  });
+
+  return {
+    ok: true,
+    created: true,
+    proposal: res.proposal,
+    era: metrics.era,
+    eraLabel: SIM_COLONY_ERA_LABELS[metrics.era],
+    summary: toPlainWave68English(res.summary, 168),
+    saveBytes,
+  };
+}
+
+/**
+ * Conducts a multi-sim council debate (`endorse` / `question` / `oppose`) on a pending colony
+ * proposal (Day 10+), feeding authentic plain-English transcript lines into `aiThoughtStream`
+ * (always emitting 1 thought + 2 dialogues: `report` AND `approval`, NEVER `order`).
+ */
+export function deliberateLiveSimProposal(
+  s: GameState,
+  opts: LiveDeliberateSimProposalOptions = {}
+): LiveDeliberateSimProposalResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.freeSimMinds;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const fail = (reason: string, summary: string): LiveDeliberateSimProposalResult => ({
+    ok: false,
+    reason,
+    debated: false,
+    proposal: null,
+    endorserIds: [],
+    questionerIds: [],
+    opposerIds: [],
+    stancesByColonistId: {},
+    transcript: [],
+    consensusScore: 0,
+    factionSplit: false,
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_FREE_SIM_MINDS_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Inter-sim council debates unlock on Day ${LIVE_FREE_SIM_MINDS_START_DAY} (currently Day ${day}).`
+    );
+  }
+
+  const decoded = decodeCompactFreeSimMindsFromSave(persisted, deriveFreeSimMindsSeed(s));
+  if (!decoded) {
+    return fail('no_sim_minds_state', 'No colony proposals are currently on the council docket.');
+  }
+
+  let core = decoded.state;
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded.lastEvalDay;
+
+  const targetProposal =
+    (opts.proposalId ? core.proposals.find((p) => p.id === opts.proposalId) : undefined) ??
+    [...core.proposals].reverse().find((p) => p.status === 'proposed' || p.status === 'deferred');
+  if (!targetProposal) {
+    return fail('proposal_not_found', 'No open colony proposal was found on the council docket.');
+  }
+
+  const metrics = buildLiveSimContextMetrics(s, day);
+  const res = deliberateProposalAmongSims(
+    core,
+    targetProposal.id,
+    opts.participantIds,
+    {
+      survivalStress: opts.survivalStressOverride ?? metrics.survivalStress,
+      foodDaysRemaining: metrics.foodDaysRemaining,
+      threatLevel: metrics.threatLevel,
+    }
+  );
+
+  if (!res.debated || !res.proposal) {
+    return fail('debate_failed', res.summary);
+  }
+
+  core = res.state;
+  const saved = persistLiveFreeSimMinds(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const transcriptSnippet = res.transcript
+    .slice(0, 2)
+    .map((line) => `${line.speakerName} (${SIM_DEBATE_STANCE_LABELS[line.stance]}): ${line.line}`)
+    .join(' | ');
+  const headline = toPlainWave68English(
+    `${res.summary} ${transcriptSnippet}`,
+    180
+  );
+
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'sim-minds-council-envoy',
+    actorName: 'Colony Sim Minds Council AI',
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Council Debate: ${res.proposal.title}`,
+    headline,
+    plan: `w68-sim-debate-${res.proposal.id}-d${day}-${core.totalDebatesHeld}`,
+    situation: `${res.proposal.title} drew ${res.endorserIds.length} endorsements, ${res.questionerIds.length} questions, and ${res.opposerIds.length} objections.`,
+    decision: `Deliver floor debate transcript for ${res.proposal.title} to the Colony Leader`,
+    outcome: toPlainWave68English(transcriptSnippet || res.summary, 160),
+  });
+
+  return {
+    ok: true,
+    debated: true,
+    proposal: res.proposal,
+    endorserIds: [...res.endorserIds],
+    questionerIds: [...res.questionerIds],
+    opposerIds: [...res.opposerIds],
+    stancesByColonistId: { ...res.stancesByColonistId },
+    transcript: res.transcript.map((l) => ({ ...l })),
+    consensusScore: res.consensusScore,
+    factionSplit: res.factionSplit,
+    summary: toPlainWave68English(res.summary, 168),
+    saveBytes,
+  };
+}
+
+/**
+ * Resolves a colony proposal (`approved` / `deferred` / `vetoed`) autonomously or manually
+ * (Day 10+) with strict atomic cost deduction/rollback on `silver`/`wood`/`steel`/`component`
+ * (zero freebies!), updates live `rw_sim_ambition` mood thoughts, and emits a 2-way AI Mind pair.
+ */
+export function resolveLiveSimProposal(
+  s: GameState,
+  opts: LiveResolveSimProposalOptions = {}
+): LiveResolveSimProposalResult {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.freeSimMinds;
+  const existingBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+  const zeroCost: SimProposalCost = { silver: 0, wood: 0, steel: 0, component: 0 };
+
+  const fail = (
+    reason: string,
+    summary: string,
+    shortfalls: string[] = [],
+    proposal: SimColonyProposal | null = null
+  ): LiveResolveSimProposalResult => ({
+    ok: false,
+    reason,
+    rolledBack: true,
+    decision: 'rejected',
+    proposal,
+    costsDeducted: zeroCost,
+    shortfalls,
+    proposerProgressDelta: 0,
+    proposerMoodDelta: 0,
+    supporterMoodDelta: 0,
+    opposerMoodDelta: 0,
+    factionTensionDelta: 0,
+    rationale: toPlainWave68English(summary, 160),
+    summary: toPlainWave68English(summary, 168),
+    saveBytes: existingBytes,
+  });
+
+  if (day < LIVE_FREE_SIM_MINDS_START_DAY && !persisted) {
+    return fail(
+      'locked_early_days',
+      `Council proposal resolution unlocks on Day ${LIVE_FREE_SIM_MINDS_START_DAY} (currently Day ${day}).`
+    );
+  }
+
+  const decoded = decodeCompactFreeSimMindsFromSave(persisted, deriveFreeSimMindsSeed(s));
+  if (!decoded) {
+    return fail('no_sim_minds_state', 'No colony proposals are currently pending resolution.');
+  }
+
+  let core = decoded.state;
+  if (core.day < day) core = { ...core, day };
+  const lastEvalDay = decoded.lastEvalDay;
+
+  const targetProposal =
+    (opts.proposalId ? core.proposals.find((p) => p.id === opts.proposalId) : undefined) ??
+    [...core.proposals]
+      .reverse()
+      .find((p) => p.status === 'debated' || p.status === 'proposed' || p.status === 'deferred');
+  if (!targetProposal) {
+    return fail('proposal_not_found', 'No unresolved proposal was found on the council docket.');
+  }
+
+  // Snapshot LIVE colony stockpiles for strict 100% atomic rollback!
+  const prevSilver = Number.isFinite(s.resources.silver) ? s.resources.silver : 0;
+  const prevWood = Number.isFinite(s.resources.wood) ? s.resources.wood : 0;
+  const prevSteel = Number.isFinite(s.resources.steel) ? s.resources.steel : 0;
+  const prevComp = Number.isFinite(s.resources.component) ? (s.resources.component ?? 0) : 0;
+
+  const treasury = readLiveSimColonyTreasury(s);
+  const metrics = buildLiveSimContextMetrics(s, day);
+  const mayor = resolveCurrentMayor(s);
+
+  const res = resolveSimProposalAutonomously(core, targetProposal.id, treasury, {
+    mode: opts.mode ?? 'autonomous',
+    manualDecision: opts.manualDecision,
+    leaderName: toPlainWave68English(mayor.name ?? 'Colony Leader', 24),
+    leaderId: mayor.id ?? undefined,
+    reserveFloors: opts.reserveFloors,
+    survivalStress: opts.survivalStressOverride ?? metrics.survivalStress,
+    day,
+  });
+
+  if (!res.ok || res.rolledBack) {
+    // 100% atomic rollback — zero stockpiles touched!
+    s.resources.silver = prevSilver;
+    s.resources.wood = prevWood;
+    s.resources.steel = prevSteel;
+    s.resources.component = prevComp;
+    return fail('resolution_rolled_back', res.summary, [...res.shortfalls], res.proposal);
+  }
+
+  // Commit REAL atomic deductions ONLY when approved (verified non-negative)
+  if (res.decision === 'approved') {
+    const c = res.costsDeducted;
+    if (
+      Math.floor(prevSilver) < c.silver ||
+      Math.floor(prevWood) < c.wood ||
+      Math.floor(prevSteel) < c.steel ||
+      Math.floor(prevComp) < c.component
+    ) {
+      s.resources.silver = prevSilver;
+      s.resources.wood = prevWood;
+      s.resources.steel = prevSteel;
+      s.resources.component = prevComp;
+      return fail('treasury_shortfall', 'Atomic treasury check rolled back approval.', ['Insufficient stockpiles'], res.proposal);
+    }
+    s.resources.silver = Math.max(0, prevSilver - c.silver);
+    s.resources.wood = Math.max(0, prevWood - c.wood);
+    s.resources.steel = Math.max(0, prevSteel - c.steel);
+    s.resources.component = Math.max(0, prevComp - c.component);
+  }
+
+  core = res.state;
+  syncSimAmbitionMoodThoughtsOntoPawns(s, core, day);
+  const saved = persistLiveFreeSimMinds(s, core, { lastEvalDay });
+  const saveBytes = getLivingExpansionByteLength(saved);
+  const headline = toPlainWave68English(res.rationale, 175);
+
+  addAlert(
+    s,
+    `Council Decision: ${res.proposal?.title ?? 'Colony Proposal'}`,
+    headline,
+    res.decision === 'approved' ? 'good' : res.decision === 'vetoed' ? 'warn' : 'info'
+  );
+  recordWave68ThoughtAndChronicle(s, {
+    day,
+    actorId: 'sim-minds-council-envoy',
+    actorName: 'Colony Sim Minds Council AI',
+    aiCategory: 'diplomacy',
+    emitChronicle: true,
+    newsCategory: 'house',
+    title: `Council ${res.decision === 'approved' ? 'Approved' : res.decision === 'deferred' ? 'Deferred' : 'Vetoed'}: ${res.proposal?.title ?? 'Proposal'}`,
+    headline,
+    plan: `w68-sim-resolve-${targetProposal.id}-${res.decision}-d${day}`,
+    situation: toPlainWave68English(res.summary, 160),
+    decision: toPlainWave68English(
+      `${res.decision === 'approved' ? 'Fund and execute' : res.decision === 'deferred' ? 'Defer without spending for' : 'Veto'} ${res.proposal?.title ?? 'proposal'}`,
+      124
+    ),
+    outcome: getFreeThinkingSimMindsDigest(core).councilSummary,
+  });
+
+  return {
+    ok: true,
+    rolledBack: false,
+    decision: res.decision,
+    proposal: res.proposal,
+    costsDeducted: { ...res.costsDeducted },
+    shortfalls: [...res.shortfalls],
+    proposerProgressDelta: res.proposerProgressDelta,
+    proposerMoodDelta: res.proposerMoodDelta,
+    supporterMoodDelta: res.supporterMoodDelta,
+    opposerMoodDelta: res.opposerMoodDelta,
+    factionTensionDelta: res.factionTensionDelta,
+    rationale: toPlainWave68English(res.rationale, 160),
+    summary: toPlainWave68English(res.summary, 168),
+    saveBytes,
+  };
+}
+
+/**
+ * Daily deterministic live stepper for Wave 68 Free-Thinking Individual Sim Minds.
+ * - Strictly untouched on Days 1-9 (0 bytes written, 0 state mutations).
+ * - Respects Suite 61 `s.care.active` silence and O(1) integer-day cursor (`30Hz === 60Hz`).
+ * - Idle colonies persist tiny `<= 60 B` wire payload; synced colonies step career progress,
+ *   restless drift (`-2..-6` after 6+ unmet days), mood thought `rw_sim_ambition`, and optional
+ *   hands-free autonomous council cycles with strict atomic resource deduction.
+ */
+export function stepLiveFreeThinkingSimMindsDaily(
+  s: GameState,
+  opts?: LiveStepSimMindsDailyOptions
+): LiveFreeSimMindsDailyStepResult | null {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug.livingExpansion?.freeSimMinds;
+
+  // 1. Strict Day 1-9 zero-touch isolation
+  if (day < LIVE_FREE_SIM_MINDS_START_DAY && !persisted) {
+    return null;
+  }
+
+  // 2. Suite 61 active care silence guard
+  if (s.care?.active) {
+    return null;
+  }
+
+  const decoded = decodeCompactFreeSimMindsFromSave(persisted, deriveFreeSimMindsSeed(s));
+
+  // 3. O(1) per-day idempotency guard for exact 30Hz === 60Hz parity
+  if (decoded && day <= decoded.lastEvalDay && !opts?.forceStep) {
+    return null;
+  }
+
+  const initializedNow = !decoded;
+  let core =
+    decoded?.state ??
+    createFreeThinkingSimMindsState({
+      seed: deriveFreeSimMindsSeed(s),
+      day: Math.max(1, day - 1),
+    });
+  if (core.day < day - 1) {
+    core = { ...core, day: Math.max(1, day - 1) };
+  }
+
+  const adults = getLivingAdultColonists(s);
+  if (opts?.syncColonists) {
+    for (const pawn of adults) {
+      core = assignOrEvolveColonistLifeGoal(core, buildLiveSimColonistProfile(s, pawn)).state;
+    }
+  }
+
+  const zeroCost: SimProposalCost = { silver: 0, wood: 0, steel: 0, component: 0 };
+  let costsDeducted: SimProposalCost = { ...zeroCost };
+  let stageAdvancements: LiveFreeSimMindsDailyStepResult['stageAdvancements'] = [];
+  let restlessColonistIds: string[] = [];
+  let generatedProposalId: string | null = null;
+  let resolvedProposalId: string | null = null;
+  let leaderDecision: SimLeaderDecision | null = null;
+  let colonistsSynced = 0;
+
+  if (core.minds.length > 0) {
+    const metrics = buildLiveSimContextMetrics(s, day, opts?.eraOverride);
+    const activeGoalColonistIds =
+      opts?.activeGoalColonistIds !== undefined
+        ? [...opts.activeGoalColonistIds]
+        : adults
+            .filter((pawn) => {
+              const mind = core.minds.find((m) => m.id === pawn.id);
+              return mind ? isLivePawnActivelyPursuingAmbition(pawn, mind.lifeGoalId) : false;
+            })
+            .map((p) => p.id);
+
+    const prevSilver = Number.isFinite(s.resources.silver) ? s.resources.silver : 0;
+    const prevWood = Number.isFinite(s.resources.wood) ? s.resources.wood : 0;
+    const prevSteel = Number.isFinite(s.resources.steel) ? s.resources.steel : 0;
+    const prevComp = Number.isFinite(s.resources.component) ? (s.resources.component ?? 0) : 0;
+    const treasuryBefore = opts?.autoProposeAndResolve ? readLiveSimColonyTreasury(s) : undefined;
+    const mayor = resolveCurrentMayor(s);
+
+    const stepRes = stepFreeThinkingSimMindsDaily(core, {
+      days: 1,
+      era: metrics.era,
+      season: metrics.season,
+      foodDaysRemaining: metrics.foodDaysRemaining,
+      threatLevel: metrics.threatLevel,
+      colonyMoodAvg: metrics.colonyMoodAvg,
+      childrenCount: metrics.childrenCount,
+      population: metrics.population,
+      powerSurplusPct: metrics.powerSurplusPct,
+      hasAlienArtifacts: metrics.hasAlienArtifacts,
+      hasMechanitor: metrics.hasMechanitor,
+      survivalStress: metrics.survivalStress,
+      activeGoalColonistIds,
+      progressByColonistId: opts?.progressByColonistId,
+      autoProposeAndResolve: Boolean(opts?.autoProposeAndResolve),
+      treasury: treasuryBefore,
+      leaderName: toPlainWave68English(mayor.name ?? 'Colony Leader', 24),
+      reserveFloors: opts?.reserveFloors,
+    });
+
+    core = stepRes.state;
+    stageAdvancements = stepRes.report.stageAdvancements.map((a) => ({ ...a }));
+    restlessColonistIds = [...stepRes.report.restlessColonistIds];
+    generatedProposalId = stepRes.report.generatedProposalId;
+    resolvedProposalId = stepRes.report.resolvedProposalId;
+    leaderDecision = stepRes.report.leaderDecision;
+
+    // Commit REAL atomic resource deduction if autonomous resolution approved a proposal
+    if (opts?.autoProposeAndResolve && treasuryBefore && stepRes.treasury && leaderDecision === 'approved') {
+      const spentSilver = Math.max(0, Math.round(treasuryBefore.silver - stepRes.treasury.silver));
+      const spentWood = Math.max(0, Math.round(treasuryBefore.wood - stepRes.treasury.wood));
+      const spentSteel = Math.max(0, Math.round(treasuryBefore.steel - stepRes.treasury.steel));
+      const spentComp = Math.max(0, Math.round(treasuryBefore.component - stepRes.treasury.component));
+      s.resources.silver = Math.max(0, prevSilver - spentSilver);
+      s.resources.wood = Math.max(0, prevWood - spentWood);
+      s.resources.steel = Math.max(0, prevSteel - spentSteel);
+      s.resources.component = Math.max(0, prevComp - spentComp);
+      costsDeducted = {
+        silver: spentSilver,
+        wood: spentWood,
+        steel: spentSteel,
+        component: spentComp,
+      };
+    }
+
+    colonistsSynced = syncSimAmbitionMoodThoughtsOntoPawns(s, core, day);
+
+    if (stageAdvancements.length > 0 || resolvedProposalId) {
+      const headline = toPlainWave68English(stepRes.report.summary, 175);
+      recordWave68ThoughtAndChronicle(s, {
+        day,
+        actorId: 'sim-minds-council-envoy',
+        actorName: 'Colony Sim Minds Council AI',
+        aiCategory: 'diplomacy',
+        emitChronicle: true,
+        newsCategory: 'house',
+        title:
+          stageAdvancements.length > 0
+            ? `Career Milestone: ${stageAdvancements[0].colonistName}`
+            : 'Autonomous Council Session',
+        headline,
+        plan: `w68-sim-daily-d${day}-${core.totalProposalsApproved}-${stageAdvancements.length}`,
+        situation: getFreeThinkingSimMindsDigest(core).ambitionSummary,
+        decision: 'Record daily sim career milestones and civic council outcomes',
+        outcome: getFreeThinkingSimMindsDigest(core).councilSummary,
+      });
+    }
+  } else {
+    // Keep idle state strictly clean & tiny (<= 60 B) while advancing calendar day
+    core = { ...core, day };
+  }
+
+  const saved = persistLiveFreeSimMinds(s, core, { lastEvalDay: day });
+  const saveBytes = getLivingExpansionByteLength(saved);
+
+  return {
+    day,
+    initializedNow,
+    trackedColonists: core.minds.length,
+    stageAdvancements,
+    restlessColonistIds,
+    generatedProposalId,
+    resolvedProposalId,
+    leaderDecision,
+    costsDeducted,
+    colonistsSynced,
+    saveBytes,
+  };
+}
+
+/**
+ * Pure zero-mutation read-only snapshot for Wave 68 Free-Thinking Individual Sim Minds.
+ * Safe on Days 1-9 and sparse/malformed saves without mutating `state`.
+ */
+export function getLiveFreeThinkingSimMindsSnapshot(s: GameState): LiveFreeSimMindsSnapshot {
+  const day = Math.max(1, Math.floor(s?.day ?? 1));
+  const aug = s as BridgeAugmentedState;
+  const persisted = aug?.livingExpansion?.freeSimMinds;
+  const decoded = decodeCompactFreeSimMindsFromSave(persisted, deriveFreeSimMindsSeed(s));
+  const initialized = Boolean(decoded);
+
+  const core =
+    decoded?.state ??
+    createFreeThinkingSimMindsState({ seed: deriveFreeSimMindsSeed(s), day });
+  const era = deriveLiveColonySimEra(s, day);
+  const factions = getCivicFactionBreakdown(core);
+  const digest = getFreeThinkingSimMindsDigest(core);
+  const saveBytes = persisted ? getLivingExpansionByteLength(persisted) : 0;
+
+  const minds = core.minds.map((m) => {
+    const goalSpec = SIM_LIFE_GOAL_CATALOG[m.lifeGoalId];
+    const facSpec = SIM_CIVIC_FACTION_CATALOG[m.civicFaction];
+    const mods = evaluateColonistAmbitionModifiers(m);
+    return {
+      id: m.id,
+      name: toPlainWave68English(m.name, 20),
+      lifeGoalId: m.lifeGoalId,
+      lifeGoalLabel: goalSpec.label,
+      civicFaction: m.civicFaction,
+      civicFactionLabel: facSpec.label,
+      progress: m.progress,
+      stage: m.stage,
+      stageLabel: SIM_CAREER_STAGE_LABELS[m.stage],
+      unmetDays: m.unmetDays,
+      ambitionMoodModifier: m.ambitionMoodModifier,
+      ambitionWorkModifier: m.ambitionWorkModifier,
+      proposalMoodDelta: m.proposalMoodDelta,
+      totalMoodModifier: m.totalMoodModifier,
+      statusLabel: mods.statusLabel,
+      isRestless: mods.isRestless,
+      isFulfilled: mods.isFulfilled,
+    };
+  });
+
+  const headline = !initialized
+    ? day < LIVE_FREE_SIM_MINDS_START_DAY
+      ? `Free-thinking colonist ambitions and civic councils unlock on Day ${LIVE_FREE_SIM_MINDS_START_DAY} (Day ${day}).`
+      : `Free-thinking colonist council ledger online on Day ${day}.`
+    : digest.headline;
+
+  return {
+    initialized,
+    unlocked: initialized || day >= LIVE_FREE_SIM_MINDS_START_DAY,
+    unlockDay: LIVE_FREE_SIM_MINDS_START_DAY,
+    day,
+    era,
+    eraLabel: SIM_COLONY_ERA_LABELS[era],
+    headline: toPlainWave68English(headline, 168),
+    factionTension: core.factionTension,
+    minds,
+    factions,
+    proposals: core.proposals.map((p) => ({
+      ...p,
+      cost: { ...p.cost },
+      endorserIds: [...p.endorserIds],
+      questionerIds: [...p.questionerIds],
+      opposerIds: [...p.opposerIds],
+      transcript: p.transcript.map((l) => ({ ...l })),
+    })),
+    counts: {
+      trackedColonists: digest.trackedColonists,
+      fulfilledCount: digest.fulfilledCount,
+      restlessCount: digest.restlessCount,
+      activeProposals: digest.activeProposalCount,
+      totalProposalsApproved: core.totalProposalsApproved,
+      totalProposalsDeferred: core.totalProposalsDeferred,
+      totalProposalsVetoed: core.totalProposalsVetoed,
+      totalDebatesHeld: core.totalDebatesHeld,
+    },
+    digest,
+    saveBytes,
+  };
+}
+
+// ============================================================================
 // Public Entry Points
 // ============================================================================
 
@@ -39532,6 +43738,12 @@ export function stepLiveRuntimeBridge(s: GameState, dt?: number): void {
   //     (strictly untouched on Day 1-9; respects Suite 61 s.care.active silence; exact 30Hz === 60Hz)
   stepLiveBiotechXenoDaily(s);
   stepLiveIdeologyPreceptsDaily(s);
+
+  // 5y. Wave 68 Track 1: Day-10+ Live Cross-DLC Synergy & 3 Unnerfed Mechanoid Bosses
+  //     + Day-10+ Free-Thinking Individual Sim Minds, 8 Ambitions & 4 Civic Factions Bridge
+  //     (strictly untouched on Day 1-9; respects Suite 61 s.care.active silence; exact 30Hz === 60Hz)
+  stepLiveCrossDlcSynergyDaily(s);
+  stepLiveFreeThinkingSimMindsDaily(s);
 
   // 6. Live per-room thermal cache refresh & deterministic score-ranked Storylet Director
   getCachedRoomThermalMap(s);

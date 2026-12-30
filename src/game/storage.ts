@@ -1718,6 +1718,225 @@ function compactIdeologyPreceptsForSave(raw: unknown, aggressivePrune: boolean):
   return trimIdeologyPreceptsPayloadObject(obj, aggressivePrune);
 }
 
+function isStorageCrossDlcStDefaultIdle(st: unknown): boolean {
+  if (!Array.isArray(st) || st.length === 0) return true;
+  return st.every((n) => Number(n) === 0);
+}
+
+function stripStorageDefaultCrossDlcFields(next: Record<string, unknown>): void {
+  if (Array.isArray(next.wk) && next.wk.length === 0) delete next.wk;
+  if (Array.isArray(next.ca) && next.ca.length === 0) delete next.ca;
+  if (Array.isArray(next.ch) && next.ch.length === 0) delete next.ch;
+  if (next.ab === null) delete next.ab;
+  if (next.sc === null) delete next.sc;
+  if (next.vw === null) delete next.vw;
+  if (typeof next.ld === 'number' && typeof next.d === 'number' && next.ld === next.d) {
+    delete next.ld;
+  }
+  if (!next.ab && !next.wk && !next.sc && !next.vw && isStorageCrossDlcStDefaultIdle(next.st)) {
+    delete next.st;
+    delete next.w;
+    delete next.s;
+  }
+}
+
+function trimCrossDlcSynergyPayloadObject(
+  obj: Record<string, unknown>,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const byteLimit = aggressivePrune ? 450 : 850;
+  // Preserve FULL 32-char instigatorId (sc[1]) & moralGuideId (vw[4])!
+  const next: Record<string, unknown> = { ...obj };
+  delete next.ch;
+  delete next.ca;
+  if (Array.isArray(next.ab) && Array.isArray(next.ab[10])) {
+    const abCopy = [...next.ab];
+    abCopy[10] = aggressivePrune
+      ? (next.ab[10] as unknown[]).filter((e) => Array.isArray(e) && (Number(e[4]) & 1) !== 0)
+      : [...(next.ab[10] as unknown[])];
+    next.ab = abCopy;
+  }
+  if (Array.isArray(next.wk)) {
+    next.wk = next.wk.slice(-(aggressivePrune ? 1 : 3));
+  }
+  stripStorageDefaultCrossDlcFields(next);
+
+  let bytes = getByteLength(JSON.stringify(next));
+  if (bytes > byteLimit && Array.isArray(next.ab) && Array.isArray(next.ab[10])) {
+    const abCopy = [...next.ab];
+    abCopy[10] = (next.ab[10] as unknown[]).filter(
+      (e) => Array.isArray(e) && (Number(e[4]) & 1) !== 0
+    );
+    next.ab = abCopy;
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > byteLimit && Array.isArray(next.wk) && next.wk.length > 1) {
+    next.wk.shift();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (bytes > 850 && Array.isArray(next.wk)) {
+    delete next.wk;
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (bytes > 850 && Array.isArray(next.ab) && Array.isArray(next.ab[10])) {
+    const abCopy = [...next.ab];
+    abCopy[10] = (next.ab[10] as unknown[]).slice(0, 6);
+    next.ab = abCopy;
+  }
+  stripStorageDefaultCrossDlcFields(next);
+  return next;
+}
+
+function compactCrossDlcSynergyForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p !== undefined) {
+    let innerObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsedInner = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) {
+          innerObj = parsedInner;
+        }
+      } catch {
+        return undefined;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      innerObj = obj.p as Record<string, unknown>;
+    }
+    if (!innerObj) return undefined;
+    const inner = trimCrossDlcSynergyPayloadObject(innerObj, aggressivePrune);
+    if (typeof obj.d === 'number' && Number.isFinite(obj.d) && inner.ld === undefined) {
+      inner.ld = Math.max(0, Math.floor(obj.d));
+    }
+    return inner;
+  }
+  return trimCrossDlcSynergyPayloadObject(obj, aggressivePrune);
+}
+
+function stripStorageDefaultFreeSimMindsFields(next: Record<string, unknown>): void {
+  if (Array.isArray(next.ch) && next.ch.length === 0) delete next.ch;
+  if (Array.isArray(next.pr) && next.pr.length === 0) delete next.pr;
+  if (Array.isArray(next.st) && next.st.every((n) => Number(n) === 0)) delete next.st;
+  if (typeof next.sq === 'number' && next.sq === 0) delete next.sq;
+  if (typeof next.lp === 'number' && next.lp === 0) delete next.lp;
+  if (typeof next.t === 'number' && next.t === 12) delete next.t;
+  if (typeof next.ld === 'number' && typeof next.d === 'number' && next.ld === next.d) {
+    delete next.ld;
+  }
+  if (
+    (!Array.isArray(next.co) || next.co.length === 0) &&
+    !next.pr &&
+    !next.st &&
+    next.sq === undefined &&
+    next.lp === undefined &&
+    next.t === undefined
+  ) {
+    delete next.co;
+    delete next.m;
+    delete next.s;
+  }
+}
+
+function trimFreeSimMindsPayloadObject(
+  obj: Record<string, unknown>,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const byteLimit = aggressivePrune ? 440 : 850;
+  // Preserve FULL 32-char colonistId (co[i][0])!
+  const next: Record<string, unknown> = { ...obj };
+  delete next.ch;
+  if (Array.isArray(next.pr)) {
+    const active = next.pr.filter(
+      (row) => Array.isArray(row) && Number(row[3]) !== 2 && Number(row[3]) !== 4
+    );
+    const resolved = aggressivePrune
+      ? []
+      : next.pr.filter((row) => Array.isArray(row) && (Number(row[3]) === 2 || Number(row[3]) === 4)).slice(-1);
+    const keptPr = [...active, ...resolved].slice(-(aggressivePrune ? 1 : 3));
+    if (keptPr.length > 0) next.pr = keptPr;
+    else delete next.pr;
+  }
+  if (Array.isArray(next.co)) {
+    next.co = next.co.map((row) => (Array.isArray(row) ? [...row] : row));
+  }
+  stripStorageDefaultFreeSimMindsFields(next);
+
+  let bytes = getByteLength(JSON.stringify(next));
+  while (bytes > byteLimit && Array.isArray(next.pr) && next.pr.length > 1) {
+    const resIdx = next.pr.findIndex(
+      (row) => Array.isArray(row) && (Number(row[3]) === 2 || Number(row[3]) === 4)
+    );
+    if (resIdx >= 0) next.pr.splice(resIdx, 1);
+    else next.pr.shift();
+    stripStorageDefaultFreeSimMindsFields(next);
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  if (bytes > byteLimit && Array.isArray(next.co)) {
+    for (const row of next.co) {
+      if (Array.isArray(row) && typeof row[1] === 'string' && row[1].length > 8) {
+        row[1] = row[1].slice(0, 8).trim();
+      }
+    }
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  while (bytes > 850 && Array.isArray(next.co) && next.co.length > 1) {
+    next.co.pop();
+    bytes = getByteLength(JSON.stringify(next));
+  }
+  stripStorageDefaultFreeSimMindsFields(next);
+  return next;
+}
+
+function compactFreeSimMindsForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p !== undefined) {
+    let innerObj: Record<string, unknown> | null = null;
+    if (typeof obj.p === 'string') {
+      try {
+        const parsedInner = JSON.parse(obj.p) as Record<string, unknown>;
+        if (parsedInner && typeof parsedInner === 'object' && !Array.isArray(parsedInner)) {
+          innerObj = parsedInner;
+        }
+      } catch {
+        return undefined;
+      }
+    } else if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+      innerObj = obj.p as Record<string, unknown>;
+    }
+    if (!innerObj) return undefined;
+    const inner = trimFreeSimMindsPayloadObject(innerObj, aggressivePrune);
+    if (typeof obj.d === 'number' && Number.isFinite(obj.d) && inner.ld === undefined) {
+      inner.ld = Math.max(0, Math.floor(obj.d));
+    }
+    return inner;
+  }
+  return trimFreeSimMindsPayloadObject(obj, aggressivePrune);
+}
+
 function compactRuntimeBridgeMetadata(
   state: GameState,
   aggressivePrune: boolean
@@ -2299,6 +2518,18 @@ function compactRuntimeBridgeMetadata(
         compactedLe.ideologyPrecepts = compactIp;
       }
     }
+    if (le.crossDlcSynergy !== undefined) {
+      const compactCd = compactCrossDlcSynergyForSave(le.crossDlcSynergy, aggressivePrune);
+      if (compactCd !== undefined) {
+        compactedLe.crossDlcSynergy = compactCd;
+      }
+    }
+    if (le.freeSimMinds !== undefined) {
+      const compactSm = compactFreeSimMindsForSave(le.freeSimMinds, aggressivePrune);
+      if (compactSm !== undefined) {
+        compactedLe.freeSimMinds = compactSm;
+      }
+    }
 
     // Wave 56 Track 3 + Wave 62 Track 1: Enforce strict < 9.6 KB (< 10 KB) livingExpansion save budget across all 22+ subsystems
     let leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -2434,6 +2665,12 @@ function compactRuntimeBridgeMetadata(
       }
       if (compactedLe.ideologyPrecepts !== undefined) {
         compactedLe.ideologyPrecepts = compactIdeologyPreceptsForSave(compactedLe.ideologyPrecepts, true);
+      }
+      if (compactedLe.crossDlcSynergy !== undefined) {
+        compactedLe.crossDlcSynergy = compactCrossDlcSynergyForSave(compactedLe.crossDlcSynergy, true);
+      }
+      if (compactedLe.freeSimMinds !== undefined) {
+        compactedLe.freeSimMinds = compactFreeSimMindsForSave(compactedLe.freeSimMinds, true);
       }
 
       leBytes = getByteLength(JSON.stringify(compactedLe));
@@ -2635,6 +2872,23 @@ function compactRuntimeBridgeMetadata(
           stripStorageDefaultIdeologyFields(nextIp);
           compactedLe.ideologyPrecepts = nextIp;
         }
+        if (compactedLe.crossDlcSynergy && typeof compactedLe.crossDlcSynergy === 'object' && !Array.isArray(compactedLe.crossDlcSynergy)) {
+          const cd = compactedLe.crossDlcSynergy as Record<string, unknown>;
+          const nextCd: Record<string, unknown> = { ...cd };
+          delete nextCd.ch;
+          delete nextCd.ca;
+          if (Array.isArray(nextCd.wk) && nextCd.wk.length > 2) nextCd.wk = tailCap(nextCd.wk, 2);
+          stripStorageDefaultCrossDlcFields(nextCd);
+          compactedLe.crossDlcSynergy = nextCd;
+        }
+        if (compactedLe.freeSimMinds && typeof compactedLe.freeSimMinds === 'object' && !Array.isArray(compactedLe.freeSimMinds)) {
+          const sm = compactedLe.freeSimMinds as Record<string, unknown>;
+          const nextSm: Record<string, unknown> = { ...sm };
+          delete nextSm.ch;
+          if (Array.isArray(nextSm.pr) && nextSm.pr.length > 2) nextSm.pr = tailCap(nextSm.pr, 2);
+          stripStorageDefaultFreeSimMindsFields(nextSm);
+          compactedLe.freeSimMinds = nextSm;
+        }
         leBytes = getByteLength(JSON.stringify(compactedLe));
       }
 
@@ -2802,6 +3056,40 @@ function compactRuntimeBridgeMetadata(
               delete nextIp.ch;
               stripStorageDefaultIdeologyFields(nextIp);
               compactedLe.ideologyPrecepts = nextIp;
+            }
+          },
+          () => {
+            const cdObj = compactedLe.crossDlcSynergy as Record<string, unknown> | undefined;
+            if (cdObj && typeof cdObj === 'object') {
+              const nextCd: Record<string, unknown> = { ...cdObj };
+              delete nextCd.ch;
+              delete nextCd.ca;
+              if (Array.isArray(nextCd.ab) && Array.isArray(nextCd.ab[10])) {
+                const abCopy = [...nextCd.ab];
+                abCopy[10] = (nextCd.ab[10] as unknown[]).filter(
+                  (e) => Array.isArray(e) && (Number(e[4]) & 1) !== 0
+                );
+                nextCd.ab = abCopy;
+              }
+              if (Array.isArray(nextCd.wk) && nextCd.wk.length > 1) nextCd.wk = tailCap(nextCd.wk, 1);
+              stripStorageDefaultCrossDlcFields(nextCd);
+              compactedLe.crossDlcSynergy = nextCd;
+            }
+          },
+          () => {
+            const smObj = compactedLe.freeSimMinds as Record<string, unknown> | undefined;
+            if (smObj && typeof smObj === 'object') {
+              const nextSm: Record<string, unknown> = { ...smObj };
+              delete nextSm.ch;
+              if (Array.isArray(nextSm.pr)) {
+                const active = nextSm.pr.filter(
+                  (row) => Array.isArray(row) && Number(row[3]) !== 2 && Number(row[3]) !== 4
+                );
+                if (active.length > 0) nextSm.pr = active.slice(-1);
+                else delete nextSm.pr;
+              }
+              stripStorageDefaultFreeSimMindsFields(nextSm);
+              compactedLe.freeSimMinds = nextSm;
             }
           },
           () => {
@@ -3071,6 +3359,43 @@ function compactRuntimeBridgeMetadata(
             }
           },
           () => {
+            const cdObj = compactedLe.crossDlcSynergy as Record<string, unknown> | undefined;
+            if (cdObj && typeof cdObj === 'object') {
+              const nextCd: Record<string, unknown> = { ...cdObj };
+              delete nextCd.ch;
+              delete nextCd.ca;
+              if (Array.isArray(nextCd.ab) && Array.isArray(nextCd.ab[10])) {
+                const abCopy = [...nextCd.ab];
+                abCopy[10] = (nextCd.ab[10] as unknown[]).filter(
+                  (e) => Array.isArray(e) && (Number(e[4]) & 1) !== 0
+                );
+                nextCd.ab = abCopy;
+              }
+              if (Array.isArray(nextCd.wk) && nextCd.wk.length > 1) nextCd.wk = tailCap(nextCd.wk, 1);
+              stripStorageDefaultCrossDlcFields(nextCd);
+              compactedLe.crossDlcSynergy = nextCd;
+            }
+          },
+          () => {
+            const smObj = compactedLe.freeSimMinds as Record<string, unknown> | undefined;
+            if (smObj && typeof smObj === 'object') {
+              const nextSm: Record<string, unknown> = { ...smObj };
+              delete nextSm.ch;
+              if (Array.isArray(nextSm.pr)) {
+                const active = nextSm.pr.filter(
+                  (row) => Array.isArray(row) && Number(row[3]) !== 2 && Number(row[3]) !== 4
+                );
+                if (active.length > 0) nextSm.pr = active.slice(-1);
+                else delete nextSm.pr;
+              }
+              if (Array.isArray(nextSm.co) && nextSm.co.length > 4) {
+                nextSm.co = nextSm.co.slice(0, 4);
+              }
+              stripStorageDefaultFreeSimMindsFields(nextSm);
+              compactedLe.freeSimMinds = nextSm;
+            }
+          },
+          () => {
             const di = compactedLe.dynastyInnov as { m?: unknown[]; c?: Array<{ st?: number; ap?: string; ad?: number }> } | undefined;
             if (di && Array.isArray(di.c) && di.c.length > 1 && (!Array.isArray(di.m) || di.m.length === 0)) {
               const currentDay = Math.max(1, Math.floor(state.day ?? 1));
@@ -3181,6 +3506,21 @@ function compactRuntimeBridgeMetadata(
               delete nextIp.ch;
               stripStorageDefaultIdeologyFields(nextIp);
               compactedLe.ideologyPrecepts = nextIp;
+            }
+            const cdObj = compactedLe.crossDlcSynergy as Record<string, unknown> | undefined;
+            if (cdObj && typeof cdObj === 'object') {
+              const nextCd: Record<string, unknown> = { ...cdObj };
+              delete nextCd.ch;
+              delete nextCd.ca;
+              stripStorageDefaultCrossDlcFields(nextCd);
+              compactedLe.crossDlcSynergy = nextCd;
+            }
+            const smObj = compactedLe.freeSimMinds as Record<string, unknown> | undefined;
+            if (smObj && typeof smObj === 'object') {
+              const nextSm: Record<string, unknown> = { ...smObj };
+              delete nextSm.ch;
+              stripStorageDefaultFreeSimMindsFields(nextSm);
+              compactedLe.freeSimMinds = nextSm;
             }
             const rgObj = compactedLe.rivalGeopolitics as { p?: Record<string, unknown> } | undefined;
             if (rgObj?.p && typeof rgObj.p === 'object') {
@@ -3300,6 +3640,16 @@ function compactRuntimeBridgeMetadata(
       out.wave64IdeologyPrecepts = undefined;
       out.wave66IdeologyPrecepts = undefined;
       out.ideologyPrecepts = undefined;
+    }
+    if (compactedLe.crossDlcSynergy) {
+      out.wave67CrossDlcSynergy = undefined;
+      out.wave68CrossDlcSynergy = undefined;
+      out.crossDlcSynergy = undefined;
+    }
+    if (compactedLe.freeSimMinds) {
+      out.wave67FreeSimMinds = undefined;
+      out.wave68FreeSimMinds = undefined;
+      out.freeSimMinds = undefined;
     }
   }
 

@@ -63,12 +63,14 @@ import {
   chooseExpeditionOption,
   enactColonyEdict,
   getAlienPhysicalGridSummary,
+  getColonistLiveCombatSynergyBreakdown,
   getColonyPower,
   getModularShipChecklist,
   resolveColonistSuggestion,
   resolveOwedLifeOffer,
   sendWorldExpedition,
   startEchoWorldMigration, veteranBlock, veteranMedicine, migrationBlock,
+  type ColonistLiveCombatSynergyBreakdown,
 } from '../game/engine';
 import {
   BiomeType,
@@ -506,6 +508,61 @@ import {
   type MechanoidUnitType,
   type SalvageYield,
 } from '../game/systems/rimworldMechanoidClusters';
+import {
+  BOSS_CHIP_CATALOG,
+  BOSS_CHIP_IDS,
+  BOSS_EMP_DELIVERY_CATALOG,
+  BOSS_ESCORT_UNIT_CATALOG,
+  BOSS_TACTICAL_PSYCAST_CATALOG,
+  BOSS_TACTICAL_PSYCAST_IDS,
+  CROSS_DLC_MAX_ID_LENGTH,
+  CROSS_DLC_SYNERGY_COMPACT_SAVE_MAX_BYTES,
+  FRIENDLY_COMBAT_MECH_CATALOG,
+  MECHANOID_BOSS_CATALOG,
+  MECHANOID_BOSS_IDS,
+  ROYALTY_RANK_IDS,
+  ROYALTY_RANK_SYNERGY_CATALOG,
+  SCHISM_RESOLUTION_CATALOG,
+  SCHISM_RESOLUTION_IDS,
+  VOID_WARD_BIOFERRITE_COST,
+  VOID_WARD_DURATION_DAYS,
+  VOID_WARD_SILVER_COST,
+  createCrossDlcSynergyState,
+  deployBossTacticalPsycast,
+  deserializeCrossDlcSynergyFromSave,
+  engageMechanoidBossAssault,
+  evaluateCourtRoyaltyIdeologySynergy,
+  evaluateVoidPsychicResonance,
+  getCrossDlcSynergyDigest,
+  performPsychicWardConsecration,
+  resolveCourtSchismCrisis,
+  salvageBossWreckage,
+  sanitizePlainEnglishLabel as sanitizeCrossDlcPlainEnglishLabel,
+  serializeCrossDlcSynergyForSave,
+  strikeBossWithEmp,
+  summonMechanoidBoss,
+  utf8ByteLength as crossDlcUtf8ByteLength,
+  type ActiveCourtSchismState,
+  type ActiveMechanoidBossState,
+  type BossAssaultColonistInput,
+  type BossAssaultFriendlyMechInput,
+  type BossChipId,
+  type BossEmpDeliveryMode,
+  type BossEscortInstance,
+  type BossEscortUnitType,
+  type BossSalvageYield,
+  type BossTacticalPsycastId,
+  type BossWreckageRecord,
+  type CourtNobleSynergyInput,
+  type CourtRoyaltyIdeologyEvaluation,
+  type CourtSchismResolutionId,
+  type CrossDlcRoyaltyRank,
+  type CrossDlcSynergyState,
+  type FriendlyCombatMechType,
+  type MechanoidBossId,
+  type VoidPsychicResonanceEvaluation,
+  type VoidResonanceMemeId,
+} from '../game/systems/rimworldCrossDlcSynergy';
 import type { GrandWorldExpeditionPlanOption } from './GrandWorldMapCanvas';
 import { CharacterPortraitSVG } from './CharacterPortraitSVG';
 import { projectLine } from './ColonyPlans';
@@ -13973,6 +14030,2645 @@ export function executeWave65DisassembleWreckage(
   };
 }
 
+// ============================================================================
+// Wave 68 Track 2: Mobile Endgame Mechanoid Boss Command & Cross-DLC Synergy
+// Pure zero-mutation ViewModel (all 5 wire formats + sparse/legacy fallback),
+// live combat synergy highlights via getColonistLiveCombatSynergyBreakdown,
+// atomic paid Boss / EMP / Psycast / Squad+Mech Assault / Salvage / Court
+// Schism / Psychic Ward Consecration handlers, and <= 850 B compact save
+// preserving full 32-char colonist IDs.
+// ============================================================================
+
+export const WAVE68_CROSS_DLC_MAX_PERSIST_BYTES = CROSS_DLC_SYNERGY_COMPACT_SAVE_MAX_BYTES;
+export const WAVE68_BOSS_ASSAULT_STEEL_COST = 18;
+export const WAVE68_BOSS_ASSAULT_SILVER_COST = 30;
+
+export interface Wave68EliteSynergyHighlightVm {
+  colonistId: string;
+  colonistName: string;
+  hasActiveSynergy: boolean;
+  rangedDamageMult: number;
+  meleeDamageMult: number;
+  armorMitigationPct: number;
+  royaltyTitleLabel: string;
+  royaltyComposureBonus: number;
+  summaryLabels: string[];
+  breakdown: ColonistLiveCombatSynergyBreakdown;
+}
+
+export interface Wave68BossChipProgressVm {
+  id: BossChipId;
+  tier: 1 | 2 | 3;
+  label: string;
+  count: number;
+  unlocked: boolean;
+  unlocksLabel: string;
+}
+
+export interface Wave68BossSummonCardVm {
+  bossId: MechanoidBossId;
+  tier: 1 | 2 | 3;
+  label: string;
+  subtitle: string;
+  maxHp: number;
+  armorSharpPct: number;
+  armorBluntPct: number;
+  armorHeatPct: number;
+  dropChipLabel: string;
+  requiredChipLabel: string | null;
+  costSteel: number;
+  costComponent: number;
+  costSilver: number;
+  costLabel: string;
+  defeatedCount: number;
+  canSummon: boolean;
+  shortfallReason: string | null;
+}
+
+export interface Wave68ActiveBossEscortVm {
+  id: string;
+  unitType: BossEscortUnitType;
+  label: string;
+  hp: number;
+  maxHp: number;
+  hpPct: number;
+  alive: boolean;
+  empStunned: boolean;
+  empAdapted: boolean;
+  statusLabel: string;
+}
+
+export interface Wave68ActiveBossPsycastControlVm {
+  psycastId: BossTacticalPsycastId;
+  label: string;
+  minPsylinkLevel: number;
+  psyfocusCost: number;
+  neuralHeatCost: number;
+  effectiveHeatCost: number;
+  costLabel: string;
+  canCast: boolean;
+  disabledReason: string | null;
+  effectHint: string;
+}
+
+export interface Wave68ActiveBossConsoleVm {
+  id: string;
+  bossId: MechanoidBossId;
+  tier: 1 | 2 | 3;
+  label: string;
+  subtitle: string;
+  hp: number;
+  maxHp: number;
+  hpPct: number;
+  armorSharpPct: number;
+  armorBluntPct: number;
+  armorHeatPct: number;
+  empStunned: boolean;
+  empStunDaysLeft: number;
+  empAdapted: boolean;
+  empAdaptedUntilDay: number;
+  empStatusLabel: string;
+  warnings: string[];
+  hellfireActive: boolean;
+  hellfireDoused: boolean;
+  warUrchinWavesSpawned: number;
+  warUrchinMaxWaves: number;
+  psychicHateActive: boolean;
+  resurrectionChargesRemaining: number;
+  escorts: Wave68ActiveBossEscortVm[];
+  aliveEscortCount: number;
+  totalEscortCount: number;
+}
+
+export interface Wave68BossWreckageVm {
+  id: string;
+  bossId: MechanoidBossId;
+  bossLabel: string;
+  defeatedDay: number;
+  integrityPct: number;
+  toolingSilverCost: number;
+  canSalvage: boolean;
+  disabledReason: string | null;
+  yieldPreview: string;
+}
+
+export interface Wave68CourtSchismResolutionButtonVm {
+  resolution: CourtSchismResolutionId;
+  label: string;
+  silverCost: number;
+  honorCost: number;
+  costLabel: string;
+  canExecute: boolean;
+  disabledReason: string | null;
+  recommended: boolean;
+  description: string;
+}
+
+export interface Wave68CourtSynergyVm {
+  evaluation: CourtRoyaltyIdeologyEvaluation;
+  highestRoyaltyRank: CrossDlcRoyaltyRank;
+  highestRoyaltyRankLabel: string;
+  stewardMandateReachBonus: number;
+  throneDiplomacyLeverage: number;
+  sacredRelicMajestyBonusPct: number;
+  enshrinedRelicCount: number;
+  edictCalmDaysRemaining: number;
+  activeSchism: {
+    id: string;
+    kindLabel: string;
+    instigatorId: string;
+    instigatorName: string;
+    certaintyPct: number;
+    royalDiscontentDelta: number;
+    coupProgressPct: number;
+    daysUnresolved: number;
+  } | null;
+  resolutionButtons: Wave68CourtSchismResolutionButtonVm[];
+}
+
+export interface Wave68VoidResonanceVm {
+  evaluation: VoidPsychicResonanceEvaluation;
+  monolithLevel: number;
+  bioferriteHarvesters: number;
+  psyfocusRegenBonusPct: number;
+  darkResearchSpeedBonusPct: number;
+  neuralHeatStrainPct: number;
+  faithTensionMoodDelta: number;
+  faithTensionKind: VoidPsychicResonanceEvaluation['faithTensionKind'];
+  faithTensionLabel: string;
+  wardActive: boolean;
+  wardDaysRemaining: number;
+  wardCooldownDaysRemaining: number;
+  wardContainmentBonusPct: number;
+  wardMoralGuideId: string;
+  wardMoralGuideName: string;
+  consecrateSilverCost: number;
+  consecrateBioferriteCost: number;
+  canConsecrateWard: boolean;
+  consecrateDisabledReason: string | null;
+}
+
+export interface Wave68CrossDlcBossViewModel {
+  day: number;
+  persistedPresent: boolean;
+  hasCommsOrXenoLab: boolean;
+  availableSteel: number;
+  availableComponents: number;
+  availableSilver: number;
+  availableHonor: number;
+  availableBioferrite: number;
+  availableEmpShells: number;
+  readySquadCount: number;
+  alliedCombatMechCount: number;
+  alliedCombatMechLabels: string[];
+  psycasterId: string | null;
+  psycasterName: string | null;
+  psycasterPsylinkLevel: number;
+  psycasterPsyfocus: number;
+  psycasterNeuralHeat: number;
+  psycasterMaxNeuralHeat: number;
+  chips: Wave68BossChipProgressVm[];
+  summonCards: Wave68BossSummonCardVm[];
+  activeBoss: Wave68ActiveBossConsoleVm | null;
+  empStrike: {
+    canExecute: boolean;
+    disabledReason: string | null;
+    deliveryMode: BossEmpDeliveryMode;
+    deliveryLabel: string;
+    costLabel: string;
+    detailLine: string;
+  };
+  psycasts: Wave68ActiveBossPsycastControlVm[];
+  bossAssault: {
+    canExecute: boolean;
+    disabledReason: string | null;
+    costLabel: string;
+    detailLine: string;
+  };
+  salvageWreckage: {
+    canExecute: boolean;
+    disabledReason: string | null;
+    targetWreckageId: string | null;
+    toolingSilverCost: number;
+    costLabel: string;
+    detailLine: string;
+  };
+  pendingWreckages: Wave68BossWreckageVm[];
+  courtSynergy: Wave68CourtSynergyVm;
+  voidResonance: Wave68VoidResonanceVm;
+  eliteCombatHighlights: Wave68EliteSynergyHighlightVm[];
+  counters: CrossDlcSynergyState['counters'];
+  headline: string;
+  alerts: string[];
+}
+
+export interface Wave68SummonBossActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'active_boss_present'
+    | 'missing_relay'
+    | 'missing_chip'
+    | 'insufficient_resources'
+    | 'rejected';
+  bossId: MechanoidBossId;
+  bossLabel: string;
+  activeBossId: string | null;
+  steelSpent: number;
+  componentSpent: number;
+  silverSpent: number;
+  escortCount: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave68BossEmpActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code: 'ok' | 'campaign_ended' | 'no_active_boss' | 'insufficient_resources' | 'rejected';
+  deliveryMode: BossEmpDeliveryMode;
+  deliveryLabel: string;
+  bossStunned: boolean;
+  bossResistedByAdaptation: boolean;
+  escortsStunned: number;
+  empShellsSpent: number;
+  componentSpent: number;
+  silverSpent: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave68BossPsycastActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'no_active_boss'
+    | 'no_psycaster'
+    | 'insufficient_psylink'
+    | 'insufficient_psyfocus'
+    | 'heat_limit'
+    | 'rejected';
+  psycastId: BossTacticalPsycastId;
+  psycastLabel: string;
+  casterId: string;
+  psyfocusSpent: number;
+  neuralHeatAdded: number;
+  hellfireDoused: boolean;
+  escortsAffected: number;
+  berserkFriendlyFireDamage: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave68BossAssaultActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'no_active_boss'
+    | 'insufficient_fighters'
+    | 'insufficient_resources'
+    | 'rejected';
+  bossId: MechanoidBossId | null;
+  bossDefeated: boolean;
+  bossHpRemaining: number;
+  droppedChip: BossChipId | null;
+  droppedChipLabel: string | null;
+  wreckageIdCreated: string | null;
+  steelSpent: number;
+  silverSpent: number;
+  totalDamageDealtToBoss: number;
+  colonistsDowned: number;
+  friendlyMechsDeployed: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave68SalvageBossWreckageActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code: 'ok' | 'campaign_ended' | 'no_wreckage' | 'insufficient_silver' | 'rejected';
+  wreckageId: string | null;
+  bossId: MechanoidBossId | null;
+  toolingSilverSpent: number;
+  yield: BossSalvageYield;
+  arbitrageValid: boolean;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave68ResolveSchismActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'no_active_schism'
+    | 'missing_prereq'
+    | 'insufficient_resources'
+    | 'rejected';
+  resolution: CourtSchismResolutionId;
+  crisisCleared: boolean;
+  silverSpent: number;
+  honorSpent: number;
+  edictCalmDaysGranted: number;
+  championDamageTaken: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave68ConsecrateWardActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'missing_moral_guide'
+    | 'missing_relic'
+    | 'on_cooldown'
+    | 'insufficient_resources'
+    | 'rejected';
+  moralGuideId: string;
+  silverSpent: number;
+  bioferriteSpent: number;
+  durationDays: number;
+  containmentStabilityBonusPct: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+type StateWithWave68CrossDlc = GameState & {
+  livingExpansion?: {
+    crossDlcSynergy?: unknown;
+    royaltyPsycasts?: unknown;
+    ideologyPrecepts?: unknown;
+    biotechXeno?: unknown;
+    anomalyOdyssey?: unknown;
+    norlandCourt?: unknown;
+    commsOrbital?: unknown;
+    mechClusters?: unknown;
+    [key: string]: unknown;
+  };
+  wave67CrossDlcSynergy?: unknown;
+  wave68CrossDlcSynergy?: unknown;
+};
+
+const WAVE68_CROSS_DLC_CORE_KEYS = new Set([
+  'v',
+  'w',
+  's',
+  'd',
+  'st',
+  'ab',
+  'wk',
+  'sc',
+  'vw',
+  'ca',
+  'ch',
+  'p',
+  'state',
+  'snapshot',
+]);
+
+const WAVE68_IDEOLOGY_MEME_ORDER: readonly string[] = [
+  'transhumanist',
+  'flesh_purity',
+  'tunneler',
+  'raider',
+  'collectivist',
+  'tree_connection',
+  'high_life',
+  'void_worship',
+];
+
+const WAVE68_VOID_MEME_SET = new Set<string>([
+  'flesh_purity',
+  'collectivist',
+  'transhumanist',
+  'void_worship',
+  'tree_connection',
+  'raider',
+  'tunneler',
+  'high_life',
+]);
+
+const WAVE68_BIOTECH_MECH_ORDER: readonly FriendlyCombatMechType[] = [
+  'militor',
+  'scorcher',
+  'tunneler',
+  'diabolus',
+];
+
+const WAVE68_SCHISM_KIND_LABELS: Readonly<Record<ActiveCourtSchismState['kind'], string>> = {
+  succession_intrigue: 'Succession Intrigue',
+  heretic_schism: 'Heretic Schism',
+  succession_heresy_schism: 'Succession Intrigue and Heretic Schism',
+};
+
+function wave68UnwrapPayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  let current: unknown = raw;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (typeof current === 'string') {
+      const trimmed = current.trim();
+      if (!trimmed.startsWith('{')) return null;
+      try {
+        current = JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      current = obj.p;
+      continue;
+    }
+    if ('state' in obj && obj.state !== undefined && typeof obj.state === 'object') {
+      current = obj.state;
+      continue;
+    }
+    if ('snapshot' in obj && obj.snapshot !== undefined && typeof obj.snapshot === 'object') {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+function cloneWave68CrossDlcState(src: Readonly<CrossDlcSynergyState>): CrossDlcSynergyState {
+  return {
+    seed: src.seed >>> 0,
+    day: Math.max(1, Math.floor(src.day)),
+    seq: Math.max(0, Math.floor(src.seq)),
+    resources: { ...src.resources },
+    chips: { ...src.chips },
+    unlocks: { ...src.unlocks },
+    activeBoss: src.activeBoss
+      ? {
+          ...src.activeBoss,
+          escorts: src.activeBoss.escorts.map((e) => ({ ...e })),
+        }
+      : null,
+    bossWreckages: src.bossWreckages.map((w) => ({ ...w })),
+    activeSchism: src.activeSchism ? { ...src.activeSchism } : null,
+    courtEdictCalmDaysRemaining: Math.max(0, Math.floor(src.courtEdictCalmDaysRemaining)),
+    voidWard: { ...src.voidWard },
+    recentCasualties: src.recentCasualties.map((c) => ({ ...c })),
+    counters: { ...src.counters },
+    chronicle: src.chronicle.map((c) => ({ ...c })),
+  };
+}
+
+function isWave68FullCrossDlcObject(obj: Record<string, unknown>): boolean {
+  return (
+    !Array.isArray(obj.st) &&
+    ((typeof obj.resources === 'object' && obj.resources !== null) ||
+      (typeof obj.chips === 'object' && obj.chips !== null) ||
+      'activeBoss' in obj ||
+      'bossWreckages' in obj ||
+      'activeSchism' in obj ||
+      'voidWard' in obj)
+  );
+}
+
+function normalizeWave68FullCrossDlcObject(
+  obj: Record<string, unknown>,
+  fallbackSeed: number,
+  fallbackDay: number
+): CrossDlcSynergyState {
+  const base = createCrossDlcSynergyState({
+    seed:
+      typeof obj.seed === 'number' && Number.isFinite(obj.seed)
+        ? obj.seed >>> 0
+        : fallbackSeed,
+    day:
+      typeof obj.day === 'number' && Number.isFinite(obj.day) && obj.day >= 1
+        ? Math.floor(obj.day)
+        : fallbackDay,
+    resources:
+      obj.resources && typeof obj.resources === 'object'
+        ? (obj.resources as Partial<CrossDlcSynergyState['resources']>)
+        : undefined,
+    chips:
+      obj.chips && typeof obj.chips === 'object'
+        ? (obj.chips as Partial<CrossDlcSynergyState['chips']>)
+        : undefined,
+  });
+
+  if (typeof obj.seq === 'number' && Number.isFinite(obj.seq)) {
+    base.seq = Math.max(0, Math.floor(obj.seq));
+  }
+  if (obj.unlocks && typeof obj.unlocks === 'object') {
+    const u = obj.unlocks as Partial<CrossDlcSynergyState['unlocks']>;
+    base.unlocks = {
+      warqueenTier: Boolean(u.warqueenTier || base.chips.signal_chip >= 1),
+      apocritonTier: Boolean(u.apocritonTier || base.chips.powerfocus_chip >= 1),
+      apexArchotechOverclock: Boolean(
+        u.apexArchotechOverclock || base.chips.nano_structuring_chip >= 1
+      ),
+      atomizerOverclock: Boolean(u.atomizerOverclock || base.chips.nano_structuring_chip >= 1),
+    };
+  }
+  if (obj.activeBoss && typeof obj.activeBoss === 'object' && !Array.isArray(obj.activeBoss)) {
+    const b = obj.activeBoss as Partial<ActiveMechanoidBossState>;
+    const bossId: MechanoidBossId =
+      b.bossId && b.bossId in MECHANOID_BOSS_CATALOG ? b.bossId : 'diabolus_boss';
+    const bSpec = MECHANOID_BOSS_CATALOG[bossId];
+    const escorts: BossEscortInstance[] = Array.isArray(b.escorts)
+      ? b.escorts
+          .filter((e): e is BossEscortInstance => Boolean(e && typeof e === 'object'))
+          .map((e, idx) => {
+            const uType: BossEscortUnitType =
+              e.unitType && e.unitType in BOSS_ESCORT_UNIT_CATALOG ? e.unitType : 'militor';
+            const uSpec = BOSS_ESCORT_UNIT_CATALOG[uType];
+            const hp = Math.max(0, Math.min(uSpec.maxHp, Math.floor(Number(e.hp) || 0)));
+            return {
+              id: typeof e.id === 'string' && e.id ? e.id.slice(0, CROSS_DLC_MAX_ID_LENGTH) : `besc-${idx + 1}`,
+              unitType: uType,
+              hp,
+              maxHp: uSpec.maxHp,
+              alive: e.alive !== false && hp > 0,
+              empStunDays: Math.max(0, Number(e.empStunDays) || 0),
+              empAdaptedUntilDay: Math.max(0, Number(e.empAdaptedUntilDay) || 0),
+              empStunCount: Math.max(0, Math.floor(Number(e.empStunCount) || 0)),
+              psyStunnedThisTurn: Boolean(e.psyStunnedThisTurn),
+              skipDisruptedThisTurn: Boolean(e.skipDisruptedThisTurn),
+              berserkThisTurn: Boolean(e.berserkThisTurn),
+              resurrectedOnce: Boolean(e.resurrectedOnce),
+            };
+          })
+      : [];
+    const hp = Math.max(0, Math.min(bSpec.maxHp, Math.floor(Number(b.hp) || bSpec.maxHp)));
+    base.activeBoss = {
+      id: typeof b.id === 'string' && b.id ? b.id.slice(0, CROSS_DLC_MAX_ID_LENGTH) : 'mboss-1',
+      bossId,
+      summonedDay: Math.max(1, Math.floor(Number(b.summonedDay) || base.day)),
+      hp,
+      maxHp: bSpec.maxHp,
+      alive: b.alive !== false && hp > 0,
+      empStunDays: Math.max(0, Number(b.empStunDays) || 0),
+      empAdaptedUntilDay: Math.max(0, Number(b.empAdaptedUntilDay) || 0),
+      empStunCount: Math.max(0, Math.floor(Number(b.empStunCount) || 0)),
+      hellfireCharging: Boolean(b.hellfireCharging),
+      hellfireFireZoneActive: Boolean(b.hellfireFireZoneActive),
+      hellfireDousedThisTurn: Boolean(b.hellfireDousedThisTurn),
+      warUrchinWavesSpawned: Math.max(0, Math.floor(Number(b.warUrchinWavesSpawned) || 0)),
+      resurrectionChargesRemaining: Math.max(
+        0,
+        Math.floor(Number(b.resurrectionChargesRemaining) || 0)
+      ),
+      psychicHateActive: Boolean(b.psychicHateActive),
+      escorts,
+    };
+  }
+  if (Array.isArray(obj.bossWreckages)) {
+    base.bossWreckages = obj.bossWreckages
+      .filter((w): w is BossWreckageRecord => Boolean(w && typeof w === 'object'))
+      .map((w, idx) => {
+        const bossId: MechanoidBossId =
+          w.bossId && w.bossId in MECHANOID_BOSS_CATALOG ? w.bossId : 'diabolus_boss';
+        return {
+          id: typeof w.id === 'string' && w.id ? w.id.slice(0, CROSS_DLC_MAX_ID_LENGTH) : `bwk-${idx + 1}`,
+          bossId,
+          defeatedDay: Math.max(1, Math.floor(Number(w.defeatedDay) || base.day)),
+          integrityPct: Math.max(40, Math.min(100, Math.floor(Number(w.integrityPct) || 75))),
+          salvaged: Boolean(w.salvaged),
+        };
+      });
+  }
+  if (obj.activeSchism && typeof obj.activeSchism === 'object' && !Array.isArray(obj.activeSchism)) {
+    const sc = obj.activeSchism as Partial<ActiveCourtSchismState>;
+    const kind: ActiveCourtSchismState['kind'] =
+      sc.kind === 'heretic_schism' ||
+      sc.kind === 'succession_heresy_schism' ||
+      sc.kind === 'succession_intrigue'
+        ? sc.kind
+        : 'succession_intrigue';
+    base.activeSchism = {
+      id: typeof sc.id === 'string' && sc.id ? sc.id.slice(0, CROSS_DLC_MAX_ID_LENGTH) : 'schism-1',
+      kind,
+      instigatorId:
+        typeof sc.instigatorId === 'string' && sc.instigatorId
+          ? sc.instigatorId.slice(0, CROSS_DLC_MAX_ID_LENGTH)
+          : 'noble-0',
+      instigatorName: sanitizeCrossDlcPlainEnglishLabel(sc.instigatorName, 'Noble Schemer', 24),
+      openedDay: Math.max(1, Math.floor(Number(sc.openedDay) || base.day)),
+      certaintyPct: Math.max(0, Math.min(100, Math.floor(Number(sc.certaintyPct) || 35))),
+      royalDiscontentDelta: Math.max(
+        -30,
+        Math.min(20, Math.floor(Number(sc.royalDiscontentDelta) || -6))
+      ),
+      coupProgressPct: Math.max(0, Math.min(100, Math.floor(Number(sc.coupProgressPct) || 20))),
+      daysUnresolved: Math.max(0, Math.floor(Number(sc.daysUnresolved) || 0)),
+    };
+  }
+  if (
+    typeof obj.courtEdictCalmDaysRemaining === 'number' &&
+    Number.isFinite(obj.courtEdictCalmDaysRemaining)
+  ) {
+    base.courtEdictCalmDaysRemaining = Math.max(0, Math.floor(obj.courtEdictCalmDaysRemaining));
+  }
+  if (obj.voidWard && typeof obj.voidWard === 'object' && !Array.isArray(obj.voidWard)) {
+    const vw = obj.voidWard as Partial<CrossDlcSynergyState['voidWard']>;
+    base.voidWard = {
+      activeDaysRemaining: Math.max(0, Math.floor(Number(vw.activeDaysRemaining) || 0)),
+      cooldownDaysRemaining: Math.max(0, Math.floor(Number(vw.cooldownDaysRemaining) || 0)),
+      containmentStabilityBonusPct: Math.max(
+        0,
+        Math.min(30, Math.floor(Number(vw.containmentStabilityBonusPct) || 0))
+      ),
+      consecratedOnDay: Math.max(0, Math.floor(Number(vw.consecratedOnDay) || 0)),
+      moralGuideId:
+        typeof vw.moralGuideId === 'string' ? vw.moralGuideId.slice(0, CROSS_DLC_MAX_ID_LENGTH) : '',
+      moralGuideName: sanitizeCrossDlcPlainEnglishLabel(vw.moralGuideName, 'Moral Guide', 24),
+      enshrinedRelicsUsed: Math.max(0, Math.min(10, Math.floor(Number(vw.enshrinedRelicsUsed) || 0))),
+    };
+  }
+  if (obj.counters && typeof obj.counters === 'object') {
+    const c = obj.counters as Partial<CrossDlcSynergyState['counters']>;
+    base.counters = {
+      ...base.counters,
+      bossesSummoned: Math.max(0, Math.floor(Number(c.bossesSummoned) || 0)),
+      bossesDefeated: Math.max(0, Math.floor(Number(c.bossesDefeated) || 0)),
+      diabolusDefeated: Math.max(0, Math.floor(Number(c.diabolusDefeated) || 0)),
+      warqueenDefeated: Math.max(0, Math.floor(Number(c.warqueenDefeated) || 0)),
+      apocritonDefeated: Math.max(0, Math.floor(Number(c.apocritonDefeated) || 0)),
+      empStrikesFired: Math.max(0, Math.floor(Number(c.empStrikesFired) || 0)),
+      empAdaptationsTriggered: Math.max(0, Math.floor(Number(c.empAdaptationsTriggered) || 0)),
+      psycastsDeployed: Math.max(0, Math.floor(Number(c.psycastsDeployed) || 0)),
+      hellfiresDoused: Math.max(0, Math.floor(Number(c.hellfiresDoused) || 0)),
+      schismsTriggered: Math.max(0, Math.floor(Number(c.schismsTriggered) || 0)),
+      schismsResolved: Math.max(0, Math.floor(Number(c.schismsResolved) || 0)),
+      wardsConsecrated: Math.max(0, Math.floor(Number(c.wardsConsecrated) || 0)),
+      wreckagesSalvaged: Math.max(0, Math.floor(Number(c.wreckagesSalvaged) || 0)),
+      totalColonistDowns: Math.max(0, Math.floor(Number(c.totalColonistDowns) || 0)),
+    };
+  }
+  if (Array.isArray(obj.chronicle)) {
+    base.chronicle = obj.chronicle
+      .filter((e): e is CrossDlcSynergyState['chronicle'][number] => Boolean(e && typeof e === 'object'))
+      .slice(-6)
+      .map((e) => ({
+        day: Math.max(1, Math.floor(Number(e.day) || base.day)),
+        category: e.category ?? 'boss',
+        text: sanitizeCrossDlcPlainEnglishLabel(e.text, 'Colony synergy update.', 84),
+      }));
+  }
+  return base;
+}
+
+function readWave68CrossDlcSynergyState(state: GameState | null | undefined): {
+  synergy: CrossDlcSynergyState;
+  persistedPresent: boolean;
+  rawMeta: Record<string, number | boolean>;
+} {
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, 1)));
+  const seed = Math.max(1, Math.floor(wave50SafeNum(state?.mapSeed, 6701))) >>> 0;
+  const fallback = (): {
+    synergy: CrossDlcSynergyState;
+    persistedPresent: boolean;
+    rawMeta: Record<string, number | boolean>;
+  } => ({
+    synergy: createCrossDlcSynergyState({ seed, day }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  if (!state) return fallback();
+  const host = state as StateWithWave68CrossDlc;
+  const raw =
+    host.livingExpansion?.crossDlcSynergy ??
+    host.wave68CrossDlcSynergy ??
+    host.wave67CrossDlcSynergy;
+  if (!raw) return fallback();
+
+  const rawMeta: Record<string, number | boolean> = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!WAVE68_CROSS_DLC_CORE_KEYS.has(k) && (typeof v === 'number' || typeof v === 'boolean')) {
+        rawMeta[k] = v;
+      }
+    }
+  }
+
+  const parsed = wave68UnwrapPayload(raw);
+  if (!parsed) return fallback();
+
+  if (isWave68FullCrossDlcObject(parsed)) {
+    return {
+      synergy: normalizeWave68FullCrossDlcObject(parsed, seed, day),
+      persistedPresent: true,
+      rawMeta,
+    };
+  }
+
+  if (Array.isArray(parsed.st)) {
+    return {
+      synergy: deserializeCrossDlcSynergyFromSave(parsed),
+      persistedPresent: true,
+      rawMeta,
+    };
+  }
+
+  return fallback();
+}
+
+function persistWave68CrossDlcCompact(
+  state: GameState,
+  next: Readonly<CrossDlcSynergyState>,
+  rawMeta: Record<string, number | boolean>
+): number {
+  const encodedStr = serializeCrossDlcSynergyForSave(next, { compact: true });
+  const compact = JSON.parse(encodedStr) as Record<string, unknown>;
+
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (WAVE68_CROSS_DLC_CORE_KEYS.has(k)) continue;
+    const trial = { ...compact, [k]: v };
+    if (crossDlcUtf8ByteLength(JSON.stringify(trial)) <= WAVE68_CROSS_DLC_MAX_PERSIST_BYTES) {
+      compact[k] = v;
+    }
+  }
+
+  const bytes = crossDlcUtf8ByteLength(JSON.stringify(compact));
+  const host = state as StateWithWave68CrossDlc;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.crossDlcSynergy = compact;
+  return bytes;
+}
+
+interface Wave68SiblingDlcContext {
+  hasCommsConsole: boolean;
+  hasXenoLab: boolean;
+  highestRoyaltyRank: CrossDlcRoyaltyRank;
+  royaltyHonorPool: number;
+  psycasterId: string | null;
+  psycasterName: string | null;
+  psycasterPsylinkLevel: number;
+  psycasterPsyfocus: number;
+  psycasterNeuralHeat: number;
+  psycasterMaxNeuralHeat: number;
+  throneRoomSatisfied: boolean;
+  nobles: CourtNobleSynergyInput[];
+  enshrinedRelicCount: number;
+  hasMoralGuide: boolean;
+  moralGuideId: string;
+  moralGuideName: string;
+  activeMemes: VoidResonanceMemeId[];
+  monolithLevel: number;
+  bioferriteHarvesters: number;
+  anomalyBioferriteStock: number;
+  alliedCombatMechs: BossAssaultFriendlyMechInput[];
+  mechanitorId: string | null;
+  mechanitorName: string | null;
+  clusterEmpShells: number;
+}
+
+function wave68ParseRoyaltyRank(raw: unknown): CrossDlcRoyaltyRank {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.max(0, Math.min(ROYALTY_RANK_IDS.length - 1, Math.floor(raw)));
+    return ROYALTY_RANK_IDS[idx] ?? 'none';
+  }
+  if (typeof raw === 'string') {
+    const lower = raw.toLowerCase().trim();
+    if (lower in ROYALTY_RANK_SYNERGY_CATALOG) {
+      return lower as CrossDlcRoyaltyRank;
+    }
+  }
+  return 'none';
+}
+
+function wave68ResolvePawnName(
+  state: GameState | null | undefined,
+  colonistId: string,
+  fallbackName: string
+): string {
+  if (colonistId && Array.isArray(state?.pawns)) {
+    const match = state.pawns.find((p) => p.id === colonistId);
+    if (match?.name) {
+      return sanitizeCrossDlcPlainEnglishLabel(match.name, fallbackName, 24);
+    }
+  }
+  return sanitizeCrossDlcPlainEnglishLabel(fallbackName, 'Settler', 24);
+}
+
+function readWave68SiblingDlcContext(state: GameState | null | undefined): Wave68SiblingDlcContext {
+  const ctx: Wave68SiblingDlcContext = {
+    hasCommsConsole: false,
+    hasXenoLab: false,
+    highestRoyaltyRank: 'none',
+    royaltyHonorPool: 0,
+    psycasterId: null,
+    psycasterName: null,
+    psycasterPsylinkLevel: 0,
+    psycasterPsyfocus: 0,
+    psycasterNeuralHeat: 0,
+    psycasterMaxNeuralHeat: 45,
+    throneRoomSatisfied: true,
+    nobles: [],
+    enshrinedRelicCount: 0,
+    hasMoralGuide: false,
+    moralGuideId: '',
+    moralGuideName: 'Moral Guide',
+    activeMemes: [],
+    monolithLevel: 0,
+    bioferriteHarvesters: 0,
+    anomalyBioferriteStock: 0,
+    alliedCombatMechs: [],
+    mechanitorId: null,
+    mechanitorName: null,
+    clusterEmpShells: 0,
+  };
+  if (!state) return ctx;
+
+  // 1. Scan tiles for Xeno Lab or Comms Console
+  const tiles = state.tiles;
+  if (Array.isArray(tiles)) {
+    for (let y = 0; y < tiles.length; y += 1) {
+      const row = tiles[y];
+      if (!Array.isArray(row)) continue;
+      for (let x = 0; x < row.length; x += 1) {
+        const st = row[x]?.structure;
+        if (!st || st.hp <= 0) continue;
+        if (st.type === 'xeno_lab') ctx.hasXenoLab = true;
+        if ((st.type as string) === 'comms_console') ctx.hasCommsConsole = true;
+      }
+    }
+  }
+
+  const host = state as StateWithWave68CrossDlc;
+  const le = host.livingExpansion;
+
+  // 2. Comms Orbital slice (active comms console)
+  const commsObj = wave68UnwrapPayload(le?.commsOrbital);
+  if (commsObj) {
+    if (Array.isArray(commsObj.s)) {
+      for (const row of commsObj.s) {
+        if (Array.isArray(row) && Number(row[1]) === 0 && Number(row[4] ?? 1) > 0) {
+          ctx.hasCommsConsole = true;
+          break;
+        }
+      }
+    } else if (Array.isArray(commsObj.structures)) {
+      for (const st of commsObj.structures) {
+        if (
+          st &&
+          typeof st === 'object' &&
+          (st as Record<string, unknown>).id === 'comms_console' &&
+          Number((st as Record<string, unknown>).hp ?? 1) > 0
+        ) {
+          ctx.hasCommsConsole = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // 3. Ideology Precepts slice (Relics, Moral Guide, Memes, Colonist certainty)
+  const certaintyById = new Map<string, number>();
+  const ideoObj = wave68UnwrapPayload(le?.ideologyPrecepts);
+  if (ideoObj) {
+    if (Array.isArray(ideoObj.cr) && Array.isArray(ideoObj.cr[2])) {
+      for (const mIdx of ideoObj.cr[2] as unknown[]) {
+        const mId = WAVE68_IDEOLOGY_MEME_ORDER[Number(mIdx)];
+        if (mId && WAVE68_VOID_MEME_SET.has(mId)) {
+          ctx.activeMemes.push(mId as VoidResonanceMemeId);
+        }
+      }
+    } else if (ideoObj.creed && typeof ideoObj.creed === 'object') {
+      const memes = (ideoObj.creed as Record<string, unknown>).memes;
+      if (Array.isArray(memes)) {
+        for (const m of memes) {
+          if (typeof m === 'string' && WAVE68_VOID_MEME_SET.has(m)) {
+            ctx.activeMemes.push(m as VoidResonanceMemeId);
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(ideoObj.rl)) {
+      for (const row of ideoObj.rl) {
+        if (Array.isArray(row) && Number(row[0]) === 4) {
+          ctx.enshrinedRelicCount += 1;
+        }
+      }
+    } else if (ideoObj.relics && typeof ideoObj.relics === 'object' && !Array.isArray(ideoObj.relics)) {
+      for (const val of Object.values(ideoObj.relics as Record<string, unknown>)) {
+        if (val && typeof val === 'object' && (val as Record<string, unknown>).status === 'enshrined') {
+          ctx.enshrinedRelicCount += 1;
+        }
+      }
+    }
+
+    if (Array.isArray(ideoObj.mg) && typeof ideoObj.mg[0] === 'string' && ideoObj.mg[0].trim()) {
+      ctx.hasMoralGuide = true;
+      ctx.moralGuideId = ideoObj.mg[0].trim().slice(0, CROSS_DLC_MAX_ID_LENGTH);
+      ctx.moralGuideName = wave68ResolvePawnName(state, ctx.moralGuideId, 'Moral Guide');
+    } else if (typeof ideoObj.moralGuideId === 'string' && ideoObj.moralGuideId.trim()) {
+      ctx.hasMoralGuide = true;
+      ctx.moralGuideId = ideoObj.moralGuideId.trim().slice(0, CROSS_DLC_MAX_ID_LENGTH);
+      ctx.moralGuideName = wave68ResolvePawnName(state, ctx.moralGuideId, 'Moral Guide');
+    }
+
+    if (Array.isArray(ideoObj.co)) {
+      for (const row of ideoObj.co) {
+        if (Array.isArray(row) && typeof row[0] === 'string') {
+          certaintyById.set(row[0], Math.max(0, Math.min(100, Number(row[3]) || 75)));
+        }
+      }
+    } else if (Array.isArray(ideoObj.colonists)) {
+      for (const c of ideoObj.colonists) {
+        if (c && typeof c === 'object') {
+          const rec = c as Record<string, unknown>;
+          if (typeof rec.id === 'string') {
+            certaintyById.set(rec.id, Math.max(0, Math.min(100, Number(rec.certaintyPct) || 75)));
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Royalty Psycasts slice (Highest Rank, Honor, Best Psycaster, Throne satisfaction)
+  const royObj = wave68UnwrapPayload(le?.royaltyPsycasts);
+  let bestRankIdx = 0;
+  let bestPsycasterScore = -1;
+  const nobleById = new Map<string, CourtNobleSynergyInput>();
+
+  const registerNoble = (entry: {
+    id: string;
+    name: string;
+    rank: CrossDlcRoyaltyRank;
+    honor: number;
+    psylinkLevel: number;
+    psyfocus: number;
+    neuralHeat: number;
+    psychicSensitivity: number;
+    psychicComaDays: number;
+    hasThrone: boolean;
+  }) => {
+    const rankIdx = ROYALTY_RANK_SYNERGY_CATALOG[entry.rank].index;
+    if (rankIdx > bestRankIdx) {
+      bestRankIdx = rankIdx;
+      ctx.highestRoyaltyRank = entry.rank;
+    }
+    ctx.royaltyHonorPool += Math.max(0, Math.floor(entry.honor));
+    const throneOk = rankIdx < 2 ? true : entry.hasThrone;
+    if (!throneOk) ctx.throneRoomSatisfied = false;
+
+    const maxHeat = Math.max(30, Math.round((30 + entry.psylinkLevel * 12) * entry.psychicSensitivity));
+    const casterScore =
+      entry.psychicComaDays > 0
+        ? -1
+        : entry.psylinkLevel * 100 + Math.round(entry.psyfocus);
+    if (entry.psylinkLevel > 0 && casterScore > bestPsycasterScore) {
+      bestPsycasterScore = casterScore;
+      ctx.psycasterId = entry.id.slice(0, CROSS_DLC_MAX_ID_LENGTH);
+      ctx.psycasterName = wave68ResolvePawnName(state, ctx.psycasterId, entry.name);
+      ctx.psycasterPsylinkLevel = entry.psylinkLevel;
+      ctx.psycasterPsyfocus = Math.round(entry.psyfocus);
+      ctx.psycasterNeuralHeat = Math.round(entry.neuralHeat);
+      ctx.psycasterMaxNeuralHeat = maxHeat;
+    }
+
+    nobleById.set(entry.id, {
+      colonistId: entry.id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+      colonistName: wave68ResolvePawnName(state, entry.id, entry.name),
+      royaltyRank: entry.rank,
+      isSchemer: false,
+      ideologyCertaintyPct: certaintyById.get(entry.id) ?? 78,
+      royalDiscontentMoodDelta: throneOk ? 0 : -6,
+      throneRoomSatisfied: throneOk,
+    });
+  };
+
+  if (royObj) {
+    if (Array.isArray(royObj.nb)) {
+      for (const row of royObj.nb) {
+        if (!Array.isArray(row) || row.length < 14 || typeof row[0] !== 'string') continue;
+        const flags = Math.floor(Number(row[13]) || 0);
+        registerNoble({
+          id: row[0],
+          name: typeof row[1] === 'string' ? row[1] : 'Imperial Noble',
+          rank: wave68ParseRoyaltyRank(row[2]),
+          honor: Number(row[3]) || 0,
+          psylinkLevel: Math.max(0, Math.min(6, Math.floor(Number(row[6]) || 0))),
+          psyfocus: Math.max(0, Math.min(100, Number(row[9]) || 0)),
+          neuralHeat: Math.max(0, Number(row[10]) || 0),
+          psychicSensitivity: Math.max(0.5, Math.min(2.0, Number(row[11]) || 1)),
+          psychicComaDays: Math.max(0, Math.floor(Number(row[12]) || 0)),
+          hasThrone: (flags & 1) !== 0,
+        });
+      }
+    } else if (Array.isArray(royObj.colonists)) {
+      for (const c of royObj.colonists) {
+        if (!c || typeof c !== 'object') continue;
+        const rec = c as Record<string, unknown>;
+        if (typeof rec.id !== 'string') continue;
+        const rooms =
+          rec.courtRooms && typeof rec.courtRooms === 'object'
+            ? (rec.courtRooms as Record<string, unknown>)
+            : null;
+        registerNoble({
+          id: rec.id,
+          name: typeof rec.name === 'string' ? rec.name : 'Imperial Noble',
+          rank: wave68ParseRoyaltyRank(rec.title ?? rec.rank),
+          honor: Number(rec.honor) || 0,
+          psylinkLevel: Math.max(0, Math.min(6, Math.floor(Number(rec.psylinkLevel) || 0))),
+          psyfocus: Math.max(0, Math.min(100, Number(rec.psyfocus) || 0)),
+          neuralHeat: Math.max(0, Number(rec.neuralHeat) || 0),
+          psychicSensitivity: Math.max(0.5, Math.min(2.0, Number(rec.psychicSensitivity) || 1)),
+          psychicComaDays: Math.max(0, Math.floor(Number(rec.psychicComaDays) || 0)),
+          hasThrone: Boolean(rooms?.hasThrone),
+        });
+      }
+    }
+  }
+
+  // 5. Norland Court slice (merge Schemer status)
+  const courtObj = wave68UnwrapPayload(le?.norlandCourt);
+  if (courtObj && Array.isArray(courtObj.nobles)) {
+    for (const n of courtObj.nobles) {
+      if (!n || typeof n !== 'object') continue;
+      const rec = n as Record<string, unknown>;
+      const id =
+        typeof rec.colonistId === 'string'
+          ? rec.colonistId
+          : typeof rec.id === 'string'
+            ? rec.id
+            : '';
+      if (!id) continue;
+      const existing = nobleById.get(id);
+      const isSchemer = Boolean(rec.isSchemer || rec.trait === 'schemer');
+      if (existing) {
+        existing.isSchemer = isSchemer;
+        if (typeof rec.loyaltyPct === 'number') existing.loyaltyPct = rec.loyaltyPct;
+        if (typeof rec.ambitionPct === 'number') existing.ambitionPct = rec.ambitionPct;
+      } else {
+        nobleById.set(id, {
+          colonistId: id.slice(0, CROSS_DLC_MAX_ID_LENGTH),
+          colonistName: wave68ResolvePawnName(state, id, String(rec.name ?? 'Court Noble')),
+          royaltyRank: 'yeoman',
+          isSchemer,
+          ideologyCertaintyPct: certaintyById.get(id) ?? 78,
+          royalDiscontentMoodDelta: 0,
+          loyaltyPct: typeof rec.loyaltyPct === 'number' ? rec.loyaltyPct : 60,
+          ambitionPct: typeof rec.ambitionPct === 'number' ? rec.ambitionPct : 50,
+        });
+      }
+    }
+  }
+  ctx.nobles = Array.from(nobleById.values());
+
+  // 6. Anomaly Odyssey slice (Void Monolith level, Bioferrite harvesters & stock)
+  const anomObj = wave68UnwrapPayload(le?.anomalyOdyssey);
+  if (anomObj) {
+    const mon =
+      anomObj.monolith && typeof anomObj.monolith === 'object'
+        ? (anomObj.monolith as Record<string, unknown>)
+        : null;
+    ctx.monolithLevel = Math.max(0, Math.min(3, Math.floor(Number(mon?.level ?? anomObj.monolithLevel ?? 0) || 0)));
+    ctx.anomalyBioferriteStock = Math.max(0, Math.floor(Number(anomObj.bioferriteStock ?? 0) || 0));
+    const structs = Array.isArray(anomObj.structures) ? anomObj.structures : [];
+    const harvesters = structs.filter((entry) => {
+      if (!entry || typeof entry !== 'object') return false;
+      const rec = entry as Record<string, unknown>;
+      return rec.type === 'bioferrite_harvester' && rec.built !== false;
+    }).length;
+    ctx.bioferriteHarvesters = Math.max(0, Math.min(6, harvesters));
+  }
+
+  // 7. Biotech Xenogenetics slice (Allied Combat Mechs & Mechanitor)
+  const bioObj = wave68UnwrapPayload(le?.biotechXeno);
+  if (bioObj) {
+    if (Array.isArray(bioObj.co)) {
+      for (const row of bioObj.co) {
+        if (!Array.isArray(row) || typeof row[0] !== 'string') continue;
+        const flags = Math.floor(Number(row[8]) || 0);
+        if ((flags & 1) !== 0 && (flags & 2) !== 0) {
+          ctx.mechanitorId = row[0].slice(0, CROSS_DLC_MAX_ID_LENGTH);
+          ctx.mechanitorName = wave68ResolvePawnName(
+            state,
+            ctx.mechanitorId,
+            typeof row[1] === 'string' ? row[1] : 'Mechanitor'
+          );
+          break;
+        }
+      }
+    } else if (Array.isArray(bioObj.colonists)) {
+      for (const c of bioObj.colonists) {
+        if (!c || typeof c !== 'object') continue;
+        const rec = c as Record<string, unknown>;
+        if (rec.alive !== false && rec.isMechanitor && typeof rec.id === 'string') {
+          ctx.mechanitorId = rec.id.slice(0, CROSS_DLC_MAX_ID_LENGTH);
+          ctx.mechanitorName = wave68ResolvePawnName(
+            state,
+            ctx.mechanitorId,
+            typeof rec.name === 'string' ? rec.name : 'Mechanitor'
+          );
+          break;
+        }
+      }
+    }
+
+    if (Array.isArray(bioObj.mc)) {
+      for (const row of bioObj.mc) {
+        if (!Array.isArray(row) || row.length < 7) continue;
+        const mType = WAVE68_BIOTECH_MECH_ORDER[Number(row[2])];
+        const hpPct = Number(row[4]) || 0;
+        const statusIdx = Number(row[6]) || 0; // 0 === 'active'
+        if (!mType || statusIdx !== 0 || hpPct <= 0) continue;
+        const spec = FRIENDLY_COMBAT_MECH_CATALOG[mType];
+        ctx.alliedCombatMechs.push({
+          mechId: String(row[0] ?? `mech-${ctx.alliedCombatMechs.length + 1}`),
+          mechType: mType,
+          hp: Math.max(10, Math.round((spec.hp * Math.min(100, hpPct)) / 100)),
+        });
+      }
+    } else if (Array.isArray(bioObj.mechs)) {
+      for (const m of bioObj.mechs) {
+        if (!m || typeof m !== 'object') continue;
+        const rec = m as Record<string, unknown>;
+        const mType =
+          typeof rec.mechType === 'string' && rec.mechType in FRIENDLY_COMBAT_MECH_CATALOG
+            ? (rec.mechType as FriendlyCombatMechType)
+            : null;
+        const hpPct = Number(rec.hpPct) || 0;
+        if (!mType || rec.status !== 'active' || hpPct <= 0) continue;
+        const spec = FRIENDLY_COMBAT_MECH_CATALOG[mType];
+        ctx.alliedCombatMechs.push({
+          mechId: String(rec.id ?? `mech-${ctx.alliedCombatMechs.length + 1}`),
+          mechType: mType,
+          hp: Math.max(10, Math.round((spec.hp * Math.min(100, hpPct)) / 100)),
+        });
+      }
+    }
+  }
+
+  // 8. Mechanoid Clusters stockpile EMP shells (if present)
+  const mechClusterObj = wave68UnwrapPayload(le?.mechClusters);
+  if (mechClusterObj) {
+    if (Array.isArray(mechClusterObj.st) && mechClusterObj.st.length >= 1) {
+      ctx.clusterEmpShells = Math.max(0, Math.floor(Number(mechClusterObj.st[0]) || 0));
+    } else if (mechClusterObj.stockpile && typeof mechClusterObj.stockpile === 'object') {
+      ctx.clusterEmpShells = Math.max(
+        0,
+        Math.floor(Number((mechClusterObj.stockpile as Record<string, unknown>).empShells) || 0)
+      );
+    }
+  }
+
+  return ctx;
+}
+
+function pickWave68EmpDeliveryMode(
+  availableEmpShells: number,
+  requested?: BossEmpDeliveryMode
+): BossEmpDeliveryMode {
+  if (requested && requested in BOSS_EMP_DELIVERY_CATALOG) {
+    return requested;
+  }
+  if (availableEmpShells >= BOSS_EMP_DELIVERY_CATALOG.emp_shell.costEmpShells) {
+    return 'emp_shell';
+  }
+  return 'emp_launcher';
+}
+
+function buildWave68EliteSynergyHighlights(
+  state: GameState | null | undefined
+): Wave68EliteSynergyHighlightVm[] {
+  if (!state) return [];
+  const adults = getWave63LivingCampAdults(state);
+  const rows: Wave68EliteSynergyHighlightVm[] = adults.map((p) => {
+    const breakdown = getColonistLiveCombatSynergyBreakdown(state, p.id);
+    const titleLabel =
+      ROYALTY_RANK_SYNERGY_CATALOG[breakdown.royaltyTitle as CrossDlcRoyaltyRank]?.label ??
+      'Commoner';
+    return {
+      colonistId: p.id,
+      colonistName: sanitizeCrossDlcPlainEnglishLabel(p.name, 'Settler', 24),
+      hasActiveSynergy: breakdown.hasActiveSynergy,
+      rangedDamageMult: breakdown.combinedRangedDamageMult,
+      meleeDamageMult: breakdown.combinedMeleeDamageMult,
+      armorMitigationPct: Math.round(breakdown.armorMitigationBonus * 100),
+      royaltyTitleLabel: titleLabel,
+      royaltyComposureBonus: breakdown.royaltyComposureBonus,
+      summaryLabels: breakdown.summaryLabels.map((l) =>
+        sanitizeCrossDlcPlainEnglishLabel(l, 'Combat Synergy', 60)
+      ),
+      breakdown,
+    };
+  });
+
+  rows.sort((a, b) => {
+    if (a.hasActiveSynergy !== b.hasActiveSynergy) return a.hasActiveSynergy ? -1 : 1;
+    const scoreB = b.rangedDamageMult + b.meleeDamageMult + b.armorMitigationPct / 100;
+    const scoreA = a.rangedDamageMult + a.meleeDamageMult + a.armorMitigationPct / 100;
+    return scoreB - scoreA || a.colonistName.localeCompare(b.colonistName);
+  });
+
+  return rows.slice(0, 4);
+}
+
+/**
+ * Pure zero-mutation Wave 68 ViewModel builder for the Endgame Mechanoid Boss
+ * Command & Cross-DLC Synergy deck in `WorldModal`.
+ * Reads `livingExpansion.crossDlcSynergy` across all 5 wire formats + sparse/legacy
+ * fallback, and evaluates elite colonist synergy via `getColonistLiveCombatSynergyBreakdown`.
+ */
+export function buildWave68CrossDlcBossViewModel(
+  state: GameState | null | undefined
+): Wave68CrossDlcBossViewModel {
+  const { synergy, persistedPresent } = readWave68CrossDlcSynergyState(state);
+  const sibling = readWave68SiblingDlcContext(state);
+  const day = Math.max(1, Math.floor(wave50SafeNum(state?.day, synergy.day)));
+  const effDay = Math.max(synergy.day, day);
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+
+  const availableSteel = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.steel, 0)));
+  const availableComponents = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.component, 0)));
+  const availableSilver = Math.max(0, Math.floor(wave50SafeNum(state?.resources?.silver, 0)));
+  const availableHonor = Math.max(
+    Math.floor(synergy.resources.honor),
+    sibling.royaltyHonorPool
+  );
+  const availableBioferrite = Math.max(
+    Math.floor(synergy.resources.bioferrite),
+    sibling.anomalyBioferriteStock
+  );
+  const availableEmpShells = Math.max(
+    Math.floor(synergy.resources.empShells),
+    sibling.clusterEmpShells
+  );
+  const hasCommsOrXenoLab = sibling.hasCommsConsole || sibling.hasXenoLab;
+
+  const readyAdults = getWave63LivingCampAdults(state);
+  const readySquadCount = readyAdults.length;
+  const alliedCombatMechCount = sibling.alliedCombatMechs.length;
+  const alliedCombatMechLabels = sibling.alliedCombatMechs.map(
+    (m) => FRIENDLY_COMBAT_MECH_CATALOG[m.mechType].label
+  );
+
+  const chips: Wave68BossChipProgressVm[] = BOSS_CHIP_IDS.map((chipId) => {
+    const spec = BOSS_CHIP_CATALOG[chipId];
+    const count = Math.max(0, Math.floor(synergy.chips[chipId] ?? 0));
+    const unlocked =
+      count >= 1 ||
+      (chipId === 'signal_chip' && synergy.unlocks.warqueenTier) ||
+      (chipId === 'powerfocus_chip' && synergy.unlocks.apocritonTier) ||
+      (chipId === 'nano_structuring_chip' && synergy.unlocks.apexArchotechOverclock);
+    return {
+      id: chipId,
+      tier: spec.tier,
+      label: spec.label,
+      count,
+      unlocked,
+      unlocksLabel: spec.unlocksLabel,
+    };
+  });
+
+  const activeBossAlive = Boolean(synergy.activeBoss && synergy.activeBoss.alive);
+  const summonCards: Wave68BossSummonCardVm[] = MECHANOID_BOSS_IDS.map((bossId) => {
+    const spec = MECHANOID_BOSS_CATALOG[bossId];
+    const reqChip = spec.requiredChip;
+    const reqChipLabel = reqChip ? BOSS_CHIP_CATALOG[reqChip].label : null;
+    const costParts = [`${spec.summonCost.steel} Steel`, `${spec.summonCost.component} Comp`];
+    if (spec.summonCost.silver > 0) costParts.push(`${spec.summonCost.silver} Silver`);
+    const costLabel = costParts.join(' · ');
+
+    const defeatedCount =
+      bossId === 'diabolus_boss'
+        ? synergy.counters.diabolusDefeated
+        : bossId === 'warqueen_boss'
+          ? synergy.counters.warqueenDefeated
+          : synergy.counters.apocritonDefeated;
+
+    let shortfallReason: string | null = null;
+    if (campaignLocked) {
+      shortfallReason = 'Campaign ended';
+    } else if (activeBossAlive) {
+      shortfallReason = 'Active boss already on field';
+    } else if (spec.requiresCommsOrXenoLab && !hasCommsOrXenoLab) {
+      shortfallReason = 'Need Comms Console or Xeno Lab';
+    } else if (reqChip && synergy.chips[reqChip] < 1) {
+      shortfallReason = `Requires 1 ${reqChipLabel}`;
+    } else if (availableSteel < spec.summonCost.steel) {
+      shortfallReason = `Need ${spec.summonCost.steel} Steel (${availableSteel} on hand)`;
+    } else if (availableComponents < spec.summonCost.component) {
+      shortfallReason = `Need ${spec.summonCost.component} Comp (${availableComponents} on hand)`;
+    } else if (availableSilver < spec.summonCost.silver) {
+      shortfallReason = `Need ${spec.summonCost.silver} Silver (${availableSilver} on hand)`;
+    }
+
+    return {
+      bossId,
+      tier: spec.tier,
+      label: spec.label,
+      subtitle: spec.subtitle,
+      maxHp: spec.maxHp,
+      armorSharpPct: Math.round(spec.armorSharp * 100),
+      armorBluntPct: Math.round(spec.armorBlunt * 100),
+      armorHeatPct: Math.round(spec.armorHeat * 100),
+      dropChipLabel: BOSS_CHIP_CATALOG[spec.dropChip].label,
+      requiredChipLabel: reqChipLabel,
+      costSteel: spec.summonCost.steel,
+      costComponent: spec.summonCost.component,
+      costSilver: spec.summonCost.silver,
+      costLabel,
+      defeatedCount,
+      canSummon: shortfallReason === null,
+      shortfallReason,
+    };
+  });
+
+  // Void Monolith x Ideology x Royalty Psychic Resonance
+  const voidEval = evaluateVoidPsychicResonance({
+    monolithLevel: sibling.monolithLevel,
+    bioferriteHarvesters: sibling.bioferriteHarvesters,
+    activeMemes: sibling.activeMemes,
+    wardConsecratedDaysRemaining: synergy.voidWard.activeDaysRemaining,
+    wardContainmentBonusPct: synergy.voidWard.containmentStabilityBonusPct || undefined,
+  });
+
+  // Active Boss Tactical Console
+  let activeBoss: Wave68ActiveBossConsoleVm | null = null;
+  if (synergy.activeBoss && synergy.activeBoss.alive) {
+    const b = synergy.activeBoss;
+    const spec = MECHANOID_BOSS_CATALOG[b.bossId];
+    const hpPct = b.maxHp > 0 ? Math.max(0, Math.min(100, Math.round((b.hp / b.maxHp) * 100))) : 0;
+    const empStunned = b.empStunDays > 0;
+    const empAdapted = effDay < b.empAdaptedUntilDay;
+    const empStatusLabel = empStunned
+      ? `EMP Stunned (${b.empStunDays}d)`
+      : empAdapted
+        ? `EMP Adapted until Day ${b.empAdaptedUntilDay}`
+        : 'Vulnerable to EMP';
+
+    const warnings: string[] = [];
+    if (b.bossId === 'diabolus_boss') {
+      if (b.hellfireDousedThisTurn) {
+        warnings.push('Hellfire Cannon Doused by Waterskip (AoE heat blunted this turn)');
+      } else if (b.hellfireFireZoneActive) {
+        warnings.push('Hellfire Fire Zone Burning — Cast Waterskip to douse flames');
+      } else if (b.hellfireCharging) {
+        warnings.push('Hellfire Cannon Charging (58-heat AoE strike imminent)');
+      }
+    }
+    if (b.bossId === 'warqueen_boss') {
+      const remainingWaves = Math.max(0, spec.warUrchinMaxWaves - b.warUrchinWavesSpawned);
+      warnings.push(
+        `War Urchin Swarm Carrier (${b.warUrchinWavesSpawned}/${spec.warUrchinMaxWaves} waves launched · ${remainingWaves} remaining)`
+      );
+    }
+    if (b.bossId === 'apocriton_boss') {
+      if (b.psychicHateActive) {
+        warnings.push('Psychic Hate Wave Active (-14 Colony Mood while Apocriton stands)');
+      }
+      if (b.resurrectionChargesRemaining > 0) {
+        warnings.push(
+          `Escort Resurrection Pulse Armed (${b.resurrectionChargesRemaining} charge remaining)`
+        );
+      }
+    }
+
+    const escorts: Wave68ActiveBossEscortVm[] = b.escorts.map((e) => {
+      const eSpec = BOSS_ESCORT_UNIT_CATALOG[e.unitType];
+      const eHpPct = e.maxHp > 0 ? Math.max(0, Math.min(100, Math.round((e.hp / e.maxHp) * 100))) : 0;
+      const eEmpStun = e.alive && e.empStunDays > 0;
+      const eEmpAdapt = e.alive && effDay < e.empAdaptedUntilDay;
+      const statusLabel = !e.alive
+        ? 'Destroyed'
+        : e.berserkThisTurn
+          ? 'Berserk'
+          : e.skipDisruptedThisTurn
+            ? 'Skipped'
+            : e.psyStunnedThisTurn
+              ? 'Psy-Stunned'
+              : eEmpStun
+                ? 'EMP Stunned'
+                : eEmpAdapt
+                  ? 'EMP Adapted'
+                  : 'Combat Ready';
+      return {
+        id: e.id,
+        unitType: e.unitType,
+        label: eSpec.label,
+        hp: e.hp,
+        maxHp: e.maxHp,
+        hpPct: eHpPct,
+        alive: e.alive,
+        empStunned: eEmpStun,
+        empAdapted: eEmpAdapt,
+        statusLabel,
+      };
+    });
+
+    activeBoss = {
+      id: b.id,
+      bossId: b.bossId,
+      tier: spec.tier,
+      label: spec.label,
+      subtitle: spec.subtitle,
+      hp: b.hp,
+      maxHp: b.maxHp,
+      hpPct,
+      armorSharpPct: Math.round(spec.armorSharp * 100),
+      armorBluntPct: Math.round(spec.armorBlunt * 100),
+      armorHeatPct: Math.round(spec.armorHeat * 100),
+      empStunned,
+      empStunDaysLeft: b.empStunDays,
+      empAdapted,
+      empAdaptedUntilDay: b.empAdaptedUntilDay,
+      empStatusLabel,
+      warnings,
+      hellfireActive: b.hellfireCharging || b.hellfireFireZoneActive,
+      hellfireDoused: b.hellfireDousedThisTurn,
+      warUrchinWavesSpawned: b.warUrchinWavesSpawned,
+      warUrchinMaxWaves: spec.warUrchinMaxWaves,
+      psychicHateActive: b.psychicHateActive,
+      resurrectionChargesRemaining: b.resurrectionChargesRemaining,
+      escorts,
+      aliveEscortCount: escorts.filter((e) => e.alive).length,
+      totalEscortCount: escorts.length,
+    };
+  }
+
+  // EMP Strike action control
+  const empMode = pickWave68EmpDeliveryMode(availableEmpShells);
+  const empSpec = BOSS_EMP_DELIVERY_CATALOG[empMode];
+  const empCostParts: string[] = [];
+  if (empSpec.costEmpShells > 0) empCostParts.push(`${empSpec.costEmpShells} EMP Shell`);
+  if (empSpec.costComponent > 0) empCostParts.push(`${empSpec.costComponent} Comp`);
+  if (empSpec.costSilver > 0) empCostParts.push(`${empSpec.costSilver} Silver`);
+  const empCostLabel = empCostParts.join(' · ');
+
+  let empDisabledReason: string | null = null;
+  if (campaignLocked) {
+    empDisabledReason = 'Campaign ended';
+  } else if (!activeBoss) {
+    empDisabledReason = 'No active mechanoid boss';
+  } else if (availableEmpShells < empSpec.costEmpShells) {
+    empDisabledReason = `Need ${empSpec.costEmpShells} EMP Shell (${availableEmpShells} on hand)`;
+  } else if (availableComponents < empSpec.costComponent) {
+    empDisabledReason = `Need ${empSpec.costComponent} Comp (${availableComponents} on hand)`;
+  } else if (availableSilver < empSpec.costSilver) {
+    empDisabledReason = `Need ${empSpec.costSilver} Silver (${availableSilver} on hand)`;
+  }
+
+  const empStrike = {
+    canExecute: empDisabledReason === null,
+    disabledReason: empDisabledReason,
+    deliveryMode: empMode,
+    deliveryLabel: empSpec.label,
+    costLabel: empCostLabel,
+    detailLine:
+      empDisabledReason ??
+      `${empSpec.label} (${empCostLabel}) — interrupts boss & stuns escorts (respects EMP Adaptation)`,
+  };
+
+  // 4 Boss Tactical Psycasts (Waterskip / Stun / Skip / Berserk)
+  const psycasts: Wave68ActiveBossPsycastControlVm[] = BOSS_TACTICAL_PSYCAST_IDS.map((pid) => {
+    const spec = BOSS_TACTICAL_PSYCAST_CATALOG[pid];
+    const effectiveHeatCost = Math.round(spec.neuralHeatCost * voidEval.neuralHeatGainMult);
+    const costLabel = `${spec.psyfocusCost} Psyfocus · +${effectiveHeatCost} Heat`;
+
+    let disabledReason: string | null = null;
+    if (campaignLocked) {
+      disabledReason = 'Campaign ended';
+    } else if (!activeBoss) {
+      disabledReason = 'No active mechanoid boss';
+    } else if (!sibling.psycasterId || sibling.psycasterPsylinkLevel < 1) {
+      disabledReason = 'Need titled Psycaster (Psylink Lv 1+)';
+    } else if (sibling.psycasterPsylinkLevel < spec.minPsylinkLevel) {
+      disabledReason = `Need Psylink Lv ${spec.minPsylinkLevel} (Lv ${sibling.psycasterPsylinkLevel})`;
+    } else if (sibling.psycasterPsyfocus < spec.psyfocusCost) {
+      disabledReason = `Need ${spec.psyfocusCost} Psyfocus (${sibling.psycasterPsyfocus} ready)`;
+    } else if (sibling.psycasterNeuralHeat + effectiveHeatCost > sibling.psycasterMaxNeuralHeat) {
+      disabledReason = `Exceeds Neural Heat limit (${sibling.psycasterNeuralHeat + effectiveHeatCost}/${sibling.psycasterMaxNeuralHeat})`;
+    }
+
+    return {
+      psycastId: pid,
+      label: spec.label,
+      minPsylinkLevel: spec.minPsylinkLevel,
+      psyfocusCost: spec.psyfocusCost,
+      neuralHeatCost: spec.neuralHeatCost,
+      effectiveHeatCost,
+      costLabel,
+      canCast: disabledReason === null,
+      disabledReason,
+      effectHint: spec.description,
+    };
+  });
+
+  // Squad + Combat Mech Assault control
+  const assaultCostLabel = `${WAVE68_BOSS_ASSAULT_STEEL_COST} Steel · ${WAVE68_BOSS_ASSAULT_SILVER_COST} Silver`;
+  let assaultDisabledReason: string | null = null;
+  if (campaignLocked) {
+    assaultDisabledReason = 'Campaign ended';
+  } else if (!activeBoss) {
+    assaultDisabledReason = 'No active mechanoid boss';
+  } else if (readySquadCount < 1 && alliedCombatMechCount < 1) {
+    assaultDisabledReason = 'Need 1 healthy settler or allied combat mech';
+  } else if (availableSteel < WAVE68_BOSS_ASSAULT_STEEL_COST) {
+    assaultDisabledReason = `Need ${WAVE68_BOSS_ASSAULT_STEEL_COST} Steel (${availableSteel} on hand)`;
+  } else if (availableSilver < WAVE68_BOSS_ASSAULT_SILVER_COST) {
+    assaultDisabledReason = `Need ${WAVE68_BOSS_ASSAULT_SILVER_COST} Silver (${availableSilver} on hand)`;
+  }
+
+  const bossAssault = {
+    canExecute: assaultDisabledReason === null,
+    disabledReason: assaultDisabledReason,
+    costLabel: assaultCostLabel,
+    detailLine:
+      assaultDisabledReason ??
+      `${Math.min(readySquadCount, 6)} Settlers + ${alliedCombatMechCount} Allied Mechs (${assaultCostLabel}) · Unnerfed boss retaliation`,
+  };
+
+  // Pending Boss Wreckages & Salvage action
+  const pendingWreckages: Wave68BossWreckageVm[] = synergy.bossWreckages
+    .filter((w) => !w.salvaged)
+    .map((w) => {
+      const spec = MECHANOID_BOSS_CATALOG[w.bossId];
+      const fee = spec.salvage.toolingSilverCost;
+      let disabledReason: string | null = null;
+      if (campaignLocked) {
+        disabledReason = 'Campaign ended';
+      } else if (availableSilver < fee) {
+        disabledReason = `Need ${fee} Silver (${availableSilver} on hand)`;
+      }
+      return {
+        id: w.id,
+        bossId: w.bossId,
+        bossLabel: spec.label,
+        defeatedDay: w.defeatedDay,
+        integrityPct: w.integrityPct,
+        toolingSilverCost: fee,
+        canSalvage: disabledReason === null,
+        disabledReason,
+        yieldPreview: `Up to ${spec.salvage.maxSteel} Steel, ${spec.salvage.maxComponent} Comp, ${spec.salvage.maxPlasteel} Plasteel`,
+      };
+    });
+
+  const primaryWreck = pendingWreckages[0] ?? null;
+  let salvageDisabledReason: string | null = null;
+  if (campaignLocked) {
+    salvageDisabledReason = 'Campaign ended';
+  } else if (!primaryWreck) {
+    salvageDisabledReason = 'No boss wreckage awaiting salvage';
+  } else if (primaryWreck.disabledReason) {
+    salvageDisabledReason = primaryWreck.disabledReason;
+  }
+
+  const salvageWreckage = {
+    canExecute: salvageDisabledReason === null,
+    disabledReason: salvageDisabledReason,
+    targetWreckageId: primaryWreck?.id ?? null,
+    toolingSilverCost: primaryWreck?.toolingSilverCost ?? 0,
+    costLabel: primaryWreck ? `${primaryWreck.toolingSilverCost} Silver Tooling` : 'No Boss Hulks',
+    detailLine:
+      salvageDisabledReason ??
+      `Strip ${primaryWreck!.bossLabel} hulk (${primaryWreck!.toolingSilverCost} Silver fee) for Steel & Components`,
+  };
+
+  // Court x Royalty x Ideology Synergy & 3-Way Paid Schism Resolution
+  const courtEval = evaluateCourtRoyaltyIdeologySynergy({
+    highestRoyaltyRank: sibling.highestRoyaltyRank,
+    enshrinedRelicCount: sibling.enshrinedRelicCount,
+    throneRoomSatisfied: sibling.throneRoomSatisfied,
+    nobles: sibling.nobles,
+    courtEdictCalmDaysRemaining: synergy.courtEdictCalmDaysRemaining,
+  });
+
+  const activeSchismVm = synergy.activeSchism
+    ? {
+        id: synergy.activeSchism.id,
+        kindLabel: WAVE68_SCHISM_KIND_LABELS[synergy.activeSchism.kind] ?? 'Court Schism Crisis',
+        instigatorId: synergy.activeSchism.instigatorId,
+        instigatorName: wave68ResolvePawnName(
+          state,
+          synergy.activeSchism.instigatorId,
+          synergy.activeSchism.instigatorName
+        ),
+        certaintyPct: synergy.activeSchism.certaintyPct,
+        royalDiscontentDelta: synergy.activeSchism.royalDiscontentDelta,
+        coupProgressPct: synergy.activeSchism.coupProgressPct,
+        daysUnresolved: synergy.activeSchism.daysUnresolved,
+      }
+    : null;
+
+  const resolutionButtons: Wave68CourtSchismResolutionButtonVm[] = SCHISM_RESOLUTION_IDS.map(
+    (resId) => {
+      const spec = SCHISM_RESOLUTION_CATALOG[resId];
+      const costLabel = `${spec.silverCost} Silver · ${spec.honorCost} Honor`;
+      let disabledReason: string | null = null;
+      if (campaignLocked) {
+        disabledReason = 'Campaign ended';
+      } else if (!activeSchismVm) {
+        disabledReason = 'No active court schism';
+      } else if (resId === 'moral_inquisition' && !sibling.hasMoralGuide) {
+        disabledReason = 'Requires Moral Guide';
+      } else if (resId === 'throne_edict' && sibling.highestRoyaltyRank === 'none') {
+        disabledReason = 'Requires Titled Imperial Noble';
+      } else if (availableSilver < spec.silverCost) {
+        disabledReason = `Need ${spec.silverCost} Silver (${availableSilver} on hand)`;
+      } else if (availableHonor < spec.honorCost) {
+        disabledReason = `Need ${spec.honorCost} Honor (${availableHonor} on hand)`;
+      }
+
+      return {
+        resolution: resId,
+        label: spec.label,
+        silverCost: spec.silverCost,
+        honorCost: spec.honorCost,
+        costLabel,
+        canExecute: disabledReason === null,
+        disabledReason,
+        recommended: courtEval.recommendedResolution === resId,
+        description: spec.description,
+      };
+    }
+  );
+
+  const courtSynergy: Wave68CourtSynergyVm = {
+    evaluation: courtEval,
+    highestRoyaltyRank: courtEval.highestRoyaltyRank,
+    highestRoyaltyRankLabel: courtEval.highestRoyaltyRankLabel,
+    stewardMandateReachBonus: courtEval.stewardMandateReachBonus,
+    throneDiplomacyLeverage: courtEval.throneDiplomacyLeverage,
+    sacredRelicMajestyBonusPct: courtEval.sacredRelicMajestyBonusPct,
+    enshrinedRelicCount: courtEval.enshrinedRelicCount,
+    edictCalmDaysRemaining: synergy.courtEdictCalmDaysRemaining,
+    activeSchism: activeSchismVm,
+    resolutionButtons,
+  };
+
+  // Void Monolith Psychic Ward Consecration control
+  let wardDisabledReason: string | null = null;
+  if (campaignLocked) {
+    wardDisabledReason = 'Campaign ended';
+  } else if (!sibling.hasMoralGuide) {
+    wardDisabledReason = 'Requires Moral Guide';
+  } else if (sibling.enshrinedRelicCount < 1) {
+    wardDisabledReason = 'Requires 1 Enshrined Relic';
+  } else if (synergy.voidWard.cooldownDaysRemaining > 0) {
+    wardDisabledReason = `Cooldown (${synergy.voidWard.cooldownDaysRemaining}d left)`;
+  } else if (availableSilver < VOID_WARD_SILVER_COST) {
+    wardDisabledReason = `Need ${VOID_WARD_SILVER_COST} Silver (${availableSilver} on hand)`;
+  } else if (availableBioferrite < VOID_WARD_BIOFERRITE_COST) {
+    wardDisabledReason = `Need ${VOID_WARD_BIOFERRITE_COST} Bioferrite (${availableBioferrite} on hand)`;
+  }
+
+  const voidResonance: Wave68VoidResonanceVm = {
+    evaluation: voidEval,
+    monolithLevel: voidEval.monolithLevel,
+    bioferriteHarvesters: voidEval.bioferriteHarvesters,
+    psyfocusRegenBonusPct: voidEval.psyfocusRegenBonusPct,
+    darkResearchSpeedBonusPct: voidEval.darkResearchSpeedBonusPct,
+    neuralHeatStrainPct: voidEval.neuralHeatStrainPct,
+    faithTensionMoodDelta: voidEval.faithTensionMoodDelta,
+    faithTensionKind: voidEval.faithTensionKind,
+    faithTensionLabel: voidEval.faithTensionLabel,
+    wardActive: synergy.voidWard.activeDaysRemaining > 0,
+    wardDaysRemaining: synergy.voidWard.activeDaysRemaining,
+    wardCooldownDaysRemaining: synergy.voidWard.cooldownDaysRemaining,
+    wardContainmentBonusPct: synergy.voidWard.containmentStabilityBonusPct,
+    wardMoralGuideId: synergy.voidWard.moralGuideId,
+    wardMoralGuideName: synergy.voidWard.moralGuideId
+      ? wave68ResolvePawnName(state, synergy.voidWard.moralGuideId, synergy.voidWard.moralGuideName)
+      : sibling.moralGuideName,
+    consecrateSilverCost: VOID_WARD_SILVER_COST,
+    consecrateBioferriteCost: VOID_WARD_BIOFERRITE_COST,
+    canConsecrateWard: wardDisabledReason === null,
+    consecrateDisabledReason: wardDisabledReason,
+  };
+
+  const eliteCombatHighlights = buildWave68EliteSynergyHighlights(state);
+  const digest = getCrossDlcSynergyDigest(synergy);
+
+  return {
+    day: effDay,
+    persistedPresent,
+    hasCommsOrXenoLab,
+    availableSteel,
+    availableComponents,
+    availableSilver,
+    availableHonor,
+    availableBioferrite,
+    availableEmpShells,
+    readySquadCount,
+    alliedCombatMechCount,
+    alliedCombatMechLabels,
+    psycasterId: sibling.psycasterId,
+    psycasterName: sibling.psycasterName,
+    psycasterPsylinkLevel: sibling.psycasterPsylinkLevel,
+    psycasterPsyfocus: sibling.psycasterPsyfocus,
+    psycasterNeuralHeat: sibling.psycasterNeuralHeat,
+    psycasterMaxNeuralHeat: sibling.psycasterMaxNeuralHeat,
+    chips,
+    summonCards,
+    activeBoss,
+    empStrike,
+    psycasts,
+    bossAssault,
+    salvageWreckage,
+    pendingWreckages,
+    courtSynergy,
+    voidResonance,
+    eliteCombatHighlights,
+    counters: { ...synergy.counters },
+    headline: sanitizeCrossDlcPlainEnglishLabel(
+      digest.headline,
+      'Mechanoid Boss Command & Cross-DLC Synergy',
+      120
+    ),
+    alerts: digest.alerts.map((a) =>
+      sanitizeCrossDlcPlainEnglishLabel(a, 'Cross-DLC tactical alert.', 140)
+    ),
+  };
+}
+
+export function executeWave68SummonMechanoidBoss(
+  state: GameState,
+  bossId: MechanoidBossId,
+  opts: { mechanitorId?: string; mechanitorName?: string } = {}
+): Wave68SummonBossActionResult {
+  const spec = MECHANOID_BOSS_CATALOG[bossId];
+  const fail = (
+    code: Wave68SummonBossActionResult['code'],
+    summary: string
+  ): Wave68SummonBossActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    bossId,
+    bossLabel: spec ? spec.label : 'Mechanoid Boss',
+    activeBossId: null,
+    steelSpent: 0,
+    componentSpent: 0,
+    silverSpent: 0,
+    escortCount: 0,
+    persistedBytes: 0,
+    summary: sanitizeCrossDlcPlainEnglishLabel(summary, 'Boss summon rolled back.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot summon a mechanoid boss after the campaign has ended.');
+  }
+  if (!spec) {
+    return fail('rejected', 'Invalid mechanoid boss tier selected.');
+  }
+
+  const { synergy, rawMeta } = readWave68CrossDlcSynergyState(state);
+  const sibling = readWave68SiblingDlcContext(state);
+
+  if (synergy.activeBoss && synergy.activeBoss.alive) {
+    return fail(
+      'active_boss_present',
+      `Cannot summon ${spec.label} while ${MECHANOID_BOSS_CATALOG[synergy.activeBoss.bossId].label} is still active.`
+    );
+  }
+  if (spec.requiresCommsOrXenoLab && !sibling.hasCommsConsole && !sibling.hasXenoLab) {
+    return fail(
+      'missing_relay',
+      `Summoning ${spec.label} requires an active Comms Console or Xeno Lab relay; rolled back atomically.`
+    );
+  }
+  if (spec.requiredChip && synergy.chips[spec.requiredChip] < 1) {
+    return fail(
+      'missing_chip',
+      `Summoning ${spec.label} requires at least 1 ${BOSS_CHIP_CATALOG[spec.requiredChip].label}; rolled back atomically.`
+    );
+  }
+
+  const availSteel = Math.max(0, Math.floor(wave50SafeNum(state.resources?.steel, 0)));
+  const availComp = Math.max(0, Math.floor(wave50SafeNum(state.resources?.component, 0)));
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  if (
+    availSteel < spec.summonCost.steel ||
+    availComp < spec.summonCost.component ||
+    availSilver < spec.summonCost.silver
+  ) {
+    return fail(
+      'insufficient_resources',
+      `Summoning ${spec.label} requires ${spec.summonCost.steel} Steel, ${spec.summonCost.component} Components` +
+        `${spec.summonCost.silver > 0 ? `, and ${spec.summonCost.silver} Silver` : ''}; rolled back atomically.`
+    );
+  }
+
+  const working = cloneWave68CrossDlcState(synergy);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+  working.resources.steel = availSteel;
+  working.resources.component = availComp;
+  working.resources.silver = availSilver;
+
+  const exec = summonMechanoidBoss(working, {
+    bossId,
+    hasCommsConsole: sibling.hasCommsConsole,
+    hasXenoLab: sibling.hasXenoLab,
+    mechanitorId: opts.mechanitorId ?? sibling.mechanitorId ?? undefined,
+    mechanitorName: opts.mechanitorName ?? sibling.mechanitorName ?? 'Colony Relay',
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  state.resources.steel = Math.max(0, availSteel - exec.result.steelSpent);
+  state.resources.component = Math.max(0, availComp - exec.result.componentSpent);
+  state.resources.silver = Math.max(0, availSilver - exec.result.silverSpent);
+
+  const persistedBytes = persistWave68CrossDlcCompact(state, exec.state, rawMeta);
+  const summary = sanitizeCrossDlcPlainEnglishLabel(
+    exec.result.summary,
+    `Summoned ${spec.label}.`,
+    180
+  );
+  recordGrandAtlasChronicle(state, null, 'Mechanoid Boss Summoned', summary, 'danger');
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    bossId,
+    bossLabel: spec.label,
+    activeBossId: exec.result.activeBossId,
+    steelSpent: exec.result.steelSpent,
+    componentSpent: exec.result.componentSpent,
+    silverSpent: exec.result.silverSpent,
+    escortCount: exec.result.escortCount,
+    persistedBytes,
+    summary,
+  };
+}
+
+export function executeWave68BossEmpStrike(
+  state: GameState,
+  opts: { deliveryMode?: BossEmpDeliveryMode } = {}
+): Wave68BossEmpActionResult {
+  const { synergy, rawMeta } = readWave68CrossDlcSynergyState(state);
+  const sibling = readWave68SiblingDlcContext(state);
+  const availEmpShells = Math.max(Math.floor(synergy.resources.empShells), sibling.clusterEmpShells);
+  const deliveryMode = pickWave68EmpDeliveryMode(availEmpShells, opts.deliveryMode);
+  const spec = BOSS_EMP_DELIVERY_CATALOG[deliveryMode];
+
+  const fail = (
+    code: Wave68BossEmpActionResult['code'],
+    summary: string
+  ): Wave68BossEmpActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    deliveryMode,
+    deliveryLabel: spec.label,
+    bossStunned: false,
+    bossResistedByAdaptation: false,
+    escortsStunned: 0,
+    empShellsSpent: 0,
+    componentSpent: 0,
+    silverSpent: 0,
+    persistedBytes: 0,
+    summary: sanitizeCrossDlcPlainEnglishLabel(summary, 'Boss EMP strike rolled back.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot fire a boss EMP strike after the campaign has ended.');
+  }
+  if (!synergy.activeBoss || !synergy.activeBoss.alive) {
+    return fail('no_active_boss', 'No active mechanoid boss on the field to target with EMP.');
+  }
+
+  const availComp = Math.max(0, Math.floor(wave50SafeNum(state.resources?.component, 0)));
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  if (
+    availEmpShells < spec.costEmpShells ||
+    availComp < spec.costComponent ||
+    availSilver < spec.costSilver
+  ) {
+    return fail(
+      'insufficient_resources',
+      `${spec.label} requires ${spec.costEmpShells} EMP shell(s), ${spec.costComponent} Component(s), and ${spec.costSilver} Silver; rolled back atomically.`
+    );
+  }
+
+  const working = cloneWave68CrossDlcState(synergy);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+  working.resources.empShells = availEmpShells;
+  working.resources.component = availComp;
+  working.resources.silver = availSilver;
+  const operator = getWave63LivingCampAdults(state)[0] ?? null;
+
+  const exec = strikeBossWithEmp(working, {
+    deliveryMode,
+    operatorId: operator?.id,
+    operatorName: operator?.name ?? 'EMP Battery',
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  state.resources.component = Math.max(0, availComp - exec.result.componentSpent);
+  state.resources.silver = Math.max(0, availSilver - exec.result.silverSpent);
+
+  const persistedBytes = persistWave68CrossDlcCompact(state, exec.state, rawMeta);
+  const summary = sanitizeCrossDlcPlainEnglishLabel(
+    exec.result.summary,
+    `${spec.label} detonated against the mechanoid boss.`,
+    180
+  );
+  recordGrandAtlasChronicle(state, null, 'Boss EMP Strike', summary, 'good');
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    deliveryMode,
+    deliveryLabel: spec.label,
+    bossStunned: exec.result.bossStunned,
+    bossResistedByAdaptation: exec.result.bossResistedByAdaptation,
+    escortsStunned: exec.result.escortsStunned,
+    empShellsSpent: exec.result.empShellsSpent,
+    componentSpent: exec.result.componentSpent,
+    silverSpent: exec.result.silverSpent,
+    persistedBytes,
+    summary,
+  };
+}
+
+function syncWave68RoyaltyCasterPostCast(
+  state: GameState,
+  casterId: string,
+  psyfocusAfter: number,
+  neuralHeatAfter: number
+): void {
+  const host = state as StateWithWave68CrossDlc;
+  const raw = host.livingExpansion?.royaltyPsycasts;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const obj = raw as Record<string, unknown>;
+  if (Array.isArray(obj.nb)) {
+    for (const row of obj.nb) {
+      if (Array.isArray(row) && row.length >= 11 && row[0] === casterId) {
+        row[9] = Math.max(0, Math.min(100, Math.round(psyfocusAfter)));
+        row[10] = Math.max(0, Math.round(neuralHeatAfter));
+        return;
+      }
+    }
+  } else if (Array.isArray(obj.colonists)) {
+    for (const c of obj.colonists) {
+      if (c && typeof c === 'object' && (c as Record<string, unknown>).id === casterId) {
+        (c as Record<string, unknown>).psyfocus = Math.max(0, Math.min(100, Math.round(psyfocusAfter)));
+        (c as Record<string, unknown>).neuralHeat = Math.max(0, Math.round(neuralHeatAfter));
+        return;
+      }
+    }
+  }
+}
+
+export function executeWave68BossPsycast(
+  state: GameState,
+  psycastId: BossTacticalPsycastId,
+  opts: { allowEntropyOverload?: boolean } = {}
+): Wave68BossPsycastActionResult {
+  const spec = BOSS_TACTICAL_PSYCAST_CATALOG[psycastId];
+  const fail = (
+    code: Wave68BossPsycastActionResult['code'],
+    casterId: string,
+    summary: string
+  ): Wave68BossPsycastActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    psycastId,
+    psycastLabel: spec ? spec.label : 'Tactical Psycast',
+    casterId,
+    psyfocusSpent: 0,
+    neuralHeatAdded: 0,
+    hellfireDoused: false,
+    escortsAffected: 0,
+    berserkFriendlyFireDamage: 0,
+    persistedBytes: 0,
+    summary: sanitizeCrossDlcPlainEnglishLabel(summary, 'Tactical psycast rolled back.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', '', 'Cannot deploy a tactical psycast after the campaign has ended.');
+  }
+  if (!spec) {
+    return fail('rejected', '', 'Unknown tactical psycast requested.');
+  }
+
+  const { synergy, rawMeta } = readWave68CrossDlcSynergyState(state);
+  const sibling = readWave68SiblingDlcContext(state);
+  if (!synergy.activeBoss || !synergy.activeBoss.alive) {
+    return fail('no_active_boss', sibling.psycasterId ?? '', 'No active mechanoid boss encounter to target.');
+  }
+  if (!sibling.psycasterId || sibling.psycasterPsylinkLevel < 1) {
+    return fail('no_psycaster', '', 'Requires a titled Psycaster with Psylink Level 1 or higher.');
+  }
+  if (sibling.psycasterPsylinkLevel < spec.minPsylinkLevel) {
+    return fail(
+      'insufficient_psylink',
+      sibling.psycasterId,
+      `${spec.label} requires Psylink Level ${spec.minPsylinkLevel} (caster is Level ${sibling.psycasterPsylinkLevel}); rolled back atomically.`
+    );
+  }
+  if (sibling.psycasterPsyfocus < spec.psyfocusCost) {
+    return fail(
+      'insufficient_psyfocus',
+      sibling.psycasterId,
+      `${spec.label} requires ${spec.psyfocusCost} Psyfocus (${sibling.psycasterPsyfocus} ready); rolled back atomically.`
+    );
+  }
+
+  const voidEval = evaluateVoidPsychicResonance({
+    monolithLevel: sibling.monolithLevel,
+    bioferriteHarvesters: sibling.bioferriteHarvesters,
+    activeMemes: sibling.activeMemes,
+    wardConsecratedDaysRemaining: synergy.voidWard.activeDaysRemaining,
+    wardContainmentBonusPct: synergy.voidWard.containmentStabilityBonusPct || undefined,
+  });
+  const effectiveHeat = Math.round(spec.neuralHeatCost * voidEval.neuralHeatGainMult);
+  if (
+    sibling.psycasterNeuralHeat + effectiveHeat > sibling.psycasterMaxNeuralHeat &&
+    !opts.allowEntropyOverload
+  ) {
+    return fail(
+      'heat_limit',
+      sibling.psycasterId,
+      `${spec.label} would exceed safe Neural Heat limit (${sibling.psycasterNeuralHeat + effectiveHeat}/${sibling.psycasterMaxNeuralHeat}); rolled back atomically.`
+    );
+  }
+
+  const working = cloneWave68CrossDlcState(synergy);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+
+  const exec = deployBossTacticalPsycast(working, {
+    psycastId,
+    casterId: sibling.psycasterId,
+    casterName: sibling.psycasterName ?? 'Imperial Psycaster',
+    psylinkLevel: sibling.psycasterPsylinkLevel,
+    casterPsyfocus: sibling.psycasterPsyfocus,
+    casterNeuralHeat: sibling.psycasterNeuralHeat,
+    casterMaxNeuralHeat: sibling.psycasterMaxNeuralHeat,
+    voidNeuralHeatGainMult: voidEval.neuralHeatGainMult,
+    allowEntropyOverload: opts.allowEntropyOverload,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', sibling.psycasterId, exec.result.summary);
+  }
+
+  syncWave68RoyaltyCasterPostCast(
+    state,
+    sibling.psycasterId,
+    exec.result.casterPsyfocusAfter,
+    exec.result.casterNeuralHeatAfter
+  );
+  const persistedBytes = persistWave68CrossDlcCompact(state, exec.state, rawMeta);
+  const summary = sanitizeCrossDlcPlainEnglishLabel(
+    exec.result.summary,
+    `Deployed ${spec.label} against mechanoid boss formation.`,
+    180
+  );
+  recordGrandAtlasChronicle(state, null, `Boss Tactical Psycast: ${spec.label}`, summary, 'good');
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    psycastId,
+    psycastLabel: spec.label,
+    casterId: exec.result.casterId,
+    psyfocusSpent: exec.result.psyfocusSpent,
+    neuralHeatAdded: exec.result.neuralHeatAdded,
+    hellfireDoused: exec.result.hellfireDoused,
+    escortsAffected: exec.result.escortsAffected,
+    berserkFriendlyFireDamage: exec.result.berserkFriendlyFireDamage,
+    persistedBytes,
+    summary,
+  };
+}
+
+export function executeWave68BossAssault(
+  state: GameState,
+  opts: { rounds?: number } = {}
+): Wave68BossAssaultActionResult {
+  const fail = (
+    code: Wave68BossAssaultActionResult['code'],
+    bossId: MechanoidBossId | null,
+    summary: string
+  ): Wave68BossAssaultActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    bossId,
+    bossDefeated: false,
+    bossHpRemaining: 0,
+    droppedChip: null,
+    droppedChipLabel: null,
+    wreckageIdCreated: null,
+    steelSpent: 0,
+    silverSpent: 0,
+    totalDamageDealtToBoss: 0,
+    colonistsDowned: 0,
+    friendlyMechsDeployed: 0,
+    persistedBytes: 0,
+    summary: sanitizeCrossDlcPlainEnglishLabel(summary, 'Mechanoid boss assault rolled back.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', null, 'Cannot launch a boss assault after the campaign has ended.');
+  }
+
+  const { synergy, rawMeta } = readWave68CrossDlcSynergyState(state);
+  const sibling = readWave68SiblingDlcContext(state);
+  if (!synergy.activeBoss || !synergy.activeBoss.alive) {
+    return fail('no_active_boss', null, 'No active mechanoid boss is on the field to engage.');
+  }
+
+  const campAdults = getWave63LivingCampAdults(state);
+  if (campAdults.length < 1 && sibling.alliedCombatMechs.length < 1) {
+    return fail(
+      'insufficient_fighters',
+      synergy.activeBoss.bossId,
+      'Boss assault requires at least 1 healthy adult colonist or allied combat mech.'
+    );
+  }
+
+  const availSteel = Math.max(0, Math.floor(wave50SafeNum(state.resources?.steel, 0)));
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  if (
+    availSteel < WAVE68_BOSS_ASSAULT_STEEL_COST ||
+    availSilver < WAVE68_BOSS_ASSAULT_SILVER_COST
+  ) {
+    return fail(
+      'insufficient_resources',
+      synergy.activeBoss.bossId,
+      `Boss assault munitions require ${WAVE68_BOSS_ASSAULT_STEEL_COST} Steel and ${WAVE68_BOSS_ASSAULT_SILVER_COST} Silver; rolled back atomically.`
+    );
+  }
+
+  const fighters = [...campAdults]
+    .sort((a, b) => {
+      const scoreB = Math.max(b.skills?.shooting ?? 0, b.skills?.melee ?? 0);
+      const scoreA = Math.max(a.skills?.shooting ?? 0, a.skills?.melee ?? 0);
+      return scoreB - scoreA;
+    })
+    .slice(0, 6);
+
+  const squad: BossAssaultColonistInput[] = fighters.map((p) => {
+    const liveSyn = getColonistLiveCombatSynergyBreakdown(state, p.id);
+    const weaponDef = WEAPONS[p.weapon ?? 'fists'] ?? WEAPONS.fists;
+    const ranged = isRangedWeapon(p.weapon);
+    const baseDmg = Math.max(12, Math.round(wave50SafeNum(weaponDef?.damage, 18)));
+    return {
+      colonistId: p.id,
+      colonistName: sanitizeCrossDlcPlainEnglishLabel(p.name, 'Settler', 22),
+      combatRole: ranged ? 'ranged' : 'melee',
+      weaponQuality: liveSyn.qualityWeaponTier ?? 'normal',
+      armorQuality: liveSyn.qualityArmorTier ?? 'normal',
+      powerArmorTier: p.hasArmor ? 'marine' : 'flak',
+      royaltyRank: liveSyn.royaltyTitle as CrossDlcRoyaltyRank,
+      baseWeaponDamage: Math.round(baseDmg * (ranged ? liveSyn.combinedRangedDamageMult : liveSyn.combinedMeleeDamageMult)),
+      baseArmorPenetration: ranged ? 0.42 : 0.32,
+      baseHp: Math.max(15, Math.round(wave50SafeNum(p.hp, p.maxHp || 100))),
+    };
+  });
+
+  const working = cloneWave68CrossDlcState(synergy);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+
+  const exec = engageMechanoidBossAssault(working, {
+    colonists: squad,
+    friendlyMechs: sibling.alliedCombatMechs,
+    rounds: opts.rounds ?? 2,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', synergy.activeBoss.bossId, exec.result.summary);
+  }
+
+  state.resources.steel = Math.max(0, availSteel - WAVE68_BOSS_ASSAULT_STEEL_COST);
+  state.resources.silver = Math.max(0, availSilver - WAVE68_BOSS_ASSAULT_SILVER_COST);
+
+  let colonistsDowned = 0;
+  for (const outcome of exec.result.colonistOutcomes) {
+    const pawn = state.pawns.find((p) => p.id === outcome.colonistId);
+    if (!pawn) continue;
+    if (outcome.damageTaken > 0) {
+      pawn.hp = Math.max(outcome.downed ? 1 : 5, Math.round((pawn.hp || 100) - outcome.damageTaken));
+      if (outcome.downed) {
+        pawn.downed = true;
+        colonistsDowned += 1;
+      }
+    }
+  }
+
+  const persistedBytes = persistWave68CrossDlcCompact(state, exec.state, rawMeta);
+  const summary = sanitizeCrossDlcPlainEnglishLabel(
+    exec.result.summary,
+    'Squad engaged the mechanoid boss.',
+    180
+  );
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    exec.result.bossDefeated ? 'Mechanoid Boss Defeated' : 'Mechanoid Boss Assault',
+    summary,
+    exec.result.bossDefeated ? 'good' : 'danger'
+  );
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    bossId: exec.result.bossId,
+    bossDefeated: exec.result.bossDefeated,
+    bossHpRemaining: exec.result.bossHpRemaining,
+    droppedChip: exec.result.droppedChip,
+    droppedChipLabel: exec.result.droppedChipLabel,
+    wreckageIdCreated: exec.result.wreckageIdCreated,
+    steelSpent: WAVE68_BOSS_ASSAULT_STEEL_COST,
+    silverSpent: WAVE68_BOSS_ASSAULT_SILVER_COST,
+    totalDamageDealtToBoss: exec.result.totalDamageDealtToBoss,
+    colonistsDowned,
+    friendlyMechsDeployed: sibling.alliedCombatMechs.length,
+    persistedBytes,
+    summary,
+  };
+}
+
+export function executeWave68SalvageBossWreckage(
+  state: GameState,
+  opts: { wreckageId?: string } = {}
+): Wave68SalvageBossWreckageActionResult {
+  const zeroYield: BossSalvageYield = { steel: 0, component: 0, plasteel: 0 };
+  const fail = (
+    code: Wave68SalvageBossWreckageActionResult['code'],
+    wreckageId: string | null,
+    bossId: MechanoidBossId | null,
+    summary: string
+  ): Wave68SalvageBossWreckageActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    wreckageId,
+    bossId,
+    toolingSilverSpent: 0,
+    yield: zeroYield,
+    arbitrageValid: false,
+    persistedBytes: 0,
+    summary: sanitizeCrossDlcPlainEnglishLabel(summary, 'Boss wreckage salvage rolled back.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', opts.wreckageId ?? null, null, 'Cannot salvage wreckage after the campaign has ended.');
+  }
+
+  const { synergy, rawMeta } = readWave68CrossDlcSynergyState(state);
+  const target =
+    (opts.wreckageId
+      ? synergy.bossWreckages.find((w) => w.id === opts.wreckageId && !w.salvaged)
+      : undefined) ??
+    synergy.bossWreckages.find((w) => !w.salvaged) ??
+    null;
+
+  if (!target) {
+    return fail('no_wreckage', opts.wreckageId ?? null, null, 'No unsalvaged mechanoid boss wreckage available.');
+  }
+
+  const spec = MECHANOID_BOSS_CATALOG[target.bossId];
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  if (availSilver < spec.salvage.toolingSilverCost) {
+    return fail(
+      'insufficient_silver',
+      target.id,
+      target.bossId,
+      `Salvaging ${spec.label} hulk requires ${spec.salvage.toolingSilverCost} Silver (${availSilver} on hand); rolled back atomically.`
+    );
+  }
+
+  const working = cloneWave68CrossDlcState(synergy);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+  working.resources.silver = availSilver;
+
+  const adults = getWave63LivingCampAdults(state);
+  const crafter = adults[0] ?? null;
+  const skill = crafter
+    ? Math.max(
+        6,
+        Math.min(20, Math.round(Math.max(crafter.skills?.construction ?? 8, crafter.skills?.intellectual ?? 8)))
+      )
+    : 10;
+
+  const exec = salvageBossWreckage(working, {
+    wreckageId: target.id,
+    crafterId: crafter?.id,
+    crafterName: crafter?.name ?? 'Colony Smith',
+    craftingSkill: skill,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', target.id, target.bossId, exec.result.summary);
+  }
+
+  state.resources.silver = Math.max(0, availSilver - exec.result.toolingSilverSpent);
+  state.resources.steel =
+    Math.max(0, Math.floor(wave50SafeNum(state.resources?.steel, 0))) + exec.result.yield.steel;
+  state.resources.component =
+    Math.max(0, Math.floor(wave50SafeNum(state.resources?.component, 0))) +
+    exec.result.yield.component;
+
+  const persistedBytes = persistWave68CrossDlcCompact(state, exec.state, rawMeta);
+  const summary = sanitizeCrossDlcPlainEnglishLabel(
+    exec.result.summary,
+    `Salvaged ${spec.label} wreckage.`,
+    180
+  );
+  recordGrandAtlasChronicle(state, null, 'Boss Wreckage Salvaged', summary, 'good');
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    wreckageId: exec.result.wreckageId,
+    bossId: exec.result.bossId,
+    toolingSilverSpent: exec.result.toolingSilverSpent,
+    yield: exec.result.yield,
+    arbitrageValid: Boolean(exec.result.arbitrageAudit?.isZeroArbitrage),
+    persistedBytes,
+    summary,
+  };
+}
+
+export function executeWave68ResolveCourtSchism(
+  state: GameState,
+  resolution: CourtSchismResolutionId,
+  opts: { championId?: string } = {}
+): Wave68ResolveSchismActionResult {
+  const spec = SCHISM_RESOLUTION_CATALOG[resolution];
+  const fail = (
+    code: Wave68ResolveSchismActionResult['code'],
+    summary: string
+  ): Wave68ResolveSchismActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    resolution,
+    crisisCleared: false,
+    silverSpent: 0,
+    honorSpent: 0,
+    edictCalmDaysGranted: 0,
+    championDamageTaken: 0,
+    persistedBytes: 0,
+    summary: sanitizeCrossDlcPlainEnglishLabel(summary, 'Court schism resolution rolled back.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot resolve a court schism after the campaign has ended.');
+  }
+  if (!spec) {
+    return fail('rejected', 'Invalid court schism resolution selected.');
+  }
+
+  const { synergy, rawMeta } = readWave68CrossDlcSynergyState(state);
+  const sibling = readWave68SiblingDlcContext(state);
+  if (!synergy.activeSchism) {
+    return fail('no_active_schism', 'No active Court Schism crisis requires resolution.');
+  }
+  if (resolution === 'moral_inquisition' && !sibling.hasMoralGuide) {
+    return fail('missing_prereq', 'Moral Inquisition requires an appointed Moral Guide; rolled back atomically.');
+  }
+  if (resolution === 'throne_edict' && sibling.highestRoyaltyRank === 'none') {
+    return fail('missing_prereq', 'Imperial Throne Edict requires a titled Imperial noble; rolled back atomically.');
+  }
+
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  const availHonor = Math.max(Math.floor(synergy.resources.honor), sibling.royaltyHonorPool);
+  if (availSilver < spec.silverCost || availHonor < spec.honorCost) {
+    return fail(
+      'insufficient_resources',
+      `${spec.label} requires ${spec.silverCost} Silver and ${spec.honorCost} Honor (${availSilver} Silver, ${availHonor} Honor available); rolled back atomically.`
+    );
+  }
+
+  const working = cloneWave68CrossDlcState(synergy);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+  working.resources.silver = availSilver;
+  working.resources.honor = availHonor;
+
+  const campAdults = getWave63LivingCampAdults(state);
+  const champion =
+    (opts.championId ? campAdults.find((p) => p.id === opts.championId) : undefined) ??
+    campAdults.find((p) => p.id !== working.activeSchism?.instigatorId) ??
+    campAdults[0] ??
+    null;
+
+  const exec = resolveCourtSchismCrisis(working, {
+    resolution,
+    hasMoralGuide: sibling.hasMoralGuide,
+    issuerRank: sibling.highestRoyaltyRank,
+    championId: champion?.id,
+    championName: champion?.name ?? 'Colony Champion',
+    championCombatPower: champion ? 110 + (champion.skills?.melee ?? 8) * 5 : 120,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', exec.result.summary);
+  }
+
+  state.resources.silver = Math.max(0, availSilver - exec.result.silverSpent);
+  if (exec.result.honorSpent > 0) {
+    const rawRoy = (state as StateWithWave68CrossDlc).livingExpansion?.royaltyPsycasts;
+    if (rawRoy && typeof rawRoy === 'object' && !Array.isArray(rawRoy)) {
+      const royObj = rawRoy as Record<string, unknown>;
+      let remaining = exec.result.honorSpent;
+      if (Array.isArray(royObj.nb)) {
+        for (const row of royObj.nb) {
+          if (remaining <= 0) break;
+          if (!Array.isArray(row) || row.length < 4) continue;
+          const cur = Math.max(0, Math.floor(Number(row[3]) || 0));
+          const take = Math.min(cur, remaining);
+          if (take > 0) {
+            row[3] = cur - take;
+            remaining -= take;
+          }
+        }
+      } else if (Array.isArray(royObj.colonists)) {
+        for (const c of royObj.colonists) {
+          if (remaining <= 0) break;
+          if (!c || typeof c !== 'object') continue;
+          const rec = c as Record<string, unknown>;
+          const cur = Math.max(0, Math.floor(Number(rec.honor) || 0));
+          const take = Math.min(cur, remaining);
+          if (take > 0) {
+            rec.honor = cur - take;
+            remaining -= take;
+          }
+        }
+      }
+    }
+  }
+  if (champion && exec.result.championDamageTaken > 0) {
+    champion.hp = Math.max(
+      exec.result.championDowned ? 1 : 5,
+      Math.round((champion.hp || 100) - exec.result.championDamageTaken)
+    );
+    if (exec.result.championDowned) champion.downed = true;
+  }
+
+  const persistedBytes = persistWave68CrossDlcCompact(state, exec.state, rawMeta);
+  const summary = sanitizeCrossDlcPlainEnglishLabel(
+    exec.result.summary,
+    `Executed ${spec.label}.`,
+    180
+  );
+  recordGrandAtlasChronicle(
+    state,
+    null,
+    `Court Crisis: ${spec.label}`,
+    summary,
+    exec.result.crisisCleared ? 'good' : 'danger'
+  );
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    resolution,
+    crisisCleared: exec.result.crisisCleared,
+    silverSpent: exec.result.silverSpent,
+    honorSpent: exec.result.honorSpent,
+    edictCalmDaysGranted: exec.result.edictCalmDaysGranted,
+    championDamageTaken: exec.result.championDamageTaken,
+    persistedBytes,
+    summary,
+  };
+}
+
+export function executeWave68ConsecratePsychicWard(
+  state: GameState
+): Wave68ConsecrateWardActionResult {
+  const fail = (
+    code: Wave68ConsecrateWardActionResult['code'],
+    moralGuideId: string,
+    summary: string
+  ): Wave68ConsecrateWardActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    moralGuideId,
+    silverSpent: 0,
+    bioferriteSpent: 0,
+    durationDays: 0,
+    containmentStabilityBonusPct: 0,
+    persistedBytes: 0,
+    summary: sanitizeCrossDlcPlainEnglishLabel(summary, 'Psychic Ward Consecration rolled back.', 160),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', '', 'Cannot consecrate a Psychic Ward after the campaign has ended.');
+  }
+
+  const { synergy, rawMeta } = readWave68CrossDlcSynergyState(state);
+  const sibling = readWave68SiblingDlcContext(state);
+
+  if (!sibling.hasMoralGuide || !sibling.moralGuideId) {
+    return fail('missing_moral_guide', '', 'Psychic Ward Consecration requires an appointed Moral Guide; rolled back atomically.');
+  }
+  if (sibling.enshrinedRelicCount < 1) {
+    return fail(
+      'missing_relic',
+      sibling.moralGuideId,
+      'Psychic Ward Consecration requires at least 1 Enshrined Sacred Relic; rolled back atomically.'
+    );
+  }
+  if (synergy.voidWard.cooldownDaysRemaining > 0) {
+    return fail(
+      'on_cooldown',
+      sibling.moralGuideId,
+      `Psychic Ward Consecration is on cooldown (${synergy.voidWard.cooldownDaysRemaining}d remaining); rolled back atomically.`
+    );
+  }
+
+  const availSilver = Math.max(0, Math.floor(wave50SafeNum(state.resources?.silver, 0)));
+  const availBioferrite = Math.max(
+    Math.floor(synergy.resources.bioferrite),
+    sibling.anomalyBioferriteStock
+  );
+  if (availSilver < VOID_WARD_SILVER_COST || availBioferrite < VOID_WARD_BIOFERRITE_COST) {
+    return fail(
+      'insufficient_resources',
+      sibling.moralGuideId,
+      `Psychic Ward Consecration requires ${VOID_WARD_SILVER_COST} Silver and ${VOID_WARD_BIOFERRITE_COST} Bioferrite (${availSilver} Silver, ${availBioferrite} Bioferrite on hand); rolled back atomically.`
+    );
+  }
+
+  const working = cloneWave68CrossDlcState(synergy);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave50SafeNum(state.day, 1))));
+  working.resources.silver = availSilver;
+  working.resources.bioferrite = availBioferrite;
+
+  const exec = performPsychicWardConsecration(working, {
+    hasMoralGuide: true,
+    moralGuideId: sibling.moralGuideId,
+    moralGuideName: sibling.moralGuideName,
+    enshrinedRelicCount: sibling.enshrinedRelicCount,
+    monolithLevel: sibling.monolithLevel,
+  });
+
+  if (!exec.result.ok) {
+    return fail('rejected', sibling.moralGuideId, exec.result.summary);
+  }
+
+  state.resources.silver = Math.max(0, availSilver - exec.result.silverSpent);
+  const hostAnom = state as StateWithWave68CrossDlc;
+  const rawAnom = hostAnom.livingExpansion?.anomalyOdyssey;
+  if (rawAnom && typeof rawAnom === 'object' && !Array.isArray(rawAnom)) {
+    const anomRec = rawAnom as Record<string, unknown>;
+    if (typeof anomRec.bioferriteStock === 'number' && Number.isFinite(anomRec.bioferriteStock)) {
+      hostAnom.livingExpansion!.anomalyOdyssey = {
+        ...anomRec,
+        bioferriteStock: Math.max(0, Math.floor(anomRec.bioferriteStock) - exec.result.bioferriteSpent),
+      };
+    }
+  }
+
+  const persistedBytes = persistWave68CrossDlcCompact(state, exec.state, rawMeta);
+  const summary = sanitizeCrossDlcPlainEnglishLabel(
+    exec.result.summary,
+    `Consecrated Psychic Ward for ${VOID_WARD_DURATION_DAYS} days.`,
+    180
+  );
+  recordGrandAtlasChronicle(state, null, 'Psychic Ward Consecrated', summary, 'good');
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    moralGuideId: exec.result.moralGuideId,
+    silverSpent: exec.result.silverSpent,
+    bioferriteSpent: exec.result.bioferriteSpent,
+    durationDays: exec.result.durationDays,
+    containmentStabilityBonusPct: exec.result.containmentStabilityBonusPct,
+    persistedBytes,
+    summary,
+  };
+}
+
 export const WorldModal: React.FC<WorldModalProps> = ({
   state,
   initialTab = 'atlas',
@@ -15016,6 +17712,94 @@ export const WorldModal: React.FC<WorldModalProps> = ({
     if (res.ok) onMutate();
   };
 
+  const [wave68BossOpen, setWave68BossOpen] = useState(true);
+  const [wave68BossFeedback, setWave68BossFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
+
+  const wave68BossVm = useMemo(
+    () => buildWave68CrossDlcBossViewModel(state),
+    [state, atlasTick, diplomacyTick]
+  );
+
+  const handleWave68SummonBoss = (bossId: MechanoidBossId) => {
+    const res = executeWave68SummonMechanoidBoss(state, bossId);
+    setWave68BossFeedback({
+      tone: res.ok ? 'info' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave68BossEmp = () => {
+    const res = executeWave68BossEmpStrike(state);
+    setWave68BossFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave68BossPsycast = (psycastId: BossTacticalPsycastId) => {
+    const res = executeWave68BossPsycast(state, psycastId);
+    setWave68BossFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave68BossAssault = () => {
+    const res = executeWave68BossAssault(state);
+    setWave68BossFeedback({
+      tone: res.ok ? (res.bossDefeated ? 'good' : 'info') : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave68SalvageWreckage = (wreckageId?: string) => {
+    const res = executeWave68SalvageBossWreckage(state, { wreckageId });
+    setWave68BossFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave68ResolveSchism = (resolution: CourtSchismResolutionId) => {
+    const res = executeWave68ResolveCourtSchism(state, resolution);
+    setWave68BossFeedback({
+      tone: res.ok ? (res.crisisCleared ? 'good' : 'warn') : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
+  const handleWave68ConsecrateWard = () => {
+    const res = executeWave68ConsecratePsychicWard(state);
+    setWave68BossFeedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setAtlasTick((t) => t + 1);
+    setDiplomacyTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+
   const project = focusProject(state);
   const hasPoliticsAlert =
     state.owedLifeArc?.stage === 'quest_offered' || Boolean(state.pendingSuggestion) ||
@@ -15032,7 +17816,9 @@ export const WorldModal: React.FC<WorldModalProps> = ({
         rivalGeoVm.activeRaidAlerts.length > 0 ||
         wave63CaravansVm.hasActiveHazard ||
         wave63CaravansVm.caravans.some((c) => c.canResolveNow) ||
-        wave65MechVm.hasActiveCluster
+        wave65MechVm.hasActiveCluster ||
+        wave68BossVm.activeBoss !== null ||
+        wave68BossVm.courtSynergy.activeSchism !== null
           ? true
           : undefined,
     },
@@ -19395,6 +22181,559 @@ export const WorldModal: React.FC<WorldModalProps> = ({
                             </div>
                           </div>
                         )}
+                      </div>
+                    )}
+                  </section>
+
+                  {/* ============================================================== */}
+                  {/* WAVE 68 DECK: MECHANOID BOSS COMMAND & CROSS-DLC SYNERGY       */}
+                  {/* ============================================================== */}
+                  <section
+                    data-testid="wave68-cross-dlc-boss-panel"
+                    className="rounded-2xl bg-[#101724] border border-violet-400/40 p-3 sm:p-4 space-y-3 min-w-0"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Skull className="w-4 h-4 text-violet-300 shrink-0" aria-hidden="true" />
+                          <h3 className="text-sm sm:text-base font-extrabold text-[#F1EDE2] min-w-0 break-words">
+                            Mechanoid Boss Command &amp; Cross-DLC Synergy
+                          </h3>
+                        </div>
+                        <p className="text-[11px] text-[#AEC0C1] break-words">
+                          {wave68BossVm.headline}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span
+                          data-testid="wave68-boss-status-badge"
+                          className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold border rf-nums ${
+                            wave68BossVm.activeBoss
+                              ? 'bg-rose-950/90 text-rose-200 border-rose-400/65'
+                              : wave68BossVm.courtSynergy.activeSchism
+                                ? 'bg-amber-950/90 text-amber-200 border-amber-400/60'
+                                : 'bg-violet-950/85 text-violet-200 border-violet-400/50'
+                          }`}
+                        >
+                          {wave68BossVm.activeBoss
+                            ? `Active Boss: ${wave68BossVm.activeBoss.label}`
+                            : wave68BossVm.courtSynergy.activeSchism
+                              ? `Schism: ${wave68BossVm.courtSynergy.activeSchism.kindLabel}`
+                              : `${wave68BossVm.chips.filter((c) => c.unlocked).length}/3 Boss Chips`}
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="wave68-boss-toggle"
+                          aria-expanded={wave68BossOpen}
+                          aria-label={
+                            wave68BossOpen
+                              ? 'Collapse Mechanoid Boss Command and Cross-DLC Synergy deck'
+                              : 'Expand Mechanoid Boss Command and Cross-DLC Synergy deck'
+                          }
+                          onClick={() => setWave68BossOpen((v) => !v)}
+                          className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-700/90 border border-slate-500/60 text-xs font-bold text-[#F1EDE2] flex items-center justify-center shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          {wave68BossOpen ? (
+                            <ChevronUp className="w-4 h-4" aria-hidden="true" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" aria-hidden="true" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {wave68BossFeedback && (
+                      <div
+                        role="status"
+                        data-testid="wave68-boss-feedback"
+                        className={`rounded-xl border px-3 py-2 text-xs font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 ${
+                          wave68BossFeedback.tone === 'good'
+                            ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-100'
+                            : wave68BossFeedback.tone === 'info'
+                              ? 'bg-violet-950/75 border-violet-400/50 text-violet-100'
+                              : 'bg-amber-950/75 border-amber-400/50 text-amber-100'
+                        }`}
+                      >
+                        <span className="min-w-0 break-words">{wave68BossFeedback.text}</span>
+                        <button
+                          type="button"
+                          onClick={() => setWave68BossFeedback(null)}
+                          className="min-h-[44px] px-3 rounded-lg bg-slate-900/80 hover:bg-slate-800 border border-slate-600/60 text-xs font-bold text-[#F1EDE2] shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+
+                    {wave68BossOpen && (
+                      <div className="space-y-3 min-w-0">
+                        {/* 1. Mechanitor Chip Progression & 3-Tier Paid Boss Summoning */}
+                        <div
+                          data-testid="wave68-chip-progression-section"
+                          className="rounded-xl bg-[#141D2E] border border-slate-700/75 p-3 space-y-2.5 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                            <h4 className="text-xs font-extrabold text-[#F1EDE2] flex items-center gap-1.5 min-w-0">
+                              <Cpu className="w-3.5 h-3.5 text-violet-300 shrink-0" aria-hidden="true" />
+                              <span className="min-w-0 break-words">
+                                Mechanitor Chip Progression &amp; Endgame Boss Summoning
+                              </span>
+                            </h4>
+                            <span className="text-[11px] font-bold text-violet-200 rf-nums shrink-0">
+                              {wave68BossVm.availableSteel} Steel · {wave68BossVm.availableComponents} Comp ·{' '}
+                              {wave68BossVm.availableSilver} Silver
+                            </span>
+                          </div>
+
+                          {/* Chip Track: Signal Chip -> Powerfocus Chip -> Nano Structuring Chip */}
+                          <div
+                            data-testid="wave68-chip-track"
+                            className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0"
+                          >
+                            {wave68BossVm.chips.map((chip) => (
+                              <div
+                                key={chip.id}
+                                data-testid={`wave68-chip-${chip.id.replace(/_/g, '-')}`}
+                                className={`rounded-xl border px-2.5 py-2 space-y-0.5 min-w-0 ${
+                                  chip.unlocked
+                                    ? 'bg-emerald-950/45 border-emerald-400/55'
+                                    : 'bg-[#0E1522] border-slate-700/70'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-1 min-w-0">
+                                  <strong className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                    Tier {chip.tier} · {chip.label}
+                                  </strong>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold border rf-nums shrink-0 ${
+                                      chip.unlocked
+                                        ? 'bg-emerald-950/90 text-emerald-200 border-emerald-400/55'
+                                        : 'bg-slate-800 text-slate-300 border-slate-600/60'
+                                    }`}
+                                  >
+                                    {chip.count} Owned
+                                  </span>
+                                </div>
+                                <p className="text-[10px] text-[#AEC0C1] break-words leading-snug">
+                                  Unlocks: {chip.unlocksLabel}
+                                </p>
+                              </div>
+                            ))}
+                          </div>
+
+                          {/* 3 Paid Boss Summon Cards */}
+                          <div
+                            data-testid="wave68-boss-summon-grid"
+                            className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0"
+                          >
+                            {wave68BossVm.summonCards.map((card) => (
+                              <article
+                                key={card.bossId}
+                                data-testid={`wave68-summon-card-${card.bossId.replace(/_/g, '-')}`}
+                                className="rounded-xl bg-[#0F1726] border border-slate-700/80 p-2.5 flex flex-col justify-between gap-2 min-w-0"
+                              >
+                                <div className="space-y-1 min-w-0">
+                                  <div className="flex items-center justify-between gap-1 min-w-0">
+                                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-violet-300">
+                                      Tier {card.tier} Boss
+                                    </span>
+                                    <span className="text-[10px] font-bold text-slate-300 rf-nums shrink-0">
+                                      {card.maxHp} HP · {card.defeatedCount} Defeated
+                                    </span>
+                                  </div>
+                                  <strong className="block text-xs font-extrabold text-[#F1EDE2] break-words">
+                                    {card.label}
+                                  </strong>
+                                  <p className="text-[10px] text-[#AEC0C1] break-words leading-snug">
+                                    Armor: Sharp {card.armorSharpPct}% · Blunt {card.armorBluntPct}% · Heat{' '}
+                                    {card.armorHeatPct}% · Drops {card.dropChipLabel}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  data-testid={`wave68-btn-summon-${card.bossId.replace(/_/g, '-')}`}
+                                  disabled={!card.canSummon}
+                                  title={card.shortfallReason ?? `Summon ${card.label} (${card.costLabel})`}
+                                  onClick={() => handleWave68SummonBoss(card.bossId)}
+                                  className="min-h-[44px] w-full px-2.5 py-2 rounded-xl bg-violet-900/85 hover:bg-violet-800/90 border border-violet-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>Summon {card.label.split(' ')[0]}</span>
+                                  <span className="text-[10px] font-semibold break-words rf-nums">
+                                    {card.shortfallReason ?? card.costLabel}
+                                  </span>
+                                </button>
+                              </article>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* 2. Active Mechanoid Boss Tactical Console */}
+                        <div
+                          data-testid="wave68-active-boss-console"
+                          className={`rounded-xl border p-3 space-y-2.5 min-w-0 ${
+                            wave68BossVm.activeBoss
+                              ? 'bg-rose-950/45 border-rose-400/60'
+                              : 'bg-[#141D2E] border-slate-700/75'
+                          }`}
+                        >
+                          {wave68BossVm.activeBoss ? (
+                            <>
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <Target className="w-4 h-4 text-rose-300 shrink-0" aria-hidden="true" />
+                                    <strong className="text-xs sm:text-sm font-extrabold text-[#F1EDE2] break-words">
+                                      {wave68BossVm.activeBoss.label} ({wave68BossVm.activeBoss.subtitle})
+                                    </strong>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold text-[#CBD8D9] rf-nums">
+                                    <span className="px-2 py-0.5 rounded-full bg-slate-950/80 border border-slate-600/70">
+                                      Sharp {wave68BossVm.activeBoss.armorSharpPct}%
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-full bg-slate-950/80 border border-slate-600/70">
+                                      Blunt {wave68BossVm.activeBoss.armorBluntPct}%
+                                    </span>
+                                    <span className="px-2 py-0.5 rounded-full bg-slate-950/80 border border-slate-600/70">
+                                      Heat {wave68BossVm.activeBoss.armorHeatPct}%
+                                    </span>
+                                    <span
+                                      data-testid="wave68-boss-emp-status"
+                                      className={`px-2 py-0.5 rounded-full border ${
+                                        wave68BossVm.activeBoss.empStunned
+                                          ? 'bg-cyan-950/90 text-cyan-200 border-cyan-400/60'
+                                          : wave68BossVm.activeBoss.empAdapted
+                                            ? 'bg-amber-950/90 text-amber-200 border-amber-400/60'
+                                            : 'bg-emerald-950/80 text-emerald-200 border-emerald-400/50'
+                                      }`}
+                                    >
+                                      {wave68BossVm.activeBoss.empStatusLabel}
+                                    </span>
+                                  </div>
+                                </div>
+                                <span className="text-xs font-extrabold text-rose-200 rf-nums shrink-0">
+                                  {wave68BossVm.activeBoss.hp} / {wave68BossVm.activeBoss.maxHp} HP (
+                                  {wave68BossVm.activeBoss.hpPct}%)
+                                </span>
+                              </div>
+
+                              {/* Boss HP Bar */}
+                              <div className="h-2 w-full rounded-full bg-slate-900 overflow-hidden border border-rose-500/35">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    wave68BossVm.activeBoss.empStunned ? 'bg-cyan-400' : 'bg-rose-400'
+                                  }`}
+                                  style={{ width: `${wave68BossVm.activeBoss.hpPct}%` }}
+                                />
+                              </div>
+
+                              {/* Hellfire / Swarm / Psychic-Hate Warnings */}
+                              {wave68BossVm.activeBoss.warnings.length > 0 && (
+                                <div
+                                  data-testid="wave68-boss-threat-warnings"
+                                  className="rounded-lg bg-slate-950/80 border border-amber-400/50 px-2.5 py-2 space-y-1 min-w-0"
+                                >
+                                  {wave68BossVm.activeBoss.warnings.map((warn, idx) => (
+                                    <div
+                                      key={`boss-warn-${idx}`}
+                                      className="flex items-start gap-1.5 text-xs font-semibold text-amber-100 min-w-0"
+                                    >
+                                      <Flame
+                                        className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="min-w-0 break-words">{warn}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* Active Escorts */}
+                              <div
+                                data-testid="wave68-boss-escorts-list"
+                                className="flex flex-wrap gap-1.5 min-w-0"
+                              >
+                                {wave68BossVm.activeBoss.escorts.map((esc) => (
+                                  <span
+                                    key={esc.id}
+                                    className={`px-2 py-1 rounded-lg border text-[10px] font-bold rf-nums ${
+                                      !esc.alive
+                                        ? 'bg-slate-900/70 text-slate-400 border-slate-700/60 line-through'
+                                        : esc.empStunned
+                                          ? 'bg-cyan-950/80 text-cyan-200 border-cyan-400/55'
+                                          : esc.empAdapted
+                                            ? 'bg-amber-950/80 text-amber-200 border-amber-400/55'
+                                            : 'bg-slate-950/85 text-slate-200 border-rose-400/40'
+                                    }`}
+                                  >
+                                    {esc.label} ({esc.hp}/{esc.maxHp} · {esc.statusLabel})
+                                  </span>
+                                ))}
+                              </div>
+                            </>
+                          ) : (
+                            <div
+                              data-testid="wave68-boss-standby-strip"
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0"
+                            >
+                              <span className="text-xs font-bold text-emerald-200 break-words">
+                                No Active Mechanoid Boss · Summon Diabolus, Warqueen, or Apocriton when squad and countermeasures are ready
+                              </span>
+                              <span className="text-[11px] text-[#AEC0C1] rf-nums shrink-0">
+                                {wave68BossVm.readySquadCount} Settlers · {wave68BossVm.alliedCombatMechCount} Allied Mechs
+                              </span>
+                            </div>
+                          )}
+
+                          {/* 1-Tap Paid Tactical Counterplay Controls (EMP, Assault, Salvage) */}
+                          <div
+                            data-testid="wave68-boss-tactical-actions"
+                            className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0"
+                          >
+                            <button
+                              type="button"
+                              data-testid="wave68-btn-boss-emp"
+                              disabled={!wave68BossVm.empStrike.canExecute}
+                              title={wave68BossVm.empStrike.detailLine}
+                              onClick={handleWave68BossEmp}
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-cyan-900/85 hover:bg-cyan-800/90 border border-cyan-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <Zap className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                <span>EMP Strike</span>
+                              </span>
+                              <span className="text-[10px] font-semibold break-words rf-nums">
+                                {wave68BossVm.empStrike.disabledReason ?? wave68BossVm.empStrike.costLabel}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="wave68-btn-boss-assault"
+                              disabled={!wave68BossVm.bossAssault.canExecute}
+                              title={wave68BossVm.bossAssault.detailLine}
+                              onClick={handleWave68BossAssault}
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-rose-900/85 hover:bg-rose-800/90 border border-rose-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <Swords className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                <span>Squad + Combat Mech Assault</span>
+                              </span>
+                              <span className="text-[10px] font-semibold break-words rf-nums">
+                                {wave68BossVm.bossAssault.disabledReason ?? wave68BossVm.bossAssault.costLabel}
+                              </span>
+                            </button>
+
+                            <button
+                              type="button"
+                              data-testid="wave68-btn-salvage-boss-wreckage"
+                              disabled={!wave68BossVm.salvageWreckage.canExecute}
+                              title={wave68BossVm.salvageWreckage.detailLine}
+                              onClick={() =>
+                                handleWave68SalvageWreckage(
+                                  wave68BossVm.salvageWreckage.targetWreckageId ?? undefined
+                                )
+                              }
+                              className="min-h-[44px] w-full px-3 py-2 rounded-xl bg-amber-900/85 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <Wrench className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                <span>Salvage Wreckage</span>
+                              </span>
+                              <span className="text-[10px] font-semibold break-words rf-nums">
+                                {wave68BossVm.salvageWreckage.disabledReason ??
+                                  `${wave68BossVm.pendingWreckages.length} Hulk · ${wave68BossVm.salvageWreckage.costLabel}`}
+                              </span>
+                            </button>
+                          </div>
+
+                          {/* 4 Tactical Psycast Controls (Waterskip / Stun / Skip / Berserk) */}
+                          <div className="space-y-1.5 min-w-0">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] font-bold text-indigo-200 min-w-0">
+                              <span className="break-words">
+                                Tactical Psycast Counterplay (
+                                {wave68BossVm.psycasterName
+                                  ? `${wave68BossVm.psycasterName} · Lv ${wave68BossVm.psycasterPsylinkLevel} · ${wave68BossVm.psycasterPsyfocus} Psyfocus · ${wave68BossVm.psycasterNeuralHeat}/${wave68BossVm.psycasterMaxNeuralHeat} Heat`
+                                  : 'No Titled Psycaster Active'}
+                                )
+                              </span>
+                            </div>
+                            <div
+                              data-testid="wave68-boss-psycasts-grid"
+                              className="grid grid-cols-1 sm:grid-cols-4 gap-2 min-w-0"
+                            >
+                              {wave68BossVm.psycasts.map((psy) => (
+                                <button
+                                  key={psy.psycastId}
+                                  type="button"
+                                  data-testid={`wave68-btn-psycast-${psy.psycastId}`}
+                                  disabled={!psy.canCast}
+                                  title={psy.disabledReason ?? psy.effectHint}
+                                  onClick={() => handleWave68BossPsycast(psy.psycastId)}
+                                  className="min-h-[44px] w-full px-2.5 py-2 rounded-xl bg-indigo-900/80 hover:bg-indigo-800/90 border border-indigo-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                >
+                                  <span>{psy.label} Psycast</span>
+                                  <span className="text-[10px] font-semibold break-words rf-nums">
+                                    {psy.disabledReason ?? psy.costLabel}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* 3. Elite Colonist Live Cross-DLC Combat Synergy Highlights */}
+                        {wave68BossVm.eliteCombatHighlights.length > 0 && (
+                          <div
+                            data-testid="wave68-elite-synergy-highlights"
+                            className="rounded-xl bg-[#141D2E] border border-slate-700/75 p-3 space-y-2 min-w-0"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                              <h4 className="text-xs font-extrabold text-[#F1EDE2] flex items-center gap-1.5 min-w-0">
+                                <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+                                <span className="min-w-0 break-words">
+                                  Elite Colonist Cross-DLC Combat Synergy
+                                </span>
+                              </h4>
+                              <span className="text-[10px] font-bold text-[#AEC0C1] shrink-0">
+                                Quality · Bionics · Genes · Royalty Composure
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                              {wave68BossVm.eliteCombatHighlights.map((col) => (
+                                <div
+                                  key={col.colonistId}
+                                  data-testid="wave68-elite-colonist-card"
+                                  className="rounded-xl bg-[#0F1726] border border-slate-700/75 p-2.5 space-y-1 min-w-0"
+                                >
+                                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                                    <strong className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                      {col.colonistName} ({col.royaltyTitleLabel})
+                                    </strong>
+                                    <span className="text-[10px] font-bold text-amber-200 rf-nums shrink-0">
+                                      Ranged ×{col.rangedDamageMult.toFixed(2)} · Melee ×
+                                      {col.meleeDamageMult.toFixed(2)}
+                                    </span>
+                                  </div>
+                                  <p className="text-[10px] text-[#CBD8D9] break-words leading-snug">
+                                    {col.summaryLabels.length > 0
+                                      ? col.summaryLabels.join(' · ')
+                                      : 'Baseline combat profile (craft higher quality arms, install bionics, or bestow Imperial rank for synergy).'}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* 4. Court x Royalty x Ideology Synergy & Active Schism 3-Way Paid Resolution */}
+                        <div
+                          data-testid="wave68-court-synergy-banner"
+                          className={`rounded-xl border p-3 space-y-2.5 min-w-0 ${
+                            wave68BossVm.courtSynergy.activeSchism
+                              ? 'bg-amber-950/45 border-amber-400/60'
+                              : 'bg-[#141D2E] border-slate-700/75'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <Crown className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
+                              <h4 className="text-xs font-extrabold text-[#F1EDE2] break-words">
+                                Court × Royalty × Ideology Synergy ({wave68BossVm.courtSynergy.highestRoyaltyRankLabel})
+                              </h4>
+                            </div>
+                            <span className="text-[11px] font-bold text-amber-200 rf-nums shrink-0">
+                              Steward Reach +{wave68BossVm.courtSynergy.stewardMandateReachBonus} · Throne Diplomacy +
+                              {wave68BossVm.courtSynergy.throneDiplomacyLeverage} · Relic Majesty +
+                              {wave68BossVm.courtSynergy.sacredRelicMajestyBonusPct}%
+                            </span>
+                          </div>
+
+                          {wave68BossVm.courtSynergy.activeSchism ? (
+                            <div
+                              data-testid="wave68-active-schism-box"
+                              className="rounded-lg bg-slate-950/80 border border-amber-400/50 p-2.5 space-y-2 min-w-0"
+                            >
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                                <strong className="text-xs font-extrabold text-amber-200 break-words">
+                                  Active Crisis: {wave68BossVm.courtSynergy.activeSchism.kindLabel} —{' '}
+                                  {wave68BossVm.courtSynergy.activeSchism.instigatorName}
+                                </strong>
+                                <span className="text-[10px] font-bold text-rose-200 rf-nums shrink-0">
+                                  Certainty {wave68BossVm.courtSynergy.activeSchism.certaintyPct}% · Coup Risk{' '}
+                                  {wave68BossVm.courtSynergy.activeSchism.coupProgressPct}%
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+                                {wave68BossVm.courtSynergy.resolutionButtons.map((btn) => (
+                                  <button
+                                    key={btn.resolution}
+                                    type="button"
+                                    data-testid={`wave68-btn-schism-${btn.resolution.replace(/_/g, '-')}`}
+                                    disabled={!btn.canExecute}
+                                    title={btn.disabledReason ?? btn.description}
+                                    onClick={() => handleWave68ResolveSchism(btn.resolution)}
+                                    className="min-h-[44px] w-full px-2.5 py-2 rounded-xl bg-amber-900/80 hover:bg-amber-800/90 border border-amber-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                                  >
+                                    <span>{btn.label}</span>
+                                    <span className="text-[10px] font-semibold break-words rf-nums">
+                                      {btn.disabledReason ?? btn.costLabel}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-xs text-[#CBD8D9] break-words">
+                              {wave68BossVm.courtSynergy.evaluation.summary}
+                              {wave68BossVm.courtSynergy.edictCalmDaysRemaining > 0
+                                ? ` Imperial Edict Calm: ${wave68BossVm.courtSynergy.edictCalmDaysRemaining}d remaining.`
+                                : ''}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* 5. Void Monolith Psychic Resonance & Psychic Ward Consecration */}
+                        <div
+                          data-testid="wave68-void-resonance-panel"
+                          className="rounded-xl bg-[#141D2E] border border-purple-400/45 p-3 space-y-2 min-w-0"
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+                            <div className="min-w-0 space-y-0.5">
+                              <h4 className="text-xs font-extrabold text-[#F1EDE2] flex items-center gap-1.5 min-w-0">
+                                <ShieldCheck className="w-3.5 h-3.5 text-purple-300 shrink-0" aria-hidden="true" />
+                                <span className="min-w-0 break-words">
+                                  Void Monolith Psychic Resonance (Lv {wave68BossVm.voidResonance.monolithLevel}/3)
+                                </span>
+                              </h4>
+                              <p className="text-[11px] text-[#CBD8D9] break-words rf-nums">
+                                Psyfocus Regen +{wave68BossVm.voidResonance.psyfocusRegenBonusPct}% · Dark Research +
+                                {wave68BossVm.voidResonance.darkResearchSpeedBonusPct}% · Neural Heat Strain +
+                                {wave68BossVm.voidResonance.neuralHeatStrainPct}% ·{' '}
+                                {wave68BossVm.voidResonance.faithTensionLabel}
+                                {wave68BossVm.voidResonance.wardActive
+                                  ? ` · Psychic Ward Active (${wave68BossVm.voidResonance.wardDaysRemaining}d, +${wave68BossVm.voidResonance.wardContainmentBonusPct}% Containment)`
+                                  : ''}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid="wave68-btn-consecrate-ward"
+                              disabled={!wave68BossVm.voidResonance.canConsecrateWard}
+                              title={
+                                wave68BossVm.voidResonance.consecrateDisabledReason ??
+                                `Consecrate 4-Day Psychic Ward (${wave68BossVm.voidResonance.consecrateSilverCost} Silver · ${wave68BossVm.voidResonance.consecrateBioferriteCost} Bioferrite)`
+                              }
+                              onClick={handleWave68ConsecrateWard}
+                              className="min-h-[44px] px-3 py-2 rounded-xl bg-purple-900/85 hover:bg-purple-800/90 border border-purple-400/55 text-xs font-extrabold text-[#F1EDE2] flex flex-col items-center justify-center gap-0.5 shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                            >
+                              <span>Consecrate Psychic Ward</span>
+                              <span className="text-[10px] font-semibold break-words rf-nums">
+                                {wave68BossVm.voidResonance.consecrateDisabledReason ??
+                                  `${wave68BossVm.voidResonance.consecrateSilverCost} Silver · ${wave68BossVm.voidResonance.consecrateBioferriteCost} Bioferrite`}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
                       </div>
                     )}
                   </section>

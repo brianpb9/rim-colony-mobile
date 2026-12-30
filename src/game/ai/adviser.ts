@@ -490,6 +490,34 @@ import {
   type DiplomaticGiftResource,
   type WorldDiplomacyState,
 } from '../world/world';
+import {
+  CROSS_DLC_SYNERGY_COMPACT_SAVE_MAX_BYTES,
+  MECHANOID_BOSS_CATALOG,
+  MECHANOID_BOSS_IDS,
+  VOID_WARD_BIOFERRITE_COST,
+  VOID_WARD_SILVER_COST,
+  createCrossDlcSynergyState,
+  deserializeCrossDlcSynergyFromSave,
+  evaluateVoidPsychicResonance,
+  performPsychicWardConsecration,
+  serializeCrossDlcSynergyForSave,
+  summonMechanoidBoss,
+  type CrossDlcSynergyState,
+  type MechanoidBossId,
+  type VoidResonanceMemeId,
+} from '../systems/rimworldCrossDlcSynergy';
+import {
+  FREE_SIM_MINDS_COMPACT_MAX_BYTES,
+  MAX_ACTIVE_PROPOSALS,
+  MAX_TRACKED_SIM_MINDS,
+  SIM_PROPOSAL_CATALOG,
+  createFreeThinkingSimMindsState,
+  deserializeFreeThinkingSimMindsFromSave,
+  resolveSimProposalAutonomously,
+  serializeFreeThinkingSimMindsForSave,
+  type FreeThinkingSimMindsState,
+  type SimColonyTreasury,
+} from '../systems/freeThinkingSimMinds';
 import { mayHarvest } from '../zones';
 import { emitLiving, handsFreeActive } from './living';
 import { projectOnHold } from './projectWork';
@@ -2510,6 +2538,16 @@ export const LEADER_IDEO_RITUAL_TEA_BREW_MEAL_COST = 1;
 export const LEADER_IDEO_RITUAL_TEA_BREW_SILVER_COST = 3;
 export const WAVE66_COMPACT_MAX_BYTES = 850;
 
+export const LEADER_SUMMON_MECHANOID_BOSS_MIN_DAY = 10;
+export const LEADER_CONSECRATE_PSYCHIC_WARD_MIN_DAY = 10;
+export const LEADER_RESOLVE_SIM_PROPOSAL_MIN_DAY = 10;
+export const WAVE68_COMPACT_MAX_BYTES = Math.min(
+  CROSS_DLC_SYNERGY_COMPACT_SAVE_MAX_BYTES,
+  FREE_SIM_MINDS_COMPACT_MAX_BYTES,
+);
+
+export type LeaderSimProposalDecision = 'approve' | 'defer' | 'veto';
+
 export interface EmpStrikeMechClusterDirective {
   clusterId?: string;
   deliveryMode?: EmpDeliveryMode;
@@ -2546,6 +2584,22 @@ export interface HostIdeologyRitualDirective {
   ritualId?: IdeologyRitualId;
   targetDissenterId?: string;
   targetDissenterName?: string;
+}
+
+export interface SummonMechanoidBossDirective {
+  bossId?: MechanoidBossId;
+  mechanitorId?: string;
+  mechanitorName?: string;
+}
+
+export interface ConsecratePsychicWardDirective {
+  moralGuideId?: string;
+  moralGuideName?: string;
+}
+
+export interface ResolveSimProposalDirective {
+  decision: LeaderSimProposalDecision;
+  proposalId?: string;
 }
 
 export interface LeaderCivDirectives {
@@ -2614,6 +2668,9 @@ export interface LeaderCivDirectives {
   gestate_combat_mech?: boolean | CombatMechTypeId | GestateCombatMechDirective;
   atomize_toxic_wastepacks?: boolean | number | AtomizeToxicWastepacksDirective;
   host_ideology_ritual?: boolean | IdeologyRitualId | HostIdeologyRitualDirective;
+  summon_mechanoid_boss?: boolean | MechanoidBossId | SummonMechanoidBossDirective;
+  consecrate_psychic_ward?: boolean | ConsecratePsychicWardDirective;
+  resolve_sim_proposal?: LeaderSimProposalDecision | ResolveSimProposalDirective;
 }
 
 export interface ProductionStationCounts {
@@ -2841,6 +2898,7 @@ export interface CivilizationContext {
   agriCaravan?: CivAgriCaravanSnapshot;
   mechRoyalty?: CivMechRoyaltySnapshot;
   biotechIdeo?: CivBiotechIdeoSnapshot;
+  synMinds?: CivSynMindsSnapshot;
   activeDirective?: {
     district_focus?: DistrictFocus;
     crew_morale_plan?: CrewMoraleVenue;
@@ -2920,6 +2978,18 @@ export interface CivBiotechIdeoSnapshot {
   dissenters: number;
   ritualsReady: number;
   relics: number;
+}
+
+export interface CivSynMindsSnapshot {
+  boss?: MechanoidBossId;
+  bossHpPct?: number;
+  chips: number;
+  schism: number;
+  wardDays: number;
+  voidDread: number;
+  minds: number;
+  proposals: number;
+  tension: number;
 }
 
 export interface CivFrontierTransportSnapshot {
@@ -3021,6 +3091,9 @@ export interface ActiveCivDirectivesView {
   lastCombatMechOutcome?: string;
   lastWastepackAtomizeOutcome?: string;
   lastIdeologyRitualOutcome?: string;
+  lastMechanoidBossOutcome?: string;
+  lastPsychicWardOutcome?: string;
+  lastSimProposalOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
   until: number;
@@ -3094,6 +3167,9 @@ type StoredCivDirector = {
   lastCombatMechOutcome?: string;
   lastWastepackAtomizeOutcome?: string;
   lastIdeologyRitualOutcome?: string;
+  lastMechanoidBossOutcome?: string;
+  lastPsychicWardOutcome?: string;
+  lastSimProposalOutcome?: string;
   districtApplied: number;
   moraleApplied: number;
 };
@@ -6363,6 +6439,403 @@ function readWave66BiotechIdeoTelemetryReadOnly(s: GameState): CivBiotechIdeoSna
   };
 }
 
+// ── Wave 68 Track 3: Cross-DLC Synergy & Free-Thinking Sim Minds Read-Only Decoders, <=850 B Persistence & Telemetry ──
+
+function isValidMechanoidBossId(v: unknown): v is MechanoidBossId {
+  return typeof v === 'string' && (MECHANOID_BOSS_IDS as readonly string[]).includes(v);
+}
+
+function isValidLeaderSimProposalDecision(v: unknown): v is LeaderSimProposalDecision {
+  return v === 'approve' || v === 'defer' || v === 'veto';
+}
+
+function readWave68CrossDlcSynergyReadOnly(s: GameState): {
+  state: CrossDlcSynergyState;
+  persisted: boolean;
+  bridgeMeta: AdviserWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6701));
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave68CrossDlcSynergy?: unknown;
+  };
+  const raw = aug.livingExpansion?.crossDlcSynergy ?? aug.wave68CrossDlcSynergy;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeCrossDlcSynergyFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAdviserWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeCrossDlcSynergyFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st)) {
+      return {
+        state: deserializeCrossDlcSynergyFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (
+      'activeBoss' in obj ||
+      'voidWard' in obj ||
+      Array.isArray(obj.bossWreckages) ||
+      (obj.chips && typeof obj.chips === 'object')
+    ) {
+      const base = createCrossDlcSynergyState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const partial = obj as Partial<CrossDlcSynergyState>;
+      const merged: CrossDlcSynergyState = {
+        ...base,
+        ...partial,
+        resources: { ...base.resources, ...(partial.resources ?? {}) },
+        chips: { ...base.chips, ...(partial.chips ?? {}) },
+        unlocks: { ...base.unlocks, ...(partial.unlocks ?? {}) },
+        activeBoss: partial.activeBoss
+          ? {
+              ...partial.activeBoss,
+              escorts: Array.isArray(partial.activeBoss.escorts)
+                ? partial.activeBoss.escorts.map((e) => ({ ...e }))
+                : [],
+            }
+          : null,
+        bossWreckages: Array.isArray(partial.bossWreckages)
+          ? partial.bossWreckages.map((w) => ({ ...w }))
+          : [],
+        activeSchism: partial.activeSchism ? { ...partial.activeSchism } : null,
+        voidWard: { ...base.voidWard, ...(partial.voidWard ?? {}) },
+        recentCasualties: Array.isArray(partial.recentCasualties)
+          ? partial.recentCasualties.map((c) => ({ ...c }))
+          : [],
+        counters: { ...base.counters, ...(partial.counters ?? {}) },
+        chronicle: Array.isArray(partial.chronicle)
+          ? partial.chronicle.map((c) => ({ ...c }))
+          : [],
+      };
+      return {
+        state: deserializeCrossDlcSynergyFromSave(serializeCrossDlcSynergyForSave(merged, { compact: false })),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createCrossDlcSynergyState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+function persistWave68CrossDlcSynergyCompact(
+  s: GameState,
+  nextSt: CrossDlcSynergyState,
+  bridgeMeta?: AdviserWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(
+    serializeCrossDlcSynergyForSave(nextSt, { compact: true }),
+  ) as Record<string, unknown>;
+  attachAdviserWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  if (bytes > WAVE68_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ab) && Array.isArray(payloadObj.ab[10])) {
+    payloadObj.ab[10] = (payloadObj.ab[10] as unknown[][]).filter(
+      (row) => Array.isArray(row) && (Number(row[4]) & 1) !== 0,
+    );
+    bytes = measure();
+  }
+  while (bytes > WAVE68_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk) && payloadObj.wk.length > 1) {
+    payloadObj.wk.shift();
+    bytes = measure();
+  }
+  while (
+    bytes > WAVE68_COMPACT_MAX_BYTES &&
+    Array.isArray(payloadObj.ab) &&
+    Array.isArray(payloadObj.ab[10]) &&
+    (payloadObj.ab[10] as unknown[]).length > 1
+  ) {
+    (payloadObj.ab[10] as unknown[]).pop();
+    bytes = measure();
+  }
+  if (bytes > WAVE68_COMPACT_MAX_BYTES && Array.isArray(payloadObj.wk)) {
+    delete payloadObj.wk;
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.crossDlcSynergy = payloadObj;
+}
+
+function readWave68FreeSimMindsReadOnly(s: GameState): {
+  state: FreeThinkingSimMindsState;
+  persisted: boolean;
+  bridgeMeta: AdviserWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6703));
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+    wave68FreeSimMinds?: unknown;
+  };
+  const raw = aug.livingExpansion?.freeSimMinds ?? aug.wave68FreeSimMinds;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeFreeThinkingSimMindsFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAdviserWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeFreeThinkingSimMindsFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.co) || Array.isArray(obj.pr) || Array.isArray(obj.st)) {
+      return {
+        state: deserializeFreeThinkingSimMindsFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.minds) && Array.isArray(obj.proposals)) {
+      const base = createFreeThinkingSimMindsState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const partial = obj as Partial<FreeThinkingSimMindsState>;
+      const merged: FreeThinkingSimMindsState = {
+        ...base,
+        ...partial,
+        minds: (partial.minds ?? []).map((m) => ({
+          ...m,
+          ideologyMemes: Array.isArray(m.ideologyMemes) ? [...m.ideologyMemes] : [],
+          relations: m.relations ? { ...m.relations } : {},
+        })),
+        proposals: (partial.proposals ?? []).map((pr) => ({
+          ...pr,
+          cost: { ...pr.cost },
+          endorserIds: Array.isArray(pr.endorserIds) ? [...pr.endorserIds] : [],
+          questionerIds: Array.isArray(pr.questionerIds) ? [...pr.questionerIds] : [],
+          opposerIds: Array.isArray(pr.opposerIds) ? [...pr.opposerIds] : [],
+          transcript: Array.isArray(pr.transcript) ? pr.transcript.map((l) => ({ ...l })) : [],
+        })),
+        chronicle: Array.isArray(partial.chronicle) ? partial.chronicle.map((c) => ({ ...c })) : [],
+      };
+      return {
+        state: deserializeFreeThinkingSimMindsFromSave(serializeFreeThinkingSimMindsForSave(merged, { compact: false })),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createFreeThinkingSimMindsState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+function persistWave68FreeSimMindsCompact(
+  s: GameState,
+  nextSt: FreeThinkingSimMindsState,
+  bridgeMeta?: AdviserWave65BridgeMeta,
+  protectedColonistIds?: readonly string[],
+): void {
+  const encoder = new TextEncoder();
+  const metaProbe: Record<string, unknown> = {};
+  attachAdviserWave65BridgeMeta(metaProbe, bridgeMeta);
+  const metaKeys = Object.keys(metaProbe);
+  const metaOverhead = metaKeys.length > 0 ? encoder.encode(JSON.stringify(metaProbe)).length + 4 : 0;
+  const targetBudget = Math.max(300, WAVE68_COMPACT_MAX_BYTES - metaOverhead);
+
+  const payloadObj = JSON.parse(
+    serializeFreeThinkingSimMindsForSave(nextSt, {
+      compact: true,
+      maxBytes: targetBudget,
+      protectedColonistIds,
+    }),
+  ) as Record<string, unknown>;
+  attachAdviserWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+  const protectedSet = new Set(protectedColonistIds ?? []);
+
+  while (bytes > WAVE68_COMPACT_MAX_BYTES && Array.isArray(payloadObj.pr) && payloadObj.pr.length > 1) {
+    payloadObj.pr.shift();
+    bytes = measure();
+  }
+  if (bytes > WAVE68_COMPACT_MAX_BYTES && Array.isArray(payloadObj.co)) {
+    for (const row of payloadObj.co as Array<unknown[]>) {
+      if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 6);
+    }
+    bytes = measure();
+  }
+  while (bytes > WAVE68_COMPACT_MAX_BYTES && Array.isArray(payloadObj.co) && payloadObj.co.length > 1) {
+    const coArr = payloadObj.co as Array<unknown[]>;
+    let dropIdx = -1;
+    for (let i = coArr.length - 1; i >= 0; i -= 1) {
+      const cid = Array.isArray(coArr[i]) ? String(coArr[i][0] ?? '') : '';
+      if (!protectedSet.has(cid)) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) dropIdx = coArr.length - 1;
+    coArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.freeSimMinds = payloadObj;
+}
+
+function hasWave68BossRelayStructure(s: GameState): { hasCommsConsole: boolean; hasXenoLab: boolean } {
+  const idx = getColonyIndex(s);
+  const xenoTiles = idx.structureTiles.xeno_lab ?? [];
+  const hasXenoLab = xenoTiles.some((t) => Boolean(t.structure && t.structure.hp > 0 && !t.structure.brokenDown));
+
+  const commsTiles = (idx.structureTiles as Partial<Record<string, Tile[]>>).comms_console ?? [];
+  let hasCommsConsole = commsTiles.some((t) => Boolean(t.structure && t.structure.hp > 0 && !t.structure.brokenDown));
+  if (!hasCommsConsole) {
+    const orb = resolveWave38OrbitalStateReadOnly(s);
+    if (orb && Array.isArray(orb.structures)) {
+      hasCommsConsole = orb.structures.some((st) => st.id === 'comms_console' && st.hp > 0);
+    }
+  }
+  return { hasCommsConsole, hasXenoLab };
+}
+
+function mapAdviserIdeologyMemesToVoidResonance(memes: readonly string[]): VoidResonanceMemeId[] {
+  const out: VoidResonanceMemeId[] = [];
+  for (const m of memes) {
+    if (
+      m === 'flesh_purity' ||
+      m === 'collectivist' ||
+      m === 'transhumanist' ||
+      m === 'void_worship'
+    ) {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+/** Pure read-only Wave 68 Cross-DLC Synergy & Free-Thinking Sim Minds telemetry (strictly omitted Day 1-9 or when all zero; zero PII, zero mutation). */
+function readWave68SynMindsTelemetryReadOnly(s: GameState): CivSynMindsSnapshot | undefined {
+  const day = Math.max(1, Math.floor(s.day ?? 1));
+  if (day < LEADER_SUMMON_MECHANOID_BOSS_MIN_DAY) return undefined;
+
+  const synRead = readWave68CrossDlcSynergyReadOnly(s);
+  const mindsRead = readWave68FreeSimMindsReadOnly(s);
+  if (!synRead.persisted && !mindsRead.persisted) return undefined;
+
+  let boss: MechanoidBossId | undefined;
+  let bossHpPct: number | undefined;
+  let chips = 0;
+  let schism = 0;
+  let wardDays = 0;
+  let voidDread = 0;
+
+  if (synRead.persisted) {
+    const syn = synRead.state;
+    if (syn.activeBoss && syn.activeBoss.alive && syn.activeBoss.hp > 0) {
+      boss = syn.activeBoss.bossId;
+      bossHpPct = bounded(
+        Math.round((syn.activeBoss.hp / Math.max(1, syn.activeBoss.maxHp)) * 100),
+        100,
+        1,
+      );
+    }
+    chips = bounded(
+      syn.chips.signal_chip + syn.chips.powerfocus_chip + syn.chips.nano_structuring_chip,
+      99,
+      0,
+    );
+    schism = syn.activeSchism ? 1 : 0;
+    wardDays = bounded(syn.voidWard.activeDaysRemaining, 10, 0);
+
+    const anom = resolveWave38AnomalyOdysseyStateReadOnly(s);
+    const ideoRead = readWave66IdeologyPreceptsReadOnly(s);
+    const monolithLevel = anom ? bounded(anom.monolith.level, 3, 0) : 0;
+    const harvesters = anom ? bounded(anom.cells.filter((c) => c.hasHarvester).length, 6, 0) : 0;
+    if (monolithLevel >= 2 && ideoRead.persisted) {
+      const voidEval = evaluateVoidPsychicResonance({
+        monolithLevel,
+        bioferriteHarvesters: harvesters,
+        activeMemes: mapAdviserIdeologyMemesToVoidResonance(ideoRead.state.creed.memes),
+        wardConsecratedDaysRemaining: syn.voidWard.activeDaysRemaining,
+        wardContainmentBonusPct: syn.voidWard.containmentStabilityBonusPct,
+      });
+      if (voidEval.faithTensionKind === 'void_dread') voidDread = 1;
+    }
+  }
+
+  let minds = 0;
+  let proposals = 0;
+  let tension = 0;
+
+  if (mindsRead.persisted) {
+    const ms = mindsRead.state;
+    minds = bounded(ms.minds.length, MAX_TRACKED_SIM_MINDS, 0);
+    proposals = bounded(
+      ms.proposals.filter((pr) => pr.status === 'proposed' || pr.status === 'debated' || pr.status === 'deferred').length,
+      MAX_ACTIVE_PROPOSALS,
+      0,
+    );
+    tension = minds > 0 || proposals > 0 ? bounded(Math.round(ms.factionTension), 100, 0) : 0;
+  }
+
+  if (
+    !boss &&
+    chips === 0 &&
+    schism === 0 &&
+    wardDays === 0 &&
+    voidDread === 0 &&
+    minds === 0 &&
+    proposals === 0 &&
+    tension === 0
+  ) {
+    return undefined;
+  }
+
+  return {
+    ...(boss ? { boss, bossHpPct } : {}),
+    chips,
+    schism,
+    wardDays,
+    voidDread,
+    minds,
+    proposals,
+    tension,
+  };
+}
+
 function buildWave41TacticalSnapshotReadOnly(s: GameState): ColonyTacticalSnapshot {
   const height = Array.isArray(s.tiles) ? s.tiles.length : 0;
   const width = height > 0 && Array.isArray(s.tiles[0]) ? s.tiles[0].length : 0;
@@ -6747,6 +7220,9 @@ export function getCivDirectives(s: GameState): ActiveCivDirectivesView | null {
     ...(d.lastCombatMechOutcome ? { lastCombatMechOutcome: d.lastCombatMechOutcome } : {}),
     ...(d.lastWastepackAtomizeOutcome ? { lastWastepackAtomizeOutcome: d.lastWastepackAtomizeOutcome } : {}),
     ...(d.lastIdeologyRitualOutcome ? { lastIdeologyRitualOutcome: d.lastIdeologyRitualOutcome } : {}),
+    ...(d.lastMechanoidBossOutcome ? { lastMechanoidBossOutcome: d.lastMechanoidBossOutcome } : {}),
+    ...(d.lastPsychicWardOutcome ? { lastPsychicWardOutcome: d.lastPsychicWardOutcome } : {}),
+    ...(d.lastSimProposalOutcome ? { lastSimProposalOutcome: d.lastSimProposalOutcome } : {}),
     districtApplied: d.districtApplied,
     moraleApplied: d.moraleApplied,
     until: d.until,
@@ -6856,6 +7332,9 @@ export interface CivDirectiveOutcome {
   combatMechGestated?: string;
   wastepacksAtomized?: string;
   ideologyRitualHosted?: string;
+  mechanoidBossSummoned?: string;
+  psychicWardConsecrated?: string;
+  simProposalResolved?: string;
 }
 
 function applyCallAlliesDirective(
@@ -15745,6 +16224,648 @@ export function applyCivDirectives(
     }
   }
 
+  // Wave 68A: Leader-only summon_mechanoid_boss directive (Day >= 10, summons next unlocked boss diabolus -> warqueen -> apocriton with real Steel/Component/Silver/Chip & relay gates, atomic rollback & compact <=850 B persistence).
+  let mechanoidBossSummoned: string | undefined;
+  let psychicWardConsecrated: string | undefined;
+  let simProposalResolved: string | undefined;
+
+  if (directives.summon_mechanoid_boss !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Summoning a Mechanoid Boss requires living colonists.');
+    } else {
+      const rawBoss = directives.summon_mechanoid_boss;
+      let requestedBossId: MechanoidBossId | undefined;
+      let requestedMechId: string | undefined;
+      let requestedMechName: string | undefined;
+      let validBossPayload = false;
+
+      if (rawBoss === true) {
+        validBossPayload = true;
+      } else if (isValidMechanoidBossId(rawBoss)) {
+        validBossPayload = true;
+        requestedBossId = rawBoss;
+      } else if (isPlainObject(rawBoss)) {
+        const keysOk = Object.keys(rawBoss).every(
+          k => k === 'bossId' || k === 'mechanitorId' || k === 'mechanitorName',
+        );
+        const secretBlock = meta?.secrets?.[0];
+        const bidOk = rawBoss.bossId === undefined || isValidMechanoidBossId(rawBoss.bossId);
+        const midOk =
+          rawBoss.mechanitorId === undefined ||
+          isSafeCouncilString(rawBoss.mechanitorId, 1, 32, secretBlock);
+        const mnameOk =
+          rawBoss.mechanitorName === undefined ||
+          isSafeCouncilString(rawBoss.mechanitorName, 1, 32, secretBlock);
+        if (keysOk && bidOk && midOk && mnameOk) {
+          validBossPayload = true;
+          if (isValidMechanoidBossId(rawBoss.bossId)) requestedBossId = rawBoss.bossId;
+          if (typeof rawBoss.mechanitorId === 'string') requestedMechId = rawBoss.mechanitorId.trim();
+          if (typeof rawBoss.mechanitorName === 'string') requestedMechName = rawBoss.mechanitorName.trim();
+        }
+      }
+
+      if (!validBossPayload) {
+        rejected.push('Invalid Mechanoid Boss summon payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_SUMMON_MECHANOID_BOSS_MIN_DAY) {
+          rejected.push(
+            `Mechanoid Boss summoning unlocks on Day ${LEADER_SUMMON_MECHANOID_BOSS_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const localCrew68 = s.pawns.filter(local);
+          const capableCrew68 = localCrew68.filter(
+            p => !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          if (capableCrew68.length === 0) {
+            rejected.push('No capable settler is available to operate the Mechanoid Boss relay.');
+          } else {
+            const relay = hasWave68BossRelayStructure(s);
+            const synRead = readWave68CrossDlcSynergyReadOnly(s);
+            const evalDay = Math.max(synRead.state.day, currentDay);
+
+            if (!relay.hasCommsConsole && !relay.hasXenoLab) {
+              rejected.push(
+                'Summoning a Mechanoid Boss requires an operational Comms Console or Xeno Lab relay.',
+              );
+            } else if (synRead.state.activeBoss && synRead.state.activeBoss.alive) {
+              const activeLabel = MECHANOID_BOSS_CATALOG[synRead.state.activeBoss.bossId].label;
+              rejected.push(`Cannot summon another Mechanoid Boss while ${activeLabel} is active.`);
+            } else {
+              // Auto-pick next unlocked progression tier (Diabolus -> Warqueen -> Apocriton) when omitted
+              let targetBossId: MechanoidBossId = requestedBossId ?? 'diabolus_boss';
+              if (!requestedBossId) {
+                if (
+                  synRead.state.chips.signal_chip === 0 &&
+                  synRead.state.counters.diabolusDefeated === 0
+                ) {
+                  targetBossId = 'diabolus_boss';
+                } else if (
+                  synRead.state.chips.powerfocus_chip === 0 &&
+                  synRead.state.counters.warqueenDefeated === 0 &&
+                  synRead.state.chips.signal_chip >= 1
+                ) {
+                  targetBossId = 'warqueen_boss';
+                } else if (synRead.state.chips.powerfocus_chip >= 1) {
+                  targetBossId = 'apocriton_boss';
+                } else if (synRead.state.chips.signal_chip >= 1) {
+                  targetBossId = 'warqueen_boss';
+                } else {
+                  targetBossId = 'diabolus_boss';
+                }
+              }
+
+              const bossSpec = MECHANOID_BOSS_CATALOG[targetBossId];
+              const steelBefore = Number(s.resources.steel ?? 0);
+              const compBefore = Number(s.resources.component ?? 0);
+              const silverBefore = Number(s.resources.silver ?? 0);
+              const availSteel = Math.max(0, Math.floor(steelBefore));
+              const availComp = Math.max(0, Math.floor(compBefore));
+              const availSilver = Math.max(0, Math.floor(silverBefore));
+
+              if (bossSpec.requiredChip && synRead.state.chips[bossSpec.requiredChip] < 1) {
+                const reqChipLabel =
+                  bossSpec.requiredChip === 'signal_chip'
+                    ? 'Signal Chip'
+                    : bossSpec.requiredChip === 'powerfocus_chip'
+                      ? 'Powerfocus Chip'
+                      : 'Nano Structuring Chip';
+                rejected.push(
+                  `Summoning ${bossSpec.label} requires at least 1 ${reqChipLabel} from the prior boss tier.`,
+                );
+              } else if (
+                availSteel < bossSpec.summonCost.steel ||
+                availComp < bossSpec.summonCost.component ||
+                availSilver < bossSpec.summonCost.silver
+              ) {
+                rejected.push(
+                  `Insufficient relay materials for ${bossSpec.label} (need ${bossSpec.summonCost.steel} Steel, ${bossSpec.summonCost.component} Components${bossSpec.summonCost.silver > 0 ? `, ${bossSpec.summonCost.silver} Silver` : ''}).`,
+                );
+              } else {
+                const operatorPawn =
+                  (requestedMechId ? capableCrew68.find(p => p.id === requestedMechId) : undefined) ??
+                  (requestedMechName
+                    ? capableCrew68.find(p => p.name.toLowerCase() === requestedMechName!.toLowerCase())
+                    : undefined) ??
+                  [...capableCrew68].sort(
+                    (a, b) => (b.skills.intellectual ?? 0) - (a.skills.intellectual ?? 0) || a.id.localeCompare(b.id),
+                  )[0];
+
+                const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+                const prevLivingExisted = Boolean(aug.livingExpansion);
+                const prevSynEntry = aug.livingExpansion?.crossDlcSynergy;
+
+                const rollbackSummon = () => {
+                  s.resources.steel = steelBefore;
+                  s.resources.component = compBefore;
+                  s.resources.silver = silverBefore;
+                  try {
+                    if (prevLivingExisted && aug.livingExpansion) {
+                      if (prevSynEntry === undefined) {
+                        if ('crossDlcSynergy' in aug.livingExpansion) delete aug.livingExpansion.crossDlcSynergy;
+                      } else if (aug.livingExpansion.crossDlcSynergy !== prevSynEntry) {
+                        aug.livingExpansion.crossDlcSynergy = prevSynEntry;
+                      }
+                    } else if (
+                      !prevLivingExisted &&
+                      aug.livingExpansion &&
+                      Object.keys(aug.livingExpansion).length <= 1
+                    ) {
+                      delete aug.livingExpansion;
+                    }
+                  } catch {
+                    // Persisted slot already threw; colony resources restored above.
+                  }
+                };
+
+                try {
+                  const opClean =
+                    sanitizeCouncilText(operatorPawn.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Relay Officer';
+                  const workingSyn: CrossDlcSynergyState = {
+                    ...synRead.state,
+                    day: evalDay,
+                    resources: {
+                      ...synRead.state.resources,
+                      steel: availSteel,
+                      component: availComp,
+                      silver: availSilver,
+                    },
+                  };
+                  const sumRes = summonMechanoidBoss(workingSyn, {
+                    bossId: targetBossId,
+                    hasCommsConsole: relay.hasCommsConsole,
+                    hasXenoLab: relay.hasXenoLab,
+                    mechanitorId: operatorPawn.id,
+                    mechanitorName: opClean,
+                  });
+                  if (!sumRes.result.ok || sumRes.result.rolledBack) {
+                    rollbackSummon();
+                    rejected.push(sumRes.result.summary || `Failed to summon ${bossSpec.label}.`);
+                  } else {
+                    s.resources.steel = Math.max(0, Math.round((steelBefore - sumRes.result.steelSpent) * 100) / 100);
+                    s.resources.component = Math.max(0, Math.round((compBefore - sumRes.result.componentSpent) * 100) / 100);
+                    s.resources.silver = Math.max(0, Math.round((silverBefore - sumRes.result.silverSpent) * 100) / 100);
+                    sumRes.state.resources.steel = Math.max(0, Math.floor(s.resources.steel));
+                    sumRes.state.resources.component = Math.max(0, Math.floor(s.resources.component ?? 0));
+                    sumRes.state.resources.silver = Math.max(0, Math.floor(s.resources.silver));
+
+                    persistWave68CrossDlcSynergyCompact(s, sumRes.state, synRead.bridgeMeta);
+
+                    const silverClause =
+                      sumRes.result.silverSpent > 0 ? `, -${sumRes.result.silverSpent} Silver` : '';
+                    const label = `Summoned ${bossSpec.label} with ${sumRes.result.escortCount} escorts (-${sumRes.result.steelSpent} Steel, -${sumRes.result.componentSpent} Comp${silverClause})`;
+                    mechanoidBossSummoned = label;
+                    next.lastMechanoidBossOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                    applied.push(`Mechanoid Boss Summoned: ${label}`);
+                    changed = true;
+                    emitLeaderOrder(
+                      `council-summon-boss-${targetBossId.replace(/_/g, '-')}-d${currentDay}`,
+                      `Leader Boss Summon: ${bossSpec.label}`,
+                      `${opClean} triggered the relay beacon to summon ${bossSpec.label}!`,
+                      label,
+                    );
+                  }
+                } catch {
+                  rollbackSummon();
+                  rejected.push('Mechanoid Boss summon failed and was atomically rolled back.');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 68B: Leader-only consecrate_psychic_ward directive (Day >= 10, paid 4-day Void-Relic Psychic Ward stabilizing containment & Void Dread, atomic rollback & compact <=850 B persistence).
+  if (directives.consecrate_psychic_ward !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Consecrating a Psychic Ward requires living colonists.');
+    } else {
+      const rawWard = directives.consecrate_psychic_ward;
+      let requestedGuideId: string | undefined;
+      let requestedGuideName: string | undefined;
+      let validWardPayload = false;
+
+      if (rawWard === true) {
+        validWardPayload = true;
+      } else if (isPlainObject(rawWard)) {
+        const keysOk = Object.keys(rawWard).every(
+          k => k === 'moralGuideId' || k === 'moralGuideName',
+        );
+        const secretBlock = meta?.secrets?.[0];
+        const gidOk =
+          rawWard.moralGuideId === undefined ||
+          isSafeCouncilString(rawWard.moralGuideId, 1, 32, secretBlock);
+        const gnameOk =
+          rawWard.moralGuideName === undefined ||
+          isSafeCouncilString(rawWard.moralGuideName, 1, 32, secretBlock);
+        if (keysOk && gidOk && gnameOk) {
+          validWardPayload = true;
+          if (typeof rawWard.moralGuideId === 'string') requestedGuideId = rawWard.moralGuideId.trim();
+          if (typeof rawWard.moralGuideName === 'string') requestedGuideName = rawWard.moralGuideName.trim();
+        }
+      }
+
+      if (!validWardPayload) {
+        rejected.push('Invalid Psychic Ward consecration payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_CONSECRATE_PSYCHIC_WARD_MIN_DAY) {
+          rejected.push(
+            `Psychic Ward consecration unlocks on Day ${LEADER_CONSECRATE_PSYCHIC_WARD_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const localCrew68 = s.pawns.filter(local);
+          const capableCrew68 = localCrew68.filter(
+            p => !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          const localById68 = new Map<string, Pawn>(capableCrew68.map(p => [p.id, p]));
+          if (capableCrew68.length === 0) {
+            rejected.push('No capable settler is available to consecrate a Psychic Ward.');
+          } else {
+            const synRead = readWave68CrossDlcSynergyReadOnly(s);
+            const ideoRead = readWave66IdeologyPreceptsReadOnly(s);
+            const anom = resolveWave38AnomalyOdysseyStateReadOnly(s);
+            const evalDay = Math.max(synRead.state.day, currentDay);
+
+            const appointedGuideId = ideoRead.persisted ? ideoRead.state.moralGuideId : '';
+            const guidePawn = appointedGuideId ? localById68.get(appointedGuideId) : undefined;
+            const enshrinedCount = ideoRead.persisted
+              ? getEnshrinedRelicBonuses(ideoRead.state).enshrinedCount
+              : 0;
+            const guideMatchesRequest =
+              (!requestedGuideId || requestedGuideId === appointedGuideId) &&
+              (!requestedGuideName ||
+                (guidePawn && guidePawn.name.toLowerCase() === requestedGuideName.toLowerCase()));
+
+            if (!appointedGuideId || !guidePawn) {
+              rejected.push('Psychic Ward Consecration requires an appointed, capable Moral Guide.');
+            } else if (!guideMatchesRequest) {
+              rejected.push('Requested Moral Guide does not match the colony appointed Moral Guide.');
+            } else if (enshrinedCount < 1) {
+              rejected.push('Psychic Ward Consecration requires at least 1 Enshrined Sacred Relic.');
+            } else if (synRead.state.voidWard.cooldownDaysRemaining > 0) {
+              rejected.push(
+                `Psychic Ward Consecration is on cooldown (${synRead.state.voidWard.cooldownDaysRemaining}d remaining).`,
+              );
+            } else {
+              const silverBefore = Number(s.resources.silver ?? 0);
+              const availSilver = Math.max(0, Math.floor(silverBefore));
+              const availBioferrite = Math.max(0, Math.floor(synRead.state.resources.bioferrite));
+
+              if (availSilver < VOID_WARD_SILVER_COST || availBioferrite < VOID_WARD_BIOFERRITE_COST) {
+                rejected.push(
+                  `Insufficient supplies for Psychic Ward Consecration (need ${VOID_WARD_SILVER_COST} Silver and ${VOID_WARD_BIOFERRITE_COST} Bioferrite).`,
+                );
+              } else {
+                const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+                const prevLivingExisted = Boolean(aug.livingExpansion);
+                const prevSynEntry = aug.livingExpansion?.crossDlcSynergy;
+                const moodSnapshots = capableCrew68.map(p => ({
+                  pawn: p,
+                  mood: p.mood,
+                  thoughts: p.thoughts.map(th => ({ ...th })),
+                }));
+
+                const rollbackWard = () => {
+                  s.resources.silver = silverBefore;
+                  for (const snap of moodSnapshots) {
+                    snap.pawn.mood = snap.mood;
+                    snap.pawn.thoughts = snap.thoughts;
+                  }
+                  try {
+                    if (prevLivingExisted && aug.livingExpansion) {
+                      if (prevSynEntry === undefined) {
+                        if ('crossDlcSynergy' in aug.livingExpansion) delete aug.livingExpansion.crossDlcSynergy;
+                      } else if (aug.livingExpansion.crossDlcSynergy !== prevSynEntry) {
+                        aug.livingExpansion.crossDlcSynergy = prevSynEntry;
+                      }
+                    } else if (
+                      !prevLivingExisted &&
+                      aug.livingExpansion &&
+                      Object.keys(aug.livingExpansion).length <= 1
+                    ) {
+                      delete aug.livingExpansion;
+                    }
+                  } catch {
+                    // Persisted slot already threw; silver & mood restored above.
+                  }
+                };
+
+                try {
+                  const guideClean =
+                    sanitizeCouncilText(guidePawn.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Moral Guide';
+                  const workingSyn: CrossDlcSynergyState = {
+                    ...synRead.state,
+                    day: evalDay,
+                    resources: {
+                      ...synRead.state.resources,
+                      silver: availSilver,
+                    },
+                  };
+                  const wardRes = performPsychicWardConsecration(workingSyn, {
+                    hasMoralGuide: true,
+                    moralGuideId: appointedGuideId,
+                    moralGuideName: guideClean,
+                    enshrinedRelicCount: enshrinedCount,
+                    monolithLevel: anom ? anom.monolith.level : 0,
+                  });
+                  if (!wardRes.result.ok || wardRes.result.rolledBack) {
+                    rollbackWard();
+                    rejected.push(wardRes.result.summary || 'Psychic Ward Consecration failed.');
+                  } else {
+                    s.resources.silver = Math.max(
+                      0,
+                      Math.round((silverBefore - wardRes.result.silverSpent) * 100) / 100,
+                    );
+                    wardRes.state.resources.silver = Math.max(0, Math.floor(s.resources.silver));
+
+                    const durationSec = SECONDS_PER_DAY * wardRes.result.durationDays;
+                    for (const p of capableCrew68) {
+                      p.thoughts = p.thoughts.filter(th => th.id !== 'rw_void_dread');
+                      addThought(p, 'rw_psychic_ward', 'Psychic Ward Sanctuary', 3, durationSec, s.gameTime);
+                      p.mood = Math.max(0, Math.min(100, Math.round((p.mood ?? 65) + 3)));
+                    }
+
+                    persistWave68CrossDlcSynergyCompact(s, wardRes.state, synRead.bridgeMeta);
+
+                    const label = `${guideClean} consecrated ${wardRes.result.durationDays}d Psychic Ward (+${wardRes.result.containmentStabilityBonusPct}% containment, Void Dread calmed; -${wardRes.result.silverSpent} Silver, -${wardRes.result.bioferriteSpent} Bioferrite)`;
+                    psychicWardConsecrated = label;
+                    next.lastPsychicWardOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                    applied.push(`Psychic Ward Consecrated: ${label}`);
+                    changed = true;
+                    emitLeaderOrder(
+                      `council-psychic-ward-d${currentDay}`,
+                      'Leader Psychic Ward Consecration',
+                      `${guideClean} raised a 4-day Relic Psychic Ward stabilizing containment and calming Void Dread!`,
+                      label,
+                    );
+                  }
+                } catch {
+                  rollbackWard();
+                  rejected.push('Psychic Ward Consecration failed and was atomically rolled back.');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Wave 68C: Leader-only resolve_sim_proposal directive (Day >= 10, approves/defers/vetoes active Sim Proposal with real atomic cost deduction & rollback, compact <=850 B persistence).
+  if (directives.resolve_sim_proposal !== undefined) {
+    if (s.gameOver || s.victory || crewCount === 0) {
+      rejected.push('Resolving a colony proposal requires living colonists.');
+    } else {
+      const rawProp = directives.resolve_sim_proposal;
+      let requestedDecision: LeaderSimProposalDecision | undefined;
+      let requestedProposalId: string | undefined;
+      let validPropPayload = false;
+
+      if (isValidLeaderSimProposalDecision(rawProp)) {
+        validPropPayload = true;
+        requestedDecision = rawProp;
+      } else if (isPlainObject(rawProp)) {
+        const keysOk = Object.keys(rawProp).every(k => k === 'decision' || k === 'proposalId');
+        const secretBlock = meta?.secrets?.[0];
+        const decOk = isValidLeaderSimProposalDecision(rawProp.decision);
+        const pidOk =
+          rawProp.proposalId === undefined ||
+          isSafeCouncilString(rawProp.proposalId, 1, 24, secretBlock);
+        if (keysOk && decOk && pidOk) {
+          validPropPayload = true;
+          requestedDecision = rawProp.decision as LeaderSimProposalDecision;
+          if (typeof rawProp.proposalId === 'string') requestedProposalId = rawProp.proposalId.trim();
+        }
+      }
+
+      if (!validPropPayload || !requestedDecision) {
+        rejected.push('Invalid Sim Proposal resolution payload rejected.');
+      } else {
+        const currentDay = Math.max(1, Math.floor(s.day ?? 1));
+        if (currentDay < LEADER_RESOLVE_SIM_PROPOSAL_MIN_DAY) {
+          rejected.push(
+            `Sim Proposal governance directives unlock on Day ${LEADER_RESOLVE_SIM_PROPOSAL_MIN_DAY}+ (currently Day ${currentDay}).`,
+          );
+        } else {
+          const localCrew68 = s.pawns.filter(local);
+          const capableCrew68 = localCrew68.filter(
+            p => !p.downed && p.mentalBreakUntil <= s.gameTime,
+          );
+          const localById68 = new Map<string, Pawn>(capableCrew68.map(p => [p.id, p]));
+          if (capableCrew68.length === 0) {
+            rejected.push('No capable settler is available to record the council proposal ruling.');
+          } else {
+            const mindsRead = readWave68FreeSimMindsReadOnly(s);
+            if (!mindsRead.persisted || mindsRead.state.proposals.length === 0) {
+              rejected.push('No active colony proposal is on the council docket to resolve.');
+            } else {
+              const activeCandidates = mindsRead.state.proposals
+                .filter(pr => pr.status === 'proposed' || pr.status === 'debated' || pr.status === 'deferred')
+                .sort((a, b) => {
+                  const aOpen = a.status === 'deferred' ? 0 : 1;
+                  const bOpen = b.status === 'deferred' ? 0 : 1;
+                  if (bOpen !== aOpen) return bOpen - aOpen;
+                  return b.urgency - a.urgency || a.id.localeCompare(b.id);
+                });
+              const targetProp = requestedProposalId
+                ? mindsRead.state.proposals.find(pr => pr.id === requestedProposalId)
+                : activeCandidates[0];
+
+              if (!targetProp) {
+                rejected.push('Requested colony proposal could not be found on the council docket.');
+              } else if (targetProp.status === 'approved' || targetProp.status === 'vetoed') {
+                rejected.push(`${SIM_PROPOSAL_CATALOG[targetProp.kind].label} was already resolved.`);
+              } else {
+                const silverBefore = Number(s.resources.silver ?? 0);
+                const woodBefore = Number(s.resources.wood ?? 0);
+                const steelBefore = Number(s.resources.steel ?? 0);
+                const compBefore = Number(s.resources.component ?? 0);
+                const mealBefore = Number(s.resources.meal ?? 0);
+                const availSilver = Math.max(0, Math.floor(silverBefore));
+                const availWood = Math.max(0, Math.floor(woodBefore));
+                const availSteel = Math.max(0, Math.floor(steelBefore));
+                const availComp = Math.max(0, Math.floor(compBefore));
+                const availMeal = Math.max(0, Math.floor(mealBefore));
+
+                const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+                const prevLivingExisted = Boolean(aug.livingExpansion);
+                const prevMindsEntry = aug.livingExpansion?.freeSimMinds;
+                const moodSnapshots = capableCrew68.map(p => ({
+                  pawn: p,
+                  mood: p.mood,
+                  thoughts: p.thoughts.map(th => ({ ...th })),
+                }));
+
+                const rollbackProposal = () => {
+                  s.resources.silver = silverBefore;
+                  s.resources.wood = woodBefore;
+                  s.resources.steel = steelBefore;
+                  s.resources.component = compBefore;
+                  for (const snap of moodSnapshots) {
+                    snap.pawn.mood = snap.mood;
+                    snap.pawn.thoughts = snap.thoughts;
+                  }
+                  try {
+                    if (prevLivingExisted && aug.livingExpansion) {
+                      if (prevMindsEntry === undefined) {
+                        if ('freeSimMinds' in aug.livingExpansion) delete aug.livingExpansion.freeSimMinds;
+                      } else if (aug.livingExpansion.freeSimMinds !== prevMindsEntry) {
+                        aug.livingExpansion.freeSimMinds = prevMindsEntry;
+                      }
+                    } else if (
+                      !prevLivingExisted &&
+                      aug.livingExpansion &&
+                      Object.keys(aug.livingExpansion).length <= 1
+                    ) {
+                      delete aug.livingExpansion;
+                    }
+                  } catch {
+                    // Persisted slot already threw; colony resources & mood restored above.
+                  }
+                };
+
+                try {
+                  const mayorPawn =
+                    (s.mayorId ? localById68.get(s.mayorId) : undefined) ??
+                    capableCrew68.find(p => p.isMayor) ??
+                    capableCrew68[0];
+                  const leaderClean =
+                    sanitizeCouncilText(mayorPawn.name.replace(/_/g, ' '), 20, meta?.secrets) || 'Colony Leader';
+                  const totalCrewCount = Math.max(1, localCrew68.length);
+                  const cookableMeals = Math.floor(Math.max(0, Number(s.resources.raw_food ?? 0)) / 2);
+                  const foodDaysRemaining =
+                    Math.round(((availMeal + cookableMeals) / (totalCrewCount * 2)) * 10) / 10;
+
+                  const treasury: SimColonyTreasury = {
+                    silver: availSilver,
+                    wood: availWood,
+                    steel: availSteel,
+                    component: availComp,
+                    meal: availMeal,
+                    foodDaysRemaining,
+                  };
+                  const workingMinds: FreeThinkingSimMindsState = {
+                    ...mindsRead.state,
+                    day: Math.max(mindsRead.state.day, currentDay),
+                  };
+
+                  const resOut = resolveSimProposalAutonomously(
+                    workingMinds,
+                    targetProp.id,
+                    treasury,
+                    {
+                      mode: 'manual',
+                      manualDecision: requestedDecision,
+                      leaderName: leaderClean,
+                      leaderId: mayorPawn.id,
+                      day: currentDay,
+                    },
+                  );
+
+                  if (!resOut.ok || resOut.rolledBack) {
+                    rollbackProposal();
+                    rejected.push(resOut.summary || 'Proposal approval rolled back due to insufficient reserves.');
+                  } else {
+                    const spentSilver = resOut.costsDeducted.silver;
+                    const spentWood = resOut.costsDeducted.wood;
+                    const spentSteel = resOut.costsDeducted.steel;
+                    const spentComp = resOut.costsDeducted.component;
+
+                    if (resOut.decision === 'approved') {
+                      if (
+                        silverBefore < spentSilver ||
+                        woodBefore < spentWood ||
+                        steelBefore < spentSteel ||
+                        compBefore < spentComp
+                      ) {
+                        rollbackProposal();
+                        rejected.push('Proposal approval rolled back due to insufficient colony reserves.');
+                      } else {
+                        s.resources.silver = Math.max(0, Math.round((silverBefore - spentSilver) * 100) / 100);
+                        s.resources.wood = Math.max(0, Math.round((woodBefore - spentWood) * 100) / 100);
+                        s.resources.steel = Math.max(0, Math.round((steelBefore - spentSteel) * 100) / 100);
+                        s.resources.component = Math.max(0, Math.round((compBefore - spentComp) * 100) / 100);
+
+                        const resolvedProp = resOut.proposal;
+                        if (resolvedProp) {
+                          for (const eid of resolvedProp.endorserIds) {
+                            const ep = localById68.get(eid);
+                            if (!ep) continue;
+                            ep.mood = Math.max(0, Math.min(100, Math.round((ep.mood ?? 65) + resOut.supporterMoodDelta)));
+                            addThought(ep, 'sim_council_endorse', 'Council Approved Proposal', resOut.supporterMoodDelta, SECONDS_PER_DAY * 3, s.gameTime);
+                          }
+                          for (const oid of resolvedProp.opposerIds) {
+                            const op = localById68.get(oid);
+                            if (!op) continue;
+                            op.mood = Math.max(0, Math.min(100, Math.round((op.mood ?? 65) + resOut.opposerMoodDelta)));
+                            addThought(op, 'sim_council_dissent', 'Council Dissent Over Proposal', resOut.opposerMoodDelta, SECONDS_PER_DAY * 2, s.gameTime);
+                          }
+                        }
+
+                        const protectedIds = [
+                          targetProp.proposerId,
+                          ...capableCrew68.slice(0, 5).map(p => p.id),
+                        ];
+                        persistWave68FreeSimMindsCompact(s, resOut.state, mindsRead.bridgeMeta, protectedIds);
+
+                        const propTitle = SIM_PROPOSAL_CATALOG[targetProp.kind].label;
+                        const label = `Approved ${propTitle} (-${spentSilver} Silver, -${spentWood} Wood, -${spentSteel} Steel, -${spentComp} Comp)`;
+                        simProposalResolved = label;
+                        next.lastSimProposalOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                        applied.push(`Sim Proposal Resolved: ${label}`);
+                        changed = true;
+                        emitLeaderOrder(
+                          `council-sim-proposal-approve-d${currentDay}`,
+                          `Leader Proposal Ruling: ${propTitle}`,
+                          `${leaderClean} approved ${propTitle} for the colony!`,
+                          label,
+                        );
+                      }
+                    } else {
+                      if (resOut.decision === 'vetoed' && resOut.proposal) {
+                        const pp = localById68.get(resOut.proposal.proposerId);
+                        if (pp && resOut.proposerMoodDelta !== 0) {
+                          pp.mood = Math.max(0, Math.min(100, Math.round((pp.mood ?? 65) + resOut.proposerMoodDelta)));
+                          addThought(pp, 'sim_council_veto', 'Proposal Vetoed By Leader', resOut.proposerMoodDelta, SECONDS_PER_DAY * 3, s.gameTime);
+                        }
+                      }
+
+                      const protectedIds = [
+                        targetProp.proposerId,
+                        ...capableCrew68.slice(0, 5).map(p => p.id),
+                      ];
+                      persistWave68FreeSimMindsCompact(s, resOut.state, mindsRead.bridgeMeta, protectedIds);
+
+                      const propTitle = SIM_PROPOSAL_CATALOG[targetProp.kind].label;
+                      const verb = resOut.decision === 'deferred' ? 'Deferred' : 'Vetoed';
+                      const label = `${verb} ${propTitle} (0 reserves spent)`;
+                      simProposalResolved = label;
+                      next.lastSimProposalOutcome = sanitizeCouncilText(label, 96, meta?.secrets);
+                      applied.push(`Sim Proposal Resolved: ${label}`);
+                      changed = true;
+                      emitLeaderOrder(
+                        `council-sim-proposal-${resOut.decision}-d${currentDay}`,
+                        `Leader Proposal Ruling: ${propTitle}`,
+                        `${leaderClean} ${verb.toLowerCase()} ${propTitle} to safeguard colony priorities.`,
+                        label,
+                      );
+                    }
+                  }
+                } catch {
+                  rollbackProposal();
+                  rejected.push('Sim Proposal resolution failed and was atomically rolled back.');
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (changed) {
     civDirectors.set(s, next);
   }
@@ -15816,6 +16937,9 @@ export function applyCivDirectives(
     ...(combatMechGestated ? { combatMechGestated } : {}),
     ...(wastepacksAtomized ? { wastepacksAtomized } : {}),
     ...(ideologyRitualHosted ? { ideologyRitualHosted } : {}),
+    ...(mechanoidBossSummoned ? { mechanoidBossSummoned } : {}),
+    ...(psychicWardConsecrated ? { psychicWardConsecrated } : {}),
+    ...(simProposalResolved ? { simProposalResolved } : {}),
   };
 }
 
@@ -16662,6 +17786,9 @@ export function adviserContext(s: GameState): CivilizationContext {
   // 25. Wave 66 Biotech Xenogenetics & Deep Ideology Telemetry (strictly read-only, omitted Day 1-9 or when all zero, zero PII)
   const w66BiotechIdeo = readWave66BiotechIdeoTelemetryReadOnly(s);
 
+  // 26. Wave 68 Cross-DLC Synergy & Free-Thinking Sim Minds Telemetry (strictly read-only, omitted Day 1-9 or when all zero, zero PII)
+  const w68SynMinds = readWave68SynMindsTelemetryReadOnly(s);
+
   const activeDir = activeCivDirector(s);
   return {
     districts: {
@@ -16755,6 +17882,7 @@ export function adviserContext(s: GameState): CivilizationContext {
     ...(w63AgriCaravan ? { agriCaravan: w63AgriCaravan } : {}),
     ...(w65MechRoyalty ? { mechRoyalty: w65MechRoyalty } : {}),
     ...(w66BiotechIdeo ? { biotechIdeo: w66BiotechIdeo } : {}),
+    ...(w68SynMinds ? { synMinds: w68SynMinds } : {}),
     ...(activeDir && (activeDir.districtFocus || activeDir.moralePlan || activeDir.researchFocus)
       ? {
           activeDirective: {
@@ -16828,7 +17956,8 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     Boolean(brief.civ.medMood) ||
     Boolean(brief.civ.agriCaravan) ||
     Boolean(brief.civ.mechRoyalty) ||
-    Boolean(brief.civ.biotechIdeo)
+    Boolean(brief.civ.biotechIdeo) ||
+    Boolean(brief.civ.synMinds)
       ? 1650
       : 1600;
 
@@ -17394,6 +18523,9 @@ export function buildColonyBrief(s: GameState, opts?: { planning?: boolean }): C
     }
     if (JSON.stringify(brief).length > budget && brief.civ.biotechIdeo !== undefined) {
       delete brief.civ.biotechIdeo;
+    }
+    if (JSON.stringify(brief).length > budget && brief.civ.synMinds !== undefined) {
+      delete brief.civ.synMinds;
     }
   }
 
@@ -18114,6 +19246,67 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     }
   }
 
+  const rawSynMinds = civ.synMinds;
+  let safeSynMinds: CivSynMindsSnapshot | undefined;
+  if (rawSynMinds && typeof rawSynMinds === 'object') {
+    const safeBoss = isValidMechanoidBossId(rawSynMinds.boss) ? rawSynMinds.boss : undefined;
+    const safeBossHpPct =
+      safeBoss && typeof rawSynMinds.bossHpPct === 'number' && Number.isFinite(rawSynMinds.bossHpPct)
+        ? bounded(rawSynMinds.bossHpPct, 100, 1)
+        : safeBoss
+          ? 100
+          : undefined;
+    const safeChips =
+      typeof rawSynMinds.chips === 'number' && Number.isFinite(rawSynMinds.chips)
+        ? bounded(rawSynMinds.chips, 99, 0)
+        : 0;
+    const safeSchism =
+      typeof rawSynMinds.schism === 'number' && Number.isFinite(rawSynMinds.schism)
+        ? bounded(rawSynMinds.schism, 1, 0)
+        : 0;
+    const safeWardDays =
+      typeof rawSynMinds.wardDays === 'number' && Number.isFinite(rawSynMinds.wardDays)
+        ? bounded(rawSynMinds.wardDays, 10, 0)
+        : 0;
+    const safeVoidDread =
+      typeof rawSynMinds.voidDread === 'number' && Number.isFinite(rawSynMinds.voidDread)
+        ? bounded(rawSynMinds.voidDread, 1, 0)
+        : 0;
+    const safeMinds =
+      typeof rawSynMinds.minds === 'number' && Number.isFinite(rawSynMinds.minds)
+        ? bounded(rawSynMinds.minds, MAX_TRACKED_SIM_MINDS, 0)
+        : 0;
+    const safeProposals =
+      typeof rawSynMinds.proposals === 'number' && Number.isFinite(rawSynMinds.proposals)
+        ? bounded(rawSynMinds.proposals, MAX_ACTIVE_PROPOSALS, 0)
+        : 0;
+    const safeTension =
+      typeof rawSynMinds.tension === 'number' && Number.isFinite(rawSynMinds.tension)
+        ? bounded(rawSynMinds.tension, 100, 0)
+        : 0;
+    if (
+      safeBoss ||
+      safeChips > 0 ||
+      safeSchism > 0 ||
+      safeWardDays > 0 ||
+      safeVoidDread > 0 ||
+      safeMinds > 0 ||
+      safeProposals > 0 ||
+      safeTension > 0
+    ) {
+      safeSynMinds = {
+        ...(safeBoss ? { boss: safeBoss, bossHpPct: safeBossHpPct } : {}),
+        chips: safeChips,
+        schism: safeSchism,
+        wardDays: safeWardDays,
+        voidDread: safeVoidDread,
+        minds: safeMinds,
+        proposals: safeProposals,
+        tension: safeTension,
+      };
+    }
+  }
+
   const safeAlliedAidFactions: FactionId[] = [];
   for (const rawFid of Array.isArray(civ.alliedAidFactions) ? civ.alliedAidFactions : []) {
     if (safeAlliedAidFactions.length >= 4) break;
@@ -18261,6 +19454,7 @@ function sanitizeCivContextForPrompt(civ: CivilizationContext, secretToBlock?: s
     ...(safeAgriCaravan ? { agriCaravan: safeAgriCaravan } : {}),
     ...(safeMechRoyalty ? { mechRoyalty: safeMechRoyalty } : {}),
     ...(safeBiotechIdeo ? { biotechIdeo: safeBiotechIdeo } : {}),
+    ...(safeSynMinds ? { synMinds: safeSynMinds } : {}),
     ...(civ.activeDirective
       ? {
           activeDirective: {
@@ -18395,6 +19589,9 @@ export const ALLOWED_LEADER_VOTE_KEYS: ReadonlySet<string> = new Set([
   'gestate_combat_mech',
   'atomize_toxic_wastepacks',
   'host_ideology_ritual',
+  'summon_mechanoid_boss',
+  'consecrate_psychic_ward',
+  'resolve_sim_proposal',
 ]);
 
 const ALLOWED_CREW_VOTE_KEYS = new Set(['choice', 'reason', 'crew_speech']);
@@ -20060,6 +21257,78 @@ export function parseLeaderDirectives(
     }
   }
 
+  // Wave 68 strictly validated Leader-only Mechanoid Boss Summon, Psychic Ward Consecration & Sim Proposal Governance directives (safe non-throwing ignore on invalid/secret payloads).
+  if (parsed.summon_mechanoid_boss !== undefined && parsed.summon_mechanoid_boss !== null) {
+    const smb = parsed.summon_mechanoid_boss;
+    if (smb === true) {
+      directives.summon_mechanoid_boss = true;
+      hasAny = true;
+    } else if (isValidMechanoidBossId(smb)) {
+      directives.summon_mechanoid_boss = smb;
+      hasAny = true;
+    } else if (isPlainObject(smb)) {
+      const validKeysOnly = Object.keys(smb).every(
+        k => k === 'bossId' || k === 'mechanitorId' || k === 'mechanitorName',
+      );
+      const validBid = smb.bossId === undefined || isValidMechanoidBossId(smb.bossId);
+      const validMid =
+        smb.mechanitorId === undefined || isSafeCouncilString(smb.mechanitorId, 1, 32, secretToBlock);
+      const validMname =
+        smb.mechanitorName === undefined || isSafeCouncilString(smb.mechanitorName, 1, 32, secretToBlock);
+      if (validKeysOnly && validBid && validMid && validMname) {
+        directives.summon_mechanoid_boss = {
+          ...(isValidMechanoidBossId(smb.bossId) ? { bossId: smb.bossId } : {}),
+          ...(typeof smb.mechanitorId === 'string' ? { mechanitorId: smb.mechanitorId.trim() } : {}),
+          ...(typeof smb.mechanitorName === 'string' ? { mechanitorName: smb.mechanitorName.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.consecrate_psychic_ward !== undefined && parsed.consecrate_psychic_ward !== null) {
+    const cpw = parsed.consecrate_psychic_ward;
+    if (cpw === true) {
+      directives.consecrate_psychic_ward = true;
+      hasAny = true;
+    } else if (isPlainObject(cpw)) {
+      const validKeysOnly = Object.keys(cpw).every(
+        k => k === 'moralGuideId' || k === 'moralGuideName',
+      );
+      const validGid =
+        cpw.moralGuideId === undefined || isSafeCouncilString(cpw.moralGuideId, 1, 32, secretToBlock);
+      const validGname =
+        cpw.moralGuideName === undefined || isSafeCouncilString(cpw.moralGuideName, 1, 32, secretToBlock);
+      if (validKeysOnly && validGid && validGname) {
+        directives.consecrate_psychic_ward = {
+          ...(typeof cpw.moralGuideId === 'string' ? { moralGuideId: cpw.moralGuideId.trim() } : {}),
+          ...(typeof cpw.moralGuideName === 'string' ? { moralGuideName: cpw.moralGuideName.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
+  if (parsed.resolve_sim_proposal !== undefined && parsed.resolve_sim_proposal !== null) {
+    const rsp = parsed.resolve_sim_proposal;
+    if (isValidLeaderSimProposalDecision(rsp)) {
+      directives.resolve_sim_proposal = rsp;
+      hasAny = true;
+    } else if (isPlainObject(rsp)) {
+      const validKeysOnly = Object.keys(rsp).every(k => k === 'decision' || k === 'proposalId');
+      const validDec = isValidLeaderSimProposalDecision(rsp.decision);
+      const validPid =
+        rsp.proposalId === undefined || isSafeCouncilString(rsp.proposalId, 1, 24, secretToBlock);
+      if (validKeysOnly && validDec && validPid) {
+        directives.resolve_sim_proposal = {
+          decision: rsp.decision as LeaderSimProposalDecision,
+          ...(typeof rsp.proposalId === 'string' ? { proposalId: rsp.proposalId.trim() } : {}),
+        };
+        hasAny = true;
+      }
+    }
+  }
+
   return hasAny ? directives : undefined;
 }
 
@@ -20260,6 +21529,9 @@ export async function requestCouncilAdvice(
     '"gestate_combat_mech":"militor|scorcher|tunneler|diabolus" (or true on Day>=10; spends real Steel, Components & Subcore obeying Mechanitor Bandwidth), ' +
     '"atomize_toxic_wastepacks":true (or count on Day>=10 when civ.biotechIdeo.unfrozenWaste>0; requires >=800W surplus power to cleanly destroy Toxic Wastepacks), ' +
     '"host_ideology_ritual":"lantern_festival|duel_gladiator|conversion_ceremony|funeral_remembrance|relic_veneration" (or true on Day>=10; spends real Meals, Wood & Silver with 6d cooldown), ' +
+    '"summon_mechanoid_boss":"diabolus_boss|warqueen_boss|apocriton_boss" (or true on Day>=10 with Comms Console or Xeno Lab; spends real Steel, Components, Silver & prior Boss Chip), ' +
+    '"consecrate_psychic_ward":true (Day>=10 with Moral Guide & Enshrined Relic; spends real 75 Silver & 12 Bioferrite for 4d Psychic Ward calming Void Dread), ' +
+    '"resolve_sim_proposal":"approve|defer|veto" (or {"decision":"approve|defer|veto","proposalId":"<id>"} on Day>=10 when civ.synMinds.proposals>0; atomic cost deduction & rollback), ' +
     '"storylet_option":0 (only when civ.society.activeStorylet has pending options), ' +
     '"leader_speech":"vivid in-character frontier proclamation <=72 chars shown above the colony leader", ' +
     '"strategic_note":"1-sentence council rationale". Use a zero-based options index. No extra fields, links, or commands.';

@@ -345,6 +345,10 @@ import { runWave67CrossDlcSynergyCoreTests } from './wave67CrossDlcSynergyCore.t
 import { runWave67LiveQualityCombatEngineTests } from './wave67LiveQualityCombatEngine.test';
 import { runWave67FreeThinkingSimMindsCoreTests } from './wave67FreeThinkingSimMindsCore.test';
 import { runWave67RendererSynergyBossFxTests } from './wave67RendererSynergyBossFx.test';
+import { runWave68LiveSynergySimMindsBridgeTests } from './wave68LiveSynergySimMindsBridge.test';
+import { runWave68UiBossSimMindsTests } from './wave68UiBossSimMinds.test';
+import { runWave68AutoLlmSynergyMindsTests } from './wave68AutoLlmSynergyMinds.test';
+import { runWave68MultiEraArchitecturalEvolutionTests } from './wave68MultiEraArchitecturalEvolution.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6278,16 +6282,31 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 393 (Wave 67 Live 7-Tier Quality, Bionic Organs, Biotech Combat Genes & Imperial Royalty Composure in engine.ts — Day 1-7 Bit-Exact, <=1.65x Cap, 0 Enemy Nerfs & 30Hz===60Hz)',fn:async()=>{const r=await runWave67LiveQualityCombatEngineTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 394 (Wave 67 Free-Thinking Individual Sim Minds Core — 8 Life Ambitions & Career Arcs, 4 Organic Civic Factions, Autonomous Cost-Honest Sim Proposals, Multi-Sim Debates & Hands-Free Leader Resolution — <2.5KB Save)',fn:async()=>{const r=await runWave67FreeThinkingSimMindsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 395 (Wave 67 2.5D Volumetric Diabolus/Warqueen/Apocriton Mechanoid Bosses, Cross-DLC Elite/Void-Relic Auras & HUD-Clamped Sim Ambition Debate Crests in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave67RendererSynergyBossFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 396 (Wave 68 Live Cross-DLC Synergy / 3 Unnerfed Mechanoid Bosses & Free-Thinking Individual Sim Minds Bridge + <9.6KB Diet — 30Hz===60Hz & <115KB Save)',fn:async()=>{const r=await runWave68LiveSynergySimMindsBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 397 (Wave 68 Mobile Mechanoid Boss Command & Cross-DLC Synergy Deck in WorldModal & Free-Thinking Sim Ambitions / 4 Civic Factions / Multi-Sim Debate UI in AiMindFeedPanel — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave68UiBossSimMindsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 398 (Wave 68 Autopilot Mechanoid Boss Counterplay / Hands-Free Sim Proposal Governance & Leader LLM Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave68AutoLlmSynergyMindsTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 399 (Wave 68 Multi-Era Autonomous Architectural Evolution — 5 Material Tiers Wood->Stone->Steel->Bio-Alloy->Crystal-Alloy, 5 Megastructure Wings & Day 1->330 Biome-Aware Zero-Stall Planner — Zero Arbitrage & <2KB Save)',fn:async()=>{const r=await runWave68MultiEraArchitecturalEvolutionTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
-export async function runAllTests() {
+export async function runAllTests(opts?: { shardIndex?: number; shardTotal?: number; soloOnly?: boolean }) {
   const results: SuiteResult[] = [];
   let assertionsPassed = 0;
   let assertionsFailed = 0;
 
-  console.log(`Running RimFront Mobile Automated QA & Regression Suite (${SUITES.length} suites)...\n`);
+  const isTimingBenchmark = (name: string) => name.includes('Performance Benchmark');
+  const shardTotal = opts?.shardTotal && opts.shardTotal > 1 ? Math.floor(opts.shardTotal) : 1;
+  const shardIndex = opts?.shardIndex !== undefined ? Math.floor(opts.shardIndex) : 0;
+  const activeSuites = opts?.soloOnly
+    ? SUITES.filter((s) => isTimingBenchmark(s.name))
+    : shardTotal > 1
+      ? SUITES.filter((s, idx) => !isTimingBenchmark(s.name) && idx % shardTotal === shardIndex)
+      : SUITES;
 
-  for (const suite of SUITES) {
+  if (shardTotal === 1 && !opts?.soloOnly) {
+    console.log(`Running RimFront Mobile Automated QA & Regression Suite (${SUITES.length} suites)...\n`);
+  }
+
+  for (const suite of activeSuites) {
     currentSuiteAssertions = 0;
     const t0 = performance.now();
     try {

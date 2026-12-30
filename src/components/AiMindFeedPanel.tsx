@@ -53,6 +53,41 @@ import {
   deserializeRivalGeopolitics,
   type RivalGeopoliticsState,
 } from '../game/systems/rivalGeopolitics';
+import {
+  FREE_SIM_MINDS_COMPACT_MAX_BYTES,
+  MAX_COLONIST_ID_LEN,
+  SIM_CAREER_STAGE_LABELS,
+  SIM_CIVIC_FACTION_CATALOG,
+  SIM_CIVIC_FACTION_IDS,
+  SIM_COLONY_ERA_LABELS,
+  SIM_DEBATE_STANCE_LABELS,
+  SIM_LIFE_GOAL_CATALOG,
+  SIM_LIFE_GOAL_IDS,
+  SIM_PROPOSAL_CATALOG,
+  SIM_PROPOSAL_KINDS,
+  SIM_PROPOSAL_STATUS_LABELS,
+  computeCareerStageFromProgress,
+  createFreeThinkingSimMindsState,
+  deserializeFreeThinkingSimMindsFromSave,
+  evaluateColonistAmbitionModifiers,
+  getCivicFactionBreakdown,
+  getFreeThinkingSimMindsDigest,
+  resolveSimProposalAutonomously,
+  sanitizePlainEnglishLabel as sanitizeSimMindPlainEnglishLabel,
+  serializeFreeThinkingSimMindsForSave,
+  type FreeThinkingSimMindsState,
+  type SimCareerStage,
+  type SimCivicFactionId,
+  type SimColonistMind,
+  type SimColonyProposal,
+  type SimColonyTreasury,
+  type SimCouncilDialogueLine,
+  type SimDebateStance,
+  type SimLifeGoalId,
+  type SimProposalCost,
+  type SimProposalKind,
+  type SimProposalStatus,
+} from '../game/systems/freeThinkingSimMinds';
 import type { GameState } from '../game/types';
 
 export type AiMindFeedTab = 'leader_mind' | 'ai_chat' | 'sim_actions';
@@ -171,7 +206,9 @@ export interface AiMindFeedPanelProps {
   initialTab?: AiMindFeedTab;
   initialInnovCategory?: Wave44AiMindInnovCategory;
   initialClarityCategory?: Wave54AiMindClarityCategory;
+  initialShowSimMinds?: boolean;
   onClose?: () => void;
+  onMutate?: () => void;
   onSelectActor?: (actorId: string) => void;
   className?: string;
 }
@@ -1324,6 +1361,21 @@ const WAVE54_TOKEN_LABELS: Readonly<Record<string, string>> = {
   quick_learner: 'Quick Learner',
   iron_willed: 'Iron-Willed',
   young_adult: 'Young Adult',
+  master_architect: 'Master Architect',
+  grand_artisan: 'Grand Artisan',
+  imperial_diplomat: 'Imperial Diplomat',
+  biotech_pioneer: 'Biotech Pioneer',
+  void_scholar: 'Void Scholar',
+  frontier_marshal: 'Frontier Marshal',
+  dynasty_founder: 'Dynasty Founder',
+  star_voyager: 'Star-Voyager Navigator',
+  expand_hydroponics_wing: 'Expand Hydroponics Wing',
+  reinforce_bastion_defenses: 'Reinforce Bastion Defenses',
+  host_lantern_festival: 'Host Lantern Festival',
+  fund_schoolhouse_expansion: 'Fund Schoolhouse Expansion',
+  commission_alien_xeno_forge: 'Commission Alien Xeno-Forge',
+  summon_diabolus_boss: 'Summon Diabolus Boss',
+  build_dyson_collector: 'Build Dyson Collector',
 };
 
 const WAVE54_GEOPOLITICS_RE =
@@ -2112,13 +2164,847 @@ export function buildWave54AiMindClaritySummary(
   };
 }
 
+// ============================================================================
+// Wave 68 Track 2 — Free-Thinking Sim Ambitions, Organic Civic Factions &
+// Live Multi-Sim Proposal Debates (Pure Zero-Mutation ViewModel + Atomic UI)
+// ============================================================================
+
+export const WAVE68_SIM_MINDS_MAX_PERSIST_BYTES = FREE_SIM_MINDS_COMPACT_MAX_BYTES;
+
+export interface Wave68SimFactionPillVm {
+  id: SimCivicFactionId;
+  label: string;
+  motto: string;
+  memberCount: number;
+  sharePct: number;
+  avgProgress: number;
+  avgMoodModifier: number;
+}
+
+export interface Wave68SimAmbitionRowVm {
+  colonistId: string;
+  colonistName: string;
+  lifeGoalId: SimLifeGoalId;
+  lifeGoalLabel: string;
+  lifeGoalTitle: string;
+  stage: SimCareerStage;
+  stageLabel: string;
+  stageTitle: string;
+  civicFaction: SimCivicFactionId;
+  civicFactionLabel: string;
+  progressPct: number;
+  unmetDays: number;
+  ambitionMoodModifier: number;
+  proposalMoodDelta: number;
+  totalMoodModifier: number;
+  moodTone: 'joy' | 'neutral' | 'restless';
+  moodBadgeLabel: string;
+  statusLabel: string;
+}
+
+export interface Wave68SimDebateLineVm {
+  speakerId: string;
+  speakerName: string;
+  faction: SimCivicFactionId;
+  factionLabel: string;
+  stance: SimDebateStance;
+  stanceLabel: 'Endorse' | 'Question' | 'Oppose';
+  line: string;
+}
+
+export interface Wave68SimProposalCardVm {
+  id: string;
+  kind: SimProposalKind;
+  title: string;
+  eraLabel: string;
+  status: SimProposalStatus;
+  statusLabel: string;
+  isActive: boolean;
+  proposerId: string;
+  proposerName: string;
+  proposerFaction: SimCivicFactionId;
+  proposerFactionLabel: string;
+  proposerGoalLabel: string;
+  urgency: number;
+  motivation: string;
+  cost: SimProposalCost;
+  costLabel: string;
+  shortfalls: string[];
+  canApprove: boolean;
+  approveDisabledReason: string | null;
+  canDefer: boolean;
+  deferDisabledReason: string | null;
+  canVeto: boolean;
+  vetoDisabledReason: string | null;
+  endorserCount: number;
+  questionerCount: number;
+  opposerCount: number;
+  transcript: Wave68SimDebateLineVm[];
+  leaderDecisionLabel: string | null;
+  leaderRationale: string;
+}
+
+export interface Wave68SimMindsDebateViewModel {
+  day: number;
+  persistedPresent: boolean;
+  factionTension: number;
+  factionTensionLabel: 'Harmonious' | 'Debating' | 'Strained' | 'Polarized';
+  factions: Wave68SimFactionPillVm[];
+  ambitions: Wave68SimAmbitionRowVm[];
+  activeProposals: Wave68SimProposalCardVm[];
+  resolvedProposals: Wave68SimProposalCardVm[];
+  allProposals: Wave68SimProposalCardVm[];
+  treasury: {
+    silver: number;
+    wood: number;
+    steel: number;
+    component: number;
+  };
+  summary: {
+    trackedColonists: number;
+    fulfilledCount: number;
+    restlessCount: number;
+    activeProposalCount: number;
+    totalProposalsApproved: number;
+    totalProposalsDeferred: number;
+    totalProposalsVetoed: number;
+    totalDebatesHeld: number;
+    hasAnyData: boolean;
+  };
+  headline: string;
+  emptyStateMessage: string;
+}
+
+export interface Wave68ResolveSimProposalActionResult {
+  ok: boolean;
+  rolledBack: boolean;
+  code:
+    | 'ok'
+    | 'campaign_ended'
+    | 'not_found'
+    | 'already_resolved'
+    | 'insufficient_resources'
+    | 'invalid_cost'
+    | 'rejected';
+  proposalId: string;
+  decision: 'approved' | 'deferred' | 'vetoed' | 'rejected';
+  costsDeducted: SimProposalCost;
+  shortfalls: string[];
+  proposerProgressDelta: number;
+  factionTensionDelta: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+type StateWithWave68SimMinds = GameState & {
+  livingExpansion?: {
+    freeSimMinds?: unknown;
+    [key: string]: unknown;
+  };
+  wave67FreeSimMinds?: unknown;
+  wave68FreeSimMinds?: unknown;
+};
+
+const WAVE68_SIM_MINDS_CORE_KEYS = new Set([
+  'v',
+  'm',
+  's',
+  'd',
+  't',
+  'sq',
+  'lp',
+  'st',
+  'co',
+  'pr',
+  'ch',
+  'p',
+  'state',
+  'snapshot',
+]);
+
+function wave68SimUtf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function wave68UnwrapSimMindsPayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  let current: unknown = raw;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (typeof current === 'string') {
+      const trimmed = current.trim();
+      if (!trimmed.startsWith('{')) return null;
+      try {
+        current = JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      current = obj.p;
+      continue;
+    }
+    if ('state' in obj && obj.state !== undefined && typeof obj.state === 'object') {
+      current = obj.state;
+      continue;
+    }
+    if ('snapshot' in obj && obj.snapshot !== undefined && typeof obj.snapshot === 'object') {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+function isWave68FullSimMindsObject(obj: Record<string, unknown>): boolean {
+  return (
+    !Array.isArray(obj.co) &&
+    !Array.isArray(obj.pr) &&
+    (Array.isArray(obj.minds) || Array.isArray(obj.proposals))
+  );
+}
+
+function normalizeWave68FullSimMindsObject(
+  obj: Record<string, unknown>,
+  fallbackSeed: number,
+  fallbackDay: number
+): FreeThinkingSimMindsState {
+  const seed =
+    typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed;
+  const day =
+    typeof obj.day === 'number' && Number.isFinite(obj.day) && obj.day >= 1
+      ? Math.round(obj.day * 100) / 100
+      : fallbackDay;
+  const factionTension =
+    typeof obj.factionTension === 'number' && Number.isFinite(obj.factionTension)
+      ? Math.max(0, Math.min(100, Math.round(obj.factionTension * 100) / 100))
+      : 12;
+
+  const base = createFreeThinkingSimMindsState({ seed, day, factionTension });
+  base.proposalSeq = Math.max(0, Math.floor(Number(obj.proposalSeq) || 0));
+  base.lastProposalDay = Math.max(0, Number(obj.lastProposalDay) || 0);
+  base.totalProposalsApproved = Math.max(0, Math.floor(Number(obj.totalProposalsApproved) || 0));
+  base.totalProposalsDeferred = Math.max(0, Math.floor(Number(obj.totalProposalsDeferred) || 0));
+  base.totalProposalsVetoed = Math.max(0, Math.floor(Number(obj.totalProposalsVetoed) || 0));
+  base.totalDebatesHeld = Math.max(0, Math.floor(Number(obj.totalDebatesHeld) || 0));
+  base.totalAmbitionsFulfilled = Math.max(0, Math.floor(Number(obj.totalAmbitionsFulfilled) || 0));
+
+  if (Array.isArray(obj.minds)) {
+    for (const rawMind of obj.minds) {
+      if (!rawMind || typeof rawMind !== 'object') continue;
+      const m = rawMind as Partial<SimColonistMind>;
+      const id = typeof m.id === 'string' ? m.id.trim().slice(0, MAX_COLONIST_ID_LEN) : '';
+      if (!id) continue;
+      const lifeGoalId: SimLifeGoalId =
+        m.lifeGoalId && SIM_LIFE_GOAL_IDS.includes(m.lifeGoalId)
+          ? m.lifeGoalId
+          : 'master_architect';
+      const civicFaction: SimCivicFactionId =
+        m.civicFaction && SIM_CIVIC_FACTION_IDS.includes(m.civicFaction)
+          ? m.civicFaction
+          : SIM_LIFE_GOAL_CATALOG[lifeGoalId].defaultFaction;
+      const progress = Math.max(0, Math.min(100, Number(m.progress) || 0));
+      const unmetDays = Math.max(0, Number(m.unmetDays) || 0);
+      const stage = computeCareerStageFromProgress(progress);
+      const mods = evaluateColonistAmbitionModifiers({ progress, unmetDays, stage });
+      const propMoodRem = Math.max(0, Number(m.proposalMoodRemainingDays) || 0);
+      const propMoodDelta =
+        propMoodRem > 0 ? Math.max(-8, Math.min(8, Math.round(Number(m.proposalMoodDelta) || 0))) : 0;
+
+      base.minds.push({
+        id,
+        name: sanitizeSimMindPlainEnglishLabel(m.name ?? 'Settler', 'Settler', 24),
+        lifeGoalId,
+        civicFaction,
+        progress,
+        stage,
+        unmetDays,
+        ambitionMoodModifier: mods.moodModifier,
+        ambitionWorkModifier: mods.workSpeedModifier,
+        proposalMoodDelta: propMoodDelta,
+        proposalMoodRemainingDays: propMoodRem,
+        totalMoodModifier: mods.moodModifier + propMoodDelta,
+        ideologyMemes: Array.isArray(m.ideologyMemes) ? [...m.ideologyMemes] : [],
+        nobleTitle: m.nobleTitle ?? 'untracked',
+        combatRole: m.combatRole ?? 'civilian',
+        isMayor: Boolean(m.isMayor),
+        isMechanitor: Boolean(m.isMechanitor),
+        hasBionic: Boolean(m.hasBionic),
+        married: Boolean(m.married),
+        proposalsSubmitted: Math.max(0, Math.floor(Number(m.proposalsSubmitted) || 0)),
+        proposalsApproved: Math.max(0, Math.floor(Number(m.proposalsApproved) || 0)),
+        proposalsVetoed: Math.max(0, Math.floor(Number(m.proposalsVetoed) || 0)),
+        debatesJoined: Math.max(0, Math.floor(Number(m.debatesJoined) || 0)),
+        assignedDay: Math.max(1, Number(m.assignedDay) || 1),
+        lastProgressDay: Math.max(0, Number(m.lastProgressDay) || 0),
+        fulfilledDay: Math.max(0, Number(m.fulfilledDay) || 0),
+        relations: m.relations && typeof m.relations === 'object' ? { ...m.relations } : {},
+      });
+    }
+  }
+
+  if (Array.isArray(obj.proposals)) {
+    for (const rawProp of obj.proposals) {
+      if (!rawProp || typeof rawProp !== 'object') continue;
+      const p = rawProp as Partial<SimColonyProposal>;
+      const id = typeof p.id === 'string' ? p.id.trim().slice(0, 24) : '';
+      if (!id) continue;
+      const kind: SimProposalKind =
+        p.kind && SIM_PROPOSAL_KINDS.includes(p.kind) ? p.kind : 'expand_hydroponics_wing';
+      const spec = SIM_PROPOSAL_CATALOG[kind];
+      const costObj = p.cost && typeof p.cost === 'object' ? p.cost : spec.cost;
+      const cost: SimProposalCost = {
+        silver: Number.isFinite(Number(costObj.silver)) ? Number(costObj.silver) : spec.cost.silver,
+        wood: Number.isFinite(Number(costObj.wood)) ? Number(costObj.wood) : spec.cost.wood,
+        steel: Number.isFinite(Number(costObj.steel)) ? Number(costObj.steel) : spec.cost.steel,
+        component: Number.isFinite(Number(costObj.component))
+          ? Number(costObj.component)
+          : spec.cost.component,
+      };
+      const transcript: SimCouncilDialogueLine[] = Array.isArray(p.transcript)
+        ? p.transcript
+            .filter((t): t is SimCouncilDialogueLine => Boolean(t && typeof t === 'object'))
+            .slice(0, 4)
+            .map((t) => ({
+              speakerId: String(t.speakerId ?? '').slice(0, MAX_COLONIST_ID_LEN),
+              speakerName: sanitizeSimMindPlainEnglishLabel(t.speakerName ?? 'Councilor', 'Councilor', 24),
+              faction:
+                t.faction && SIM_CIVIC_FACTION_IDS.includes(t.faction)
+                  ? t.faction
+                  : 'traditionalists',
+              stance:
+                t.stance === 'endorse' || t.stance === 'question' || t.stance === 'oppose'
+                  ? t.stance
+                  : 'question',
+              line: sanitizeSimMindPlainEnglishLabel(t.line ?? 'Council input.', 'Council input.', 120),
+            }))
+        : [];
+      const proposerId = typeof p.proposerId === 'string' ? p.proposerId.slice(0, MAX_COLONIST_ID_LEN) : '';
+      base.proposals.push({
+        id,
+        kind,
+        title: spec.label,
+        era: p.era ?? spec.era,
+        status: p.status ?? 'proposed',
+        proposerId,
+        proposerName: sanitizeSimMindPlainEnglishLabel(p.proposerName ?? 'Colonist', 'Colonist', 24),
+        proposerFaction:
+          p.proposerFaction && SIM_CIVIC_FACTION_IDS.includes(p.proposerFaction)
+            ? p.proposerFaction
+            : spec.primaryFaction,
+        proposerGoalId:
+          p.proposerGoalId && SIM_LIFE_GOAL_IDS.includes(p.proposerGoalId)
+            ? p.proposerGoalId
+            : spec.sponsorGoals[0],
+        cost,
+        urgency: Math.max(1, Math.min(100, Math.round(Number(p.urgency) || spec.baseUrgency))),
+        motivation: sanitizeSimMindPlainEnglishLabel(
+          p.motivation ?? `${spec.label} proposed for colony progress.`,
+          `${spec.label} proposed for colony progress.`,
+          120
+        ),
+        createdDay: Math.max(1, Number(p.createdDay) || day),
+        resolvedDay: Math.max(0, Number(p.resolvedDay) || 0),
+        deferredCount: Math.max(0, Math.floor(Number(p.deferredCount) || 0)),
+        endorserIds: Array.isArray(p.endorserIds) ? p.endorserIds.map((x) => String(x).slice(0, MAX_COLONIST_ID_LEN)) : [],
+        questionerIds: Array.isArray(p.questionerIds) ? p.questionerIds.map((x) => String(x).slice(0, MAX_COLONIST_ID_LEN)) : [],
+        opposerIds: Array.isArray(p.opposerIds) ? p.opposerIds.map((x) => String(x).slice(0, MAX_COLONIST_ID_LEN)) : [],
+        transcript,
+        leaderDecision: p.leaderDecision ?? null,
+        leaderRationale: sanitizeSimMindPlainEnglishLabel(p.leaderRationale ?? '', '', 120),
+      });
+    }
+  }
+
+  return base;
+}
+
+function readWave68FreeSimMindsState(state: GameState | null | undefined): {
+  simMinds: FreeThinkingSimMindsState;
+  persistedPresent: boolean;
+  rawMeta: Record<string, number | boolean>;
+} {
+  const day = Math.max(1, Math.floor(typeof state?.day === 'number' && Number.isFinite(state.day) ? state.day : 1));
+  const seed = Math.max(1, Math.floor(typeof state?.mapSeed === 'number' && Number.isFinite(state.mapSeed) ? state.mapSeed : 6703)) >>> 0;
+  const fallback = (): {
+    simMinds: FreeThinkingSimMindsState;
+    persistedPresent: boolean;
+    rawMeta: Record<string, number | boolean>;
+  } => ({
+    simMinds: createFreeThinkingSimMindsState({ seed, day }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  if (!state) return fallback();
+  const host = state as StateWithWave68SimMinds;
+  const raw =
+    host.livingExpansion?.freeSimMinds ??
+    host.wave68FreeSimMinds ??
+    host.wave67FreeSimMinds;
+  if (!raw) return fallback();
+
+  const rawMeta: Record<string, number | boolean> = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (!WAVE68_SIM_MINDS_CORE_KEYS.has(k) && (typeof v === 'number' || typeof v === 'boolean')) {
+        rawMeta[k] = v;
+      }
+    }
+  }
+
+  const parsed = wave68UnwrapSimMindsPayload(raw);
+  if (!parsed) return fallback();
+
+  if (isWave68FullSimMindsObject(parsed)) {
+    return {
+      simMinds: normalizeWave68FullSimMindsObject(parsed, seed, day),
+      persistedPresent: true,
+      rawMeta,
+    };
+  }
+
+  if (Array.isArray(parsed.co) || Array.isArray(parsed.pr) || Array.isArray(parsed.st)) {
+    return {
+      simMinds: deserializeFreeThinkingSimMindsFromSave(parsed),
+      persistedPresent: true,
+      rawMeta,
+    };
+  }
+
+  return fallback();
+}
+
+function persistWave68SimMindsCompact(
+  state: GameState,
+  next: Readonly<FreeThinkingSimMindsState>,
+  rawMeta: Record<string, number | boolean>,
+  protectedColonistIds: readonly string[]
+): number {
+  const encodedStr = serializeFreeThinkingSimMindsForSave(next, {
+    compact: true,
+    maxBytes: WAVE68_SIM_MINDS_MAX_PERSIST_BYTES,
+    protectedColonistIds,
+  });
+  const compact = JSON.parse(encodedStr) as Record<string, unknown>;
+
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (WAVE68_SIM_MINDS_CORE_KEYS.has(k)) continue;
+    const trial = { ...compact, [k]: v };
+    if (wave68SimUtf8Bytes(JSON.stringify(trial)) <= WAVE68_SIM_MINDS_MAX_PERSIST_BYTES) {
+      compact[k] = v;
+    }
+  }
+
+  const bytes = wave68SimUtf8Bytes(JSON.stringify(compact));
+  const host = state as StateWithWave68SimMinds;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.freeSimMinds = compact;
+  return bytes;
+}
+
+function wave68IsProposalCostHonest(cost: Readonly<SimProposalCost>): boolean {
+  const vals = [cost.silver, cost.wood, cost.steel, cost.component];
+  if (vals.some((v) => !Number.isFinite(v) || v < 0)) return false;
+  return cost.silver + cost.wood + cost.steel + cost.component > 0;
+}
+
+function wave68ComputeProposalShortfalls(
+  treasury: Readonly<{ silver: number; wood: number; steel: number; component: number }>,
+  cost: Readonly<SimProposalCost>
+): string[] {
+  const out: string[] = [];
+  if (treasury.silver < cost.silver) {
+    out.push(`Need ${cost.silver - treasury.silver} more Silver`);
+  }
+  if (treasury.wood < cost.wood) {
+    out.push(`Need ${cost.wood - treasury.wood} more Wood`);
+  }
+  if (treasury.steel < cost.steel) {
+    out.push(`Need ${cost.steel - treasury.steel} more Steel`);
+  }
+  if (treasury.component < cost.component) {
+    out.push(`Need ${cost.component - treasury.component} more Comp`);
+  }
+  return out;
+}
+
+function wave68FormatProposalCostLabel(cost: Readonly<SimProposalCost>): string {
+  const parts: string[] = [];
+  if (cost.silver > 0) parts.push(`${Math.round(cost.silver)} Silver`);
+  if (cost.wood > 0) parts.push(`${Math.round(cost.wood)} Wood`);
+  if (cost.steel > 0) parts.push(`${Math.round(cost.steel)} Steel`);
+  if (cost.component > 0) parts.push(`${Math.round(cost.component)} Comp`);
+  return parts.length > 0 ? parts.join(' · ') : 'Invalid Cost';
+}
+
+function wave68ResolveColonistDisplayName(
+  state: GameState | null | undefined,
+  colonistId: string,
+  fallbackName: string
+): string {
+  if (colonistId && Array.isArray(state?.pawns)) {
+    const match = state.pawns.find((p) => p.id === colonistId);
+    if (match?.name) {
+      return sanitizeWave54AiMindText(match.name, fallbackName);
+    }
+  }
+  return sanitizeWave54AiMindText(fallbackName, 'Settler');
+}
+
+/**
+ * Pure zero-mutation Wave 68 ViewModel builder for Free-Thinking Sim Ambitions,
+ * 4 Organic Civic Factions & Live Multi-Sim Council Proposal Debates.
+ * Decodes `livingExpansion.freeSimMinds` across all 5 wire formats + sparse/legacy fallback.
+ */
+export function buildWave68SimMindsDebateViewModel(
+  state: GameState | null | undefined
+): Wave68SimMindsDebateViewModel {
+  const { simMinds, persistedPresent } = readWave68FreeSimMindsState(state);
+  const day = Math.max(
+    1,
+    Math.floor(typeof state?.day === 'number' && Number.isFinite(state.day) ? state.day : simMinds.day)
+  );
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+
+  const treasury = {
+    silver: Math.max(0, Math.floor(Number(state?.resources?.silver) || 0)),
+    wood: Math.max(0, Math.floor(Number(state?.resources?.wood) || 0)),
+    steel: Math.max(0, Math.floor(Number(state?.resources?.steel) || 0)),
+    component: Math.max(0, Math.floor(Number(state?.resources?.component) || 0)),
+  };
+
+  const breakdown = getCivicFactionBreakdown(simMinds);
+  const factions: Wave68SimFactionPillVm[] = SIM_CIVIC_FACTION_IDS.map((fId) => {
+    const spec = SIM_CIVIC_FACTION_CATALOG[fId];
+    const entry = breakdown.find((b) => b.faction === fId);
+    return {
+      id: fId,
+      label: spec.label,
+      motto: spec.motto,
+      memberCount: entry?.memberCount ?? 0,
+      sharePct: entry ? Math.round(entry.sharePct) : 0,
+      avgProgress: entry ? Math.round(entry.avgProgress) : 0,
+      avgMoodModifier: entry ? Math.round(entry.avgMoodModifier) : 0,
+    };
+  });
+
+  const factionTension = Math.max(0, Math.min(100, Math.round(simMinds.factionTension)));
+  const factionTensionLabel: Wave68SimMindsDebateViewModel['factionTensionLabel'] =
+    factionTension >= 70
+      ? 'Polarized'
+      : factionTension >= 45
+        ? 'Strained'
+        : factionTension >= 20
+          ? 'Debating'
+          : 'Harmonious';
+
+  const ambitions: Wave68SimAmbitionRowVm[] = simMinds.minds.map((m) => {
+    const goalSpec = SIM_LIFE_GOAL_CATALOG[m.lifeGoalId];
+    const factionSpec = SIM_CIVIC_FACTION_CATALOG[m.civicFaction];
+    const mods = evaluateColonistAmbitionModifiers({
+      progress: m.progress,
+      unmetDays: m.unmetDays,
+      stage: m.stage,
+    });
+    const progressPct = Math.max(0, Math.min(100, Math.round(m.progress)));
+    const moodMod = mods.moodModifier;
+    const moodTone: Wave68SimAmbitionRowVm['moodTone'] =
+      moodMod > 0 ? 'joy' : moodMod < 0 ? 'restless' : 'neutral';
+    const moodBadgeLabel =
+      moodMod > 0
+        ? `+${moodMod} Ambition Joy`
+        : moodMod < 0
+          ? `${moodMod} Restless Drift`
+          : 'Steady Focus';
+
+    return {
+      colonistId: m.id,
+      colonistName: wave68ResolveColonistDisplayName(state, m.id, m.name),
+      lifeGoalId: m.lifeGoalId,
+      lifeGoalLabel: goalSpec.label,
+      lifeGoalTitle: goalSpec.title,
+      stage: m.stage,
+      stageLabel: SIM_CAREER_STAGE_LABELS[m.stage],
+      stageTitle: goalSpec.stageTitles[m.stage],
+      civicFaction: m.civicFaction,
+      civicFactionLabel: factionSpec.label,
+      progressPct,
+      unmetDays: Math.round(m.unmetDays),
+      ambitionMoodModifier: moodMod,
+      proposalMoodDelta: m.proposalMoodDelta,
+      totalMoodModifier: moodMod + m.proposalMoodDelta,
+      moodTone,
+      moodBadgeLabel,
+      statusLabel: mods.statusLabel,
+    };
+  });
+
+  const allProposals: Wave68SimProposalCardVm[] = simMinds.proposals.map((p) => {
+    const spec = SIM_PROPOSAL_CATALOG[p.kind];
+    const goalSpec = SIM_LIFE_GOAL_CATALOG[p.proposerGoalId] ?? SIM_LIFE_GOAL_CATALOG.master_architect;
+    const factionSpec = SIM_CIVIC_FACTION_CATALOG[p.proposerFaction] ?? SIM_CIVIC_FACTION_CATALOG.traditionalists;
+    const isActive = p.status === 'proposed' || p.status === 'debated' || p.status === 'deferred';
+    const honestCost = wave68IsProposalCostHonest(p.cost);
+    const shortfalls = honestCost
+      ? wave68ComputeProposalShortfalls(treasury, p.cost)
+      : ['Invalid zero or negative cost'];
+
+    let approveDisabledReason: string | null = null;
+    if (campaignLocked) {
+      approveDisabledReason = 'Campaign ended';
+    } else if (!isActive) {
+      approveDisabledReason = `Already ${SIM_PROPOSAL_STATUS_LABELS[p.status]}`;
+    } else if (!honestCost) {
+      approveDisabledReason = 'Invalid zero-freebie cost';
+    } else if (shortfalls.length > 0) {
+      approveDisabledReason = shortfalls[0];
+    }
+
+    const deferDisabledReason = campaignLocked
+      ? 'Campaign ended'
+      : !isActive
+        ? `Already ${SIM_PROPOSAL_STATUS_LABELS[p.status]}`
+        : null;
+    const vetoDisabledReason = deferDisabledReason;
+
+    const transcript: Wave68SimDebateLineVm[] = p.transcript.slice(0, 4).map((line) => ({
+      speakerId: line.speakerId,
+      speakerName: wave68ResolveColonistDisplayName(state, line.speakerId, line.speakerName),
+      faction: line.faction,
+      factionLabel: SIM_CIVIC_FACTION_CATALOG[line.faction]?.label ?? 'Traditionalists',
+      stance: line.stance,
+      stanceLabel: SIM_DEBATE_STANCE_LABELS[line.stance] as 'Endorse' | 'Question' | 'Oppose',
+      line: sanitizeWave54AiMindText(line.line, 'Shared council view.'),
+    }));
+
+    const leaderDecisionLabel =
+      p.leaderDecision === 'approved'
+        ? 'Approved'
+        : p.leaderDecision === 'deferred'
+          ? 'Deferred'
+          : p.leaderDecision === 'vetoed'
+            ? 'Vetoed'
+            : null;
+
+    return {
+      id: p.id,
+      kind: p.kind,
+      title: spec.label,
+      eraLabel: SIM_COLONY_ERA_LABELS[p.era] ?? 'Frontier Era',
+      status: p.status,
+      statusLabel: SIM_PROPOSAL_STATUS_LABELS[p.status] ?? 'Proposed',
+      isActive,
+      proposerId: p.proposerId,
+      proposerName: wave68ResolveColonistDisplayName(state, p.proposerId, p.proposerName),
+      proposerFaction: p.proposerFaction,
+      proposerFactionLabel: factionSpec.label,
+      proposerGoalLabel: goalSpec.label,
+      urgency: Math.round(p.urgency),
+      motivation: sanitizeWave54AiMindText(p.motivation, `${spec.label} proposed for colony growth.`),
+      cost: { ...p.cost },
+      costLabel: wave68FormatProposalCostLabel(p.cost),
+      shortfalls,
+      canApprove: approveDisabledReason === null,
+      approveDisabledReason,
+      canDefer: deferDisabledReason === null,
+      deferDisabledReason,
+      canVeto: vetoDisabledReason === null,
+      vetoDisabledReason,
+      endorserCount: p.endorserIds.length,
+      questionerCount: p.questionerIds.length,
+      opposerCount: p.opposerIds.length,
+      transcript,
+      leaderDecisionLabel,
+      leaderRationale: sanitizeWave54AiMindText(p.leaderRationale, ''),
+    };
+  });
+
+  const activeProposals = allProposals.filter((p) => p.isActive);
+  const resolvedProposals = allProposals.filter((p) => !p.isActive);
+
+  const digest = getFreeThinkingSimMindsDigest(simMinds);
+
+  return {
+    day,
+    persistedPresent,
+    factionTension,
+    factionTensionLabel,
+    factions,
+    ambitions,
+    activeProposals,
+    resolvedProposals,
+    allProposals,
+    treasury,
+    summary: {
+      trackedColonists: ambitions.length,
+      fulfilledCount: ambitions.filter((a) => a.stage === 'fulfilled').length,
+      restlessCount: ambitions.filter((a) => a.moodTone === 'restless').length,
+      activeProposalCount: activeProposals.length,
+      totalProposalsApproved: simMinds.totalProposalsApproved,
+      totalProposalsDeferred: simMinds.totalProposalsDeferred,
+      totalProposalsVetoed: simMinds.totalProposalsVetoed,
+      totalDebatesHeld: simMinds.totalDebatesHeld,
+      hasAnyData: ambitions.length > 0 || allProposals.length > 0,
+    },
+    headline: sanitizeWave54AiMindText(
+      digest.headline,
+      'Free-Thinking Sim Minds & Council Proposals'
+    ),
+    emptyStateMessage:
+      'No adult Life Ambitions or active Sim Proposals recorded yet. As settlers mature, they form organic civic factions and pitch cost-honest colony projects here.',
+  };
+}
+
+/**
+ * Atomic 1-tap resolution executor for active Sim Proposals (`approve` | `defer` | `veto`).
+ * Enforces strict zero-freebie cost honesty and exact Silver/Wood/Steel/Component
+ * shortfall checks with ZERO input mutation on any rollback or rejection, and persists
+ * compact <= 850 B wire format preserving full 32-char colonist IDs.
+ */
+export function executeWave68ResolveSimProposal(
+  state: GameState,
+  proposalId: string,
+  decision: 'approve' | 'defer' | 'veto',
+  opts: { leaderName?: string } = {}
+): Wave68ResolveSimProposalActionResult {
+  const zeroCost: SimProposalCost = { silver: 0, wood: 0, steel: 0, component: 0 };
+  const fail = (
+    code: Wave68ResolveSimProposalActionResult['code'],
+    shortfalls: string[],
+    summary: string
+  ): Wave68ResolveSimProposalActionResult => ({
+    ok: false,
+    rolledBack: true,
+    code,
+    proposalId,
+    decision: 'rejected',
+    costsDeducted: { ...zeroCost },
+    shortfalls,
+    proposerProgressDelta: 0,
+    factionTensionDelta: 0,
+    persistedBytes: 0,
+    summary: sanitizeWave54AiMindText(summary, 'Proposal action rolled back.'),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', ['Campaign has ended'], 'Cannot resolve a Sim Proposal after the campaign has ended.');
+  }
+
+  const { simMinds, rawMeta } = readWave68FreeSimMindsState(state);
+  const target = simMinds.proposals.find((p) => p.id === proposalId);
+  if (!target) {
+    return fail('not_found', ['Proposal not found'], 'Proposal is no longer on the council docket.');
+  }
+  if (target.status === 'approved' || target.status === 'vetoed') {
+    return fail('already_resolved', ['Already resolved'], `${target.title} was already resolved.`);
+  }
+  if (!wave68IsProposalCostHonest(target.cost)) {
+    return fail(
+      'invalid_cost',
+      ['Proposal cost must be strictly positive'],
+      `${target.title} rejected to uphold zero-freebie resource integrity.`
+    );
+  }
+
+  const treasury: SimColonyTreasury = {
+    silver: Math.max(0, Math.floor(Number(state.resources?.silver) || 0)),
+    wood: Math.max(0, Math.floor(Number(state.resources?.wood) || 0)),
+    steel: Math.max(0, Math.floor(Number(state.resources?.steel) || 0)),
+    component: Math.max(0, Math.floor(Number(state.resources?.component) || 0)),
+    meal: Math.max(0, Math.floor(Number(state.resources?.meal) || 0)),
+  };
+
+  if (decision === 'approve') {
+    const shortfalls = wave68ComputeProposalShortfalls(treasury, target.cost);
+    if (shortfalls.length > 0) {
+      return fail(
+        'insufficient_resources',
+        shortfalls,
+        `Atomic rollback for ${target.title}: ${shortfalls.join(', ')}.`
+      );
+    }
+  }
+
+  const exec = resolveSimProposalAutonomously(simMinds, proposalId, treasury, {
+    mode: 'manual',
+    manualDecision: decision,
+    leaderName: opts.leaderName ?? 'Colony Leader',
+    day: Math.max(1, Math.floor(Number(state.day) || simMinds.day)),
+  });
+
+  if (!exec.ok || exec.rolledBack) {
+    return fail(
+      exec.shortfalls.length > 0 ? 'insufficient_resources' : 'rejected',
+      exec.shortfalls,
+      exec.summary
+    );
+  }
+
+  // Atomic commit: deduct exact real resources on approve (0 cost on defer/veto)
+  if (exec.decision === 'approved') {
+    state.resources.silver = Math.max(0, treasury.silver - exec.costsDeducted.silver);
+    state.resources.wood = Math.max(0, treasury.wood - exec.costsDeducted.wood);
+    state.resources.steel = Math.max(0, treasury.steel - exec.costsDeducted.steel);
+    state.resources.component = Math.max(0, treasury.component - exec.costsDeducted.component);
+  }
+
+  const protectedIds = Array.from(
+    new Set([
+      target.proposerId,
+      ...target.endorserIds,
+      ...target.opposerIds,
+      ...(Array.isArray(state.pawns) ? state.pawns.slice(0, 6).map((p) => p.id) : []),
+    ].filter((id): id is string => typeof id === 'string' && id.length > 0))
+  );
+
+  const persistedBytes = persistWave68SimMindsCompact(state, exec.state, rawMeta, protectedIds);
+
+  return {
+    ok: true,
+    rolledBack: false,
+    code: 'ok',
+    proposalId,
+    decision: exec.decision,
+    costsDeducted: { ...exec.costsDeducted },
+    shortfalls: [],
+    proposerProgressDelta: exec.proposerProgressDelta,
+    factionTensionDelta: exec.factionTensionDelta,
+    persistedBytes,
+    summary: sanitizeWave54AiMindText(exec.summary, `Resolved ${target.title}.`),
+  };
+}
+
+function wave68StanceBadgeClasses(stance: SimDebateStance): string {
+  switch (stance) {
+    case 'endorse':
+      return 'bg-emerald-500/20 border-emerald-400/55 text-emerald-200';
+    case 'oppose':
+      return 'bg-rose-500/20 border-rose-400/55 text-rose-200';
+    case 'question':
+    default:
+      return 'bg-amber-500/20 border-amber-400/55 text-amber-200';
+  }
+}
+
 export function AiMindFeedPanel({
   stream,
   state = null,
   initialTab = 'leader_mind',
   initialInnovCategory = 'all',
   initialClarityCategory = 'all',
+  initialShowSimMinds = false,
   onClose,
+  onMutate,
   onSelectActor,
   className = '',
 }: AiMindFeedPanelProps): React.ReactElement {
@@ -2129,6 +3015,14 @@ export function AiMindFeedPanel({
   const [clarityCategory, setClarityCategory] = useState<Wave54AiMindClarityCategory>(() =>
     normalizeWave54ClarityCategory(initialClarityCategory)
   );
+  const [simMindsFilterActive, setSimMindsFilterActive] = useState<boolean>(
+    Boolean(initialShowSimMinds)
+  );
+  const [simMindsTick, setSimMindsTick] = useState<number>(0);
+  const [simMindsFeedback, setSimMindsFeedback] = useState<{
+    tone: 'good' | 'warn' | 'info';
+    text: string;
+  } | null>(null);
   const [clarityExpanded, setClarityExpanded] = useState<boolean>(false);
   const [actorFilter, setActorFilter] = useState<string>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
@@ -2184,6 +3078,25 @@ export function AiMindFeedPanel({
     () => buildWave54AiMindClaritySummary(state, activeStream, clarityCategory),
     [state, activeStream, clarityCategory]
   );
+
+  const wave68SimMindsVm = useMemo(
+    () => buildWave68SimMindsDebateViewModel(state),
+    [state, simMindsTick]
+  );
+
+  const handleWave68ResolveProposal = (
+    proposalId: string,
+    decision: 'approve' | 'defer' | 'veto'
+  ) => {
+    if (!state) return;
+    const res = executeWave68ResolveSimProposal(state, proposalId, decision);
+    setSimMindsFeedback({
+      tone: res.ok ? (res.decision === 'approved' ? 'good' : 'info') : 'warn',
+      text: res.summary,
+    });
+    setSimMindsTick((t) => t + 1);
+    if (res.ok && onMutate) onMutate();
+  };
 
   const hasActiveFilter =
     actorFilter !== 'all' || categoryFilter !== 'all' || searchQuery.trim().length > 0;
@@ -2588,7 +3501,7 @@ export function AiMindFeedPanel({
           className="flex items-center gap-1.5 overflow-x-auto pb-0.5 min-w-0"
         >
           {clarityVm.categoryChips.map((chip) => {
-            const selected = clarityVm.activeCategory === chip.id;
+            const selected = !simMindsFilterActive && clarityVm.activeCategory === chip.id;
             const slug = chip.id.replace(/_/g, '-');
             return (
               <button
@@ -2597,7 +3510,10 @@ export function AiMindFeedPanel({
                 data-testid={`wave54-clarity-filter-${slug}`}
                 aria-pressed={selected}
                 disabled={false}
-                onClick={() => setClarityCategory(chip.id)}
+                onClick={() => {
+                  setSimMindsFilterActive(false);
+                  setClarityCategory(chip.id);
+                }}
                 className={`min-h-[44px] shrink-0 whitespace-nowrap px-2.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1 transition disabled:text-slate-400 ${
                   selected
                     ? 'bg-emerald-500/20 border-emerald-400/65 text-emerald-100'
@@ -2609,70 +3525,379 @@ export function AiMindFeedPanel({
               </button>
             );
           })}
+          <button
+            type="button"
+            data-testid="wave68-filter-sim-minds"
+            aria-pressed={simMindsFilterActive}
+            disabled={false}
+            onClick={() => setSimMindsFilterActive((prev) => !prev)}
+            className={`min-h-[44px] min-w-[44px] shrink-0 whitespace-nowrap px-2.5 rounded-full border text-xs font-semibold inline-flex items-center gap-1 transition disabled:text-slate-400 ${
+              simMindsFilterActive
+                ? 'bg-violet-500/25 border-violet-400/70 text-violet-100'
+                : 'bg-slate-900 border-violet-500/45 text-violet-200 hover:text-slate-100 hover:border-violet-400'
+            }`}
+          >
+            <span>Sim Minds</span>
+            <span className="text-[10px] tabular-nums text-violet-200">
+              {wave68SimMindsVm.summary.trackedColonists + wave68SimMindsVm.summary.activeProposalCount}
+            </span>
+          </button>
         </div>
 
-        {clarityVm.visibleEntries.length === 0 ? (
-          <div
-            data-testid="wave54-clarity-empty"
-            className="rounded-xl bg-slate-900/75 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-300 leading-snug break-words"
-          >
-            {clarityVm.emptyStateMessage}
-          </div>
-        ) : (
-          <div data-testid="wave54-clarity-list" className="space-y-1.5 min-w-0">
-            {clarityVm.visibleEntries.slice(0, clarityExpanded ? 12 : 4).map((entry) => (
-              <article
-                key={entry.id}
-                data-testid="wave54-clarity-card"
-                className="rounded-xl bg-slate-900/90 border border-slate-700/80 p-2.5 space-y-1.5 min-w-0 [overflow-wrap:anywhere]"
-              >
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                    <span
-                      data-testid="wave54-speaker-badge"
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold ${speakerBadgeClasses(
-                        entry.speakerBadge
-                      )}`}
-                    >
-                      {entry.speakerBadge === 'Diplomatic Envoy' ? (
-                        <Shield size={10} aria-hidden />
-                      ) : entry.primaryCategory === 'alien_tech' ? (
-                        <Rocket size={10} aria-hidden />
-                      ) : (
-                        <Brain size={10} aria-hidden />
-                      )}
-                      <span>{entry.speakerBadge}</span>
-                    </span>
-                    <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-200">
-                      {entry.categoryLabel}
-                    </span>
-                    <span className="text-[11px] font-semibold text-slate-200 truncate min-w-0">
-                      {entry.speakerName}
+        {!simMindsFilterActive &&
+          (clarityVm.visibleEntries.length === 0 ? (
+            <div
+              data-testid="wave54-clarity-empty"
+              className="rounded-xl bg-slate-900/75 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-300 leading-snug break-words"
+            >
+              {clarityVm.emptyStateMessage}
+            </div>
+          ) : (
+            <div data-testid="wave54-clarity-list" className="space-y-1.5 min-w-0">
+              {clarityVm.visibleEntries.slice(0, clarityExpanded ? 12 : 4).map((entry) => (
+                <article
+                  key={entry.id}
+                  data-testid="wave54-clarity-card"
+                  className="rounded-xl bg-slate-900/90 border border-slate-700/80 p-2.5 space-y-1.5 min-w-0 [overflow-wrap:anywhere]"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span
+                        data-testid="wave54-speaker-badge"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold ${speakerBadgeClasses(
+                          entry.speakerBadge
+                        )}`}
+                      >
+                        {entry.speakerBadge === 'Diplomatic Envoy' ? (
+                          <Shield size={10} aria-hidden />
+                        ) : entry.primaryCategory === 'alien_tech' ? (
+                          <Rocket size={10} aria-hidden />
+                        ) : (
+                          <Brain size={10} aria-hidden />
+                        )}
+                        <span>{entry.speakerBadge}</span>
+                      </span>
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-950 border border-slate-700 text-[10px] font-semibold text-slate-200">
+                        {entry.categoryLabel}
+                      </span>
+                      <span className="text-[11px] font-semibold text-slate-200 truncate min-w-0">
+                        {entry.speakerName}
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-slate-300 tabular-nums shrink-0">
+                      {entry.timestamp}
                     </span>
                   </div>
-                  <span className="text-[10px] text-slate-300 tabular-nums shrink-0">
-                    {entry.timestamp}
+
+                  <div className="text-xs font-bold text-slate-100 leading-snug min-w-0 break-words">
+                    {entry.headline}
+                  </div>
+
+                  <div
+                    data-testid="wave54-why-decided"
+                    className="flex flex-col sm:flex-row sm:items-baseline gap-1 rounded-lg bg-slate-950/85 border border-slate-800 px-2 py-1.5 min-w-0"
+                  >
+                    <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
+                      Why They Decided This
+                    </span>
+                    <span className="text-[11px] text-slate-200 leading-snug min-w-0 break-words">
+                      {entry.whyDecided}
+                    </span>
+                  </div>
+                </article>
+              ))}
+            </div>
+          ))}
+      </div>
+
+      {/* Wave 68: Free-Thinking Sim Minds, Organic Civic Factions & Multi-Sim Proposal Debates */}
+      <div
+        data-testid="wave68-sim-minds-section"
+        className={`px-2.5 py-2.5 border-b border-slate-800 space-y-2.5 min-w-0 ${
+          simMindsFilterActive ? 'bg-violet-950/35' : 'bg-slate-900/75'
+        }`}
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Users size={13} className="text-violet-300 shrink-0" aria-hidden />
+              <h3 className="text-xs font-bold text-slate-100 leading-snug break-words min-w-0">
+                Free-Thinking Sim Minds &amp; Council Proposals
+              </h3>
+            </div>
+            <p className="text-[11px] text-slate-300 leading-snug break-words">
+              {wave68SimMindsVm.summary.trackedColonists} Ambitions ·{' '}
+              {wave68SimMindsVm.summary.activeProposalCount} Active Proposals ·{' '}
+              {wave68SimMindsVm.summary.totalProposalsApproved} Approved
+            </p>
+          </div>
+
+          {/* Faction Tension Meter */}
+          <div
+            data-testid="wave68-faction-tension-meter"
+            className="rounded-xl bg-slate-950/85 border border-slate-700/80 px-2.5 py-1.5 space-y-1 shrink-0 min-w-0"
+          >
+            <div className="flex items-center justify-between gap-2 text-[10px] font-bold">
+              <span className="text-slate-300">Faction Tension</span>
+              <span
+                className={`tabular-nums ${
+                  wave68SimMindsVm.factionTension >= 70
+                    ? 'text-rose-300'
+                    : wave68SimMindsVm.factionTension >= 45
+                      ? 'text-amber-300'
+                      : 'text-emerald-300'
+                }`}
+              >
+                {wave68SimMindsVm.factionTension}% · {wave68SimMindsVm.factionTensionLabel}
+              </span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full ${
+                  wave68SimMindsVm.factionTension >= 70
+                    ? 'bg-rose-400'
+                    : wave68SimMindsVm.factionTension >= 45
+                      ? 'bg-amber-400'
+                      : 'bg-emerald-400'
+                }`}
+                style={{ width: `${Math.max(4, wave68SimMindsVm.factionTension)}%` }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {simMindsFeedback && (
+          <div
+            role="status"
+            data-testid="wave68-sim-minds-feedback"
+            className={`rounded-xl border px-2.5 py-2 text-xs font-semibold flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0 ${
+              simMindsFeedback.tone === 'good'
+                ? 'bg-emerald-950/75 border-emerald-400/50 text-emerald-100'
+                : simMindsFeedback.tone === 'info'
+                  ? 'bg-violet-950/75 border-violet-400/50 text-violet-100'
+                  : 'bg-amber-950/75 border-amber-400/50 text-amber-100'
+            }`}
+          >
+            <span className="min-w-0 break-words">{simMindsFeedback.text}</span>
+            <button
+              type="button"
+              disabled={false}
+              onClick={() => setSimMindsFeedback(null)}
+              className="min-h-[44px] px-3 rounded-lg bg-slate-900 border border-slate-700 text-xs font-bold text-slate-100 shrink-0 disabled:text-slate-400"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* 4 Organic Civic Factions Pill Breakdown */}
+        <div
+          data-testid="wave68-civic-factions-pills"
+          className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 min-w-0"
+        >
+          {wave68SimMindsVm.factions.map((fac) => (
+            <div
+              key={fac.id}
+              data-testid={`wave68-faction-pill-${fac.id}`}
+              className="rounded-xl bg-slate-950/85 border border-slate-700/80 px-2.5 py-1.5 space-y-0.5 min-w-0"
+            >
+              <div className="flex items-center justify-between gap-1 min-w-0">
+                <span className="text-[11px] font-bold text-slate-100 break-words">{fac.label}</span>
+                <span className="text-[10px] font-bold text-violet-200 tabular-nums shrink-0">
+                  {fac.memberCount}
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-300 tabular-nums break-words">
+                {fac.sharePct}% share · {fac.avgProgress}% avg arc
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Adult Colonists' Life Ambitions */}
+        {wave68SimMindsVm.ambitions.length > 0 && (
+          <div
+            data-testid="wave68-sim-ambitions-grid"
+            className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0"
+          >
+            {wave68SimMindsVm.ambitions.map((amb) => (
+              <article
+                key={amb.colonistId}
+                data-testid="wave68-sim-ambition-card"
+                className="rounded-xl bg-slate-950/85 border border-slate-700/80 p-2.5 space-y-1.5 min-w-0 [overflow-wrap:anywhere]"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                  <div className="min-w-0">
+                    <strong className="text-xs font-bold text-slate-100 break-words">
+                      {amb.colonistName}
+                    </strong>
+                    <span className="block text-[10px] text-violet-200 font-semibold break-words">
+                      {amb.lifeGoalLabel} · {amb.stageLabel} ({amb.civicFactionLabel})
+                    </span>
+                  </div>
+                  <span
+                    data-testid="wave68-ambition-mood-badge"
+                    className={`px-2 py-0.5 rounded-full border text-[10px] font-bold self-start sm:self-auto shrink-0 tabular-nums ${
+                      amb.moodTone === 'joy'
+                        ? 'bg-emerald-500/20 border-emerald-400/55 text-emerald-200'
+                        : amb.moodTone === 'restless'
+                          ? 'bg-rose-500/20 border-rose-400/55 text-rose-200'
+                          : 'bg-slate-800 border-slate-600 text-slate-200'
+                    }`}
+                  >
+                    {amb.moodBadgeLabel}
                   </span>
                 </div>
-
-                <div className="text-xs font-bold text-slate-100 leading-snug min-w-0 break-words">
-                  {entry.headline}
-                </div>
-
-                <div
-                  data-testid="wave54-why-decided"
-                  className="flex flex-col sm:flex-row sm:items-baseline gap-1 rounded-lg bg-slate-950/85 border border-slate-800 px-2 py-1.5 min-w-0"
-                >
-                  <span className="shrink-0 text-[10px] font-bold uppercase tracking-wide text-emerald-300">
-                    Why They Decided This
-                  </span>
-                  <span className="text-[11px] text-slate-200 leading-snug min-w-0 break-words">
-                    {entry.whyDecided}
-                  </span>
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex items-center justify-between text-[10px] text-slate-300 tabular-nums">
+                    <span>Ambition Progress</span>
+                    <span>{amb.progressPct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full ${
+                        amb.moodTone === 'restless' ? 'bg-rose-400' : 'bg-violet-400'
+                      }`}
+                      style={{ width: `${Math.max(4, amb.progressPct)}%` }}
+                    />
+                  </div>
                 </div>
               </article>
             ))}
           </div>
+        )}
+
+        {/* Active Sim Proposals & Live Multi-Sim Debate Transcripts */}
+        {wave68SimMindsVm.activeProposals.length > 0 ? (
+          <div data-testid="wave68-sim-proposals-list" className="space-y-2 min-w-0">
+            {wave68SimMindsVm.activeProposals.map((prop) => (
+              <article
+                key={prop.id}
+                data-testid={`wave68-proposal-card-${prop.id}`}
+                className="rounded-xl bg-slate-950/90 border border-violet-500/45 p-2.5 space-y-2 min-w-0 [overflow-wrap:anywhere]"
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span className="px-2 py-0.5 rounded-full bg-violet-500/20 border border-violet-400/55 text-[10px] font-bold text-violet-200">
+                        {prop.eraLabel}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-semibold text-slate-200">
+                        {prop.statusLabel}
+                      </span>
+                      <span className="text-[10px] font-semibold text-slate-300">
+                        By {prop.proposerName} ({prop.proposerFactionLabel})
+                      </span>
+                    </div>
+                    <strong className="block text-xs font-bold text-slate-100 break-words">
+                      {prop.title}
+                    </strong>
+                  </div>
+                  <span className="text-[11px] font-bold text-amber-200 tabular-nums shrink-0">
+                    {prop.costLabel}
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-slate-300 leading-snug break-words">
+                  {prop.motivation}
+                </p>
+
+                {/* Live 2-4 Line Multi-Sim Debate Transcript */}
+                {prop.transcript.length > 0 && (
+                  <div
+                    data-testid="wave68-proposal-transcript"
+                    className="rounded-lg bg-slate-900/85 border border-slate-800 p-2 space-y-1.5 min-w-0"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-bold text-slate-300">
+                      <span>Live Council Debate Transcript</span>
+                      <span className="tabular-nums">
+                        {prop.endorserCount} Endorse · {prop.questionerCount} Question ·{' '}
+                        {prop.opposerCount} Oppose
+                      </span>
+                    </div>
+                    {prop.transcript.map((turn, tIdx) => (
+                      <div
+                        key={`${prop.id}-tr-${tIdx}`}
+                        data-testid="wave68-debate-line"
+                        className="flex flex-col sm:flex-row sm:items-baseline gap-1 text-[11px] min-w-0"
+                      >
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span
+                            data-testid={`wave68-stance-badge-${turn.stance}`}
+                            className={`px-1.5 py-0.5 rounded-full border text-[10px] font-bold ${wave68StanceBadgeClasses(
+                              turn.stance
+                            )}`}
+                          >
+                            {turn.stanceLabel}
+                          </span>
+                          <span className="font-semibold text-slate-200">
+                            {turn.speakerName} ({turn.factionLabel}):
+                          </span>
+                        </div>
+                        <span className="text-slate-300 leading-snug break-words min-w-0">
+                          {turn.line}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Atomic 1-Tap Approve / Defer / Veto Buttons */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 min-w-0">
+                  <button
+                    type="button"
+                    data-testid={`wave68-btn-approve-${prop.id}`}
+                    disabled={!prop.canApprove}
+                    title={prop.approveDisabledReason ?? `Approve ${prop.title} (${prop.costLabel})`}
+                    onClick={() => handleWave68ResolveProposal(prop.id, 'approve')}
+                    className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-emerald-900/80 hover:bg-emerald-800/90 border border-emerald-400/55 text-xs font-bold text-emerald-100 flex flex-col items-center justify-center gap-0.5 transition disabled:bg-slate-800/80 disabled:border-slate-700/80 disabled:text-slate-400"
+                  >
+                    <span>Approve</span>
+                    <span className="text-[10px] font-semibold break-words tabular-nums">
+                      {prop.approveDisabledReason ?? prop.costLabel}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`wave68-btn-defer-${prop.id}`}
+                    disabled={!prop.canDefer}
+                    title={prop.deferDisabledReason ?? `Defer ${prop.title} without spending reserves`}
+                    onClick={() => handleWave68ResolveProposal(prop.id, 'defer')}
+                    className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-500/70 text-xs font-bold text-slate-100 flex flex-col items-center justify-center gap-0.5 transition disabled:bg-slate-800/80 disabled:border-slate-700/80 disabled:text-slate-400"
+                  >
+                    <span>Defer</span>
+                    <span className="text-[10px] font-semibold break-words">
+                      {prop.deferDisabledReason ?? 'Hold · 0 Cost'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`wave68-btn-veto-${prop.id}`}
+                    disabled={!prop.canVeto}
+                    title={prop.vetoDisabledReason ?? `Veto ${prop.title} to protect colony reserves`}
+                    onClick={() => handleWave68ResolveProposal(prop.id, 'veto')}
+                    className="min-h-[44px] w-full px-2.5 py-1.5 rounded-xl bg-rose-900/80 hover:bg-rose-800/90 border border-rose-400/55 text-xs font-bold text-rose-100 flex flex-col items-center justify-center gap-0.5 transition disabled:bg-slate-800/80 disabled:border-slate-700/80 disabled:text-slate-400"
+                  >
+                    <span>Veto</span>
+                    <span className="text-[10px] font-semibold break-words">
+                      {prop.vetoDisabledReason ?? 'Decline · +Tension'}
+                    </span>
+                  </button>
+                </div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          !wave68SimMindsVm.summary.hasAnyData && (
+            <div
+              data-testid="wave68-sim-minds-empty"
+              className="rounded-xl bg-slate-950/75 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-300 leading-snug break-words"
+            >
+              {wave68SimMindsVm.emptyStateMessage}
+            </div>
+          )
         )}
       </div>
 
