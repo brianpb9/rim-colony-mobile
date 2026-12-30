@@ -10315,6 +10315,19 @@ export function renderGame(
     reducedMotion
   );
 
+  // Wave 67: Passive 2.5D Volumetric Mechanoid Bosses (Diabolus/Warqueen/Apocriton),
+  // Cross-DLC Synergy Auras (Forged-Gold/Bionic Glint + Void-Relic Consecration Arc)
+  // & HUD-Clamped Sim Ambition Debate Crests (0 draw calls on Day 1 / when empty)
+  drawLiveWave67SynergyBossFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion,
+    showMinimap
+  );
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -52232,6 +52245,3021 @@ export function drawLiveWave66BiotechIdeoFx(
   renderWave66IdeologyResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
 }
 
+// =============================================================================
+// Wave 67 Track 4: 2.5D Volumetric Mechanoid Bosses, Cross-DLC Synergy Auras &
+// HUD-Clamped Sim Ambition Debate Crests (Pure Read-Only Passive Renderer)
+// =============================================================================
 
+export type Wave67MechanoidBossType =
+  | 'diabolus_boss'
+  | 'warqueen_boss'
+  | 'apocriton_boss';
 
+export type Wave67BossPhaseKind =
+  | 'idle'
+  | 'hellfire_charging'
+  | 'hellfire_doused'
+  | 'swarm_deploying'
+  | 'psychic_hate'
+  | 'emp_stunned';
 
+export type Wave67SimLifeGoalId =
+  | 'master_architect'
+  | 'grand_artisan'
+  | 'imperial_diplomat'
+  | 'biotech_pioneer'
+  | 'void_scholar'
+  | 'frontier_marshal'
+  | 'dynasty_founder'
+  | 'star_voyager';
+
+export type Wave67SimLifeGoalStage =
+  | 'aspirant'
+  | 'practitioner'
+  | 'luminary'
+  | 'fulfilled';
+
+export type Wave67SimCrestIcon = 'anvil' | 'compass' | 'crown' | 'star' | 'scroll';
+
+export type Wave67DebateStance = 'endorse' | 'question' | 'oppose' | 'neutral';
+
+const WAVE67_BOSS_TYPES: readonly Wave67MechanoidBossType[] = [
+  'diabolus_boss',
+  'warqueen_boss',
+  'apocriton_boss',
+];
+
+const WAVE67_SIM_LIFE_GOALS: readonly Wave67SimLifeGoalId[] = [
+  'master_architect',
+  'grand_artisan',
+  'imperial_diplomat',
+  'biotech_pioneer',
+  'void_scholar',
+  'frontier_marshal',
+  'dynasty_founder',
+  'star_voyager',
+];
+
+const WAVE67_SIM_STAGES: readonly Wave67SimLifeGoalStage[] = [
+  'aspirant',
+  'practitioner',
+  'luminary',
+  'fulfilled',
+];
+
+const WAVE67_DEBATE_STANCES: readonly Wave67DebateStance[] = [
+  'endorse',
+  'question',
+  'oppose',
+  'neutral',
+];
+
+export interface Wave67MechanoidBossOverlay {
+  bossId: string;
+  bossType: Wave67MechanoidBossType;
+  hpRatio: number;
+  empStunned: boolean;
+  hellfireDoused: boolean;
+  phaseKind: Wave67BossPhaseKind;
+  urchinCount: number;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave67VoidRelicWardOverlay {
+  active: boolean;
+  remainingDays: number;
+  intensity: number;
+  monolithTileX: number;
+  monolithTileY: number;
+  altarTileX: number;
+  altarTileY: number;
+  phase: number;
+}
+
+export interface Wave67EliteSynergyColonistOverlay {
+  colonistId: string;
+  hasForgedGoldArmor: boolean;
+  isLegendary: boolean;
+  hasBionicGeneGlint: boolean;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave67SimAmbitionCrestOverlay {
+  colonistId: string;
+  goalId: Wave67SimLifeGoalId | null;
+  stage: Wave67SimLifeGoalStage | null;
+  crestIcon: Wave67SimCrestIcon;
+  isDebateSpeaker: boolean;
+  debateStance: Wave67DebateStance;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave67SynergyBossVisualState {
+  activeBoss: Wave67MechanoidBossOverlay | null;
+  bosses: Wave67MechanoidBossOverlay[];
+  voidRelicWard: Wave67VoidRelicWardOverlay | null;
+  eliteColonists: Wave67EliteSynergyColonistOverlay[];
+  eliteColonistIds: string[];
+  simCrests: Wave67SimAmbitionCrestOverlay[];
+  debateSpeakerIds: string[];
+}
+
+export interface Wave67MechanoidBossInput {
+  bossId?: string;
+  bossType?: Wave67MechanoidBossType | string;
+  type?: Wave67MechanoidBossType | string;
+  hpRatio?: number;
+  empStunned?: boolean;
+  hellfireDoused?: boolean;
+  phaseKind?: Wave67BossPhaseKind;
+  urchinCount?: number;
+  tileX?: number;
+  tileY?: number;
+  x?: number;
+  y?: number;
+  px?: number;
+  py?: number;
+  phase?: number;
+}
+
+export interface Wave67CrossDlcSynergyAuraInput {
+  eliteColonist?: Wave67EliteSynergyColonistOverlay | null;
+  eliteColonists?: readonly Wave67EliteSynergyColonistOverlay[];
+  voidRelicWard?: Wave67VoidRelicWardOverlay | null;
+  px?: number;
+  py?: number;
+  hasForgedGoldArmor?: boolean;
+  isLegendary?: boolean;
+  hasBionicGeneGlint?: boolean;
+  phaseOffset?: number;
+}
+
+export interface Wave67SimCrestDrawInput {
+  colonistId?: string;
+  goalId?: Wave67SimLifeGoalId | null;
+  stage?: Wave67SimLifeGoalStage | null;
+  crestIcon: Wave67SimCrestIcon;
+  isDebateSpeaker?: boolean;
+  debateStance?: Wave67DebateStance;
+  screenX?: number;
+  screenY?: number;
+  tileX?: number;
+  tileY?: number;
+  phase?: number;
+}
+
+export interface Wave67SimCrestDrawOptions {
+  viewportW?: number;
+  viewportH?: number;
+  zoom?: number;
+  camX?: number;
+  camY?: number;
+  hasHostiles?: boolean;
+  inWorldSpace?: boolean;
+  showMinimap?: boolean;
+  occupied?: readonly SpeechBubbleRect[];
+  crestRadius?: number;
+  timeSec?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave67PlacedSimCrest {
+  cx: number;
+  cy: number;
+  radius: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  clamped: boolean;
+  icon: Wave67SimCrestIcon;
+  reservedRect: SpeechBubbleRect;
+}
+
+function clampW67(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function hashStringW67(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function unwrapWave67Payload(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (
+      typeof obj.serialized === 'string' &&
+      obj.serialized.length >= 2 &&
+      obj.serialized.indexOf('{') >= 0
+    ) {
+      current = obj.serialized;
+      continue;
+    }
+    if (obj.state !== undefined && (typeof obj.state === 'object' || typeof obj.state === 'string')) {
+      current = obj.state;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    if (
+      obj.snapshot !== undefined &&
+      (typeof obj.snapshot === 'object' || typeof obj.snapshot === 'string')
+    ) {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+function normalizeBossTypeW67(raw: unknown): Wave67MechanoidBossType | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE67_BOSS_TYPES.length ? WAVE67_BOSS_TYPES[idx] : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'diabolus_boss' || clean === 'diabolus') return 'diabolus_boss';
+    if (clean === 'warqueen_boss' || clean === 'warqueen' || clean === 'war_queen') {
+      return 'warqueen_boss';
+    }
+    if (clean === 'apocriton_boss' || clean === 'apocriton') return 'apocriton_boss';
+  }
+  return null;
+}
+
+function normalizeBossPhaseW67(
+  raw: unknown,
+  bossType: Wave67MechanoidBossType,
+  empStunned: boolean,
+  hellfireDoused: boolean
+): Wave67BossPhaseKind {
+  if (empStunned) return 'emp_stunned';
+  if (bossType === 'diabolus_boss' && hellfireDoused) return 'hellfire_doused';
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'emp_stunned' || clean === 'stunned' || clean === 'emp') return 'emp_stunned';
+    if (clean === 'hellfire_doused' || clean === 'doused' || clean === 'waterskipped') {
+      return 'hellfire_doused';
+    }
+    if (clean === 'hellfire_charging' || clean === 'hellfire' || clean === 'charging') {
+      return 'hellfire_charging';
+    }
+    if (clean === 'swarm_deploying' || clean === 'swarm' || clean === 'urchin_swarm') {
+      return 'swarm_deploying';
+    }
+    if (clean === 'psychic_hate' || clean === 'hate_wave' || clean === 'resurrecting') {
+      return 'psychic_hate';
+    }
+    if (clean === 'idle') return 'idle';
+  }
+  if (bossType === 'diabolus_boss') return 'hellfire_charging';
+  if (bossType === 'warqueen_boss') return 'swarm_deploying';
+  return 'psychic_hate';
+}
+
+function normalizeSimGoalIdW67(raw: unknown): Wave67SimLifeGoalId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE67_SIM_LIFE_GOALS.length ? WAVE67_SIM_LIFE_GOALS[idx] : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE67_SIM_LIFE_GOALS.length; i++) {
+      if (WAVE67_SIM_LIFE_GOALS[i] === clean) return WAVE67_SIM_LIFE_GOALS[i];
+    }
+  }
+  return null;
+}
+
+function normalizeSimStageW67(raw: unknown): Wave67SimLifeGoalStage | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE67_SIM_STAGES.length ? WAVE67_SIM_STAGES[idx] : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE67_SIM_STAGES.length; i++) {
+      if (WAVE67_SIM_STAGES[i] === clean) return WAVE67_SIM_STAGES[i];
+    }
+  }
+  return null;
+}
+
+function normalizeDebateStanceW67(raw: unknown): Wave67DebateStance {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE67_DEBATE_STANCES.length ? WAVE67_DEBATE_STANCES[idx] : 'neutral';
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'endorse' || clean === 'endorses' || clean === 'support' || clean === 'approve') {
+      return 'endorse';
+    }
+    if (clean === 'question' || clean === 'questions' || clean === 'caution' || clean === 'defer') {
+      return 'question';
+    }
+    if (clean === 'oppose' || clean === 'opposes' || clean === 'veto' || clean === 'dissent') {
+      return 'oppose';
+    }
+  }
+  return 'neutral';
+}
+
+function mapSimGoalToCrestIconW67(goalId: Wave67SimLifeGoalId | null): Wave67SimCrestIcon {
+  switch (goalId) {
+    case 'grand_artisan':
+    case 'frontier_marshal':
+      return 'anvil';
+    case 'master_architect':
+    case 'biotech_pioneer':
+      return 'compass';
+    case 'imperial_diplomat':
+    case 'dynasty_founder':
+      return 'crown';
+    case 'star_voyager':
+      return 'star';
+    case 'void_scholar':
+    default:
+      return 'scroll';
+  }
+}
+
+const WAVE67_BOSS_DEFAULT_MAX_HP: Record<Wave67MechanoidBossType, number> = {
+  diabolus_boss: 520,
+  warqueen_boss: 680,
+  apocriton_boss: 860,
+};
+
+function stageFromProgressW67(progress: number): Wave67SimLifeGoalStage {
+  const p = finiteOr(progress, 0);
+  if (p >= 100) return 'fulfilled';
+  if (p >= 65) return 'luminary';
+  if (p >= 30) return 'practitioner';
+  return 'aspirant';
+}
+
+function normalizeHpRatioW67(
+  hpRatioRaw: unknown,
+  hpPctRaw: unknown,
+  hpRaw: unknown,
+  maxHpRaw: unknown,
+  fallbackMaxHp = 100
+): number {
+  if (typeof hpRatioRaw === 'number' && Number.isFinite(hpRatioRaw)) {
+    return clampW67(hpRatioRaw > 1 ? hpRatioRaw / 100 : hpRatioRaw, 0, 1);
+  }
+  if (typeof hpPctRaw === 'number' && Number.isFinite(hpPctRaw)) {
+    return clampW67(hpPctRaw / 100, 0, 1);
+  }
+  if (typeof hpRaw === 'number' && Number.isFinite(hpRaw)) {
+    const maxHp =
+      typeof maxHpRaw === 'number' && Number.isFinite(maxHpRaw) && maxHpRaw > 0
+        ? maxHpRaw
+        : hpRaw > 1
+          ? Math.max(fallbackMaxHp, hpRaw)
+          : 1;
+    if (hpRaw <= 0) return 0;
+    return clampW67(hpRaw / maxHp, 0, 1);
+  }
+  return 1;
+}
+
+/**
+ * Pure Read-Only Zero-Mutation Visual State Extractor for Wave 67 Track 4.
+ *
+ * Reads `state.livingExpansion?.crossDlcSynergy` (or top-level `wave67CrossDlcSynergy`
+ * fallback) and `state.livingExpansion?.freeSimMinds` (or top-level `wave67FreeSimMinds`
+ * fallback) defensively across rich, compact, `{ p }` wrapped, JSON string, and sparse
+ * wire formats.
+ *
+ * STRICT DAY-1 / INACTIVE ZERO-OP: returns `null` immediately when neither payload exists
+ * or when zero active Mechanoid Bosses, zero active Void-Relic Consecration wards, zero
+ * elite synergy colonists, and zero luminary/fulfilled ambitions or debate speakers exist.
+ */
+export function extractWave67SynergyBossVisualState(
+  state: GameState
+): Wave67SynergyBossVisualState | null {
+  if (!state) return null;
+
+  const stateRec = state as unknown as {
+    livingExpansion?: {
+      crossDlcSynergy?: unknown;
+      freeSimMinds?: unknown;
+      anomalyOdyssey?: unknown;
+      ideologyPrecepts?: unknown;
+      rimworldMedQual?: unknown;
+      biotechXeno?: unknown;
+      structuresTemp?: { placements?: Array<Record<string, unknown>> };
+      mayorPetsCiv?: { landmarks?: Array<Record<string, unknown>> };
+    };
+    wave67CrossDlcSynergy?: unknown;
+    crossDlcSynergy?: unknown;
+    wave67FreeSimMinds?: unknown;
+    freeSimMinds?: unknown;
+    anomalyOdyssey?: unknown;
+    ideologyPrecepts?: unknown;
+    structuresTemp?: { placements?: Array<Record<string, unknown>> };
+    mayorPetsCiv?: { landmarks?: Array<Record<string, unknown>> };
+  };
+
+  const rawCross =
+    stateRec.livingExpansion?.crossDlcSynergy ??
+    stateRec.wave67CrossDlcSynergy ??
+    stateRec.crossDlcSynergy;
+  const rawSim =
+    stateRec.livingExpansion?.freeSimMinds ??
+    stateRec.wave67FreeSimMinds ??
+    stateRec.freeSimMinds;
+
+  if (!rawCross && !rawSim) return null;
+
+  const crossObj = rawCross ? unwrapWave67Payload(rawCross) : null;
+  const simObj = rawSim ? unwrapWave67Payload(rawSim) : null;
+  if (!crossObj && !simObj) return null;
+
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const colonyAnchor = resolveColonyAnchorW63(state);
+  const currentDay = Math.max(1, finiteOr(Number(state.day), 1));
+
+  // Read-only pawn index (full 32-char uid('col') IDs preserved verbatim)
+  const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+  const pawnById = new Map<string, Pawn>();
+  const liveCampColonyPawns: Pawn[] = [];
+  for (let i = 0; i < pawns.length; i++) {
+    const p = pawns[i];
+    if (!p) continue;
+    pawnById.set(p.id, p);
+    if (!p.dead && p.faction === 'colony' && isAtCamp(p)) {
+      liveCampColonyPawns.push(p);
+    }
+  }
+
+  const resolveColonistTile = (
+    cid: string,
+    cname: string,
+    explicitX: number,
+    explicitY: number,
+    matchedSet: Set<string>,
+    slotIdx: number
+  ): { tileX: number; tileY: number } | null => {
+    const directPawn = cid ? pawnById.get(cid) : undefined;
+    if (directPawn) {
+      if (directPawn.dead || !isAtCamp(directPawn)) return null;
+      matchedSet.add(directPawn.id);
+      const a = pawnAnchor(state, directPawn);
+      if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+        return { tileX: a.x, tileY: a.y };
+      }
+    }
+    if (Number.isFinite(explicitX) && Number.isFinite(explicitY)) {
+      return {
+        tileX: clampW67(explicitX, 1, mapW - 1),
+        tileY: clampW67(explicitY, 1, mapH - 1),
+      };
+    }
+    if (cname) {
+      const lower = cname.toLowerCase();
+      const byName = liveCampColonyPawns.find(
+        (p) => !matchedSet.has(p.id) && String(p.name ?? '').toLowerCase() === lower
+      );
+      if (byName) {
+        matchedSet.add(byName.id);
+        const a = pawnAnchor(state, byName);
+        if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+          return { tileX: a.x, tileY: a.y };
+        }
+      }
+    }
+    const unmatched = liveCampColonyPawns.find((p) => !matchedSet.has(p.id));
+    if (unmatched) {
+      matchedSet.add(unmatched.id);
+      const a = pawnAnchor(state, unmatched);
+      if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+        return { tileX: a.x, tileY: a.y };
+      }
+    }
+    return {
+      tileX: clampW67(colonyAnchor.x + ((slotIdx % 3) - 1) * 1.4, 1.5, mapW - 1.5),
+      tileY: clampW67(colonyAnchor.y + Math.floor(slotIdx / 3) * 1.2, 1.5, mapH - 1.5),
+    };
+  };
+
+  // ── 1. Parse Cross-DLC Synergy: Mechanoid Bosses, Void-Relic Ward & Elite Colonists ──
+  const bosses: Wave67MechanoidBossOverlay[] = [];
+  let voidRelicWard: Wave67VoidRelicWardOverlay | null = null;
+  const eliteColonists: Wave67EliteSynergyColonistOverlay[] = [];
+
+  if (crossObj) {
+    // 1a. Active Mechanoid Boss(es)
+    const rawBossEntries: unknown[] = [];
+    const singleBoss = crossObj.activeBoss ?? crossObj.boss ?? crossObj.ab ?? crossObj.b;
+    if (singleBoss !== undefined && singleBoss !== null) {
+      rawBossEntries.push(singleBoss);
+    }
+    const multiBosses = crossObj.activeBosses ?? crossObj.bosses ?? crossObj.bs;
+    if (Array.isArray(multiBosses)) {
+      for (let i = 0; i < multiBosses.length && rawBossEntries.length < 6; i++) {
+        rawBossEntries.push(multiBosses[i]);
+      }
+    }
+    if (rawBossEntries.length === 0 && crossObj.bossType !== undefined) {
+      rawBossEntries.push(crossObj);
+    }
+
+    const seenBossIds = new Set<string>();
+    for (let bi = 0; bi < rawBossEntries.length && bosses.length < 6; bi++) {
+      const entry = rawBossEntries[bi];
+      if (!entry) continue;
+
+      let bossId = '';
+      let bossType: Wave67MechanoidBossType | null = null;
+      let hpRatio = 1;
+      let empStunned = false;
+      let hellfireDoused = false;
+      let rawPhase: unknown = undefined;
+      let urchinCount = -1;
+      let explicitX = Number.NaN;
+      let explicitY = Number.NaN;
+      let inactive = false;
+
+      if (
+        Array.isArray(entry) &&
+        entry.length >= 10 &&
+        typeof entry[0] === 'string' &&
+        typeof entry[1] === 'number' &&
+        typeof entry[3] === 'number' &&
+        typeof entry[7] === 'number'
+      ) {
+        // Track 1 RichBossTuple / WireBossTuple:
+        // [id, bossIndex, summonedDay, hp, empStunDays, empAdaptedUntilDay, empStunCount, flagsMask, warUrchinWavesSpawned, resCharges, escorts]
+        bossType = normalizeBossTypeW67(entry[1]);
+        if (!bossType) continue;
+        bossId = entry[0].trim() || `${bossType}-${bi + 1}`;
+        const hpVal = Number(entry[3]);
+        hpRatio = normalizeHpRatioW67(
+          undefined,
+          undefined,
+          hpVal,
+          WAVE67_BOSS_DEFAULT_MAX_HP[bossType],
+          WAVE67_BOSS_DEFAULT_MAX_HP[bossType]
+        );
+        empStunned = finiteOr(Number(entry[4]), 0) > 0;
+        const flagsMask = Math.floor(finiteOr(Number(entry[7]), 1));
+        if ((flagsMask & 1) === 0) inactive = true;
+        hellfireDoused = (flagsMask & 8) !== 0;
+        if ((flagsMask & 16) !== 0) rawPhase = 'psychic_hate';
+        else if ((flagsMask & 2) !== 0) rawPhase = 'hellfire_charging';
+
+        if (bossType === 'warqueen_boss') {
+          let livingUrchins = 0;
+          if (Array.isArray(entry[10])) {
+            for (let ei = 0; ei < entry[10].length; ei++) {
+              const esc = entry[10][ei];
+              if (!Array.isArray(esc)) continue;
+              // Rich escort: [id, unitTypeIdx, hp, ..., flags]; Wire escort: [unitTypeIdx, hp, ..., flags]
+              const isRichEsc = typeof esc[0] === 'string' && esc.length >= 7;
+              const uIdx = isRichEsc ? Number(esc[1]) : Number(esc[0]);
+              const uHp = isRichEsc ? Number(esc[2]) : Number(esc[1]);
+              const uFlags = isRichEsc ? Number(esc[6]) : Number(esc[4]);
+              if (uIdx === 5 && uHp > 0 && (Math.floor(finiteOr(uFlags, 1)) & 1) !== 0) {
+                livingUrchins++;
+              }
+            }
+          }
+          const waves = Math.max(0, Math.floor(finiteOr(Number(entry[8]), 0)));
+          urchinCount = livingUrchins > 0 ? livingUrchins : Math.max(3, Math.min(6, waves * 2 || 3));
+        }
+      } else if (Array.isArray(entry) && entry.length >= 2) {
+        // Generic compact wire tuple:
+        // [typeOrIdx, hpRatioOrPct, flagsOrEmp?, x?, y?, phaseOrUrchins?]
+        // OR [bossId, typeOrIdx, hpRatioOrPct, flagsOrEmp?, x?, y?]
+        const t0 = normalizeBossTypeW67(entry[0]);
+        const t1 = normalizeBossTypeW67(entry[1]);
+        const offset = t0 ? 0 : t1 ? 1 : -1;
+        if (offset < 0) continue;
+        bossType = t0 ?? t1;
+        bossId =
+          offset === 1 && typeof entry[0] === 'string' && entry[0].trim()
+            ? entry[0].trim()
+            : `${bossType}-${bi + 1}`;
+        hpRatio = normalizeHpRatioW67(entry[offset + 1], undefined, undefined, undefined);
+        const flagVal = entry[offset + 2];
+        if (typeof flagVal === 'boolean') {
+          empStunned = flagVal;
+        } else if (typeof flagVal === 'number' && Number.isFinite(flagVal)) {
+          const bits = Math.floor(flagVal);
+          empStunned = (bits & 1) !== 0;
+          hellfireDoused = (bits & 2) !== 0;
+          if ((bits & 8) !== 0) inactive = true;
+        }
+        const maybeX = entry[offset + 3];
+        const maybeY = entry[offset + 4];
+        if (typeof maybeX === 'number' && Number.isFinite(maybeX)) explicitX = maybeX;
+        if (typeof maybeY === 'number' && Number.isFinite(maybeY)) explicitY = maybeY;
+        const extra = entry[offset + 5];
+        if (typeof extra === 'string') {
+          rawPhase = extra;
+          if (extra.toLowerCase().includes('doused')) hellfireDoused = true;
+        } else if (typeof extra === 'number' && Number.isFinite(extra)) {
+          urchinCount = Math.floor(extra);
+        }
+      } else if (typeof entry === 'object') {
+        const bObj = entry as Record<string, unknown>;
+        const statusStr = String(bObj.status ?? bObj.state ?? '').trim().toLowerCase();
+        if (
+          statusStr === 'defeated' ||
+          statusStr === 'cleared' ||
+          statusStr === 'dead' ||
+          statusStr === 'destroyed' ||
+          statusStr === 'salvaged' ||
+          statusStr === 'inactive' ||
+          bObj.defeated === true ||
+          bObj.alive === false ||
+          bObj.active === false
+        ) {
+          inactive = true;
+        }
+        bossType =
+          normalizeBossTypeW67(bObj.bossType) ??
+          normalizeBossTypeW67(bObj.bossId) ??
+          normalizeBossTypeW67(bObj.type) ??
+          normalizeBossTypeW67(bObj.kind) ??
+          normalizeBossTypeW67(bObj.bt);
+        if (!bossType) continue;
+        bossId =
+          String(bObj.id ?? bObj.uid ?? bObj.bossId ?? '').trim() || `${bossType}-${bi + 1}`;
+        hpRatio = normalizeHpRatioW67(
+          bObj.hpRatio ?? bObj.hr,
+          bObj.hpPct,
+          bObj.hp,
+          bObj.maxHp,
+          WAVE67_BOSS_DEFAULT_MAX_HP[bossType]
+        );
+        const explicitEmp =
+          bObj.empStunned ?? bObj.empDisabled ?? bObj.stunned ?? bObj.emp;
+        empStunned = Boolean(
+          explicitEmp ||
+            finiteOr(Number(bObj.empStunDays ?? 0), 0) > 0 ||
+            finiteOr(Number(bObj.empStunTicks ?? 0), 0) > 0 ||
+            finiteOr(Number(bObj.stunTicks ?? 0), 0) > 0
+        );
+        const explicitDoused =
+          bObj.hellfireDoused ??
+          bObj.hellfireDousedThisTurn ??
+          bObj.waterskipped ??
+          bObj.hellfireSuppressed ??
+          bObj.doused ??
+          bObj.hfDoused;
+        hellfireDoused = Boolean(
+          explicitDoused || finiteOr(Number(bObj.hellfireSuppressedDays ?? 0), 0) > 0
+        );
+        rawPhase = bObj.phaseKind ?? bObj.phase ?? bObj.abilityPhase ?? bObj.specialPhase;
+        if (typeof rawPhase === 'string' && rawPhase.toLowerCase().includes('doused')) {
+          hellfireDoused = true;
+        }
+        const rawUrchins =
+          bObj.urchinCount ?? bObj.activeUrchins ?? bObj.swarmCount ?? bObj.warUrchins ?? bObj.uc;
+        if (typeof rawUrchins === 'number' && Number.isFinite(rawUrchins)) {
+          urchinCount = Math.floor(rawUrchins);
+        } else if (Array.isArray(bObj.urchins)) {
+          urchinCount = bObj.urchins.length;
+        } else if (Array.isArray(bObj.escorts) && bossType === 'warqueen_boss') {
+          let aliveUrchins = 0;
+          for (let ei = 0; ei < bObj.escorts.length; ei++) {
+            const esc = bObj.escorts[ei] as Record<string, unknown> | undefined;
+            if (esc && String(esc.unitType ?? '') === 'war_urchin' && esc.alive !== false && Number(esc.hp ?? 1) > 0) {
+              aliveUrchins++;
+            }
+          }
+          if (aliveUrchins > 0) urchinCount = aliveUrchins;
+        } else if (bObj.swarmSuppressed === true) {
+          urchinCount = 0;
+        }
+        const posObj =
+          bObj.pos && typeof bObj.pos === 'object' ? (bObj.pos as Record<string, unknown>) : null;
+        const candX = Number(bObj.tileX ?? bObj.x ?? posObj?.x);
+        const candY = Number(bObj.tileY ?? bObj.y ?? posObj?.y);
+        if (Number.isFinite(candX)) explicitX = candX;
+        if (Number.isFinite(candY)) explicitY = candY;
+      } else {
+        continue;
+      }
+
+      if (!bossType || inactive || hpRatio <= 0 || seenBossIds.has(bossId)) continue;
+      seenBossIds.add(bossId);
+
+      const defaultX = clampW67(colonyAnchor.x + 5.2 + bi * 2.1, 2, mapW - 2);
+      const defaultY = clampW67(colonyAnchor.y - 2.4 + (bi % 2) * 2.6, 2, mapH - 2);
+      const tileX = Number.isFinite(explicitX) ? clampW67(explicitX, 1.5, mapW - 1.5) : defaultX;
+      const tileY = Number.isFinite(explicitY) ? clampW67(explicitY, 1.5, mapH - 1.5) : defaultY;
+      const resolvedUrchins =
+        bossType === 'warqueen_boss'
+          ? clampW67(urchinCount >= 0 ? urchinCount : 3, 0, 6)
+          : 0;
+
+      bosses.push({
+        bossId,
+        bossType,
+        hpRatio,
+        empStunned,
+        hellfireDoused,
+        phaseKind: normalizeBossPhaseW67(rawPhase, bossType, empStunned, hellfireDoused),
+        urchinCount: resolvedUrchins,
+        tileX,
+        tileY,
+        phase: (hashStringW67(bossId) & 255) * 0.025,
+      });
+    }
+
+    // 1b. Active Void-Relic Consecration Ward (connecting Void Monolith <-> Altar Sanctuary)
+    const rawWard =
+      crossObj.voidRelicWard ??
+      crossObj.psychicWard ??
+      crossObj.consecrationWard ??
+      crossObj.voidWard ??
+      crossObj.ward ??
+      crossObj.vw ??
+      crossObj.pw;
+
+    let wardActive = false;
+    let wardDays = 0;
+    let wardIntensity = 0.85;
+    let explicitMonolithX = Number.NaN;
+    let explicitMonolithY = Number.NaN;
+    let explicitAltarX = Number.NaN;
+    let explicitAltarY = Number.NaN;
+
+    if (typeof rawWard === 'boolean') {
+      wardActive = rawWard;
+      wardDays = rawWard ? 4 : 0;
+    } else if (typeof rawWard === 'number' && Number.isFinite(rawWard)) {
+      wardDays = Math.max(0, rawWard);
+      wardActive = wardDays > 0;
+    } else if (Array.isArray(rawWard) && rawWard.length >= 1) {
+      const first = rawWard[0];
+      if (typeof first === 'boolean') {
+        wardActive = first;
+        wardDays = first ? 4 : 0;
+      } else if (typeof first === 'number' && Number.isFinite(first)) {
+        wardDays = Math.max(0, first);
+        wardActive = wardDays > 0;
+      }
+      // Track 1 Rich/WireVoidWardTuple has length 6..7 with moralGuideId string at index 4;
+      // only interpret elements [1..4] as explicit coordinates for 5-element coordinate tuples.
+      const isTrack1WardTuple = rawWard.length >= 6 || typeof rawWard[4] === 'string';
+      if (!isTrack1WardTuple) {
+        if (typeof rawWard[1] === 'number' && Number.isFinite(rawWard[1])) explicitMonolithX = rawWard[1];
+        if (typeof rawWard[2] === 'number' && Number.isFinite(rawWard[2])) explicitMonolithY = rawWard[2];
+        if (typeof rawWard[3] === 'number' && Number.isFinite(rawWard[3])) explicitAltarX = rawWard[3];
+        if (typeof rawWard[4] === 'number' && Number.isFinite(rawWard[4])) explicitAltarY = rawWard[4];
+      }
+    } else if (rawWard && typeof rawWard === 'object') {
+      const wObj = rawWard as Record<string, unknown>;
+      const rem = finiteOr(
+        Number(
+          wObj.activeDaysRemaining ??
+            wObj.remainingDays ??
+            wObj.daysRemaining ??
+            wObj.days ??
+            wObj.d ??
+            0
+        ),
+        0
+      );
+      const expDay = finiteOr(Number(wObj.expiresDay ?? wObj.untilDay ?? 0), 0);
+      wardDays = rem > 0 ? rem : expDay >= currentDay ? Math.max(1, expDay - currentDay + 1) : 0;
+      if (typeof wObj.active === 'boolean') {
+        wardActive = wObj.active && (rem >= 0 || expDay === 0);
+        if (wardActive && wardDays <= 0) wardDays = 4;
+      } else {
+        wardActive = wardDays > 0;
+      }
+      if (typeof wObj.intensity === 'number' && Number.isFinite(wObj.intensity)) {
+        wardIntensity = clampW67(wObj.intensity, 0.35, 1.0);
+      }
+      const mx = Number(wObj.monolithTileX ?? wObj.monolithX ?? wObj.mx);
+      const my = Number(wObj.monolithTileY ?? wObj.monolithY ?? wObj.my);
+      const ax = Number(wObj.altarTileX ?? wObj.altarX ?? wObj.ax);
+      const ay = Number(wObj.altarTileY ?? wObj.altarY ?? wObj.ay);
+      if (Number.isFinite(mx)) explicitMonolithX = mx;
+      if (Number.isFinite(my)) explicitMonolithY = my;
+      if (Number.isFinite(ax)) explicitAltarX = ax;
+      if (Number.isFinite(ay)) explicitAltarY = ay;
+    }
+
+    if (!wardActive) {
+      const scalarDays = finiteOr(
+        Number(
+          crossObj.psychicWardRemainingDays ??
+            crossObj.voidWardRemainingDays ??
+            crossObj.consecrationWardDays ??
+            crossObj.wardRemainingDays ??
+            0
+        ),
+        0
+      );
+      const scalarBool = Boolean(
+        crossObj.voidRelicWardActive ?? crossObj.psychicWardActive ?? crossObj.wardActive
+      );
+      if (scalarDays > 0 || scalarBool) {
+        wardActive = true;
+        wardDays = scalarDays > 0 ? scalarDays : 4;
+      }
+    }
+
+    if (wardActive) {
+      let mx = explicitMonolithX;
+      let my = explicitMonolithY;
+      let ax = explicitAltarX;
+      let ay = explicitAltarY;
+
+      // Resolve Void Monolith tile from anomalyOdyssey / tiles / placements
+      if (!Number.isFinite(mx) || !Number.isFinite(my)) {
+        const rawAnom = stateRec.livingExpansion?.anomalyOdyssey ?? stateRec.anomalyOdyssey;
+        const anomObj = rawAnom ? unwrapWave67Payload(rawAnom) : null;
+        if (anomObj) {
+          const mon = anomObj.monolith as Record<string, unknown> | undefined;
+          if (mon && typeof mon === 'object') {
+            if (typeof mon.x === 'number' && Number.isFinite(mon.x)) mx = mon.x + 0.5;
+            if (typeof mon.y === 'number' && Number.isFinite(mon.y)) my = mon.y + 0.5;
+          }
+          if ((!Number.isFinite(mx) || !Number.isFinite(my)) && Array.isArray(anomObj.structures)) {
+            for (let i = 0; i < anomObj.structures.length; i++) {
+              const s = anomObj.structures[i] as Record<string, unknown> | undefined;
+              if (
+                s &&
+                String(s.id ?? s.type ?? '') === 'void_monolith' &&
+                typeof s.x === 'number' &&
+                Number.isFinite(s.x) &&
+                typeof s.y === 'number' &&
+                Number.isFinite(s.y)
+              ) {
+                mx = s.x + 0.5;
+                my = s.y + 0.5;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      // Resolve Altar Sanctuary tile from ideologyPrecepts
+      if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
+        const rawIdeo = stateRec.livingExpansion?.ideologyPrecepts ?? stateRec.ideologyPrecepts;
+        const ideoObj = rawIdeo ? unwrapWave67Payload(rawIdeo) : null;
+        if (ideoObj) {
+          const alObj = ideoObj.altar as Record<string, unknown> | undefined;
+          if (alObj && typeof alObj === 'object') {
+            if (typeof alObj.x === 'number' && Number.isFinite(alObj.x)) ax = alObj.x;
+            if (typeof alObj.y === 'number' && Number.isFinite(alObj.y)) ay = alObj.y;
+          }
+          if (typeof ideoObj.altarX === 'number' && Number.isFinite(ideoObj.altarX)) ax = ideoObj.altarX;
+          if (typeof ideoObj.altarY === 'number' && Number.isFinite(ideoObj.altarY)) ay = ideoObj.altarY;
+        }
+      }
+
+      // Scan state.tiles for real void_monolith / altar structures if still unresolved
+      if (!Number.isFinite(mx) || !Number.isFinite(my) || !Number.isFinite(ax) || !Number.isFinite(ay)) {
+        const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+        for (let ty = 0; ty < tiles.length; ty++) {
+          const row = tiles[ty];
+          if (!Array.isArray(row)) continue;
+          for (let tx = 0; tx < row.length; tx++) {
+            const stType = String(row[tx]?.structure?.type ?? '');
+            if (!stType) continue;
+            if ((!Number.isFinite(mx) || !Number.isFinite(my)) && (stType === 'void_monolith' || stType === 'monolith')) {
+              mx = tx + 0.5;
+              my = ty + 0.5;
+            }
+            if (
+              (!Number.isFinite(ax) || !Number.isFinite(ay)) &&
+              (stType === 'frontier_altar' ||
+                stType === 'altar' ||
+                stType === 'ideogram' ||
+                stType === 'singularity_shrine' ||
+                stType === 'reliquary')
+            ) {
+              ax = tx + 0.5;
+              ay = ty + 0.5;
+            }
+          }
+        }
+      }
+
+      // Deterministic map fallbacks matching Wave 38 & Wave 66 anchor defaults
+      if (!Number.isFinite(mx) || !Number.isFinite(my)) {
+        mx = Math.max(2, Math.floor(mapW * 0.5) - 5) + 0.5;
+        my = Math.max(2, Math.floor(mapH * 0.5) - 3) + 0.5;
+      }
+      if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
+        ax = colonyAnchor.x - 1.4;
+        ay = colonyAnchor.y - 1.3;
+      }
+      mx = clampW67(mx, 1.5, mapW - 1.5);
+      my = clampW67(my, 1.5, mapH - 1.5);
+      ax = clampW67(ax, 1.5, mapW - 1.5);
+      ay = clampW67(ay, 1.5, mapH - 1.5);
+      // Guarantee distinct span if fallback defaults landed on the same tile
+      if (Math.hypot(ax - mx, ay - my) < 2.2) {
+        ax = clampW67(mx + 3.4, 1.5, mapW - 1.5);
+      }
+
+      voidRelicWard = {
+        active: true,
+        remainingDays: Math.max(0.5, wardDays),
+        intensity: clampW67(wardIntensity, 0.35, 1.0),
+        monolithTileX: mx,
+        monolithTileY: my,
+        altarTileX: ax,
+        altarTileY: ay,
+        phase: (hashStringW67(`ward_${Math.round(mx)}_${Math.round(ax)}`) & 255) * 0.025,
+      };
+    }
+
+    // 1c. Elite Masterwork/Legendary Synergy Colonists
+    const rawElites =
+      crossObj.eliteColonists ??
+      crossObj.eliteSynergyColonistIds ??
+      crossObj.eliteColonistIds ??
+      crossObj.synergyColonistIds ??
+      crossObj.synergyColonists ??
+      crossObj.colonistSynergies ??
+      crossObj.elites ??
+      crossObj.el ??
+      crossObj.ec;
+
+    if (Array.isArray(rawElites)) {
+      const seenElites = new Set<string>();
+      const eliteMatched = new Set<string>();
+
+      for (let ei = 0; ei < rawElites.length && eliteColonists.length < 12; ei++) {
+        const entry = rawElites[ei];
+        let cid = '';
+        let cname = '';
+        let hasForgedGoldArmor = true;
+        let isLegendary = false;
+        let hasBionicGeneGlint = true;
+        let explicitX = Number.NaN;
+        let explicitY = Number.NaN;
+
+        if (typeof entry === 'string') {
+          cid = entry.trim();
+        } else if (Array.isArray(entry) && entry.length >= 1) {
+          cid = String(entry[0] ?? '').trim();
+          const flags = typeof entry[1] === 'number' && Number.isFinite(entry[1]) ? Math.floor(entry[1]) : 5;
+          hasForgedGoldArmor = (flags & 1) !== 0 || (flags & 2) !== 0;
+          isLegendary = (flags & 2) !== 0;
+          hasBionicGeneGlint = (flags & 4) !== 0;
+          if (typeof entry[2] === 'number' && Number.isFinite(entry[2])) explicitX = entry[2];
+          if (typeof entry[3] === 'number' && Number.isFinite(entry[3])) explicitY = entry[3];
+        } else if (entry && typeof entry === 'object') {
+          const eObj = entry as Record<string, unknown>;
+          cid = String(eObj.colonistId ?? eObj.id ?? '').trim();
+          cname = String(eObj.name ?? '');
+          const qualStr = String(
+            eObj.qualityTier ?? eObj.armorQuality ?? eObj.weaponQuality ?? eObj.quality ?? ''
+          )
+            .trim()
+            .toLowerCase();
+          if (qualStr === 'legendary' || eObj.isLegendary === true || eObj.hasLegendaryArmor === true) {
+            isLegendary = true;
+            hasForgedGoldArmor = true;
+          } else if (typeof eObj.hasForgedGoldArmor === 'boolean') {
+            hasForgedGoldArmor = eObj.hasForgedGoldArmor;
+          } else if (typeof eObj.hasMasterworkArmor === 'boolean') {
+            hasForgedGoldArmor = eObj.hasMasterworkArmor;
+          } else if (qualStr && qualStr !== 'masterwork' && qualStr !== 'legendary') {
+            hasForgedGoldArmor = false;
+          }
+
+          if (typeof eObj.hasBionicGeneGlint === 'boolean') {
+            hasBionicGeneGlint = eObj.hasBionicGeneGlint;
+          } else if (
+            eObj.hasBionics !== undefined ||
+            eObj.hasGenes !== undefined ||
+            eObj.bionicCount !== undefined ||
+            eObj.geneCount !== undefined ||
+            Array.isArray(eObj.bionics) ||
+            Array.isArray(eObj.genes)
+          ) {
+            const bCount = Array.isArray(eObj.bionics)
+              ? eObj.bionics.length
+              : finiteOr(Number(eObj.bionicCount ?? 0), 0);
+            const gCount = Array.isArray(eObj.genes)
+              ? eObj.genes.length
+              : finiteOr(Number(eObj.geneCount ?? 0), 0);
+            hasBionicGeneGlint = Boolean(eObj.hasBionics) || Boolean(eObj.hasGenes) || bCount > 0 || gCount > 0;
+          }
+
+          const candX = Number(eObj.tileX ?? eObj.x);
+          const candY = Number(eObj.tileY ?? eObj.y);
+          if (Number.isFinite(candX)) explicitX = candX;
+          if (Number.isFinite(candY)) explicitY = candY;
+        } else {
+          continue;
+        }
+
+        if (!cid || seenElites.has(cid) || (!hasForgedGoldArmor && !hasBionicGeneGlint)) continue;
+        seenElites.add(cid);
+
+        const pos = resolveColonistTile(cid, cname, explicitX, explicitY, eliteMatched, eliteColonists.length);
+        if (!pos) continue;
+
+        eliteColonists.push({
+          colonistId: cid,
+          hasForgedGoldArmor,
+          isLegendary,
+          hasBionicGeneGlint,
+          tileX: pos.tileX,
+          tileY: pos.tileY,
+          phase: (hashStringW67(`elite_${cid}`) & 255) * 0.025,
+        });
+      }
+    }
+  }
+
+  // ── 2. Parse Free-Thinking Sim Minds: Ambition Badges (luminary/fulfilled) & Debate Speakers ──
+  const simCrests: Wave67SimAmbitionCrestOverlay[] = [];
+  const debateSpeakerIdSet = new Set<string>();
+
+  if (simObj) {
+    interface SimCrestDraft {
+      colonistId: string;
+      name: string;
+      goalId: Wave67SimLifeGoalId | null;
+      stage: Wave67SimLifeGoalStage | null;
+      isDebateSpeaker: boolean;
+      debateStance: Wave67DebateStance;
+      explicitX: number;
+      explicitY: number;
+    }
+
+    const drafts = new Map<string, SimCrestDraft>();
+    const coIndexToId = new Map<number, string>();
+
+    const upsertDraft = (cid: string): SimCrestDraft => {
+      let existing = drafts.get(cid);
+      if (!existing) {
+        existing = {
+          colonistId: cid,
+          name: '',
+          goalId: null,
+          stage: null,
+          isDebateSpeaker: false,
+          debateStance: 'neutral',
+          explicitX: Number.NaN,
+          explicitY: Number.NaN,
+        };
+        drafts.set(cid, existing);
+      }
+      return existing;
+    };
+
+    // 2a. Colonist Life Ambitions (ONLY stage 'luminary' or 'fulfilled' triggers an ambition badge)
+    const rawGoals =
+      simObj.colonists ??
+      simObj.co ??
+      simObj.minds ??
+      simObj.sims ??
+      simObj.lifeGoals ??
+      simObj.goals ??
+      simObj.ambitions ??
+      simObj.gl;
+
+    if (Array.isArray(rawGoals)) {
+      for (let i = 0; i < rawGoals.length && i < 24; i++) {
+        const entry = rawGoals[i];
+        let cid = '';
+        let cname = '';
+        let goalId: Wave67SimLifeGoalId | null = null;
+        let stage: Wave67SimLifeGoalStage | null = null;
+        let ex = Number.NaN;
+        let ey = Number.NaN;
+
+        if (
+          Array.isArray(entry) &&
+          entry.length >= 10 &&
+          typeof entry[0] === 'string' &&
+          typeof entry[1] === 'string' &&
+          typeof entry[2] === 'number' &&
+          typeof entry[3] === 'number'
+        ) {
+          // Track 3 RichMindTuple (len 13) / CompactMindTuple (len 10):
+          // [id, name, (goalIdx << 2) | facIdx, progress, unmetDays, ...]
+          cid = entry[0].trim();
+          if (!cid) continue;
+          coIndexToId.set(i, cid);
+          cname = entry[1];
+          const packed = Math.floor(finiteOr(entry[2], 0));
+          goalId = normalizeSimGoalIdW67(packed >> 2);
+          stage = stageFromProgressW67(entry[3]);
+        } else if (Array.isArray(entry) && entry.length >= 3) {
+          cid = String(entry[0] ?? '').trim();
+          if (!cid) continue;
+          coIndexToId.set(i, cid);
+          const g1 = normalizeSimGoalIdW67(entry[1]);
+          const g2 = normalizeSimGoalIdW67(entry[2]);
+          if (g1) {
+            goalId = g1;
+            stage = normalizeSimStageW67(entry[2]);
+          } else if (g2) {
+            cname = String(entry[1] ?? '');
+            goalId = g2;
+            stage = normalizeSimStageW67(entry[3]);
+          }
+        } else if (entry && typeof entry === 'object') {
+          const cObj = entry as Record<string, unknown>;
+          cid = String(cObj.colonistId ?? cObj.id ?? '').trim();
+          if (!cid) continue;
+          coIndexToId.set(i, cid);
+          cname = String(cObj.name ?? cObj.colonistName ?? '');
+          const nestedGoal =
+            cObj.lifeGoal && typeof cObj.lifeGoal === 'object'
+              ? (cObj.lifeGoal as Record<string, unknown>)
+              : null;
+          goalId = normalizeSimGoalIdW67(
+            nestedGoal?.goalId ??
+              nestedGoal?.id ??
+              cObj.goalId ??
+              cObj.lifeGoalId ??
+              cObj.ambitionId ??
+              cObj.goal ??
+              cObj.ambition ??
+              cObj.g
+          );
+          stage = normalizeSimStageW67(
+            nestedGoal?.stage ?? cObj.stage ?? cObj.goalStage ?? cObj.s
+          );
+          if (!stage && typeof (nestedGoal?.progress ?? cObj.progress) === 'number') {
+            stage = stageFromProgressW67(Number(nestedGoal?.progress ?? cObj.progress));
+          }
+          const candX = Number(cObj.tileX ?? cObj.x);
+          const candY = Number(cObj.tileY ?? cObj.y);
+          if (Number.isFinite(candX)) ex = candX;
+          if (Number.isFinite(candY)) ey = candY;
+        } else {
+          continue;
+        }
+
+        if (goalId && (stage === 'luminary' || stage === 'fulfilled')) {
+          const d = upsertDraft(cid);
+          if (cname) d.name = cname;
+          d.goalId = goalId;
+          d.stage = stage;
+          if (Number.isFinite(ex)) d.explicitX = ex;
+          if (Number.isFinite(ey)) d.explicitY = ey;
+        }
+      }
+    } else if (rawGoals && typeof rawGoals === 'object') {
+      const rec = rawGoals as Record<string, unknown>;
+      const keys = Object.keys(rec);
+      for (let i = 0; i < keys.length && i < 24; i++) {
+        const cid = keys[i].trim();
+        const val = rec[keys[i]];
+        if (!cid || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+        const cObj = val as Record<string, unknown>;
+        const goalId = normalizeSimGoalIdW67(
+          cObj.goalId ?? cObj.lifeGoalId ?? cObj.ambitionId ?? cObj.goal ?? cObj.id ?? cObj.g
+        );
+        const stage =
+          normalizeSimStageW67(cObj.stage ?? cObj.goalStage ?? cObj.s) ??
+          (typeof cObj.progress === 'number' ? stageFromProgressW67(cObj.progress) : null);
+        if (goalId && (stage === 'luminary' || stage === 'fulfilled')) {
+          const d = upsertDraft(cid);
+          d.goalId = goalId;
+          d.stage = stage;
+          if (typeof cObj.name === 'string') d.name = cObj.name;
+        }
+      }
+    }
+
+    // 2b. Active Sim Proposal Debate Speaker IDs
+    const registerDebateSpeaker = (
+      rawId: unknown,
+      stanceRaw: unknown = 'neutral',
+      cname = '',
+      ex = Number.NaN,
+      ey = Number.NaN
+    ): void => {
+      let cid = '';
+      if (typeof rawId === 'number' && Number.isInteger(rawId) && coIndexToId.has(rawId)) {
+        cid = coIndexToId.get(rawId) ?? '';
+      } else if (typeof rawId === 'string') {
+        cid = rawId.trim();
+      }
+      if (!cid) return;
+      debateSpeakerIdSet.add(cid);
+      const d = upsertDraft(cid);
+      d.isDebateSpeaker = true;
+      const stance = normalizeDebateStanceW67(stanceRaw);
+      if (stance !== 'neutral' || d.debateStance === 'neutral') {
+        d.debateStance = stance;
+      }
+      if (cname && !d.name) d.name = cname;
+      if (Number.isFinite(ex) && !Number.isFinite(d.explicitX)) d.explicitX = ex;
+      if (Number.isFinite(ey) && !Number.isFinite(d.explicitY)) d.explicitY = ey;
+    };
+
+    const directSpeakers =
+      simObj.activeDebateSpeakerIds ??
+      simObj.debateSpeakerIds ??
+      simObj.speakerIds ??
+      simObj.ds ??
+      simObj.sp;
+    if (Array.isArray(directSpeakers)) {
+      for (let i = 0; i < directSpeakers.length && i < 12; i++) {
+        const sp = directSpeakers[i];
+        if (typeof sp === 'string' || typeof sp === 'number') {
+          registerDebateSpeaker(sp);
+        } else if (Array.isArray(sp) && sp.length >= 1) {
+          registerDebateSpeaker(sp[0], sp[1]);
+        } else if (sp && typeof sp === 'object') {
+          const sObj = sp as Record<string, unknown>;
+          registerDebateSpeaker(
+            sObj.speakerId ?? sObj.colonistId ?? sObj.id,
+            sObj.stance ?? sObj.vote,
+            String(sObj.speakerName ?? sObj.name ?? ''),
+            Number(sObj.tileX ?? sObj.x),
+            Number(sObj.tileY ?? sObj.y)
+          );
+        }
+      }
+    }
+
+    const rawProposalSources: unknown[] = [];
+    if (simObj.activeProposal && typeof simObj.activeProposal === 'object') {
+      rawProposalSources.push(simObj.activeProposal);
+    }
+    const proposalLists = [simObj.activeProposals, simObj.proposals, simObj.debates, simObj.pr];
+    for (let li = 0; li < proposalLists.length; li++) {
+      const list = proposalLists[li];
+      if (Array.isArray(list)) {
+        for (let pi = 0; pi < list.length && rawProposalSources.length < 8; pi++) {
+          rawProposalSources.push(list[pi]);
+        }
+      }
+    }
+
+    for (let pi = 0; pi < rawProposalSources.length; pi++) {
+      const prop = rawProposalSources[pi];
+      if (!prop) continue;
+      if (
+        Array.isArray(prop) &&
+        prop.length >= 13 &&
+        typeof prop[0] === 'string' &&
+        typeof prop[1] === 'number' &&
+        typeof prop[3] === 'number'
+      ) {
+        // Track 3 RichProposalTuple (len 16..17) / CompactProposalTuple (len 13):
+        // [id, kindIdx, eraIdx, statusIdx, proposerRef, urgency, createdDay, resolvedDay, deferredCount,
+        //  endorserRefs[], questionerRefs[], opposerRefs[], decisionIdx, motivation?, rationale?, transcriptTuples?]
+        const statusIdx = Math.floor(finiteOr(prop[3], 4));
+        // SIM_PROPOSAL_STATUSES: 0='proposed', 1='debated', 2='approved', 3='deferred', 4='vetoed'
+        if (statusIdx !== 0 && statusIdx !== 1) continue;
+        registerDebateSpeaker(prop[4], 'endorse');
+        if (Array.isArray(prop[9])) {
+          for (let si = 0; si < prop[9].length; si++) registerDebateSpeaker(prop[9][si], 'endorse');
+        }
+        if (Array.isArray(prop[10])) {
+          for (let si = 0; si < prop[10].length; si++) registerDebateSpeaker(prop[10][si], 'question');
+        }
+        if (Array.isArray(prop[11])) {
+          for (let si = 0; si < prop[11].length; si++) registerDebateSpeaker(prop[11][si], 'oppose');
+        }
+        if (Array.isArray(prop[15])) {
+          for (let ti = 0; ti < prop[15].length; ti++) {
+            const tr = prop[15][ti];
+            if (Array.isArray(tr) && tr.length >= 2) {
+              registerDebateSpeaker(tr[0], tr[1]);
+            }
+          }
+        }
+      } else if (Array.isArray(prop) && prop.length >= 3) {
+        // Generic compact proposal tuple: [id, statusOrIdx, proposerIdOrIdx, speakersArr?]
+        const st = String(prop[1] ?? '').trim().toLowerCase();
+        if (
+          st === 'vetoed' ||
+          st === 'rejected' ||
+          st === 'deferred' ||
+          st === 'approved' ||
+          st === 'expired' ||
+          st === 'completed' ||
+          st === 'archived' ||
+          st === '2' ||
+          st === '3' ||
+          st === '4'
+        ) {
+          continue;
+        }
+        registerDebateSpeaker(prop[2], 'endorse');
+        if (Array.isArray(prop[3])) {
+          for (let si = 0; si < prop[3].length; si++) {
+            const sp = prop[3][si];
+            if (Array.isArray(sp)) registerDebateSpeaker(sp[0], sp[1]);
+            else registerDebateSpeaker(sp);
+          }
+        }
+      } else if (typeof prop === 'object') {
+        const pObj = prop as Record<string, unknown>;
+        const st = String(pObj.status ?? pObj.resolution ?? 'open').trim().toLowerCase();
+        if (
+          st === 'vetoed' ||
+          st === 'rejected' ||
+          st === 'deferred' ||
+          st === 'expired' ||
+          st === 'completed' ||
+          st === 'archived' ||
+          st === 'approved' ||
+          pObj.active === false
+        ) {
+          continue;
+        }
+        if (pObj.proposerId !== undefined) {
+          registerDebateSpeaker(pObj.proposerId, 'endorse', String(pObj.proposerName ?? ''));
+        }
+        if (Array.isArray(pObj.endorserIds)) {
+          for (let si = 0; si < pObj.endorserIds.length; si++) {
+            registerDebateSpeaker(pObj.endorserIds[si], 'endorse');
+          }
+        }
+        if (Array.isArray(pObj.questionerIds)) {
+          for (let si = 0; si < pObj.questionerIds.length; si++) {
+            registerDebateSpeaker(pObj.questionerIds[si], 'question');
+          }
+        }
+        if (Array.isArray(pObj.opposerIds)) {
+          for (let si = 0; si < pObj.opposerIds.length; si++) {
+            registerDebateSpeaker(pObj.opposerIds[si], 'oppose');
+          }
+        }
+        const transcript =
+          pObj.transcript ?? pObj.debate ?? pObj.dialogue ?? pObj.deliberations ?? pObj.speakers ?? pObj.tr;
+        if (Array.isArray(transcript)) {
+          for (let ti = 0; ti < transcript.length && ti < 10; ti++) {
+            const line = transcript[ti];
+            if (typeof line === 'string' || typeof line === 'number') {
+              registerDebateSpeaker(line);
+            } else if (Array.isArray(line) && line.length >= 1) {
+              registerDebateSpeaker(line[0], line[1]);
+            } else if (line && typeof line === 'object') {
+              const lObj = line as Record<string, unknown>;
+              registerDebateSpeaker(
+                lObj.speakerId ?? lObj.colonistId ?? lObj.id,
+                lObj.stance ?? lObj.vote,
+                String(lObj.speakerName ?? lObj.name ?? '')
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // Materialize resolved Sim Ambition / Debate Crests
+    const simMatched = new Set<string>();
+    for (const draft of drafts.values()) {
+      if (simCrests.length >= 10) break;
+      const hasAmbition = draft.goalId !== null && (draft.stage === 'luminary' || draft.stage === 'fulfilled');
+      if (!hasAmbition && !draft.isDebateSpeaker) continue;
+      const pos = resolveColonistTile(
+        draft.colonistId,
+        draft.name,
+        draft.explicitX,
+        draft.explicitY,
+        simMatched,
+        simCrests.length
+      );
+      if (!pos) continue;
+      const crestIcon: Wave67SimCrestIcon = hasAmbition
+        ? mapSimGoalToCrestIconW67(draft.goalId)
+        : 'scroll';
+      simCrests.push({
+        colonistId: draft.colonistId,
+        goalId: hasAmbition ? draft.goalId : null,
+        stage: hasAmbition ? draft.stage : null,
+        crestIcon,
+        isDebateSpeaker: draft.isDebateSpeaker,
+        debateStance: draft.debateStance,
+        tileX: pos.tileX,
+        tileY: pos.tileY,
+        phase: (hashStringW67(`crest_${draft.colonistId}`) & 255) * 0.025,
+      });
+    }
+  }
+
+  // Strict Day-1 / empty zero-op exit
+  if (
+    bosses.length === 0 &&
+    !voidRelicWard &&
+    eliteColonists.length === 0 &&
+    simCrests.length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    activeBoss: bosses[0] ?? null,
+    bosses,
+    voidRelicWard,
+    eliteColonists,
+    eliteColonistIds: eliteColonists.map((e) => e.colonistId),
+    simCrests,
+    debateSpeakerIds: Array.from(debateSpeakerIdSet),
+  };
+}
+
+/**
+ * Pure deterministic smooth elliptical orbit solver for Warqueen miniature War Urchins.
+ * Angular velocity `0.85 rad/s` at radius `0.72 * tileSize` keeps per-step displacement
+ * strictly `<= 0.14 * tileSize` even up to `0.20s` step intervals with zero wrap teleports!
+ */
+export function computeWave67WarUrchinPosition(
+  bossId: string,
+  urchinIndex: number,
+  urchinCount: number,
+  bossTileX: number,
+  bossTileY: number,
+  tileSize = TILE_SIZE,
+  time = 0,
+  reducedMotion = false,
+  empStunned = false
+): { px: number; py: number; tileX: number; tileY: number } {
+  const safeTile = Number.isFinite(tileSize) && tileSize > 0 ? tileSize : TILE_SIZE;
+  const safeCount = Math.max(1, Math.min(6, Math.floor(finiteOr(urchinCount, 3))));
+  const safeIdx = ((Math.floor(finiteOr(urchinIndex, 0)) % safeCount) + safeCount) % safeCount;
+  const bx = finiteOr(bossTileX, 0);
+  const by = finiteOr(bossTileY, 0);
+  const safeTime = reducedMotion || empStunned ? 0 : finiteOr(time, 0);
+
+  const seed = hashStringW67(String(bossId || 'warqueen_boss'));
+  const baseOffset = ((seed & 1023) / 1024) * Math.PI * 2;
+  const angle = baseOffset + (safeIdx / safeCount) * Math.PI * 2 + safeTime * 0.85;
+
+  const radiusTilesX = 0.72 + (safeIdx % 2) * 0.08;
+  const radiusTilesY = radiusTilesX * 0.68;
+  const tileX = bx + Math.cos(angle) * radiusTilesX;
+  const tileY = by + Math.sin(angle) * radiusTilesY;
+  return {
+    px: tileX * safeTile,
+    py: tileY * safeTile,
+    tileX,
+    tileY,
+  };
+}
+
+function drawBossEmpArcRing25d(
+  ctx: CanvasRenderingContext2D,
+  radius: number,
+  scale: number,
+  safeTime: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 7.5 + phase);
+  const r = Math.max(8 * scale, radius);
+
+  // Outer electrostatic EMP halo ring
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.45 * scale;
+  ctx.globalAlpha = 0.62 + pulse * 0.28;
+  ctx.beginPath();
+  ctx.ellipse(0, -4 * scale, r, r * 0.58, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Crackling jagged cyan arc filaments around chassis
+  const arcSegments = lowPerf ? 4 : 6;
+  ctx.strokeStyle = '#67e8f9';
+  ctx.lineWidth = 1.2 * scale;
+  ctx.globalAlpha = 0.82;
+  for (let i = 0; i < arcSegments; i++) {
+    const a0 = (i / arcSegments) * Math.PI * 2 + safeTime * 1.4 + phase;
+    const aMid = a0 + 0.28;
+    const a1 = a0 + 0.56;
+    const jitter = (i % 2 === 0 ? 1 : -1) * 3.0 * scale;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a0) * r, -4 * scale + Math.sin(a0) * r * 0.58);
+    ctx.lineTo(
+      Math.cos(aMid) * (r + jitter),
+      -4 * scale + Math.sin(aMid) * (r + jitter) * 0.58
+    );
+    ctx.lineTo(Math.cos(a1) * r, -4 * scale + Math.sin(a1) * r * 0.58);
+    ctx.stroke();
+
+    // Bright electrostatic node spark
+    ctx.fillStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.arc(Math.cos(a0) * r, -4 * scale + Math.sin(a0) * r * 0.58, 1.35 * scale, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+/**
+ * Volumetric 2.5D Renderer for all 3 Endgame Mechanoid Bosses:
+ *  - `diabolus_boss` (Diabolus Command Strider): Heavy dark-gunmetal + scorched-crimson
+ *    armored strider chassis, cast ground drop-shadow, twin articulated mechanical legs,
+ *    glowing magma Hellfire cannon aperture & pulsing thermal ground ring (doused to cool
+ *    mist-cyan when `hellfireDoused` / Waterskipped!).
+ *  - `warqueen_boss` (Warqueen Siege Carrier): Wide hexagonal titanium-brass carrier hull,
+ *    3 dorsal swarm hatch bays, amber beacon strobes & smoothly orbiting miniature War
+ *    Urchins (`<= 0.14 * tileSize`/step, zero teleport!).
+ *  - `apocriton_boss` (Apocriton Psychic Dreadnought): Hovering obsidian-violet necromech
+ *    core with dark crown fins, expanding crimson-violet Psychic Hate concentric wave rings
+ *    & floating tether filaments; EMP-stunned renders crackling cyan arc ring.
+ */
+export function drawMechanoidBoss25d(
+  ctx: CanvasRenderingContext2D,
+  boss: Wave67MechanoidBossInput,
+  tileSize = TILE_SIZE,
+  time = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  if (!boss) return;
+  const bossType = normalizeBossTypeW67(boss.bossType ?? boss.type);
+  if (!bossType) return;
+
+  const safeTile = Number.isFinite(tileSize) && tileSize > 0 ? tileSize : TILE_SIZE;
+  const scale = safeTile / TILE_SIZE;
+  const hpRatio = clampW67(finiteOr(boss.hpRatio ?? 1, 1), 0, 1);
+  if (hpRatio <= 0) return;
+
+  const hasTile =
+    Number.isFinite(boss.tileX ?? boss.x) && Number.isFinite(boss.tileY ?? boss.y);
+  const tileX = hasTile ? Number(boss.tileX ?? boss.x) : Number.NaN;
+  const tileY = hasTile ? Number(boss.tileY ?? boss.y) : Number.NaN;
+  const px = Number.isFinite(boss.px)
+    ? (boss.px as number)
+    : Number.isFinite(tileX)
+      ? tileX * safeTile
+      : Number.NaN;
+  const py = Number.isFinite(boss.py)
+    ? (boss.py as number)
+    : Number.isFinite(tileY)
+      ? tileY * safeTile
+      : Number.NaN;
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+
+  const bossId = String(boss.bossId ?? bossType);
+  const empStunned = Boolean(boss.empStunned || boss.phaseKind === 'emp_stunned');
+  const hellfireDoused = Boolean(boss.hellfireDoused || boss.phaseKind === 'hellfire_doused');
+  const safeTime = reducedMotion ? 0 : finiteOr(time, 0);
+  const phase = finiteOr(
+    boss.phase ?? (hashStringW67(bossId) & 255) * 0.025,
+    0
+  );
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 3.1 + phase);
+  const strideBob =
+    reducedMotion || empStunned ? 0 : Math.sin(safeTime * 2.4 + phase) * 1.15 * scale;
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  if (bossType === 'diabolus_boss') {
+    // ── 1. Pulsing Thermal Ground Ring (or Cool Mist-Cyan when Hellfire Doused / Waterskipped) ──
+    const ringRx = (19.5 + pulse * 3.4) * scale;
+    const ringRy = ringRx * 0.54;
+    if (!lowPerf) {
+      const groundGrad = ctx.createRadialGradient(0, 3 * scale, 2 * scale, 0, 3 * scale, ringRx);
+      if (hellfireDoused) {
+        groundGrad.addColorStop(0, 'rgba(103, 232, 249, 0.36)');
+        groundGrad.addColorStop(0.55, 'rgba(56, 189, 248, 0.18)');
+        groundGrad.addColorStop(1, 'rgba(2, 132, 199, 0)');
+      } else {
+        groundGrad.addColorStop(0, 'rgba(249, 115, 22, 0.42)');
+        groundGrad.addColorStop(0.55, 'rgba(185, 28, 28, 0.22)');
+        groundGrad.addColorStop(1, 'rgba(153, 27, 27, 0)');
+      }
+      ctx.fillStyle = groundGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 3 * scale, ringRx, ringRy, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = hellfireDoused ? '#38bdf8' : '#b91c1c';
+      ctx.globalAlpha = 0.22;
+      ctx.beginPath();
+      ctx.ellipse(0, 3 * scale, ringRx * 0.88, ringRy * 0.88, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.strokeStyle = hellfireDoused ? '#67e8f9' : '#f97316';
+    ctx.lineWidth = 1.45 * scale;
+    ctx.globalAlpha = 0.55 + pulse * 0.32;
+    ctx.beginPath();
+    ctx.ellipse(0, 3 * scale, ringRx, ringRy, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (hellfireDoused) {
+      // Secondary mist-cyan cooled steam ring
+      ctx.strokeStyle = '#bae6fd';
+      ctx.lineWidth = 1.0 * scale;
+      ctx.globalAlpha = 0.52;
+      ctx.beginPath();
+      ctx.ellipse(0, 3 * scale, ringRx * 0.72, ringRy * 0.72, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+
+    // ── 2. Cast Ground Drop-Shadow ──
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.44)';
+    ctx.beginPath();
+    ctx.ellipse(1.2 * scale, 7.2 * scale, 15.8 * scale, 6.8 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ── 3. Twin Articulated Mechanical Strider Legs ──
+    const leftKneeLift = reducedMotion || empStunned ? 0 : Math.sin(safeTime * 2.4 + phase) * 1.3 * scale;
+    const rightKneeLift = -leftKneeLift;
+    for (const side of [-1, 1]) {
+      const kneeLift = side < 0 ? leftKneeLift : rightKneeLift;
+      const hipX = side * 7.8 * scale;
+      const hipY = -2.2 * scale + strideBob;
+      const kneeX = side * 12.6 * scale;
+      const kneeY = 0.4 * scale + kneeLift;
+      const footX = side * 10.4 * scale;
+      const footY = 7.4 * scale;
+
+      // Upper hydraulic thigh & lower armored shin
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 3.6 * scale;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(hipX, hipY);
+      ctx.lineTo(kneeX, kneeY);
+      ctx.lineTo(footX, footY);
+      ctx.stroke();
+
+      // Scorched-crimson hydraulic strut highlight
+      ctx.strokeStyle = '#991b1b';
+      ctx.lineWidth = 1.3 * scale;
+      ctx.beginPath();
+      ctx.moveTo(hipX, hipY);
+      ctx.lineTo(kneeX, kneeY);
+      ctx.stroke();
+
+      // Knee servo pin & splayed armored foot pad
+      ctx.fillStyle = '#64748b';
+      ctx.beginPath();
+      ctx.arc(kneeX, kneeY, 2.0 * scale, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.roundRect(footX - 3.2 * scale, footY - 1.5 * scale, 6.4 * scale, 2.9 * scale, 1.1 * scale);
+      ctx.fill();
+    }
+
+    // ── 4. Heavy Dark-Gunmetal + Scorched-Crimson Armored Strider Chassis ──
+    if (!lowPerf) {
+      const hullGrad = ctx.createLinearGradient(
+        -12 * scale,
+        -18 * scale + strideBob,
+        12 * scale,
+        3 * scale + strideBob
+      );
+      hullGrad.addColorStop(0, '#475569');
+      hullGrad.addColorStop(0.42, '#1e293b');
+      hullGrad.addColorStop(1, '#0f172a');
+      ctx.fillStyle = hullGrad;
+    } else {
+      ctx.fillStyle = '#1e293b';
+    }
+    ctx.beginPath();
+    ctx.moveTo(-12.2 * scale, -11.8 * scale + strideBob);
+    ctx.lineTo(-8.2 * scale, -17.8 * scale + strideBob);
+    ctx.lineTo(8.2 * scale, -17.8 * scale + strideBob);
+    ctx.lineTo(12.2 * scale, -11.8 * scale + strideBob);
+    ctx.lineTo(10.0 * scale, 1.8 * scale + strideBob);
+    ctx.lineTo(-10.0 * scale, 1.8 * scale + strideBob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#991b1b';
+    ctx.lineWidth = 1.4 * scale;
+    ctx.stroke();
+
+    // Scorched-crimson shoulder pauldrons & swept command horns
+    for (const side of [-1, 1]) {
+      ctx.fillStyle = '#b91c1c';
+      ctx.beginPath();
+      ctx.moveTo(side * 7.2 * scale, -15.6 * scale + strideBob);
+      ctx.lineTo(side * 13.6 * scale, -12.4 * scale + strideBob);
+      ctx.lineTo(side * 11.4 * scale, -5.2 * scale + strideBob);
+      ctx.lineTo(side * 7.4 * scale, -6.4 * scale + strideBob);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#7f1d1d';
+      ctx.lineWidth = 0.9 * scale;
+      ctx.stroke();
+
+      // Command strider horns
+      ctx.fillStyle = '#94a3b8';
+      ctx.beginPath();
+      ctx.moveTo(side * 5.0 * scale, -17.4 * scale + strideBob);
+      ctx.quadraticCurveTo(
+        side * 12.2 * scale,
+        -20.8 * scale + strideBob,
+        side * 10.6 * scale,
+        -26.2 * scale + strideBob
+      );
+      ctx.quadraticCurveTo(
+        side * 8.4 * scale,
+        -21.6 * scale + strideBob,
+        side * 2.8 * scale,
+        -17.6 * scale + strideBob
+      );
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // ── 5. Glowing Magma Hellfire Cannon Aperture (or Cool Mist-Cyan when Doused) ──
+    const apY = -7.6 * scale + strideBob;
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.arc(0, apY, 5.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = hellfireDoused ? '#38bdf8' : '#b91c1c';
+    ctx.lineWidth = 1.2 * scale;
+    ctx.stroke();
+
+    if (!lowPerf && !empStunned) {
+      const apGrad = ctx.createRadialGradient(
+        0,
+        apY,
+        0.8 * scale,
+        0,
+        apY,
+        (7.2 + pulse * 1.8) * scale
+      );
+      if (hellfireDoused) {
+        apGrad.addColorStop(0, 'rgba(186, 230, 253, 0.92)');
+        apGrad.addColorStop(0.5, 'rgba(56, 189, 248, 0.55)');
+        apGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      } else {
+        apGrad.addColorStop(0, 'rgba(254, 240, 138, 0.95)');
+        apGrad.addColorStop(0.45, 'rgba(249, 115, 22, 0.68)');
+        apGrad.addColorStop(1, 'rgba(249, 115, 22, 0)');
+      }
+      ctx.fillStyle = apGrad;
+      ctx.beginPath();
+      ctx.arc(0, apY, (7.2 + pulse * 1.8) * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = hellfireDoused ? '#38bdf8' : empStunned ? '#64748b' : '#f97316';
+    ctx.beginPath();
+    ctx.arc(0, apY, 3.6 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = hellfireDoused ? '#bae6fd' : empStunned ? '#94a3b8' : '#fde047';
+    ctx.beginPath();
+    ctx.arc(0, apY, (1.8 + (empStunned ? 0 : pulse * 0.45)) * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rising cooling mist puffs when Waterskipped / hellfireDoused
+    if (hellfireDoused && !lowPerf) {
+      for (let s = 0; s < 3; s++) {
+        const st = ((safeTime * 0.4 + phase * 0.3 + s / 3) % 1 + 1) % 1;
+        const sx = Math.sin(st * Math.PI * 2 + s * 2.1) * 4.4 * scale;
+        const sy = apY - 4 * scale - st * 14 * scale;
+        ctx.fillStyle = '#bae6fd';
+        ctx.globalAlpha = 0.25 + Math.sin(st * Math.PI) * 0.5;
+        ctx.beginPath();
+        ctx.arc(sx, sy, (1.8 + st * 1.3) * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // Twin optical slit sensors
+    ctx.fillStyle = hellfireDoused || empStunned ? '#67e8f9' : '#fb923c';
+    ctx.fillRect(-5.4 * scale, -14.4 * scale + strideBob, 3.4 * scale, 1.8 * scale);
+    ctx.fillRect(2.0 * scale, -14.4 * scale + strideBob, 3.4 * scale, 1.8 * scale);
+  } else if (bossType === 'warqueen_boss') {
+    // ── 1. Cast Ground Drop-Shadow ──
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.42)';
+    ctx.beginPath();
+    ctx.ellipse(0, 7.6 * scale, 18.8 * scale, 8.2 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ── 2. 4 Heavy Titanium Stabilizer Outriggers ──
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 2.8 * scale;
+    ctx.lineCap = 'round';
+    const legCoords: ReadonlyArray<readonly [number, number, number, number]> = [
+      [-11, 0, -16.5, 6.2],
+      [11, 0, 16.5, 6.2],
+      [-8, -6, -15.0, -3.5],
+      [8, -6, 15.0, -3.5],
+    ];
+    for (let li = 0; li < legCoords.length; li++) {
+      const [x0, y0, x1, y1] = legCoords[li];
+      ctx.beginPath();
+      ctx.moveTo(x0 * scale, y0 * scale + strideBob * 0.5);
+      ctx.lineTo(x1 * scale, y1 * scale);
+      ctx.stroke();
+    }
+
+    // ── 3. Wide Hexagonal Titanium-Brass Carrier Hull ──
+    const hover = strideBob * 0.65;
+    // Lower beveled armored skirt
+    ctx.fillStyle = '#334155';
+    ctx.beginPath();
+    ctx.moveTo(-16.2 * scale, -2.0 * scale + hover);
+    ctx.lineTo(-9.2 * scale, -12.2 * scale + hover);
+    ctx.lineTo(9.2 * scale, -12.2 * scale + hover);
+    ctx.lineTo(16.2 * scale, -2.0 * scale + hover);
+    ctx.lineTo(10.8 * scale, 5.4 * scale + hover);
+    ctx.lineTo(-10.8 * scale, 5.4 * scale + hover);
+    ctx.closePath();
+    ctx.fill();
+
+    // Upper wide hexagonal titanium-brass deck
+    if (!lowPerf) {
+      const deckGrad = ctx.createLinearGradient(
+        -15 * scale,
+        -14 * scale + hover,
+        15 * scale,
+        4 * scale + hover
+      );
+      deckGrad.addColorStop(0, '#94a3b8');
+      deckGrad.addColorStop(0.5, '#64748b');
+      deckGrad.addColorStop(1, '#475569');
+      ctx.fillStyle = deckGrad;
+    } else {
+      ctx.fillStyle = '#64748b';
+    }
+    ctx.beginPath();
+    ctx.moveTo(-15.0 * scale, -4.2 * scale + hover);
+    ctx.lineTo(-8.4 * scale, -13.8 * scale + hover);
+    ctx.lineTo(8.4 * scale, -13.8 * scale + hover);
+    ctx.lineTo(15.0 * scale, -4.2 * scale + hover);
+    ctx.lineTo(9.4 * scale, 2.8 * scale + hover);
+    ctx.lineTo(-9.4 * scale, 2.8 * scale + hover);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.6 * scale;
+    ctx.stroke();
+
+    // Brass structural cross-ribs
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 1.0 * scale;
+    ctx.beginPath();
+    ctx.moveTo(-12.5 * scale, -4.2 * scale + hover);
+    ctx.lineTo(12.5 * scale, -4.2 * scale + hover);
+    ctx.stroke();
+
+    // ── 4. 3 Dorsal Swarm Hatch Bays ──
+    const hatchCenters: ReadonlyArray<readonly [number, number]> = [
+      [-6.8, -5.8],
+      [0.0, -9.2],
+      [6.8, -5.8],
+    ];
+    for (let hi = 0; hi < hatchCenters.length; hi++) {
+      const [hx, hy] = hatchCenters[hi];
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.roundRect(
+        (hx - 2.9) * scale,
+        (hy - 2.1) * scale + hover,
+        5.8 * scale,
+        4.2 * scale,
+        1.1 * scale
+      );
+      ctx.fill();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.0 * scale;
+      ctx.stroke();
+
+      // Inner amber launch cradle indicator
+      ctx.fillStyle = empStunned ? '#64748b' : '#fbbf24';
+      ctx.fillRect((hx - 1.5) * scale, (hy - 0.7) * scale + hover, 3.0 * scale, 1.4 * scale);
+    }
+
+    // ── 5. Fore & Aft Amber Beacon Strobes ──
+    const strobePositions: ReadonlyArray<readonly [number, number]> = [
+      [0, -14.2],
+      [0, 2.2],
+    ];
+    for (let si = 0; si < strobePositions.length; si++) {
+      const [bx, by] = strobePositions[si];
+      const strobePhase = reducedMotion ? 0.65 : 0.35 + 0.65 * Math.abs(Math.sin(safeTime * 4.6 + phase + si * 1.5));
+      if (!lowPerf && !empStunned) {
+        const sGrad = ctx.createRadialGradient(
+          bx * scale,
+          by * scale + hover,
+          0.5 * scale,
+          bx * scale,
+          by * scale + hover,
+          (4.6 + strobePhase * 2.2) * scale
+        );
+        sGrad.addColorStop(0, `rgba(254, 240, 138, ${(0.85 * strobePhase).toFixed(3)})`);
+        sGrad.addColorStop(0.55, `rgba(245, 158, 11, ${(0.42 * strobePhase).toFixed(3)})`);
+        sGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = sGrad;
+        ctx.beginPath();
+        ctx.arc(bx * scale, by * scale + hover, (4.6 + strobePhase * 2.2) * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = empStunned ? '#94a3b8' : '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(bx * scale, by * scale + hover, 1.85 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = empStunned ? '#cbd5e1' : '#fef08a';
+      ctx.beginPath();
+      ctx.arc(bx * scale, by * scale + hover, 0.9 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ── 6. Smoothly Orbiting Miniature War Urchins (<= 0.14 * tileSize/step, zero teleport!) ──
+    const urchinCount = clampW67(
+      Math.floor(finiteOr(boss.urchinCount ?? 3, 3)),
+      0,
+      6
+    );
+    const baseTx = Number.isFinite(tileX) ? tileX : px / safeTile;
+    const baseTy = Number.isFinite(tileY) ? tileY : py / safeTile;
+    for (let ui = 0; ui < urchinCount; ui++) {
+      const uPos = computeWave67WarUrchinPosition(
+        bossId,
+        ui,
+        urchinCount,
+        baseTx,
+        baseTy,
+        safeTile,
+        safeTime,
+        reducedMotion,
+        empStunned
+      );
+      const ux = uPos.px - px;
+      const uy = uPos.py - py;
+
+      // Miniature urchin shadow
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+      ctx.beginPath();
+      ctx.ellipse(ux, uy + 2.6 * scale, 3.0 * scale, 1.3 * scale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 4 tiny brass urchin spikes
+      ctx.strokeStyle = '#d97706';
+      ctx.lineWidth = 0.95 * scale;
+      for (let sp = 0; sp < 4; sp++) {
+        const sa = (sp / 4) * Math.PI * 2 + Math.PI / 4;
+        ctx.beginPath();
+        ctx.moveTo(ux + Math.cos(sa) * 1.4 * scale, uy + Math.sin(sa) * 1.4 * scale);
+        ctx.lineTo(ux + Math.cos(sa) * 3.6 * scale, uy + Math.sin(sa) * 3.6 * scale);
+        ctx.stroke();
+      }
+
+      // Armored spherical mini-hull + amber optic
+      ctx.fillStyle = '#334155';
+      ctx.beginPath();
+      ctx.arc(ux, uy, 2.3 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 0.7 * scale;
+      ctx.stroke();
+
+      ctx.fillStyle = empStunned ? '#38bdf8' : '#fb923c';
+      ctx.beginPath();
+      ctx.arc(ux, uy, 0.9 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    // `apocriton_boss` — Apocriton Psychic Dreadnought
+    const hoverY = (-6.2 + (reducedMotion ? 0 : Math.sin(safeTime * 2.2 + phase) * 1.5)) * scale;
+
+    // ── 1. Expanding Crimson-Violet Psychic Hate Concentric Wave Rings ──
+    if (!empStunned) {
+      if (!lowPerf) {
+        const hateGrad = ctx.createRadialGradient(0, 2 * scale, 3 * scale, 0, 2 * scale, 26 * scale);
+        hateGrad.addColorStop(0, 'rgba(168, 85, 247, 0.34)');
+        hateGrad.addColorStop(0.55, 'rgba(190, 18, 60, 0.20)');
+        hateGrad.addColorStop(1, 'rgba(91, 33, 182, 0)');
+        ctx.fillStyle = hateGrad;
+        ctx.beginPath();
+        ctx.ellipse(0, 2 * scale, 26 * scale, 14.5 * scale, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      const ringCount = lowPerf ? 2 : 3;
+      for (let ri = 0; ri < ringCount; ri++) {
+        const wt = reducedMotion
+          ? (ri + 0.4) / ringCount
+          : ((safeTime * 0.42 + phase * 0.2 + ri / ringCount) % 1 + 1) % 1;
+        const rx = (11.5 + wt * 17.5) * scale;
+        const ry = rx * 0.56;
+        ctx.strokeStyle = ri % 2 === 0 ? '#be123c' : '#a855f7';
+        ctx.lineWidth = (1.5 - wt * 0.55) * scale;
+        ctx.globalAlpha = clampW67((1 - wt) * 0.78, 0.16, 0.78);
+        ctx.beginPath();
+        ctx.ellipse(0, 2 * scale, rx, ry, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // ── 2. Detached Hovering Ground Drop-Shadow ──
+    const shadowScale = 1 - (hoverY / (-18 * scale)) * 0.08;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.38)';
+    ctx.beginPath();
+    ctx.ellipse(0, 8.0 * scale, 12.6 * scale * shadowScale, 5.2 * scale * shadowScale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ── 3. Floating Psychic Tether Filaments ──
+    const tetherCount = lowPerf ? 2 : 4;
+    for (let ti = 0; ti < tetherCount; ti++) {
+      const side = ti % 2 === 0 ? -1 : 1;
+      const tier = Math.floor(ti / 2);
+      const sway = reducedMotion ? 0 : Math.sin(safeTime * 2.7 + phase + ti * 1.4) * 2.2 * scale;
+      const endX = side * (11.5 + tier * 4.5) * scale;
+      const endY = (3.0 - tier * 5.2) * scale + sway * 0.6;
+
+      ctx.strokeStyle = ti % 2 === 0 ? '#c084fc' : '#f43f5e';
+      ctx.lineWidth = 1.15 * scale;
+      ctx.globalAlpha = 0.76;
+      ctx.beginPath();
+      ctx.moveTo(side * 4.2 * scale, hoverY + 2.5 * scale);
+      ctx.quadraticCurveTo(
+        side * 9.5 * scale + sway,
+        hoverY + 6.5 * scale,
+        endX,
+        endY
+      );
+      ctx.stroke();
+
+      // Floating tether crystal tip
+      ctx.fillStyle = ti % 2 === 0 ? '#e879f9' : '#f43f5e';
+      ctx.beginPath();
+      ctx.arc(endX, endY, 1.55 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // ── 4. Dark Swept Crown Fins ──
+    for (const side of [-1, 1]) {
+      // Outer dark crown fin
+      ctx.fillStyle = '#0f172a';
+      ctx.beginPath();
+      ctx.moveTo(side * 5.2 * scale, hoverY - 8.5 * scale);
+      ctx.lineTo(side * 14.4 * scale, hoverY - 16.4 * scale);
+      ctx.lineTo(side * 11.2 * scale, hoverY - 3.6 * scale);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#a855f7';
+      ctx.lineWidth = 1.05 * scale;
+      ctx.stroke();
+
+      // Inner swept fin spine
+      ctx.fillStyle = '#1e1b4b';
+      ctx.beginPath();
+      ctx.moveTo(side * 2.8 * scale, hoverY - 11.5 * scale);
+      ctx.lineTo(side * 7.6 * scale, hoverY - 21.0 * scale);
+      ctx.lineTo(side * 5.8 * scale, hoverY - 10.2 * scale);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 0.9 * scale;
+      ctx.stroke();
+    }
+    // Central apex crown spire
+    ctx.fillStyle = '#1e1b4b';
+    ctx.beginPath();
+    ctx.moveTo(-2.6 * scale, hoverY - 12.0 * scale);
+    ctx.lineTo(0, hoverY - 22.8 * scale);
+    ctx.lineTo(2.6 * scale, hoverY - 12.0 * scale);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#c084fc';
+    ctx.lineWidth = 0.95 * scale;
+    ctx.stroke();
+
+    // ── 5. Hovering Obsidian-Violet Necromech Core ──
+    if (!lowPerf) {
+      const coreGrad = ctx.createLinearGradient(
+        -9 * scale,
+        hoverY - 13 * scale,
+        9 * scale,
+        hoverY + 8 * scale
+      );
+      coreGrad.addColorStop(0, '#5b21b6');
+      coreGrad.addColorStop(0.5, '#312e81');
+      coreGrad.addColorStop(1, '#0f172a');
+      ctx.fillStyle = coreGrad;
+    } else {
+      ctx.fillStyle = '#312e81';
+    }
+    ctx.beginPath();
+    ctx.moveTo(0, hoverY - 13.4 * scale);
+    ctx.lineTo(9.4 * scale, hoverY - 3.6 * scale);
+    ctx.lineTo(6.2 * scale, hoverY + 7.2 * scale);
+    ctx.lineTo(0, hoverY + 9.4 * scale);
+    ctx.lineTo(-6.2 * scale, hoverY + 7.2 * scale);
+    ctx.lineTo(-9.4 * scale, hoverY - 3.6 * scale);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#c084fc';
+    ctx.lineWidth = 1.3 * scale;
+    ctx.stroke();
+
+    // Inner Necromech Psychic Eye / Reactor Core
+    const eyeY = hoverY - 2.6 * scale;
+    if (!lowPerf && !empStunned) {
+      const eyeGlow = ctx.createRadialGradient(
+        0,
+        eyeY,
+        0.6 * scale,
+        0,
+        eyeY,
+        (6.4 + pulse * 1.6) * scale
+      );
+      eyeGlow.addColorStop(0, 'rgba(232, 121, 249, 0.94)');
+      eyeGlow.addColorStop(0.5, 'rgba(244, 63, 94, 0.56)');
+      eyeGlow.addColorStop(1, 'rgba(168, 85, 247, 0)');
+      ctx.fillStyle = eyeGlow;
+      ctx.beginPath();
+      ctx.arc(0, eyeY, (6.4 + pulse * 1.6) * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = empStunned ? '#38bdf8' : '#f43f5e';
+    ctx.beginPath();
+    ctx.ellipse(0, eyeY, 3.6 * scale, 2.3 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = empStunned ? '#bae6fd' : '#e879f9';
+    ctx.beginPath();
+    ctx.arc(0, eyeY, 1.45 * scale, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // ── Shared Boss EMP-Stunned Crackling Cyan Arc Ring ──
+  if (empStunned) {
+    drawBossEmpArcRing25d(
+      ctx,
+      bossType === 'warqueen_boss' ? 19.5 * scale : 16.5 * scale,
+      scale,
+      safeTime,
+      phase,
+      lowPerf,
+      reducedMotion
+    );
+  }
+
+  // ── Compact Volumetric Boss HP Bar ──
+  const hpBarW = 24 * scale;
+  const hpBarH = 2.6 * scale;
+  const hpBarY = 11.4 * scale;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+  ctx.fillRect(-hpBarW * 0.5, hpBarY, hpBarW, hpBarH);
+  ctx.fillStyle = empStunned
+    ? '#38bdf8'
+    : bossType === 'diabolus_boss'
+      ? '#f97316'
+      : bossType === 'warqueen_boss'
+        ? '#f59e0b'
+        : '#c084fc';
+  ctx.fillRect(-hpBarW * 0.5, hpBarY, hpBarW * hpRatio, hpBarH);
+
+  ctx.restore();
+}
+
+function drawSingleEliteSynergyAura25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  hasForgedGoldArmor: boolean,
+  isLegendary: boolean,
+  hasBionicGeneGlint: boolean,
+  scale: number,
+  safeTime: number,
+  phase: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  if (!hasForgedGoldArmor && !hasBionicGeneGlint) return;
+
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 2.9 + phase);
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // 1. Forged-Gold Masterwork / Legendary Armor Shimmer
+  if (hasForgedGoldArmor) {
+    const auraR = (isLegendary ? 12.6 : 10.4) * scale;
+    if (!lowPerf) {
+      const goldGrad = ctx.createRadialGradient(0, 1.5 * scale, 1.5 * scale, 0, 1.5 * scale, auraR);
+      goldGrad.addColorStop(0, isLegendary ? 'rgba(254, 240, 138, 0.42)' : 'rgba(251, 191, 36, 0.32)');
+      goldGrad.addColorStop(0.6, 'rgba(217, 119, 6, 0.14)');
+      goldGrad.addColorStop(1, 'rgba(217, 119, 6, 0)');
+      ctx.fillStyle = goldGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 1.5 * scale, auraR, auraR * 0.62, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Twin forged-gold filigree armor shimmer arcs framing shoulders/torso
+    const arcSpin = safeTime * 0.7 + phase;
+    ctx.strokeStyle = isLegendary ? '#fde047' : '#fbbf24';
+    ctx.lineWidth = (isLegendary ? 1.45 : 1.15) * scale;
+    ctx.globalAlpha = 0.64 + pulse * 0.28;
+    ctx.beginPath();
+    ctx.ellipse(0, -3.2 * scale, 9.2 * scale, 6.2 * scale, 0, arcSpin, arcSpin + Math.PI * 0.65);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#d97706';
+    ctx.beginPath();
+    ctx.ellipse(
+      0,
+      -3.2 * scale,
+      9.2 * scale,
+      6.2 * scale,
+      0,
+      arcSpin + Math.PI,
+      arcSpin + Math.PI * 1.65
+    );
+    ctx.stroke();
+
+    // Legendary forged-gold 4-point specular glint stars
+    const glintCount = isLegendary ? (lowPerf ? 1 : 2) : lowPerf ? 0 : 1;
+    for (let g = 0; g < glintCount; g++) {
+      const ga = safeTime * 1.1 + phase + g * Math.PI;
+      const gx = Math.cos(ga) * 8.6 * scale;
+      const gy = -6.2 * scale + Math.sin(ga) * 4.2 * scale;
+      const gs = (isLegendary ? 2.6 : 1.9) * scale;
+      ctx.fillStyle = '#fef08a';
+      ctx.globalAlpha = 0.75 + pulse * 0.22;
+      ctx.beginPath();
+      ctx.moveTo(gx, gy - gs);
+      ctx.lineTo(gx + gs * 0.42, gy - gs * 0.42);
+      ctx.lineTo(gx + gs, gy);
+      ctx.lineTo(gx + gs * 0.42, gy + gs * 0.42);
+      ctx.lineTo(gx, gy + gs);
+      ctx.lineTo(gx - gs * 0.42, gy + gs * 0.42);
+      ctx.lineTo(gx - gs, gy);
+      ctx.lineTo(gx - gs * 0.42, gy - gs * 0.42);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // 2. Subtle Emerald-Cyan Bionic / Gene Kinetic Glint
+  if (hasBionicGeneGlint) {
+    const kSpin = -safeTime * 1.25 + phase * 1.3;
+    ctx.strokeStyle = '#10b981';
+    ctx.lineWidth = 1.1 * scale;
+    ctx.globalAlpha = 0.62 + pulse * 0.25;
+    ctx.beginPath();
+    ctx.ellipse(0, -1.8 * scale, 11.0 * scale, 5.4 * scale, 0, kSpin, kSpin + Math.PI * 0.55);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#22d3ee';
+    ctx.beginPath();
+    ctx.ellipse(
+      0,
+      -1.8 * scale,
+      11.0 * scale,
+      5.4 * scale,
+      0,
+      kSpin + Math.PI,
+      kSpin + Math.PI * 1.55
+    );
+    ctx.stroke();
+
+    const nodeCount = lowPerf ? 1 : 3;
+    for (let n = 0; n < nodeCount; n++) {
+      const na = kSpin + (n / nodeCount) * Math.PI * 2;
+      const nx = Math.cos(na) * 11.0 * scale;
+      const ny = -1.8 * scale + Math.sin(na) * 5.4 * scale;
+      ctx.fillStyle = n % 2 === 0 ? '#34d399' : '#67e8f9';
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.arc(nx, ny, 1.35 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+function drawVoidRelicConsecrationArc25d(
+  ctx: CanvasRenderingContext2D,
+  ward: Wave67VoidRelicWardOverlay,
+  safeTile: number,
+  scale: number,
+  safeTime: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!ward.active) return;
+  const mx = ward.monolithTileX * safeTile;
+  const my = ward.monolithTileY * safeTile;
+  const ax = ward.altarTileX * safeTile;
+  const ay = ward.altarTileY * safeTile;
+  if (!Number.isFinite(mx) || !Number.isFinite(my) || !Number.isFinite(ax) || !Number.isFinite(ay)) {
+    return;
+  }
+
+  const intensity = clampW67(finiteOr(ward.intensity, 0.85), 0.35, 1.0);
+  const phase = finiteOr(ward.phase, 0);
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 2.4 + phase);
+
+  const startX = mx;
+  const startY = my - 10 * scale;
+  const endX = ax;
+  const endY = ay - 10 * scale;
+  const dist = Math.hypot(endX - startX, endY - startY);
+  const archLift = clampW67(dist * 0.28, 16 * scale, 64 * scale);
+  const sway = reducedMotion ? 0 : Math.sin(safeTime * 1.9 + phase) * 3.0 * scale;
+  const ctrlX = (startX + endX) * 0.5;
+  const ctrlY = (startY + endY) * 0.5 - archLift + sway;
+
+  ctx.save();
+
+  // 1. Anchor Ward Rings at Void Monolith (violet-gold) & Altar Sanctuary (gold-violet)
+  ctx.strokeStyle = '#a855f7';
+  ctx.lineWidth = 1.45 * scale;
+  ctx.globalAlpha = 0.62 * intensity;
+  ctx.beginPath();
+  ctx.ellipse(mx, my + 2 * scale, 15.5 * scale, 8.8 * scale, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.45 * scale;
+  ctx.globalAlpha = 0.66 * intensity;
+  ctx.beginPath();
+  ctx.ellipse(ax, ay + 2 * scale, 15.5 * scale, 8.8 * scale, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // 2. Wide Soft Harmonic Golden-Violet Ribbon connecting Void Monolith <-> Altar Sanctuary
+  if (!lowPerf) {
+    const arcGrad = ctx.createLinearGradient(startX, startY, endX, endY);
+    arcGrad.addColorStop(0, `rgba(168, 85, 247, ${(0.58 * intensity).toFixed(3)})`);
+    arcGrad.addColorStop(0.5, `rgba(192, 132, 252, ${(0.48 * intensity).toFixed(3)})`);
+    arcGrad.addColorStop(1, `rgba(251, 191, 36, ${(0.62 * intensity).toFixed(3)})`);
+    ctx.strokeStyle = arcGrad;
+    ctx.lineWidth = 5.4 * scale;
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = 0.55 + pulse * 0.2;
+    ctx.beginPath();
+    ctx.moveTo(startX, startY);
+    ctx.quadraticCurveTo(ctrlX, ctrlY, endX, endY);
+    ctx.stroke();
+  }
+
+  // 3. Braided Golden Consecration & Violet Void-Resonance Splines
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.6 * scale;
+  ctx.globalAlpha = (0.72 + pulse * 0.22) * intensity;
+  ctx.beginPath();
+  ctx.moveTo(startX, startY);
+  ctx.quadraticCurveTo(ctrlX, ctrlY - 2.6 * scale, endX, endY);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#c084fc';
+  ctx.lineWidth = 1.35 * scale;
+  ctx.globalAlpha = (0.68 + pulse * 0.22) * intensity;
+  ctx.beginPath();
+  ctx.moveTo(startX, startY);
+  ctx.quadraticCurveTo(ctrlX, ctrlY + 2.6 * scale, endX, endY);
+  ctx.stroke();
+
+  // 4. Traveling Harmonic Golden-Violet Conduit Motes along Bezier Arch
+  const moteCount = lowPerf ? 2 : 4;
+  for (let i = 0; i < moteCount; i++) {
+    const t = reducedMotion
+      ? (i + 0.5) / moteCount
+      : ((safeTime * 0.24 + phase * 0.15 + i / moteCount) % 1 + 1) % 1;
+    const inv = 1 - t;
+    const bx = inv * inv * startX + 2 * inv * t * ctrlX + t * t * endX;
+    const by = inv * inv * startY + 2 * inv * t * ctrlY + t * t * endY;
+
+    ctx.fillStyle = i % 2 === 0 ? '#fde047' : '#e879f9';
+    ctx.globalAlpha = clampW67(Math.sin(t * Math.PI) * 0.92 * intensity, 0.28, 0.95);
+    ctx.beginPath();
+    ctx.arc(bx, by, (i % 2 === 0 ? 2.1 : 1.8) * scale, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+/**
+ * Volumetric 2.5D Cross-DLC Synergy Aura Renderer:
+ * - Renders forged-gold Masterwork/Legendary armor shimmer & subtle emerald-cyan
+ *   Bionic/Gene kinetic glint on elite colonists.
+ * - Renders harmonic golden-violet Void-Relic Consecration arc connecting
+ *   Void Monolith <-> Altar Sanctuary when ward is active.
+ */
+export function drawCrossDlcSynergyAura25d(
+  ctx: CanvasRenderingContext2D,
+  input: Wave67CrossDlcSynergyAuraInput,
+  tileSize = TILE_SIZE,
+  time = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  if (!input) return;
+  const safeTile = Number.isFinite(tileSize) && tileSize > 0 ? tileSize : TILE_SIZE;
+  const scale = safeTile / TILE_SIZE;
+  const safeTime = reducedMotion ? 0 : finiteOr(time, 0);
+
+  if (input.voidRelicWard && input.voidRelicWard.active) {
+    drawVoidRelicConsecrationArc25d(
+      ctx,
+      input.voidRelicWard,
+      safeTile,
+      scale,
+      safeTime,
+      lowPerf,
+      reducedMotion
+    );
+  }
+
+  if (Array.isArray(input.eliteColonists)) {
+    for (let i = 0; i < input.eliteColonists.length; i++) {
+      const el = input.eliteColonists[i];
+      if (!el) continue;
+      drawSingleEliteSynergyAura25d(
+        ctx,
+        el.tileX * safeTile,
+        el.tileY * safeTile,
+        el.hasForgedGoldArmor,
+        el.isLegendary,
+        el.hasBionicGeneGlint,
+        scale,
+        safeTime,
+        el.phase,
+        lowPerf,
+        reducedMotion
+      );
+    }
+  }
+
+  if (input.eliteColonist) {
+    const el = input.eliteColonist;
+    drawSingleEliteSynergyAura25d(
+      ctx,
+      el.tileX * safeTile,
+      el.tileY * safeTile,
+      el.hasForgedGoldArmor,
+      el.isLegendary,
+      el.hasBionicGeneGlint,
+      scale,
+      safeTime,
+      el.phase,
+      lowPerf,
+      reducedMotion
+    );
+  }
+
+  if (Number.isFinite(input.px) && Number.isFinite(input.py)) {
+    drawSingleEliteSynergyAura25d(
+      ctx,
+      input.px as number,
+      input.py as number,
+      input.hasForgedGoldArmor ?? true,
+      Boolean(input.isLegendary),
+      input.hasBionicGeneGlint ?? true,
+      scale,
+      safeTime,
+      finiteOr(input.phaseOffset ?? 0, 0),
+      lowPerf,
+      reducedMotion
+    );
+  }
+}
+
+/**
+ * Pure deterministic HUD-safe placement solver for Wave 67 Sim Ambition & Debate Crests.
+ * Strictly zoom-gated (`zoom >= 0.7`) and strictly clamped via `computeSpeechBubbleHudSafeRect`
+ * so ZERO overlap occurs with `Lina`/`Bram`/`Dax`, `Plans`/`Watch`, top bar, right controls,
+ * minimap (when enabled), or bottom dock at `390x844` and `844x390`.
+ */
+export function computeWave67SimCrestPlacement(
+  rawScreenX: number,
+  rawScreenY: number,
+  opts: {
+    viewportW: number;
+    viewportH: number;
+    zoom?: number;
+    hasHostiles?: boolean;
+    showMinimap?: boolean;
+    crestRadius?: number;
+    occupied?: readonly SpeechBubbleRect[];
+    icon?: Wave67SimCrestIcon;
+  }
+): Wave67PlacedSimCrest | null {
+  const zoom = finiteOr(opts.zoom ?? 1, 1);
+  if (zoom < 0.7) return null;
+  if (!Number.isFinite(rawScreenX) || !Number.isFinite(rawScreenY)) return null;
+
+  const vw = Number.isFinite(opts.viewportW) && opts.viewportW > 0 ? opts.viewportW : 390;
+  const vh = Number.isFinite(opts.viewportH) && opts.viewportH > 0 ? opts.viewportH : 844;
+  // Suppress targets far outside the viewport so off-screen colonists never pile onto HUD edges
+  if (rawScreenX < -48 || rawScreenX > vw + 48 || rawScreenY < -48 || rawScreenY > vh + 48) {
+    return null;
+  }
+
+  const r = clampW67(finiteOr(opts.crestRadius ?? 8, 8), 5, 14);
+  const safeRect = computeSpeechBubbleHudSafeRect(vw, vh, Boolean(opts.hasHostiles));
+  if (safeRect.safeBottom - safeRect.safeTop < r * 2) return null;
+  if (safeRect.safeRight - safeRect.safeLeft < r * 2) return null;
+
+  const blockers: SpeechBubbleRect[] = Array.isArray(opts.occupied) ? [...opts.occupied] : [];
+  if (opts.showMinimap) {
+    const mm = getMinimapRect(vw, vh);
+    blockers.push({
+      left: mm.mx - 6,
+      right: mm.mx + mm.mw + 6,
+      top: mm.my - 6,
+      bottom: mm.my + mm.mh + 6,
+    });
+  }
+
+  const baseY = clampW67(rawScreenY, safeRect.safeTop + r, safeRect.safeBottom - r);
+  const baseInLeftRail =
+    safeRect.leftRailBottom > safeRect.leftRailTop &&
+    baseY + r > safeRect.leftRailTop &&
+    baseY - r < safeRect.leftRailBottom;
+  const baseEffectiveLeft = baseInLeftRail
+    ? Math.max(safeRect.safeLeft, safeRect.leftRailClearX)
+    : safeRect.safeLeft;
+  const baseX = clampW67(rawScreenX, baseEffectiveLeft + r, safeRect.safeRight - r);
+
+  const step = r * 2 + 3;
+  const nudgeOffsets: ReadonlyArray<readonly [number, number]> = [
+    [0, 0],
+    [1, 0],
+    [-1, 0],
+    [0, -1],
+    [0, 1],
+    [1, -1],
+    [-1, -1],
+    [1, 1],
+    [-1, 1],
+    [2, 0],
+    [-2, 0],
+    [0, -2],
+    [0, 2],
+    [2, -1],
+    [-2, -1],
+    [2, 1],
+    [-2, 1],
+    [0, -3],
+    [-3, 0],
+    [3, 0],
+    [0, 3],
+    [-3, -2],
+    [3, -2],
+    [0, -4],
+    [-4, 0],
+    [4, 0],
+    [0, 4],
+    [-4, -3],
+    [-5, 0],
+    [0, -5],
+    [5, 0],
+  ];
+
+  for (let i = 0; i < nudgeOffsets.length; i++) {
+    const [dx, dy] = nudgeOffsets[i];
+    const candY = clampW67(
+      baseY + dy * step,
+      safeRect.safeTop + r,
+      safeRect.safeBottom - r
+    );
+    const inLeftRailBand =
+      safeRect.leftRailBottom > safeRect.leftRailTop &&
+      candY + r > safeRect.leftRailTop &&
+      candY - r < safeRect.leftRailBottom;
+    const effectiveLeft = inLeftRailBand
+      ? Math.max(safeRect.safeLeft, safeRect.leftRailClearX)
+      : safeRect.safeLeft;
+    if (safeRect.safeRight - effectiveLeft < r * 2) continue;
+
+    const candX = clampW67(
+      baseX + dx * step,
+      effectiveLeft + r,
+      safeRect.safeRight - r
+    );
+    const left = candX - r;
+    const right = candX + r;
+    const top = candY - r;
+    const bottom = candY + r;
+
+    let collides = false;
+    for (let bi = 0; bi < blockers.length; bi++) {
+      const b = blockers[bi];
+      if (left - 1 < b.right && right + 1 > b.left && top - 1 < b.bottom && bottom + 1 > b.top) {
+        collides = true;
+        break;
+      }
+    }
+    if (collides) continue;
+
+    return {
+      cx: candX,
+      cy: candY,
+      radius: r,
+      left,
+      right,
+      top,
+      bottom,
+      clamped: Math.abs(candX - rawScreenX) > 0.01 || Math.abs(candY - rawScreenY) > 0.01,
+      icon: opts.icon ?? 'scroll',
+      reservedRect: { left: left - 1, right: right + 1, top: top - 1, bottom: bottom + 1 },
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Subtle Zoom-Gated (`zoom >= 0.7`) HUD-Clamped Sim Ambition & Debate Crest Renderer.
+ * Draws miniature crisp geometric icons (`anvil` | `compass` | `crown` | `star` | `scroll`)
+ * strictly clamped via `computeSpeechBubbleHudSafeRect` so ZERO overlap occurs with
+ * `Lina`/`Bram`/`Dax`, `Plans`/`Watch`, top bar, or bottom dock at `390x844` & `844x390`.
+ */
+export function drawSimAmbitionCrest25d(
+  ctx: CanvasRenderingContext2D,
+  crest: Wave67SimCrestDrawInput,
+  opts: Wave67SimCrestDrawOptions = {}
+): Wave67PlacedSimCrest | null {
+  if (!crest) return null;
+  const zoom = finiteOr(opts.zoom ?? 1, 1);
+  if (zoom < 0.7) return null;
+
+  const viewportW = finiteOr(opts.viewportW ?? ctx.canvas?.width ?? 390, 390);
+  const viewportH = finiteOr(opts.viewportH ?? ctx.canvas?.height ?? 844, 844);
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.timeSec ?? 0, 0);
+  const phase = finiteOr(crest.phase ?? 0, 0);
+  const inWorldSpace = Boolean(opts.inWorldSpace);
+
+  let rawScreenX = Number.NaN;
+  let rawScreenY = Number.NaN;
+  if (Number.isFinite(crest.screenX) && Number.isFinite(crest.screenY)) {
+    rawScreenX = crest.screenX as number;
+    rawScreenY = crest.screenY as number;
+  } else if (Number.isFinite(crest.tileX) && Number.isFinite(crest.tileY)) {
+    const wx = (crest.tileX as number) * TILE_SIZE;
+    const wy = (crest.tileY as number) * TILE_SIZE;
+    if (Number.isFinite(opts.camX) && Number.isFinite(opts.camY)) {
+      rawScreenX = viewportW * 0.5 + (wx - (opts.camX as number)) * zoom;
+      rawScreenY = viewportH * 0.5 + (wy - (opts.camY as number)) * zoom - 20 * zoom;
+    } else {
+      rawScreenX = wx;
+      rawScreenY = wy - 20 * zoom;
+    }
+  }
+  if (!Number.isFinite(rawScreenX) || !Number.isFinite(rawScreenY)) return null;
+
+  const placed = computeWave67SimCrestPlacement(rawScreenX, rawScreenY, {
+    viewportW,
+    viewportH,
+    zoom,
+    hasHostiles: opts.hasHostiles,
+    showMinimap: opts.showMinimap,
+    crestRadius: opts.crestRadius ?? 8,
+    occupied: opts.occupied,
+    icon: crest.crestIcon,
+  });
+  if (!placed) return null;
+
+  const r = placed.radius;
+  const icon = crest.crestIcon;
+  const isFulfilled = crest.stage === 'fulfilled';
+  const isDebate = Boolean(crest.isDebateSpeaker);
+  const stance = crest.debateStance ?? 'neutral';
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 2.8 + phase);
+
+  const rimColor = isDebate
+    ? stance === 'endorse'
+      ? '#10b981'
+      : stance === 'question'
+        ? '#f59e0b'
+        : stance === 'oppose'
+          ? '#f97316'
+          : '#fbbf24'
+    : icon === 'anvil'
+      ? '#fbbf24'
+      : icon === 'compass'
+        ? '#22d3ee'
+        : icon === 'crown'
+          ? '#fde047'
+          : icon === 'star'
+            ? '#c084fc'
+            : '#f59e0b';
+
+  ctx.save();
+  if (inWorldSpace && Number.isFinite(opts.camX) && Number.isFinite(opts.camY)) {
+    const drawWorldX = (opts.camX as number) + (placed.cx - viewportW * 0.5) / zoom;
+    const drawWorldY = (opts.camY as number) + (placed.cy - viewportH * 0.5) / zoom;
+    ctx.translate(drawWorldX, drawWorldY);
+    ctx.scale(1 / zoom, 1 / zoom);
+  } else {
+    ctx.translate(placed.cx, placed.cy);
+  }
+
+  // Subtle ambient halo when not lowPerf (kept within crest radius so HUD clamp never leaks!)
+  if (!lowPerf) {
+    const bgGrad = ctx.createRadialGradient(0, 0, 1, 0, 0, r);
+    bgGrad.addColorStop(0, '#1e293b');
+    bgGrad.addColorStop(1, '#0f172a');
+    ctx.fillStyle = bgGrad;
+  } else {
+    ctx.fillStyle = '#0f172a';
+  }
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = rimColor;
+  ctx.lineWidth = isFulfilled || isDebate ? 1.45 : 1.15;
+  ctx.stroke();
+
+  // Inner icon artwork (strictly inside [-r+2, +r-2])
+  if (icon === 'anvil') {
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.moveTo(-4.4, -1.6);
+    ctx.lineTo(3.8, -1.6);
+    ctx.lineTo(3.2, 0.3);
+    ctx.lineTo(1.6, 0.6);
+    ctx.lineTo(2.4, 3.4);
+    ctx.lineTo(-2.6, 3.4);
+    ctx.lineTo(-1.8, 0.6);
+    ctx.lineTo(-3.6, 0.0);
+    ctx.closePath();
+    ctx.fill();
+  } else if (icon === 'compass') {
+    ctx.strokeStyle = '#67e8f9';
+    ctx.lineWidth = 1.25;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, -3.8);
+    ctx.lineTo(-3.0, 3.4);
+    ctx.moveTo(0, -3.8);
+    ctx.lineTo(3.0, 3.4);
+    ctx.stroke();
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 0.95;
+    ctx.beginPath();
+    ctx.arc(0, -0.8, 2.7, Math.PI * 0.2, Math.PI * 0.8);
+    ctx.stroke();
+    ctx.fillStyle = '#bae6fd';
+    ctx.beginPath();
+    ctx.arc(0, -3.8, 1.15, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (icon === 'crown') {
+    ctx.fillStyle = '#fde047';
+    ctx.beginPath();
+    ctx.moveTo(-3.8, 2.6);
+    ctx.lineTo(-4.0, -2.0);
+    ctx.lineTo(-1.7, 0.2);
+    ctx.lineTo(0, -3.4);
+    ctx.lineTo(1.7, 0.2);
+    ctx.lineTo(4.0, -2.0);
+    ctx.lineTo(3.8, 2.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(-3.6, 2.4, 7.2, 1.1);
+  } else if (icon === 'star') {
+    ctx.fillStyle = '#e879f9';
+    ctx.beginPath();
+    ctx.moveTo(0, -4.4);
+    ctx.lineTo(1.3, -1.3);
+    ctx.lineTo(4.4, 0);
+    ctx.lineTo(1.3, 1.3);
+    ctx.lineTo(0, 4.4);
+    ctx.lineTo(-1.3, 1.3);
+    ctx.lineTo(-4.4, 0);
+    ctx.lineTo(-1.3, -1.3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#fef08a';
+    ctx.beginPath();
+    ctx.arc(0, 0, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // 'scroll' (Void Scholar or Active Sim Proposal Debate Speaker)
+    ctx.fillStyle = '#fefce8';
+    ctx.fillRect(-2.7, -3.1, 5.4, 6.2);
+    ctx.fillStyle = '#d97706';
+    ctx.fillRect(-3.6, -3.7, 7.2, 1.3);
+    ctx.fillRect(-3.6, 2.4, 7.2, 1.3);
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(-1.7, -1.0);
+    ctx.lineTo(1.7, -1.0);
+    ctx.moveTo(-1.7, 0.9);
+    ctx.lineTo(1.3, 0.9);
+    ctx.stroke();
+  }
+
+  // Fulfilled Ambition golden zenith pip (inside crest rim)
+  if (isFulfilled) {
+    ctx.fillStyle = '#fef08a';
+    ctx.globalAlpha = 0.78 + pulse * 0.22;
+    ctx.beginPath();
+    ctx.arc(r * 0.52, -r * 0.52, 1.55, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Active Debate Speaker pulsing stance pip (inside crest rim)
+  if (isDebate) {
+    ctx.fillStyle = rimColor;
+    ctx.globalAlpha = 0.75 + pulse * 0.25;
+    ctx.beginPath();
+    ctx.arc(-r * 0.52, -r * 0.52, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+  return placed;
+}
+
+/**
+ * Unified Wave 67 Track 4 live FX pass wired passively into `renderGame` at the end
+ * of the main 2.5D world draw pass.
+ * Parses visual state at most once per frame and exits immediately with strictly 0 canvas
+ * operations on Day-1 / empty worlds, off-screen frustums, or NaN cameras.
+ */
+export function drawLiveWave67SynergyBossFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false,
+  showMinimap = false
+): void {
+  const visual = extractWave67SynergyBossVisualState(state);
+  if (!visual) return;
+
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+
+  // 1. Void-Relic Consecration Arc (culled by segment bounding box)
+  let visibleWard: Wave67VoidRelicWardOverlay | null = null;
+  if (visual.voidRelicWard && visual.voidRelicWard.active) {
+    const w = visual.voidRelicWard;
+    const minWX = Math.min(w.monolithTileX, w.altarTileX);
+    const maxWX = Math.max(w.monolithTileX, w.altarTileX);
+    const minWY = Math.min(w.monolithTileY, w.altarTileY);
+    const maxWY = Math.max(w.monolithTileY, w.altarTileY);
+    const arcMargin = 3.0;
+    if (
+      maxWX >= view.minX - arcMargin &&
+      minWX <= view.maxX + arcMargin &&
+      maxWY >= view.minY - arcMargin &&
+      minWY <= view.maxY + arcMargin
+    ) {
+      visibleWard = w;
+    }
+  }
+
+  // 2. Elite Masterwork/Legendary & Bionic/Gene Synergy Colonists (camera-culled)
+  const visibleElites: Wave67EliteSynergyColonistOverlay[] = [];
+  const eliteMargin = 2.0;
+  for (let i = 0; i < visual.eliteColonists.length; i++) {
+    const el = visual.eliteColonists[i];
+    if (
+      el.tileX >= view.minX - eliteMargin &&
+      el.tileX <= view.maxX + eliteMargin &&
+      el.tileY >= view.minY - eliteMargin &&
+      el.tileY <= view.maxY + eliteMargin
+    ) {
+      visibleElites.push(el);
+    }
+  }
+
+  if (visibleWard || visibleElites.length > 0) {
+    drawCrossDlcSynergyAura25d(
+      ctx,
+      { eliteColonists: visibleElites, voidRelicWard: visibleWard },
+      TILE_SIZE,
+      safeTime,
+      lowPerf,
+      reducedMotion
+    );
+  }
+
+  // 3. Active Volumetric 2.5D Mechanoid Bosses (camera-culled)
+  const bossMargin = 3.5;
+  for (let i = 0; i < visual.bosses.length; i++) {
+    const boss = visual.bosses[i];
+    if (
+      boss.tileX < view.minX - bossMargin ||
+      boss.tileX > view.maxX + bossMargin ||
+      boss.tileY < view.minY - bossMargin ||
+      boss.tileY > view.maxY + bossMargin
+    ) {
+      continue;
+    }
+    drawMechanoidBoss25d(ctx, boss, TILE_SIZE, safeTime, lowPerf, reducedMotion);
+  }
+
+  // 4. Zoom-Gated (`zoom >= 0.7`) HUD-Clamped Sim Ambition & Debate Crests
+  if (visual.simCrests.length > 0 && view.zoom >= 0.7) {
+    const camBounds = cam as Wave50CameraCullBounds | null | undefined;
+    const viewportW = Math.max(
+      64,
+      finiteOr(
+        Number(camBounds?.width ?? ctx.canvas?.width ?? Math.round(view.viewW * view.zoom)),
+        Math.round(view.viewW * view.zoom)
+      )
+    );
+    const viewportH = Math.max(
+      64,
+      finiteOr(
+        Number(camBounds?.height ?? ctx.canvas?.height ?? Math.round(view.viewH * view.zoom)),
+        Math.round(view.viewH * view.zoom)
+      )
+    );
+    const hasHostiles =
+      visual.bosses.length > 0 ||
+      (Array.isArray(state.pawns) &&
+        state.pawns.some(
+          (p) => (p.faction === 'raider' || p.faction === 'animal') && !p.dead && !p.downed && isAtCamp(p)
+        ));
+
+    const occupied: SpeechBubbleRect[] = [];
+    const crestMargin = 1.6;
+    for (let i = 0; i < visual.simCrests.length; i++) {
+      const crest = visual.simCrests[i];
+      if (
+        crest.tileX < view.minX - crestMargin ||
+        crest.tileX > view.maxX + crestMargin ||
+        crest.tileY < view.minY - crestMargin ||
+        crest.tileY > view.maxY + crestMargin
+      ) {
+        continue;
+      }
+      const placed = drawSimAmbitionCrest25d(ctx, crest, {
+        viewportW,
+        viewportH,
+        zoom: view.zoom,
+        camX: view.camX,
+        camY: view.camY,
+        hasHostiles,
+        inWorldSpace: true,
+        showMinimap,
+        occupied,
+        crestRadius: 8,
+        timeSec: safeTime,
+        lowPerf,
+        reducedMotion,
+      });
+      if (placed) {
+        occupied.push(placed.reservedRect);
+      }
+    }
+  }
+}

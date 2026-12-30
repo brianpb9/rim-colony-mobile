@@ -341,6 +341,10 @@ import { runWave66LiveBiotechIdeoBridgeTests } from './wave66LiveBiotechIdeoBrid
 import { runWave66UiBiotechIdeoTests } from './wave66UiBiotechIdeo.test';
 import { runWave66AutoLlmBiotechIdeoTests } from './wave66AutoLlmBiotechIdeo.test';
 import { runWave66RendererBiotechIdeoFxTests } from './wave66RendererBiotechIdeoFx.test';
+import { runWave67CrossDlcSynergyCoreTests } from './wave67CrossDlcSynergyCore.test';
+import { runWave67LiveQualityCombatEngineTests } from './wave67LiveQualityCombatEngine.test';
+import { runWave67FreeThinkingSimMindsCoreTests } from './wave67FreeThinkingSimMindsCore.test';
+import { runWave67RendererSynergyBossFxTests } from './wave67RendererSynergyBossFx.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6270,6 +6274,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 389 (Wave 66 Mobile Biotech Xenogenetics & Combat Mechanitor Deck in ResearchTradeModal & Deep Ideology Precepts / Rituals / Relics Deck in CivicDynastyTab — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave66UiBiotechIdeoTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 390 (Wave 66 Autopilot Biotech Wastepack Atomizer / Gene Extraction / Combat Mechs & Ideology Altar Rituals / Relic Hunts + Leader LLM Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave66AutoLlmBiotechIdeoTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 391 (Wave 66 2.5D Volumetric Xenogerm DNA Helix, 4 Combat Mechs, Wastepacks/Pollution & Ideology Altar Sanctuary / Sacred Relic Halos / Moral Guide Lantern in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave66RendererBiotechIdeoFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 392 (Wave 67 RimWorld Cross-DLC Synergy & Endgame Mechanoid Boss Chains Core — Quality x Power Armor, Court x Royalty x Relics, Diabolus/Warqueen/Apocriton Bosses & Void Psychic Resonance — 0 Enemy Nerfs & <2.5KB Save)',fn:async()=>{const r=await runWave67CrossDlcSynergyCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 393 (Wave 67 Live 7-Tier Quality, Bionic Organs, Biotech Combat Genes & Imperial Royalty Composure in engine.ts — Day 1-7 Bit-Exact, <=1.65x Cap, 0 Enemy Nerfs & 30Hz===60Hz)',fn:async()=>{const r=await runWave67LiveQualityCombatEngineTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 394 (Wave 67 Free-Thinking Individual Sim Minds Core — 8 Life Ambitions & Career Arcs, 4 Organic Civic Factions, Autonomous Cost-Honest Sim Proposals, Multi-Sim Debates & Hands-Free Leader Resolution — <2.5KB Save)',fn:async()=>{const r=await runWave67FreeThinkingSimMindsCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 395 (Wave 67 2.5D Volumetric Diabolus/Warqueen/Apocriton Mechanoid Bosses, Cross-DLC Elite/Void-Relic Auras & HUD-Clamped Sim Ambition Debate Crests in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave67RendererSynergyBossFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

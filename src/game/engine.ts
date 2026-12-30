@@ -7147,6 +7147,905 @@ export function spottingBonus(s:GameState, shooter:Pawn, target:Pawn) {
   return (bond==='friend'||bond==='lover'||bond==='spouse') ? .13 : .085;
 }
 
+// ── WAVE 67 LIVE QUALITY, BIONICS, BIOTECH GENES & ROYALTY COMBAT SYNERGY ──
+
+export type LiveCombatQualityTier =
+  | 'awful'
+  | 'poor'
+  | 'normal'
+  | 'good'
+  | 'excellent'
+  | 'masterwork'
+  | 'legendary';
+
+export type LiveRoyaltyTitleRank =
+  | 'none'
+  | 'yeoman'
+  | 'acolyte'
+  | 'knight'
+  | 'praetor'
+  | 'baron'
+  | 'count';
+
+export interface ColonistLiveCombatSynergyBreakdown {
+  readonly pawnId: string;
+  readonly qualityWeaponTier: LiveCombatQualityTier | null;
+  readonly weaponDamageMult: number;
+  readonly qualityArmorTier: LiveCombatQualityTier | null;
+  readonly armorMitigationBonus: number;
+  readonly bionicDamageMult: number;
+  readonly bionicMoveMult: number;
+  readonly bionicBleedResist: number;
+  readonly bionicAccuracyBonus: number;
+  readonly geneIncomingDamageMult: number;
+  readonly geneMeleeDamageMult: number;
+  readonly genePainThresholdDelta: number;
+  readonly royaltyTitle: LiveRoyaltyTitleRank;
+  readonly royaltyComposureBonus: number;
+  readonly combinedRangedDamageMult: number;
+  readonly combinedMeleeDamageMult: number;
+  readonly hasActiveSynergy: boolean;
+  readonly summaryLabels: readonly string[];
+}
+
+type W67LivingExpansionState = GameState & {
+  livingExpansion?: {
+    rimworldMedQual?: unknown;
+    biotechXeno?: unknown;
+    royaltyPsycasts?: unknown;
+    [key: string]: unknown;
+  };
+};
+
+type W67CanonicalBionic =
+  | 'bionic_eye'
+  | 'bionic_arm'
+  | 'bionic_heart'
+  | 'archotech_spine'
+  | 'bionic_spine'
+  | 'bionic_leg'
+  | 'archotech_neural_core';
+
+type W67CombatGene = 'robust' | 'strong_melee' | 'delicate' | 'wimp';
+
+const W67_QUALITY_TIERS: readonly LiveCombatQualityTier[] = [
+  'awful',
+  'poor',
+  'normal',
+  'good',
+  'excellent',
+  'masterwork',
+  'legendary',
+] as const;
+
+const W67_QUALITY_TIER_RANK: Readonly<Record<LiveCombatQualityTier, number>> = Object.freeze({
+  awful: 0,
+  poor: 1,
+  normal: 2,
+  good: 3,
+  excellent: 4,
+  masterwork: 5,
+  legendary: 6,
+});
+
+const W67_QUALITY_LABELS: Readonly<Record<LiveCombatQualityTier, string>> = Object.freeze({
+  awful: 'Awful',
+  poor: 'Poor',
+  normal: 'Normal',
+  good: 'Good',
+  excellent: 'Excellent',
+  masterwork: 'Masterwork',
+  legendary: 'Legendary',
+});
+
+const W67_WEAPON_DAMAGE_MULT: Readonly<Record<LiveCombatQualityTier, number>> = Object.freeze({
+  awful: 0.85,
+  poor: 0.92,
+  normal: 1.0,
+  good: 1.08,
+  excellent: 1.15,
+  masterwork: 1.22,
+  legendary: 1.35,
+});
+
+const W67_ARMOR_MITIGATION_BONUS: Readonly<Record<LiveCombatQualityTier, number>> = Object.freeze({
+  awful: -0.04,
+  poor: -0.02,
+  normal: 0,
+  good: 0.04,
+  excellent: 0.07,
+  masterwork: 0.1,
+  legendary: 0.14,
+});
+
+const W67_BIONIC_INDEX_ORDER: readonly W67CanonicalBionic[] = [
+  'bionic_heart',
+  'bionic_spine',
+  'bionic_eye',
+  'bionic_arm',
+  'bionic_leg',
+  'archotech_neural_core',
+  'archotech_spine',
+] as const;
+
+const W67_ROYALTY_RANK_ORDER: readonly LiveRoyaltyTitleRank[] = [
+  'none',
+  'yeoman',
+  'acolyte',
+  'knight',
+  'praetor',
+  'baron',
+  'count',
+] as const;
+
+const W67_ROYALTY_COMPOSURE_BONUS: Readonly<Record<LiveRoyaltyTitleRank, number>> = Object.freeze({
+  none: 0,
+  yeoman: 0.015,
+  acolyte: 0.025,
+  knight: 0.04,
+  praetor: 0.055,
+  baron: 0.068,
+  count: 0.08,
+});
+
+const W67_ROYALTY_LABELS: Readonly<Record<LiveRoyaltyTitleRank, string>> = Object.freeze({
+  none: 'Commoner',
+  yeoman: 'Yeoman',
+  acolyte: 'Acolyte',
+  knight: 'Knight',
+  praetor: 'Praetor',
+  baron: 'Baron',
+  count: 'Count',
+});
+
+const W67_MAX_OUTGOING_DAMAGE_MULT = 1.65;
+const W67_MIN_OUTGOING_DAMAGE_MULT = 0.65;
+const W67_MAX_BIONIC_DAMAGE_MULT = 1.25;
+const W67_MAX_BIONIC_MOVE_MULT = 1.28;
+const W67_MAX_BIONIC_BLEED_RESIST = 0.35;
+const W67_MAX_BIONIC_ACCURACY_BONUS = 0.14;
+const W67_MIN_DEFENSIVE_FACTOR = 0.65;
+const W67_MAX_DEFENSIVE_FACTOR = 1.35;
+const W67_LETHAL_DAMAGE_FLOOR_RATIO = 0.25;
+const W67_EMPTY_SUMMARY_LABELS: readonly string[] = Object.freeze([]);
+
+function round4W67(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+function makeIdentityLiveCombatSynergy(pawnId: string): ColonistLiveCombatSynergyBreakdown {
+  return Object.freeze({
+    pawnId,
+    qualityWeaponTier: null,
+    weaponDamageMult: 1,
+    qualityArmorTier: null,
+    armorMitigationBonus: 0,
+    bionicDamageMult: 1,
+    bionicMoveMult: 1,
+    bionicBleedResist: 0,
+    bionicAccuracyBonus: 0,
+    geneIncomingDamageMult: 1,
+    geneMeleeDamageMult: 1,
+    genePainThresholdDelta: 0,
+    royaltyTitle: 'none' as LiveRoyaltyTitleRank,
+    royaltyComposureBonus: 0,
+    combinedRangedDamageMult: 1,
+    combinedMeleeDamageMult: 1,
+    hasActiveSynergy: false,
+    summaryLabels: W67_EMPTY_SUMMARY_LABELS,
+  });
+}
+
+function unwrapW67LivingPayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    let obj: Record<string, unknown> | null = null;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed.startsWith('{')) return null;
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+      obj = raw as Record<string, unknown>;
+    }
+    if (!obj) return null;
+    if ('p' in obj && obj.p !== undefined) {
+      if (typeof obj.p === 'string') {
+        const innerTrim = obj.p.trim();
+        if (!innerTrim.startsWith('{')) return null;
+        const inner = JSON.parse(innerTrim) as unknown;
+        return inner && typeof inner === 'object' && !Array.isArray(inner)
+          ? (inner as Record<string, unknown>)
+          : null;
+      }
+      if (obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+        return obj.p as Record<string, unknown>;
+      }
+      return null;
+    }
+    return obj;
+  } catch {
+    return null;
+  }
+}
+
+function parseW67QualityTier(raw: unknown): LiveCombatQualityTier | null {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw < W67_QUALITY_TIERS.length) {
+    return W67_QUALITY_TIERS[raw];
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (const tier of W67_QUALITY_TIERS) {
+      if (tier === clean) return tier;
+    }
+  }
+  return null;
+}
+
+function parseW67CraftCategory(raw: unknown): 'weapon' | 'armor' | null {
+  if (raw === 0) return 'weapon';
+  if (raw === 1) return 'armor';
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'weapon') return 'weapon';
+    if (clean === 'armor') return 'armor';
+  }
+  return null;
+}
+
+function normalizeW67BionicId(raw: unknown): W67CanonicalBionic | null {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw < W67_BIONIC_INDEX_ORDER.length) {
+    return W67_BIONIC_INDEX_ORDER[raw];
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'bionic_eye' || clean === 'bionic_eyes') return 'bionic_eye';
+    if (clean === 'bionic_arm') return 'bionic_arm';
+    if (clean === 'bionic_heart') return 'bionic_heart';
+    if (clean === 'archotech_spine') return 'archotech_spine';
+    if (clean === 'bionic_spine') return 'bionic_spine';
+    if (clean === 'bionic_leg') return 'bionic_leg';
+    if (clean === 'archotech_neural_core') return 'archotech_neural_core';
+  }
+  return null;
+}
+
+function parseW67RoyaltyRank(raw: unknown): LiveRoyaltyTitleRank {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw < W67_ROYALTY_RANK_ORDER.length) {
+    return W67_ROYALTY_RANK_ORDER[raw];
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (const rank of W67_ROYALTY_RANK_ORDER) {
+      if (rank === clean) return rank;
+    }
+  }
+  return 'none';
+}
+
+function extractW67BiotechGenesInto(raw: unknown, out: Set<W67CombatGene>): void {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const mask = Math.floor(raw);
+    if ((mask & (1 << 0)) !== 0) out.add('robust');
+    if ((mask & (1 << 11)) !== 0) out.add('delicate');
+    if ((mask & (1 << 12)) !== 0) out.add('strong_melee');
+    if ((mask & (1 << 13)) !== 0) out.add('wimp');
+    return;
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        const clean = item.trim().toLowerCase();
+        if (clean === 'robust') out.add('robust');
+        else if (clean === 'strong_melee' || clean === 'strong_melee_damage') out.add('strong_melee');
+        else if (clean === 'delicate') out.add('delicate');
+        else if (clean === 'wimp') out.add('wimp');
+      }
+    }
+    return;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'robust') out.add('robust');
+    else if (clean === 'strong_melee' || clean === 'strong_melee_damage') out.add('strong_melee');
+    else if (clean === 'delicate') out.add('delicate');
+    else if (clean === 'wimp') out.add('wimp');
+  }
+}
+
+function pickHigherW67Quality(
+  a: LiveCombatQualityTier | null,
+  b: LiveCombatQualityTier | null
+): LiveCombatQualityTier | null {
+  if (!a) return b;
+  if (!b) return a;
+  return W67_QUALITY_TIER_RANK[b] > W67_QUALITY_TIER_RANK[a] ? b : a;
+}
+
+function matchesW67LegacyTruncatedMedId(
+  state: GameState,
+  pawn: Pawn,
+  recordId: string,
+  recordName?: string
+): boolean {
+  if (recordId.length !== 20 || pawn.id.length <= 20 || !pawn.id.startsWith(recordId)) {
+    return false;
+  }
+  const samePrefixPeers = state.pawns.filter(
+    (p) => p.faction === 'colony' && !p.dead && p.id.startsWith(recordId)
+  );
+  if (samePrefixPeers.length <= 1) return true;
+  if (recordName && recordName.trim().length > 0) {
+    return pawn.name.trim().toLowerCase() === recordName.trim().toLowerCase();
+  }
+  return false;
+}
+
+function isColonistWearingAnyCombatArmor(state: GameState, pawn: Pawn): boolean {
+  if (pawn.hasArmor) return true;
+  if (pawn.helmet && HELMETS[pawn.helmet.kind] && pawn.helmet.condition > 0) return true;
+  if (pawn.worn && pawn.worn.condition > 0) return true;
+  if (pawn.workGear?.kind === 'vest' || pawn.workGear?.kind === 'mining') return true;
+  if (hasLiveArmoryData(state)) {
+    const lo = getPawnPowerArmorLoadout(state, pawn.id);
+    if (lo && lo.armor.length > 0) return true;
+  }
+  return false;
+}
+
+function readW67MedQualForColonist(
+  state: GameState,
+  pawn: Pawn,
+  rawMedQual: unknown
+): {
+  qualityWeaponTier: LiveCombatQualityTier | null;
+  qualityArmorTier: LiveCombatQualityTier | null;
+  bionics: Set<W67CanonicalBionic>;
+} {
+  const bionics = new Set<W67CanonicalBionic>();
+  const payload = unwrapW67LivingPayload(rawMedQual);
+  if (!payload) {
+    return { qualityWeaponTier: null, qualityArmorTier: null, bionics };
+  }
+
+  // 1. Read bionic organs (exact full 32-char ID match first; safe 20-char Wave 61 fallback only if needed)
+  let foundExactBionics = false;
+  const collectImplantList = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const item of list) {
+      const norm = normalizeW67BionicId(item);
+      if (norm) bionics.add(norm);
+    }
+  };
+
+  if (Array.isArray(payload.bi)) {
+    for (const row of payload.bi) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      const recId = typeof row[0] === 'string' ? row[0] : '';
+      if (recId === pawn.id) {
+        collectImplantList(row[2]);
+        foundExactBionics = true;
+      }
+    }
+    if (!foundExactBionics) {
+      for (const row of payload.bi) {
+        if (!Array.isArray(row) || row.length < 3) continue;
+        const recId = typeof row[0] === 'string' ? row[0] : '';
+        const recName = typeof row[1] === 'string' ? row[1] : undefined;
+        if (matchesW67LegacyTruncatedMedId(state, pawn, recId, recName)) {
+          collectImplantList(row[2]);
+          break;
+        }
+      }
+    }
+  }
+
+  const richBionicLists = [payload.bionicLoadouts, payload.bionics];
+  for (const list of richBionicLists) {
+    if (!Array.isArray(list)) continue;
+    let exactInList = false;
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const recId =
+        typeof rec.colonistId === 'string'
+          ? rec.colonistId
+          : typeof rec.pawnId === 'string'
+            ? rec.pawnId
+            : typeof rec.id === 'string'
+              ? rec.id
+              : '';
+      if (recId === pawn.id) {
+        collectImplantList(rec.implants);
+        exactInList = true;
+      }
+    }
+    if (!exactInList && !foundExactBionics) {
+      for (const entry of list) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const recId =
+          typeof rec.colonistId === 'string'
+            ? rec.colonistId
+            : typeof rec.pawnId === 'string'
+              ? rec.pawnId
+              : typeof rec.id === 'string'
+                ? rec.id
+                : '';
+        const recName = typeof rec.colonistName === 'string' ? rec.colonistName : undefined;
+        if (matchesW67LegacyTruncatedMedId(state, pawn, recId, recName)) {
+          collectImplantList(rec.implants);
+          break;
+        }
+      }
+    }
+  }
+
+  if (payload.colonistBionics && typeof payload.colonistBionics === 'object' && !Array.isArray(payload.colonistBionics)) {
+    const map = payload.colonistBionics as Record<string, unknown>;
+    if (pawn.id in map) {
+      collectImplantList(map[pawn.id]);
+    }
+  }
+
+  // 2. Read crafted weapon & armor 7-tier quality (per-colonist explicit takes priority over colony-wide pool)
+  let explicitWeapon: LiveCombatQualityTier | null = null;
+  let explicitArmor: LiveCombatQualityTier | null = null;
+  let colonyWeapon: LiveCombatQualityTier | null = null;
+  let colonyArmor: LiveCombatQualityTier | null = null;
+
+  const inspectGearObj = (gear: Record<string, unknown>) => {
+    const wTier = parseW67QualityTier(gear.weaponQuality ?? gear.weaponTier ?? gear.weapon);
+    if (wTier) explicitWeapon = pickHigherW67Quality(explicitWeapon, wTier);
+    if (gear.armorEquipped !== false && gear.equipped !== false) {
+      const aTier = parseW67QualityTier(gear.armorQuality ?? gear.armorTier ?? gear.armor);
+      if (aTier) explicitArmor = pickHigherW67Quality(explicitArmor, aTier);
+    }
+  };
+
+  for (const mapKey of ['colonistGear', 'equippedQuality', 'gearQuality', 'loadouts'] as const) {
+    const container = payload[mapKey];
+    if (!container) continue;
+    if (Array.isArray(container)) {
+      for (const entry of container) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const recId =
+          typeof rec.colonistId === 'string'
+            ? rec.colonistId
+            : typeof rec.pawnId === 'string'
+              ? rec.pawnId
+              : typeof rec.id === 'string'
+                ? rec.id
+                : '';
+        if (recId === pawn.id) {
+          inspectGearObj(rec);
+        }
+      }
+    } else if (typeof container === 'object') {
+      const map = container as Record<string, unknown>;
+      const own = map[pawn.id];
+      if (own && typeof own === 'object' && !Array.isArray(own)) {
+        inspectGearObj(own as Record<string, unknown>);
+      }
+    }
+  }
+
+  // Compact per-colonist gear tuples: eq: Array<[colonistId, weaponQualIdxOrName, armorQualIdxOrName]>
+  if (Array.isArray(payload.eq)) {
+    for (const row of payload.eq) {
+      if (!Array.isArray(row) || row.length < 2) continue;
+      const recId = typeof row[0] === 'string' ? row[0] : '';
+      if (recId !== pawn.id) continue;
+      const wTier = parseW67QualityTier(row[1]);
+      if (wTier) explicitWeapon = pickHigherW67Quality(explicitWeapon, wTier);
+      if (row.length >= 3) {
+        const aTier = parseW67QualityTier(row[2]);
+        if (aTier) explicitArmor = pickHigherW67Quality(explicitArmor, aTier);
+      }
+    }
+  }
+
+  // Crafted items list (rich or compact): craftedItems / items / it
+  for (const listKey of ['craftedItems', 'items', 'it'] as const) {
+    const list = payload[listKey];
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (Array.isArray(entry) && entry.length >= 2) {
+        const cat = parseW67CraftCategory(entry[0]);
+        const tier = parseW67QualityTier(entry[1]);
+        const ownerId = typeof entry[2] === 'string' && entry[2].length > 0 ? entry[2] : null;
+        if (!cat || !tier) continue;
+        if (ownerId) {
+          if (ownerId === pawn.id) {
+            if (cat === 'weapon') explicitWeapon = pickHigherW67Quality(explicitWeapon, tier);
+            else explicitArmor = pickHigherW67Quality(explicitArmor, tier);
+          }
+        } else {
+          if (cat === 'weapon') colonyWeapon = pickHigherW67Quality(colonyWeapon, tier);
+          else colonyArmor = pickHigherW67Quality(colonyArmor, tier);
+        }
+      } else if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>;
+        if (rec.equipped === false) continue;
+        const cat = parseW67CraftCategory(rec.itemCategory ?? rec.category ?? rec.kind);
+        const tier = parseW67QualityTier(rec.quality ?? rec.qualityTier ?? rec.tier);
+        const ownerRaw = rec.colonistId ?? rec.ownerId ?? rec.equippedBy ?? rec.holderId;
+        const ownerId = typeof ownerRaw === 'string' && ownerRaw.length > 0 ? ownerRaw : null;
+        if (!cat || !tier) continue;
+        if (ownerId) {
+          if (ownerId === pawn.id) {
+            if (cat === 'weapon') explicitWeapon = pickHigherW67Quality(explicitWeapon, tier);
+            else explicitArmor = pickHigherW67Quality(explicitArmor, tier);
+          }
+        } else {
+          if (cat === 'weapon') colonyWeapon = pickHigherW67Quality(colonyWeapon, tier);
+          else colonyArmor = pickHigherW67Quality(colonyArmor, tier);
+        }
+      }
+    }
+  }
+
+  // Canonical Wave 61/62 artworks compact (`aw`) & rich (`artWorks`)
+  if (Array.isArray(payload.aw)) {
+    for (const row of payload.aw) {
+      if (!Array.isArray(row) || row.length < 4) continue;
+      const cat = parseW67CraftCategory(row[2]);
+      const tier = parseW67QualityTier(row[3]);
+      if (!cat || !tier) continue;
+      const ownerId = typeof row[9] === 'string' && row[9].length > 0 ? row[9] : null;
+      if (ownerId) {
+        if (ownerId === pawn.id) {
+          if (cat === 'weapon') explicitWeapon = pickHigherW67Quality(explicitWeapon, tier);
+          else explicitArmor = pickHigherW67Quality(explicitArmor, tier);
+        }
+      } else {
+        if (cat === 'weapon') colonyWeapon = pickHigherW67Quality(colonyWeapon, tier);
+        else colonyArmor = pickHigherW67Quality(colonyArmor, tier);
+      }
+    }
+  }
+
+  if (Array.isArray(payload.artWorks)) {
+    for (const entry of payload.artWorks) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const cat = parseW67CraftCategory(rec.itemCategory ?? rec.category);
+      const tier = parseW67QualityTier(rec.quality);
+      if (!cat || !tier) continue;
+      const ownerRaw = rec.colonistId ?? rec.ownerId ?? rec.equippedBy;
+      const ownerId = typeof ownerRaw === 'string' && ownerRaw.length > 0 ? ownerRaw : null;
+      if (ownerId) {
+        if (ownerId === pawn.id) {
+          if (cat === 'weapon') explicitWeapon = pickHigherW67Quality(explicitWeapon, tier);
+          else explicitArmor = pickHigherW67Quality(explicitArmor, tier);
+        }
+      } else {
+        if (cat === 'weapon') colonyWeapon = pickHigherW67Quality(colonyWeapon, tier);
+        else colonyArmor = pickHigherW67Quality(colonyArmor, tier);
+      }
+    }
+  }
+
+  const qualityWeaponTier =
+    explicitWeapon ?? (pawn.weapon !== 'fists' ? colonyWeapon : null);
+  const qualityArmorTier =
+    explicitArmor ?? (isColonistWearingAnyCombatArmor(state, pawn) ? colonyArmor : null);
+
+  return { qualityWeaponTier, qualityArmorTier, bionics };
+}
+
+function readW67BiotechGenesForColonist(pawnId: string, rawBiotech: unknown): Set<W67CombatGene> {
+  const genes = new Set<W67CombatGene>();
+  const payload = unwrapW67LivingPayload(rawBiotech);
+  if (!payload) return genes;
+
+  // Compact `co` tuples: [id, name, xenotypeName, endogenesMaskOrArr, xenogenesMaskOrArr, ...]
+  if (Array.isArray(payload.co)) {
+    for (const row of payload.co) {
+      if (!Array.isArray(row) || row.length < 5) continue;
+      if (typeof row[0] !== 'string' || row[0] !== pawnId) continue;
+      if (row.length >= 9 && typeof row[8] === 'number' && Number.isFinite(row[8])) {
+        const flags = Math.floor(row[8]);
+        if ((flags & 1) === 0) continue;
+      }
+      extractW67BiotechGenesInto(row[3], genes);
+      extractW67BiotechGenesInto(row[4], genes);
+    }
+  }
+
+  // Rich `colonists` array
+  if (Array.isArray(payload.colonists)) {
+    for (const entry of payload.colonists) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const recId =
+        typeof rec.id === 'string'
+          ? rec.id
+          : typeof rec.colonistId === 'string'
+            ? rec.colonistId
+            : typeof rec.pawnId === 'string'
+              ? rec.pawnId
+              : '';
+      if (recId !== pawnId) continue;
+      if (rec.alive === false) continue;
+      extractW67BiotechGenesInto(rec.endogenes, genes);
+      extractW67BiotechGenesInto(rec.xenogenes, genes);
+      extractW67BiotechGenesInto(rec.genes, genes);
+    }
+  }
+
+  // Optional direct map `colonistGenes`
+  if (
+    payload.colonistGenes &&
+    typeof payload.colonistGenes === 'object' &&
+    !Array.isArray(payload.colonistGenes)
+  ) {
+    const map = payload.colonistGenes as Record<string, unknown>;
+    const own = map[pawnId];
+    if (own && typeof own === 'object' && !Array.isArray(own)) {
+      const rec = own as Record<string, unknown>;
+      extractW67BiotechGenesInto(rec.endogenes, genes);
+      extractW67BiotechGenesInto(rec.xenogenes, genes);
+      extractW67BiotechGenesInto(rec.genes, genes);
+    } else if (own !== undefined) {
+      extractW67BiotechGenesInto(own, genes);
+    }
+  }
+
+  return genes;
+}
+
+function readW67RoyaltyTitleForColonist(pawnId: string, rawRoyalty: unknown): LiveRoyaltyTitleRank {
+  const payload = unwrapW67LivingPayload(rawRoyalty);
+  if (!payload) return 'none';
+
+  let best: LiveRoyaltyTitleRank = 'none';
+  const promote = (candidate: LiveRoyaltyTitleRank) => {
+    if (W67_ROYALTY_RANK_ORDER.indexOf(candidate) > W67_ROYALTY_RANK_ORDER.indexOf(best)) {
+      best = candidate;
+    }
+  };
+
+  // Compact `nb` tuples: [id, name, rankIdxOrName, ...]
+  if (Array.isArray(payload.nb)) {
+    for (const row of payload.nb) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      if (typeof row[0] !== 'string' || row[0] !== pawnId) continue;
+      promote(parseW67RoyaltyRank(row[2]));
+    }
+  }
+
+  // Rich `colonists` or `nobles` arrays
+  for (const key of ['colonists', 'nobles'] as const) {
+    const list = payload[key];
+    if (!Array.isArray(list)) continue;
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Record<string, unknown>;
+      const recId =
+        typeof rec.id === 'string'
+          ? rec.id
+          : typeof rec.colonistId === 'string'
+            ? rec.colonistId
+            : typeof rec.pawnId === 'string'
+              ? rec.pawnId
+              : '';
+      if (recId !== pawnId) continue;
+      promote(parseW67RoyaltyRank(rec.title ?? rec.rank));
+    }
+  }
+
+  // Optional direct map `titles`
+  if (payload.titles && typeof payload.titles === 'object' && !Array.isArray(payload.titles)) {
+    const map = payload.titles as Record<string, unknown>;
+    if (pawnId in map) {
+      promote(parseW67RoyaltyRank(map[pawnId]));
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Pure read-only Cross-DLC live combat synergy breakdown for a colonist.
+ * Reads defensively from `state.livingExpansion` (`rimworldMedQual`, `biotechXeno`,
+ * `royaltyPsycasts`) across both rich and compact wire formats with zero mutation,
+ * zero bridge imports, zero non-deterministic RNG, full 32-char `uid('col')` support,
+ * and strict exact identity (`1.0` / `0`) when DLC records are absent or for non-colonists.
+ */
+export function getColonistLiveCombatSynergyBreakdown(
+  state: GameState,
+  pawnId: string
+): ColonistLiveCombatSynergyBreakdown {
+  if (!state || !pawnId) return makeIdentityLiveCombatSynergy(pawnId || '');
+  const le = (state as W67LivingExpansionState).livingExpansion;
+  if (!le || (!le.rimworldMedQual && !le.biotechXeno && !le.royaltyPsycasts)) {
+    return makeIdentityLiveCombatSynergy(pawnId);
+  }
+  const pawn = state.pawns.find((p) => p.id === pawnId);
+  if (!pawn || pawn.faction !== 'colony') {
+    return makeIdentityLiveCombatSynergy(pawnId);
+  }
+
+  const med = readW67MedQualForColonist(state, pawn, le.rimworldMedQual);
+  const genes = readW67BiotechGenesForColonist(pawn.id, le.biotechXeno);
+  const royaltyTitle = readW67RoyaltyTitleForColonist(pawn.id, le.royaltyPsycasts);
+
+  const summaryLabels: string[] = [];
+
+  // 1. 7-tier weapon quality
+  const qualityWeaponTier = med.qualityWeaponTier;
+  const weaponDamageMult = qualityWeaponTier ? W67_WEAPON_DAMAGE_MULT[qualityWeaponTier] : 1;
+  if (qualityWeaponTier && weaponDamageMult !== 1) {
+    const pct = Math.round((weaponDamageMult - 1) * 100);
+    summaryLabels.push(
+      `${W67_QUALITY_LABELS[qualityWeaponTier]} Weapon (${pct > 0 ? `+${pct}` : pct}% damage)`
+    );
+  }
+
+  // 2. 7-tier armor quality
+  const qualityArmorTier = med.qualityArmorTier;
+  const armorMitigationBonus = qualityArmorTier ? W67_ARMOR_MITIGATION_BONUS[qualityArmorTier] : 0;
+  if (qualityArmorTier && armorMitigationBonus !== 0) {
+    const pct = Math.round(armorMitigationBonus * 100);
+    summaryLabels.push(
+      `${W67_QUALITY_LABELS[qualityArmorTier]} Armor (${pct > 0 ? `+${pct}` : pct}% mitigation)`
+    );
+  }
+
+  // 3. Bionic organs (bounded)
+  let bionicDmgAdd = 0;
+  let bionicMoveAdd = 0;
+  let bionicBleedAdd = 0;
+  let bionicAccAdd = 0;
+  if (med.bionics.has('bionic_eye')) {
+    bionicDmgAdd += 0.07;
+    bionicAccAdd += 0.08;
+    summaryLabels.push('Bionic Eye (+7% damage, +8% aim)');
+  }
+  if (med.bionics.has('bionic_arm')) {
+    bionicDmgAdd += 0.1;
+    bionicAccAdd += 0.03;
+    summaryLabels.push('Bionic Arm (+10% damage)');
+  }
+  if (med.bionics.has('bionic_heart')) {
+    bionicMoveAdd += 0.08;
+    bionicBleedAdd += 0.18;
+    summaryLabels.push('Bionic Heart (-18% bleeding, +8% speed)');
+  }
+  if (med.bionics.has('archotech_spine')) {
+    bionicMoveAdd += 0.16;
+    bionicDmgAdd += 0.05;
+    bionicBleedAdd += 0.08;
+    summaryLabels.push('Archotech Spine (+16% speed, +5% damage)');
+  }
+  if (med.bionics.has('bionic_spine')) {
+    bionicMoveAdd += 0.1;
+    bionicDmgAdd += 0.03;
+    summaryLabels.push('Bionic Spine (+10% speed, +3% damage)');
+  }
+  if (med.bionics.has('bionic_leg')) {
+    bionicMoveAdd += 0.12;
+    summaryLabels.push('Bionic Leg (+12% speed)');
+  }
+  if (med.bionics.has('archotech_neural_core')) {
+    bionicDmgAdd += 0.06;
+    bionicAccAdd += 0.06;
+    bionicMoveAdd += 0.06;
+    bionicBleedAdd += 0.08;
+    summaryLabels.push('Archotech Neural Core (+6% damage, +6% speed)');
+  }
+
+  const bionicDamageMult =
+    bionicDmgAdd > 0 ? round4W67(Math.min(W67_MAX_BIONIC_DAMAGE_MULT, 1 + bionicDmgAdd)) : 1;
+  const bionicMoveMult =
+    bionicMoveAdd > 0 ? round4W67(Math.min(W67_MAX_BIONIC_MOVE_MULT, 1 + bionicMoveAdd)) : 1;
+  const bionicBleedResist =
+    bionicBleedAdd > 0 ? round4W67(Math.min(W67_MAX_BIONIC_BLEED_RESIST, bionicBleedAdd)) : 0;
+  const bionicAccuracyBonus =
+    bionicAccAdd > 0 ? round4W67(Math.min(W67_MAX_BIONIC_ACCURACY_BONUS, bionicAccAdd)) : 0;
+
+  // 4. Biotech combat xenogenes
+  let geneIncomingDelta = 0;
+  if (genes.has('robust')) {
+    geneIncomingDelta -= 0.15;
+    summaryLabels.push('Robust Gene (-15% incoming damage)');
+  }
+  if (genes.has('delicate')) {
+    geneIncomingDelta += 0.15;
+    summaryLabels.push('Delicate Gene (+15% incoming damage)');
+  }
+  const geneIncomingDamageMult = geneIncomingDelta !== 0 ? round4W67(1 + geneIncomingDelta) : 1;
+
+  const geneMeleeDamageMult = genes.has('strong_melee') ? 1.2 : 1;
+  if (geneMeleeDamageMult !== 1) {
+    summaryLabels.push('Strong Melee Gene (+20% melee damage)');
+  }
+
+  const genePainThresholdDelta = genes.has('wimp') ? -0.3 : 0;
+  if (genePainThresholdDelta !== 0) {
+    summaryLabels.push('Wimp Gene (low pain threshold)');
+  }
+
+  // 5. Imperial Royalty composure (+0..+8%)
+  const royaltyComposureBonus = W67_ROYALTY_COMPOSURE_BONUS[royaltyTitle] ?? 0;
+  if (royaltyComposureBonus > 0) {
+    const pct = Math.round(royaltyComposureBonus * 1000) / 10;
+    summaryLabels.push(`Imperial ${W67_ROYALTY_LABELS[royaltyTitle]} (+${pct}% composure)`);
+  }
+
+  const hasActiveSynergy =
+    weaponDamageMult !== 1 ||
+    armorMitigationBonus !== 0 ||
+    bionicDamageMult !== 1 ||
+    bionicMoveMult !== 1 ||
+    bionicBleedResist !== 0 ||
+    bionicAccuracyBonus !== 0 ||
+    geneIncomingDamageMult !== 1 ||
+    geneMeleeDamageMult !== 1 ||
+    genePainThresholdDelta !== 0 ||
+    royaltyComposureBonus !== 0;
+
+  if (!hasActiveSynergy) {
+    return Object.freeze({
+      pawnId: pawn.id,
+      qualityWeaponTier,
+      weaponDamageMult: 1,
+      qualityArmorTier,
+      armorMitigationBonus: 0,
+      bionicDamageMult: 1,
+      bionicMoveMult: 1,
+      bionicBleedResist: 0,
+      bionicAccuracyBonus: 0,
+      geneIncomingDamageMult: 1,
+      geneMeleeDamageMult: 1,
+      genePainThresholdDelta: 0,
+      royaltyTitle,
+      royaltyComposureBonus: 0,
+      combinedRangedDamageMult: 1,
+      combinedMeleeDamageMult: 1,
+      hasActiveSynergy: false,
+      summaryLabels: W67_EMPTY_SUMMARY_LABELS,
+    });
+  }
+
+  const rawRangedMult = weaponDamageMult * bionicDamageMult * (1 + royaltyComposureBonus);
+  const combinedRangedDamageMult = round4W67(
+    Math.min(W67_MAX_OUTGOING_DAMAGE_MULT, Math.max(W67_MIN_OUTGOING_DAMAGE_MULT, rawRangedMult))
+  );
+  const rawMeleeMult =
+    weaponDamageMult * bionicDamageMult * geneMeleeDamageMult * (1 + royaltyComposureBonus);
+  const combinedMeleeDamageMult = round4W67(
+    Math.min(W67_MAX_OUTGOING_DAMAGE_MULT, Math.max(W67_MIN_OUTGOING_DAMAGE_MULT, rawMeleeMult))
+  );
+
+  return Object.freeze({
+    pawnId: pawn.id,
+    qualityWeaponTier,
+    weaponDamageMult,
+    qualityArmorTier,
+    armorMitigationBonus,
+    bionicDamageMult,
+    bionicMoveMult,
+    bionicBleedResist,
+    bionicAccuracyBonus,
+    geneIncomingDamageMult,
+    geneMeleeDamageMult,
+    genePainThresholdDelta,
+    royaltyTitle,
+    royaltyComposureBonus,
+    combinedRangedDamageMult,
+    combinedMeleeDamageMult,
+    hasActiveSynergy: true,
+    summaryLabels: Object.freeze(summaryLabels),
+  });
+}
+
+// ── END WAVE 67 LIVE QUALITY, BIONICS, BIOTECH GENES & ROYALTY COMBAT SYNERGY ──
+
 /**
  * Pure unified RimWorld-style combat armor & headgear breakdown for any pawn.
  * Combines:
@@ -7262,19 +8161,26 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
 
   const impair = getPawnImpairment(attacker);
   const attackerArmor = computePawnCombatArmor(state, attacker);
+  const attackerSynergy =
+    attacker.faction === 'colony' ? getColonistLiveCombatSynergyBreakdown(state, attacker.id) : null;
 
   if (w.melee) {
     const skillBonus =
       (attacker.skills.melee - 5) * 0.025 +
       fitBonus(state, attacker) +
-      attackerArmor.combatAccuracyBonus * 0.5;
+      attackerArmor.combatAccuracyBonus * 0.5 +
+      (attackerSynergy?.hasActiveSynergy ? attackerSynergy.bionicAccuracyBonus * 0.5 : 0);
     const hitChance = Math.min(0.95, Math.max(0.35, (w.accuracy + skillBonus) * impair.accuracyMult));
+    const meleeDmg =
+      attackerSynergy?.hasActiveSynergy && attackerSynergy.combinedMeleeDamageMult !== 1
+        ? Math.max(1, Math.round(w.damage * attackerSynergy.combinedMeleeDamageMult))
+        : w.damage;
     sound.play('hit');
     if (simulationRandom() <= hitChance) {
       applyDamageToPawn(
         state,
         target,
-        w.damage,
+        meleeDmg,
         attacker.weapon === 'knife',
         attacker.weapon === 'knife' ? 'Blade laceration' : 'Blunt trauma',
         attacker.id
@@ -7293,7 +8199,8 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
   const skillBonus =
     (attacker.skills.shooting - 5) * 0.025 +
     fitBonus(state, attacker) +
-    attackerArmor.combatAccuracyBonus;
+    attackerArmor.combatAccuracyBonus +
+    (attackerSynergy?.hasActiveSynergy ? attackerSynergy.bionicAccuracyBonus : 0);
   const assist=spottingBonus(state,attacker,target);
   const base=w.accuracy + skillBonus - cover * 0.55 - dist * 0.015;
   const chance=(bonus:number)=>Math.min(0.94,Math.max(0.18,(base+bonus)*impair.accuracyMult));
@@ -7307,7 +8214,11 @@ function fireWeapon(state: GameState, attacker: Pawn, target: Pawn) {
     target.fireCall={from:attacker.id,time:state.gameTime,x:target.x,y:target.y};
   }
   const isCrit = willHit && attacker.skills.shooting >= 8 && simulationRandom() < 0.18;
-  const finalDmg = willHit ? (isCrit ? Math.round(w.damage * 1.6) : w.damage) : 0;
+  const rangedBaseDmg =
+    attackerSynergy?.hasActiveSynergy && attackerSynergy.combinedRangedDamageMult !== 1
+      ? Math.max(1, Math.round(w.damage * attackerSynergy.combinedRangedDamageMult))
+      : w.damage;
+  const finalDmg = willHit ? (isCrit ? Math.round(rangedBaseDmg * 1.6) : rangedBaseDmg) : 0;
   if (isCrit) {
     addFloatingText(state, attacker.x, attacker.y - 0.65, 'CRIT!', '#facc15');
     maybeLevelSkill(state, attacker, 'shooting', 0.35);
@@ -7547,6 +8458,37 @@ export function applyDamageToPawn(
       damage = effectiveRaw >= 2 ? Math.max(2, reduced) : Math.max(1, reduced);
     }
   }
+  const targetSynergy =
+    target.faction === 'colony' && !isBloodLoss
+      ? getColonistLiveCombatSynergyBreakdown(state, target.id)
+      : null;
+  if (targetSynergy && targetSynergy.hasActiveSynergy && damage > 0) {
+    const dmgType = wave34Hit
+      ? wave34Hit.finalDamageType
+      : inferWave34DamageProfile(state, injuryLabel, sourceId, options).damageType;
+    const qualityMitigation = dmgType !== 'emp' ? targetSynergy.armorMitigationBonus : 0;
+    const composureMitigation = targetSynergy.royaltyComposureBonus;
+    const rawDefFactor =
+      (1 - qualityMitigation) *
+      (1 - composureMitigation) *
+      targetSynergy.geneIncomingDamageMult;
+    const clampedDefFactor = Math.min(
+      W67_MAX_DEFENSIVE_FACTOR,
+      Math.max(W67_MIN_DEFENSIVE_FACTOR, rawDefFactor)
+    );
+    if (clampedDefFactor !== 1) {
+      const adjusted = Math.round(damage * clampedDefFactor);
+      if (wave34Hit) {
+        damage = Math.max(1, adjusted);
+      } else {
+        const lethalFloor =
+          effectiveRaw >= 2
+            ? Math.max(2, Math.round(effectiveRaw * W67_LETHAL_DAMAGE_FLOOR_RATIO))
+            : 1;
+        damage = clampedDefFactor < 1 ? Math.max(lethalFloor, adjusted) : Math.max(1, adjusted);
+      }
+    }
+  }
   if (!isBloodLoss && rawDamage > 0 && !wave34Hit) {
     const hitWear = Math.min(5, Math.max(2, Math.round(rawDamage / 8)));
     if (target.worn && target.worn.condition > 0) {
@@ -7596,9 +8538,13 @@ export function applyDamageToPawn(
   ) {
     const helmetBleedFactor = armor ? 1 - (armor.headshotMitigationPct / 100) * 0.45 : 1;
     const armorBleedFactor = armor ? 1 - (armor.totalArmorPct / 100) * 0.35 : 1;
+    const bionicBleedFactor =
+      targetSynergy && targetSynergy.bionicBleedResist > 0
+        ? Math.max(1 - W67_MAX_BIONIC_BLEED_RESIST, 1 - targetSynergy.bionicBleedResist)
+        : 1;
     const bleedAdd = Math.max(
       0.06,
-      Math.round(0.32 * helmetBleedFactor * armorBleedFactor * 100) / 100
+      Math.round(0.32 * helmetBleedFactor * armorBleedFactor * bionicBleedFactor * 100) / 100
     );
     target.bleeding = Math.min(2.2, target.bleeding + bleedAdd);
   }
@@ -7617,10 +8563,22 @@ export function applyDamageToPawn(
     addThought(target, 'pain', 'In pain', -10, 90, state.gameTime);
   }
 
-  if (target.hp <= 0) {
+  const painShockDownHp =
+    target.faction === 'colony' &&
+    !target.downed &&
+    !isBloodLoss &&
+    targetSynergy &&
+    targetSynergy.genePainThresholdDelta < 0
+      ? Math.round(target.maxHp * Math.min(0.35, -targetSynergy.genePainThresholdDelta))
+      : 0;
+
+  if (target.hp <= 0 || (painShockDownHp > 0 && target.hp <= painShockDownHp)) {
     const wasDowned = target.downed;
     if (target.faction === 'colony' && !target.downed && target.hp > -30) {
-      target.hp = 14;
+      const downedByPainShock = target.hp > 0 && painShockDownHp > 0;
+      if (!downedByPainShock) {
+        target.hp = 14;
+      }
       target.interruptedBuild = target.job.type === 'build'
         ? {type:'build', targetX:target.job.targetX, targetY:target.job.targetY} : undefined;
       target.downed = true;
@@ -7639,6 +8597,9 @@ export function applyDamageToPawn(
       assignPawnMandatoryBedRest(state, target, bedRestDays, 'Combat trauma (downed)');
       sound.play('downed');
       haptic(40, state);
+      if (downedByPainShock) {
+        addFloatingText(state, target.x, target.y - 0.75, 'Pain Shock!', '#fbbf24');
+      }
       addAlert(
         state,
         `${target.name} is Downed!`,
@@ -8691,9 +9652,20 @@ export function movePawnAlongPath(state: GameState, pawn: Pawn, dt: number): boo
   const rallyMult =
     pawn.faction === 'colony' && state.rallyUntil && state.rallyUntil > state.gameTime ? 1.25 : 1;
   const impair = getPawnImpairment(pawn);
+  const liveBionicMove =
+    pawn.faction === 'colony' &&
+    Boolean((state as W67LivingExpansionState).livingExpansion?.rimworldMedQual)
+      ? getColonistLiveCombatSynergyBreakdown(state, pawn.id).bionicMoveMult
+      : 1;
+  const bionicSpeedFactor =
+    liveBionicMove !== 1
+      ? Math.min(1.55, (pawn.hasBionic ? 1.3 : 1) * liveBionicMove)
+      : pawn.hasBionic
+        ? 1.3
+        : 1;
   const traitMult =
     (pawn.trait === 'Fast Walker' ? 1.22 : 1) *
-    (pawn.hasBionic ? 1.3 : 1) *
+    bionicSpeedFactor *
     rallyMult *
     shortcutMult *
     impair.moveMult;
