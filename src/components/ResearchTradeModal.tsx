@@ -211,6 +211,52 @@ import {
   type MaterialCost,
   type SalvageCost,
 } from '../game/systems/alienTechAscension';
+import {
+  ATOMIZER_POWER_W,
+  ATOMIZER_WORK_PER_PACK,
+  BANDWIDTH_PER_BAND_NODE,
+  BIOTECH_GENE_CATALOG,
+  BIOTECH_GENE_IDS,
+  COMBAT_MECH_CATALOG,
+  COMBAT_MECH_STATUS_LABELS,
+  COMBAT_MECH_TYPE_IDS,
+  GENE_ASSEMBLER_BASE_COMPLEXITY,
+  GENE_ASSEMBLER_POWER_W,
+  GENE_EXTRACTOR_POWER_W,
+  GENES_REGROWING_DAYS,
+  IMPLANTATION_MEDICINE_COST,
+  MAX_COMBAT_MECHS,
+  MAX_GENEPACKS,
+  MAX_XENOGERMS,
+  MIN_METABOLIC_EFFICIENCY,
+  SUBCORE_TIER_CATALOG,
+  XENOGERM_BASE_STEEL_COST,
+  XENOGERM_BASE_WORK,
+  XENOGERM_COMA_DAYS,
+  XENOGERM_STEEL_PER_COMPLEXITY,
+  XENOGERM_WORK_PER_COMPLEXITY,
+  assembleXenogerm,
+  atomizeWastepacks,
+  computeMechanitorBandwidth,
+  computeMetabolicHungerRate,
+  computePollutionEffects,
+  createBiotechXenogeneticsState,
+  deserializeBiotechXenogeneticsFromSave,
+  evaluateColonistGeneModifiers,
+  evaluateGeneSetProfile,
+  extractColonistGene,
+  gestateCombatMech,
+  implantXenogerm,
+  registerBiotechColonist,
+  sanitizePlainEnglishLabel as sanitizeWave66BiotechLabel,
+  serializeBiotechXenogeneticsForSave,
+  type BiotechGeneId,
+  type ColonistBiotechProfile,
+  type CombatMechStatus,
+  type CombatMechTypeId,
+  type RimworldBiotechXenogeneticsState,
+  type SubcoreTierId,
+} from '../game/systems/rimworldBiotechXenogenetics';
 import { FrontierSculpture, GameState, StructureType, TechId, WeaponType } from '../game/types';
 import {
   bluntTrade,
@@ -2710,6 +2756,10 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
     ok: boolean;
     text: string;
   } | null>(null);
+  const [biotechXenoFeedback, setBiotechXenoFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     setTab(initialTab);
@@ -2726,6 +2776,7 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
   const wave37Vm = buildWave37OrbitalPodsViewModel(state);
   const wave47AlienVm = buildWave47AlienLabViewModel(state);
   const wave54TechClarityVm = buildWave54TechChainClarityViewModel(state);
+  const wave66BiotechVm = buildWave66BiotechXenoViewModel(state);
 
   const livingColonists = residents(state);
 
@@ -3290,6 +3341,42 @@ export const ResearchTradeModal: React.FC<ResearchTradeModalProps> = ({
                 onBuildStructure={(structureId) => {
                   const res = executeWave47BuildAlienStructureAction(state, structureId);
                   setAlienLabFeedback({ ok: res.ok, text: res.message });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+              />
+
+              {/* Wave 66 Track 2: Mobile Biotech Xenogenetics & Combat Mechanitor Lab */}
+              <Wave66BiotechXenoSection
+                vm={wave66BiotechVm}
+                feedback={biotechXenoFeedback}
+                onExtractGene={(colonistId) => {
+                  const res = executeWave66ExtractGene(state, colonistId);
+                  setBiotechXenoFeedback({ ok: res.ok, text: res.summary });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+                onAssembleXenogerm={(genepackIds, name) => {
+                  const res = executeWave66AssembleXenogerm(state, genepackIds, { name });
+                  setBiotechXenoFeedback({ ok: res.ok, text: res.summary });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+                onImplantXenogerm={(colonistId, xenogermId) => {
+                  const res = executeWave66ImplantXenogerm(state, colonistId, xenogermId);
+                  setBiotechXenoFeedback({ ok: res.ok, text: res.summary });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+                onGestateCombatMech={(mechType, mechanitorId) => {
+                  const res = executeWave66GestateCombatMech(state, mechType, { mechanitorId });
+                  setBiotechXenoFeedback({ ok: res.ok, text: res.summary });
+                  setContractTick((t) => t + 1);
+                  if (res.ok) onMutate();
+                }}
+                onAtomizeWastepacks={(count) => {
+                  const res = executeWave66AtomizeWastepacks(state, { count });
+                  setBiotechXenoFeedback({ ok: res.ok, text: res.summary });
                   setContractTick((t) => t + 1);
                   if (res.ok) onMutate();
                 }}
@@ -9427,6 +9514,2207 @@ export const Wave54TechChainClaritySection: React.FC<Wave54TechChainClaritySecti
             </div>
           ))}
         </div>
+      </div>
+    </section>
+  );
+};
+
+// ============================================================================
+// Wave 66 Track 2: Mobile Biotech Xenogenetics & Combat Mechanitor Lab
+// ============================================================================
+
+export const WAVE66_BIOTECH_MAX_PERSIST_BYTES = 850;
+
+const WAVE66_BIOTECH_CORE_KEYS = new Set<string>([
+  'v',
+  's',
+  'd',
+  'st',
+  'co',
+  'gp',
+  'xg',
+  'mc',
+  'ch',
+]);
+
+type StateWithWave66Biotech = GameState & {
+  livingExpansion?: {
+    biotechXeno?: unknown;
+    [key: string]: unknown;
+  };
+};
+
+export interface Wave66GeneCatalogItemVm {
+  id: BiotechGeneId;
+  label: string;
+  polarity: 'positive' | 'negative';
+  heritable: boolean;
+  metabolism: number;
+  metabolismLabel: string;
+  complexity: number;
+  effectSummary: string;
+  inLibraryCount: number;
+  carrierCount: number;
+}
+
+export interface Wave66BiotechColonistVm {
+  id: string;
+  name: string;
+  xenotypeName: string;
+  alive: boolean;
+  causeOfDeath: string | null;
+  endogeneIds: BiotechGeneId[];
+  endogeneLabels: string[];
+  xenogeneIds: BiotechGeneId[];
+  xenogeneLabels: string[];
+  allGeneIds: BiotechGeneId[];
+  rawMetabolism: number;
+  effectiveMetabolism: number;
+  metabolismLabel: string;
+  hungerRateMultiplier: number;
+  hungerRatePct: number;
+  genesRegrowing: boolean;
+  genesRegrowingDays: number;
+  lethalReExtractWarning: boolean;
+  incapacitatedByComa: boolean;
+  implantationComaDays: number;
+  hasFireSpew: boolean;
+  isMechanitor: boolean;
+  mechlinkTier: number;
+  bandNodesLinked: number;
+  canExtract: boolean;
+  extractDisabledReason: string | null;
+  extractButtonLabel: string;
+  canImplant: boolean;
+  implantDisabledReason: string | null;
+}
+
+export interface Wave66GenepackVm {
+  id: string;
+  geneIds: BiotechGeneId[];
+  geneLabels: string[];
+  sourceColonistName: string;
+  extractedDay: number;
+  refrigerated: boolean;
+  totalComplexity: number;
+  totalMetabolism: number;
+  metabolismLabel: string;
+}
+
+export interface Wave66XenogermVm {
+  id: string;
+  name: string;
+  geneIds: BiotechGeneId[];
+  geneLabels: string[];
+  totalComplexity: number;
+  rawMetabolism: number;
+  effectiveMetabolism: number;
+  metabolismLabel: string;
+  hungerRateMultiplier: number;
+  hungerRatePct: number;
+  assembledDay: number;
+  medicineCost: number;
+  comaDays: number;
+}
+
+export interface Wave66MechanitorSummaryVm {
+  mechanitorId: string;
+  mechanitorName: string;
+  alive: boolean;
+  mechlinkTier: number;
+  bandNodesLinked: number;
+  usedBandwidth: number;
+  totalBandwidth: number;
+  freeBandwidth: number;
+  overloaded: boolean;
+  activeMechCount: number;
+  totalCombatPower: number;
+  bandwidthLabel: string;
+}
+
+export interface Wave66CombatMechOptionVm {
+  mechType: CombatMechTypeId;
+  label: string;
+  roleLabel: string;
+  bandwidthCost: number;
+  subcoreTier: SubcoreTierId;
+  subcoreLabel: string;
+  subcoreStock: number;
+  steelCost: number;
+  componentCost: number;
+  gestatorPowerW: number;
+  gestationWastepacks: number;
+  maxHp: number;
+  dps: number;
+  combatPower: number;
+  ownedCount: number;
+  canGestate: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave66ActiveMechVm {
+  id: string;
+  name: string;
+  mechType: CombatMechTypeId;
+  typeLabel: string;
+  mechanitorId: string;
+  mechanitorName: string;
+  bandwidthCost: number;
+  hpPct: number;
+  energyPct: number;
+  status: CombatMechStatus;
+  statusLabel: string;
+  combatPower: number;
+}
+
+export interface Wave66WastepackPollutionVm {
+  wastepacksStored: number;
+  freezerCapacity: number;
+  freezerPowered: boolean;
+  freezerTempC: number;
+  frozenWastepacks: number;
+  unrefrigeratedWastepacks: number;
+  tilePollutionPct: number;
+  pollutedTileCount: number;
+  colonyToxicBuildupPct: number;
+  toxicFalloutActive: boolean;
+  pollutionMoodPenalty: number;
+  severityLabel: string;
+  atomizerPowerW: number;
+  atomizerWorkPerPack: number;
+  canAtomize: boolean;
+  atomizeDisabledReason: string | null;
+}
+
+export interface Wave66BiotechXenoViewModel {
+  day: number;
+  persistedPresent: boolean;
+  gridPowered: boolean;
+  availablePowerW: number;
+  colonySteel: number;
+  colonyComponents: number;
+  colonyMedicine: number;
+  colonySilver: number;
+  mechlinks: number;
+  basicSubcores: number;
+  standardSubcores: number;
+  highSubcores: number;
+  geneCatalog: Wave66GeneCatalogItemVm[];
+  metabolicScaleRangeLabel: string;
+  metabolicScaleAnchors: ReadonlyArray<{
+    level: number;
+    label: string;
+    hungerPct: number;
+  }>;
+  colonists: Wave66BiotechColonistVm[];
+  genepacks: Wave66GenepackVm[];
+  maxGenepacks: number;
+  xenogerms: Wave66XenogermVm[];
+  maxXenogerms: number;
+  defaultAssemblePackIds: string[];
+  defaultAssembleName: string;
+  defaultAssembleSteelCost: number;
+  defaultAssembleComponentCost: number;
+  defaultAssembleMetabolism: number;
+  defaultAssembleHungerPct: number;
+  canAssembleDefault: boolean;
+  assembleDisabledReason: string | null;
+  defaultImplantColonistId: string | null;
+  defaultImplantColonistName: string | null;
+  defaultImplantXenogermId: string | null;
+  canImplantDefault: boolean;
+  implantDisabledReason: string | null;
+  mechanitors: Wave66MechanitorSummaryVm[];
+  primaryMechanitor: Wave66MechanitorSummaryVm | null;
+  totalUsedBandwidth: number;
+  totalMaxBandwidth: number;
+  combatMechOptions: Wave66CombatMechOptionVm[];
+  activeMechs: Wave66ActiveMechVm[];
+  maxCombatMechs: number;
+  totalMechCombatPower: number;
+  pollution: Wave66WastepackPollutionVm;
+  extractorPowerW: number;
+  assemblerPowerW: number;
+  atomizerPowerW: number;
+  genesRegrowingDaysStandard: number;
+  implantationComaDaysStandard: number;
+  totalExtractions: number;
+  totalExtractionFatalities: number;
+  totalMechsGestated: number;
+  totalWastepacksAtomized: number;
+  headline: string;
+  alerts: string[];
+}
+
+export interface Wave66ExtractGeneOptions {
+  targetGeneId?: BiotechGeneId;
+  availablePowerW?: number;
+  geneBankRefrigerated?: boolean;
+}
+
+export interface Wave66ExtractGeneActionResult {
+  ok: boolean;
+  code: string;
+  colonistId: string;
+  colonistName: string;
+  genepackId: string | null;
+  extractedGeneLabels: string[];
+  genesRegrowingDays: number;
+  lethal: boolean;
+  colonistDied: boolean;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave66AssembleXenogermOptions {
+  name?: string;
+  geneProcessors?: number;
+  availablePowerW?: number;
+  workPointsProvided?: number;
+}
+
+export interface Wave66AssembleXenogermActionResult {
+  ok: boolean;
+  code: string;
+  xenogermId: string | null;
+  xenogermName: string;
+  steelSpent: number;
+  componentsSpent: number;
+  effectiveMetabolism: number;
+  hungerRateMultiplier: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave66ImplantXenogermOptions {
+  doctorSkill?: number;
+}
+
+export interface Wave66ImplantXenogermActionResult {
+  ok: boolean;
+  code: string;
+  colonistId: string;
+  colonistName: string;
+  xenotypeName: string;
+  medicineSpent: number;
+  implantationComaDays: number;
+  hungerRateMultiplier: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave66GestateMechOptions {
+  mechanitorId?: string;
+  mechName?: string;
+  availablePowerW?: number;
+}
+
+export interface Wave66GestateMechActionResult {
+  ok: boolean;
+  code: string;
+  mechId: string | null;
+  mechType: CombatMechTypeId;
+  mechLabel: string;
+  steelSpent: number;
+  componentsSpent: number;
+  subcoreSpent: SubcoreTierId | null;
+  usedBandwidth: number;
+  totalBandwidth: number;
+  wastepacksGenerated: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave66AtomizeWastepacksOptions {
+  count?: number;
+  availablePowerW?: number;
+  workPointsProvided?: number;
+}
+
+export interface Wave66AtomizeWastepacksActionResult {
+  ok: boolean;
+  code: string;
+  atomizedCount: number;
+  workSpent: number;
+  wastepacksRemaining: number;
+  tilePollutionPct: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+function wave66BiotechSafeNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function wave66BiotechUtf8Bytes(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function wave66BiotechDeriveSeed(state: GameState | null | undefined): number {
+  const base = Math.floor(wave66BiotechSafeNum(state?.mapSeed, 6403));
+  const day = Math.max(1, Math.floor(wave66BiotechSafeNum(state?.day, 1)));
+  return ((base >>> 0) ^ Math.imul(day, 2654435761)) >>> 0;
+}
+
+function formatWave66Metabolism(value: number): string {
+  const rounded = Math.round(value);
+  return rounded > 0 ? `+${rounded} Met` : `${rounded} Met`;
+}
+
+function describeWave66GeneEffect(id: BiotechGeneId): string {
+  const spec = BIOTECH_GENE_CATALOG[id];
+  if (spec.incomingDamageFactorDelta < 0) return '-25% Incoming Damage';
+  if (spec.incomingDamageFactorDelta > 0) return '+15% Incoming Damage';
+  if (spec.moveSpeedDelta > 0) return '+0.4 Move Speed';
+  if (spec.immunityGainDelta > 0) return '+30% Immunity Gain';
+  if (spec.shootingSkillDelta > 0) return '+4 Shooting Skill';
+  if (spec.psychicSensitivityDelta > 0) return '+40% Psychic Sensitivity';
+  if (spec.unlocksFireSpew) return 'Fire Spew Ability (7t Cone)';
+  if (spec.minSafeTempDeltaC < 0) return '-15°C Cold Tolerance';
+  if (spec.maxSafeTempDeltaC > 0) return '+15°C Heat Tolerance';
+  if (spec.negatesDarknessPenalty) return 'Negates Darkness Penalty';
+  if (spec.researchXpDelta < 0) return '-25% Research XP (+2 Met)';
+  if (spec.restDrainDelta > 0) return '+20% Rest Drain (+2 Met)';
+  return 'Heritable Xenogene';
+}
+
+function cloneWave66BiotechState(
+  src: Readonly<RimworldBiotechXenogeneticsState>
+): RimworldBiotechXenogeneticsState {
+  return {
+    seed: src.seed,
+    day: src.day,
+    seq: src.seq,
+    stockpile: { ...src.stockpile },
+    colonists: Array.isArray(src.colonists)
+      ? src.colonists.map((c) => ({
+          ...c,
+          endogenes: Array.isArray(c.endogenes) ? [...c.endogenes] : [],
+          xenogenes: Array.isArray(c.xenogenes) ? [...c.xenogenes] : [],
+        }))
+      : [],
+    genepacks: Array.isArray(src.genepacks)
+      ? src.genepacks.map((g) => ({
+          ...g,
+          geneIds: Array.isArray(g.geneIds) ? [...g.geneIds] : [],
+        }))
+      : [],
+    xenogerms: Array.isArray(src.xenogerms)
+      ? src.xenogerms.map((x) => ({
+          ...x,
+          geneIds: Array.isArray(x.geneIds) ? [...x.geneIds] : [],
+        }))
+      : [],
+    mechs: Array.isArray(src.mechs) ? src.mechs.map((m) => ({ ...m })) : [],
+    wastepacksStored: src.wastepacksStored,
+    freezerCapacity: src.freezerCapacity,
+    freezerPowered: src.freezerPowered,
+    freezerTempC: src.freezerTempC,
+    tilePollutionPct: src.tilePollutionPct,
+    pollutedTileCount: src.pollutedTileCount,
+    colonyToxicBuildupPct: src.colonyToxicBuildupPct,
+    toxicFalloutActive: src.toxicFalloutActive,
+    pollutionMoodPenalty: src.pollutionMoodPenalty,
+    chronicle: Array.isArray(src.chronicle) ? src.chronicle.map((e) => ({ ...e })) : [],
+    stats: { ...src.stats },
+  };
+}
+
+function isFullWave66BiotechState(obj: Record<string, unknown>): boolean {
+  return (
+    Boolean(obj.stockpile && typeof obj.stockpile === 'object') &&
+    Array.isArray(obj.colonists) &&
+    Array.isArray(obj.genepacks) &&
+    Array.isArray(obj.xenogerms) &&
+    Array.isArray(obj.mechs)
+  );
+}
+
+function isCompactWave66BiotechObject(obj: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(obj.st) ||
+    Array.isArray(obj.co) ||
+    Array.isArray(obj.gp) ||
+    Array.isArray(obj.xg) ||
+    Array.isArray(obj.mc)
+  );
+}
+
+function readWave66BiotechXenoState(state: GameState | null | undefined): {
+  biotech: RimworldBiotechXenogeneticsState;
+  persistedPresent: boolean;
+  rawMeta: Record<string, number | boolean>;
+} {
+  const safeDay = Math.max(1, Math.floor(wave66BiotechSafeNum(state?.day, 1)));
+  const fallback = (): {
+    biotech: RimworldBiotechXenogeneticsState;
+    persistedPresent: boolean;
+    rawMeta: Record<string, number | boolean>;
+  } => ({
+    biotech: createBiotechXenogeneticsState({
+      seed: wave66BiotechDeriveSeed(state),
+      day: safeDay,
+      stockpile: {
+        steel: Math.max(0, Math.floor(wave66BiotechSafeNum(state?.resources?.steel, 0))),
+        components: Math.max(0, Math.floor(wave66BiotechSafeNum(state?.resources?.component, 0))),
+        medicine: Math.max(0, Math.floor(wave66BiotechSafeNum(state?.resources?.medicine, 0))),
+        silver: Math.max(0, Math.floor(wave66BiotechSafeNum(state?.resources?.silver, 0))),
+        mechlinks: 0,
+        basicSubcores: 0,
+        standardSubcores: 0,
+        highSubcores: 0,
+      },
+    }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  const host = state as StateWithWave66Biotech | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.biotechXeno;
+  if (!candidate) return fallback();
+
+  const rawMeta: Record<string, number | boolean> = {};
+  const captureMeta = (rec: Record<string, unknown>): void => {
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === 'p' || WAVE66_BIOTECH_CORE_KEYS.has(k)) continue;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        rawMeta[k] = v;
+      } else if (typeof v === 'boolean') {
+        rawMeta[k] = v;
+      }
+    }
+  };
+
+  const decodeInner = (val: unknown): RimworldBiotechXenogeneticsState | null => {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed.startsWith('{')) return null;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        return decodeInner(parsed);
+      } catch {
+        return null;
+      }
+    }
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
+    const obj = val as Record<string, unknown>;
+    captureMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return decodeInner(obj.p);
+    }
+    if (isFullWave66BiotechState(obj)) {
+      return cloneWave66BiotechState(obj as unknown as RimworldBiotechXenogeneticsState);
+    }
+    if (isCompactWave66BiotechObject(obj)) {
+      return deserializeBiotechXenogeneticsFromSave(obj);
+    }
+    return null;
+  };
+
+  const decoded = decodeInner(candidate);
+  if (!decoded) return fallback();
+  return {
+    biotech: decoded,
+    persistedPresent: true,
+    rawMeta,
+  };
+}
+
+function readWave66ColonyPower(state: GameState | null | undefined): {
+  gridPowered: boolean;
+  generatedW: number;
+  demandW: number;
+  surplusW: number;
+  availablePowerW: number;
+} {
+  if (!state || !hasValidWave54Grid(state)) {
+    return {
+      gridPowered: false,
+      generatedW: 0,
+      demandW: 0,
+      surplusW: 0,
+      availablePowerW: 0,
+    };
+  }
+  const pwr = getColonyPower(state);
+  const generatedW = Math.max(0, Math.round(wave66BiotechSafeNum(pwr.generated, 0)));
+  const demandW = Math.max(0, Math.round(wave66BiotechSafeNum(pwr.demand, 0)));
+  const surplusW = Math.max(0, generatedW - demandW);
+  const batteryBufferW =
+    pwr.powered && wave66BiotechSafeNum(pwr.storedWh, 0) > 0
+      ? Math.min(800, Math.round(wave66BiotechSafeNum(pwr.storedWh, 0)))
+      : 0;
+  const availablePowerW = pwr.powered ? Math.max(surplusW, surplusW + batteryBufferW) : 0;
+  return {
+    gridPowered: Boolean(pwr.powered && availablePowerW > 0),
+    generatedW,
+    demandW,
+    surplusW,
+    availablePowerW,
+  };
+}
+
+function getWave66LivingAdults(state: GameState | null | undefined): Array<{
+  id: string;
+  name: string;
+  medical: number;
+  intellectual: number;
+}> {
+  if (!state || !Array.isArray(state.pawns)) return [];
+  return state.pawns
+    .filter((p) => p && p.faction === 'colony' && !p.dead && !p.downed && !p.isYouth && !p.awayOnExpeditionId)
+    .map((p) => ({
+      id: String(p.id),
+      name: sanitizeWave66BiotechLabel(String(p.name ?? ''), 'Settler', 20),
+      medical: Math.max(0, Math.floor(wave66BiotechSafeNum(p.skills?.medical, 4))),
+      intellectual: Math.max(0, Math.floor(wave66BiotechSafeNum(p.skills?.intellectual, 4))),
+    }));
+}
+
+function getWave66SubcoreCount(
+  biotech: Readonly<RimworldBiotechXenogeneticsState>,
+  tier: SubcoreTierId
+): number {
+  if (tier === 'basic') return Math.max(0, Math.floor(biotech.stockpile.basicSubcores));
+  if (tier === 'standard') return Math.max(0, Math.floor(biotech.stockpile.standardSubcores));
+  return Math.max(0, Math.floor(biotech.stockpile.highSubcores));
+}
+
+function persistWave66BiotechCompact(
+  state: GameState,
+  next: Readonly<RimworldBiotechXenogeneticsState>,
+  rawMeta: Record<string, number | boolean>,
+  opts: {
+    keepColonistId?: string;
+    keepGenepackId?: string;
+    keepXenogermId?: string;
+    keepMechId?: string;
+  } = {}
+): number {
+  const compact = JSON.parse(serializeBiotechXenogeneticsForSave(next)) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (!WAVE66_BIOTECH_CORE_KEYS.has(k)) {
+      compact[k] = v;
+    }
+  }
+
+  const measure = (): number => wave66BiotechUtf8Bytes(JSON.stringify(compact));
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle lines first (preserves 100% of mechanical state & 32-char IDs)
+  if (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES && Array.isArray(compact.ch)) {
+    const ch = compact.ch as unknown[];
+    while (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES && ch.length > 0) {
+      ch.shift();
+      bytes = measure();
+    }
+  }
+
+  // 2. Shorten verbose display names (NEVER truncate 32-char colonist IDs in co[i][0]!)
+  if (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES) {
+    if (Array.isArray(compact.co)) {
+      for (const row of compact.co as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+        if (typeof row[2] === 'string') row[2] = row[2].slice(0, 10);
+        if (typeof row[11] === 'string') row[11] = row[11].slice(0, 18);
+      }
+    }
+    if (Array.isArray(compact.gp)) {
+      for (const row of compact.gp as unknown[][]) {
+        if (typeof row[2] === 'string') row[2] = row[2].slice(0, 8);
+      }
+    }
+    if (Array.isArray(compact.xg)) {
+      for (const row of compact.xg as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(compact.mc)) {
+      for (const row of compact.mc as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    bytes = measure();
+  }
+
+  // Helper to remove a colonist row while re-indexing numeric mc[i][3] mechanitor references losslessly
+  const removeColonistAt = (removeIdx: number): void => {
+    if (!Array.isArray(compact.co)) return;
+    const co = compact.co as unknown[][];
+    const removedId = String(co[removeIdx]?.[0] ?? '');
+    co.splice(removeIdx, 1);
+    if (Array.isArray(compact.mc)) {
+      for (const row of compact.mc as unknown[][]) {
+        const ref = row[3];
+        if (typeof ref === 'number') {
+          if (ref === removeIdx) {
+            row[3] = removedId;
+          } else if (ref > removeIdx) {
+            row[3] = ref - 1;
+          }
+        }
+      }
+    }
+  };
+
+  // 3. Drop destroyed combat mechs not protected
+  if (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES && Array.isArray(compact.mc)) {
+    const mc = compact.mc as unknown[][];
+    for (let i = mc.length - 1; i >= 0 && bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES; i -= 1) {
+      if (Number(mc[i]?.[6] ?? 0) === 3 && String(mc[i]?.[0] ?? '') !== opts.keepMechId) {
+        mc.splice(i, 1);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 4. Trim oldest non-protected genepacks/xenogerms if still tight
+  if (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES && Array.isArray(compact.gp)) {
+    const gp = compact.gp as unknown[][];
+    for (let i = 0; i < gp.length && bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES; ) {
+      if (String(gp[i]?.[0] ?? '') === opts.keepGenepackId) {
+        i += 1;
+        continue;
+      }
+      gp.splice(i, 1);
+      bytes = measure();
+    }
+  }
+
+  if (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES && Array.isArray(compact.xg)) {
+    const xg = compact.xg as unknown[][];
+    for (let i = 0; i < xg.length && bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES; ) {
+      if (String(xg[i]?.[0] ?? '') === opts.keepXenogermId) {
+        i += 1;
+        continue;
+      }
+      xg.splice(i, 1);
+      bytes = measure();
+    }
+  }
+
+  // 5. Trim non-protected, non-mechanitor colonists (keeping 32-char IDs of protected & mechanitor pawns 100% intact)
+  if (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES && Array.isArray(compact.co)) {
+    const co = compact.co as unknown[][];
+    for (let pass = 0; pass < 2 && bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES; pass += 1) {
+      for (let i = co.length - 1; i >= 0 && bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES; i -= 1) {
+        const cid = String(co[i]?.[0] ?? '');
+        const flags = Math.floor(Number(co[i]?.[8]) || 0);
+        const isMech = (flags & 2) !== 0;
+        const hasGenes = (Number(co[i]?.[3]) || 0) !== 0 || (Number(co[i]?.[4]) || 0) !== 0;
+        if (cid === opts.keepColonistId) continue;
+        if (pass === 0 && (isMech || hasGenes)) continue;
+        if (pass === 1 && isMech) continue;
+        removeColonistAt(i);
+        bytes = measure();
+      }
+    }
+  }
+
+  // 6. Final cap: drop oldest non-protected mechs if ultra-dense stress state still exceeds 850 B
+  if (bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES && Array.isArray(compact.mc)) {
+    const mc = compact.mc as unknown[][];
+    for (let i = 0; i < mc.length && bytes > WAVE66_BIOTECH_MAX_PERSIST_BYTES; ) {
+      if (String(mc[i]?.[0] ?? '') === opts.keepMechId) {
+        i += 1;
+        continue;
+      }
+      mc.splice(i, 1);
+      bytes = measure();
+    }
+  }
+
+  const host = state as StateWithWave66Biotech;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.biotechXeno = compact;
+  return bytes;
+}
+
+/**
+ * Pure zero-mutation Wave 66 Biotech Xenogenetics & Combat Mechanitor Lab ViewModel.
+ * Reads `livingExpansion?.biotechXeno` across all 5 wire formats and sparse legacy saves.
+ */
+export function buildWave66BiotechXenoViewModel(
+  state: GameState | null | undefined
+): Wave66BiotechXenoViewModel {
+  const { biotech, persistedPresent } = readWave66BiotechXenoState(state);
+  const day = Math.max(1, Math.floor(wave66BiotechSafeNum(state?.day, biotech.day)));
+  const power = readWave66ColonyPower(state);
+
+  const colonySteel = Math.max(
+    0,
+    Math.floor(wave66BiotechSafeNum(state?.resources?.steel, biotech.stockpile.steel))
+  );
+  const colonyComponents = Math.max(
+    0,
+    Math.floor(wave66BiotechSafeNum(state?.resources?.component, biotech.stockpile.components))
+  );
+  const colonyMedicine = Math.max(
+    0,
+    Math.floor(wave66BiotechSafeNum(state?.resources?.medicine, biotech.stockpile.medicine))
+  );
+  const colonySilver = Math.max(
+    0,
+    Math.floor(wave66BiotechSafeNum(state?.resources?.silver, biotech.stockpile.silver))
+  );
+
+  // Build read-only display colonists (preferring registered biotech colonists; falling back to living pawns)
+  const effectiveColonists: ColonistBiotechProfile[] =
+    biotech.colonists.length > 0
+      ? biotech.colonists
+      : getWave66LivingAdults(state)
+          .slice(0, 6)
+          .map((p) => ({
+            id: p.id,
+            name: p.name,
+            xenotypeName: 'Baseliner',
+            endogenes: [],
+            xenogenes: [],
+            genesRegrowingDays: 0,
+            implantationComaDays: 0,
+            fireSpewCooldownDays: 0,
+            alive: true,
+            causeOfDeath: null,
+            isMechanitor: false,
+            mechlinkTier: 0,
+            bandNodesLinked: 0,
+          }));
+
+  const libraryCountByGene = new Map<BiotechGeneId, number>();
+  for (const gp of biotech.genepacks) {
+    for (const gid of gp.geneIds) {
+      libraryCountByGene.set(gid, (libraryCountByGene.get(gid) ?? 0) + 1);
+    }
+  }
+  const carrierCountByGene = new Map<BiotechGeneId, number>();
+  for (const col of effectiveColonists) {
+    if (!col.alive) continue;
+    const seen = new Set<BiotechGeneId>([...col.endogenes, ...col.xenogenes]);
+    for (const gid of seen) {
+      carrierCountByGene.set(gid, (carrierCountByGene.get(gid) ?? 0) + 1);
+    }
+  }
+
+  const geneCatalog: Wave66GeneCatalogItemVm[] = BIOTECH_GENE_IDS.map((gid) => {
+    const spec = BIOTECH_GENE_CATALOG[gid];
+    return {
+      id: gid,
+      label: spec.label,
+      polarity: spec.polarity,
+      heritable: spec.heritable,
+      metabolism: spec.metabolism,
+      metabolismLabel: formatWave66Metabolism(spec.metabolism),
+      complexity: spec.complexity,
+      effectSummary: describeWave66GeneEffect(gid),
+      inLibraryCount: libraryCountByGene.get(gid) ?? 0,
+      carrierCount: carrierCountByGene.get(gid) ?? 0,
+    };
+  });
+
+  const metabolicScaleAnchors = [-5, -3, -1, 0, 2, 5].map((level) => ({
+    level,
+    label: level > 0 ? `+${level}` : `${level}`,
+    hungerPct: Math.round(computeMetabolicHungerRate(level) * 100),
+  }));
+
+  const genepacks: Wave66GenepackVm[] = biotech.genepacks.map((gp) => ({
+    id: gp.id,
+    geneIds: [...gp.geneIds],
+    geneLabels: gp.geneIds.map((gid) => BIOTECH_GENE_CATALOG[gid].label),
+    sourceColonistName: sanitizeWave66BiotechLabel(gp.sourceColonistName, 'Colony Donor', 20),
+    extractedDay: gp.extractedDay,
+    refrigerated: gp.refrigerated,
+    totalComplexity: gp.totalComplexity,
+    totalMetabolism: gp.totalMetabolism,
+    metabolismLabel: formatWave66Metabolism(gp.totalMetabolism),
+  }));
+
+  const xenogerms: Wave66XenogermVm[] = biotech.xenogerms.map((xg) => ({
+    id: xg.id,
+    name: sanitizeWave66BiotechLabel(xg.name, 'Custom Xenotype', 20),
+    geneIds: [...xg.geneIds],
+    geneLabels: xg.geneIds.map((gid) => BIOTECH_GENE_CATALOG[gid].label),
+    totalComplexity: xg.totalComplexity,
+    rawMetabolism: xg.rawMetabolism,
+    effectiveMetabolism: xg.effectiveMetabolism,
+    metabolismLabel: formatWave66Metabolism(xg.effectiveMetabolism),
+    hungerRateMultiplier: xg.hungerRateMultiplier,
+    hungerRatePct: Math.round(xg.hungerRateMultiplier * 100),
+    assembledDay: xg.assembledDay,
+    medicineCost: IMPLANTATION_MEDICINE_COST,
+    comaDays: XENOGERM_COMA_DAYS,
+  }));
+
+  const firstXenogerm = xenogerms[0] ?? null;
+
+  const colonists: Wave66BiotechColonistVm[] = effectiveColonists.map((col) => {
+    const mods =
+      evaluateColonistGeneModifiers(biotech, col.id) ??
+      (() => {
+        const base = evaluateGeneSetProfile([...col.endogenes, ...col.xenogenes]);
+        return {
+          ...base,
+          colonistId: col.id,
+          colonistName: col.name,
+          xenotypeName: col.xenotypeName,
+          alive: col.alive,
+          genesRegrowing: col.alive && col.genesRegrowingDays > 0,
+          genesRegrowingDays: col.genesRegrowingDays,
+          incapacitatedByComa: col.alive && col.implantationComaDays > 0,
+          implantationComaDays: col.implantationComaDays,
+          workSpeedMultiplier: col.alive && col.implantationComaDays <= 0 ? 1 : 0,
+          moveSpeedMultiplier: col.alive && col.implantationComaDays <= 0 ? 1 : 0,
+          combatCapable: col.alive && col.implantationComaDays <= 0,
+          canFireSpewNow: false,
+          fireSpewCooldownDays: col.fireSpewCooldownDays,
+        };
+      })();
+
+    const hasExtractableGenes = mods.geneIds.length > 0;
+    const bankFull = biotech.genepacks.length >= MAX_GENEPACKS;
+    let extractDisabledReason: string | null = null;
+    if (!col.alive) extractDisabledReason = 'Deceased settler cannot enter the Gene Extractor.';
+    else if (!hasExtractableGenes) extractDisabledReason = 'Baseliner carries no specialized genes to extract.';
+    else if (bankFull) extractDisabledReason = `Gene Bank is full (${MAX_GENEPACKS}/${MAX_GENEPACKS}).`;
+    else if (!power.gridPowered || power.availablePowerW < GENE_EXTRACTOR_POWER_W) {
+      extractDisabledReason = `Requires ${GENE_EXTRACTOR_POWER_W}W grid power (${power.availablePowerW}W available).`;
+    }
+    const canExtract = extractDisabledReason === null;
+    const lethalReExtractWarning = Boolean(col.alive && col.genesRegrowingDays > 0);
+
+    let implantDisabledReason: string | null = null;
+    if (!col.alive) implantDisabledReason = 'Deceased settler cannot receive a xenogerm.';
+    else if (col.implantationComaDays > 0) {
+      implantDisabledReason = `Recovering in Implantation Coma (${col.implantationComaDays}d left).`;
+    } else if (!firstXenogerm) {
+      implantDisabledReason = 'Assemble a Xenogerm first before implanting.';
+    } else if (colonyMedicine < IMPLANTATION_MEDICINE_COST) {
+      implantDisabledReason = `Requires ${IMPLANTATION_MEDICINE_COST} Medicine (${colonyMedicine} available).`;
+    } else {
+      const merged = evaluateGeneSetProfile([...col.endogenes, ...firstXenogerm.geneIds]);
+      if (merged.rawMetabolism < MIN_METABOLIC_EFFICIENCY) {
+        implantDisabledReason = `Combined metabolism ${merged.rawMetabolism} violates the -5 survival floor.`;
+      }
+    }
+
+    return {
+      id: col.id,
+      name: sanitizeWave66BiotechLabel(col.name, 'Settler', 20),
+      xenotypeName: sanitizeWave66BiotechLabel(col.xenotypeName, 'Baseliner', 20),
+      alive: col.alive,
+      causeOfDeath: col.causeOfDeath
+        ? sanitizeWave66BiotechLabel(col.causeOfDeath, 'Fatal extraction shock', 64)
+        : null,
+      endogeneIds: [...col.endogenes],
+      endogeneLabels: col.endogenes.map((gid) => BIOTECH_GENE_CATALOG[gid].label),
+      xenogeneIds: [...col.xenogenes],
+      xenogeneLabels: col.xenogenes.map((gid) => BIOTECH_GENE_CATALOG[gid].label),
+      allGeneIds: [...mods.geneIds],
+      rawMetabolism: mods.rawMetabolism,
+      effectiveMetabolism: mods.effectiveMetabolism,
+      metabolismLabel: formatWave66Metabolism(mods.effectiveMetabolism),
+      hungerRateMultiplier: mods.hungerRateMultiplier,
+      hungerRatePct: Math.round(mods.hungerRateMultiplier * 100),
+      genesRegrowing: mods.genesRegrowing,
+      genesRegrowingDays: col.genesRegrowingDays,
+      lethalReExtractWarning,
+      incapacitatedByComa: mods.incapacitatedByComa,
+      implantationComaDays: col.implantationComaDays,
+      hasFireSpew: mods.hasFireSpew,
+      isMechanitor: col.isMechanitor,
+      mechlinkTier: col.mechlinkTier,
+      bandNodesLinked: col.bandNodesLinked,
+      canExtract,
+      extractDisabledReason,
+      extractButtonLabel: lethalReExtractWarning
+        ? `Extract Gene (LETHAL · ${GENE_EXTRACTOR_POWER_W}W)`
+        : `Extract Gene (${GENE_EXTRACTOR_POWER_W}W)`,
+      canImplant: implantDisabledReason === null,
+      implantDisabledReason,
+    };
+  });
+
+  // Choose a valid default bundle of stored genepacks (up to 3 packs keeping metabolism >= -5 and complexity <= 6)
+  const defaultAssemblePackIds: string[] = [];
+  const chosenGenes: BiotechGeneId[] = [];
+  for (const gp of biotech.genepacks) {
+    if (defaultAssemblePackIds.length >= 3) break;
+    const candidateGenes = [...chosenGenes, ...gp.geneIds];
+    const prof = evaluateGeneSetProfile(candidateGenes);
+    if (
+      prof.rawMetabolism >= MIN_METABOLIC_EFFICIENCY &&
+      prof.totalComplexity <= GENE_ASSEMBLER_BASE_COMPLEXITY
+    ) {
+      defaultAssemblePackIds.push(gp.id);
+      chosenGenes.push(...gp.geneIds);
+    }
+  }
+  const assembleProfile = evaluateGeneSetProfile(chosenGenes);
+  const defaultAssembleSteelCost =
+    defaultAssemblePackIds.length > 0
+      ? XENOGERM_BASE_STEEL_COST + assembleProfile.totalComplexity * XENOGERM_STEEL_PER_COMPLEXITY
+      : XENOGERM_BASE_STEEL_COST + XENOGERM_STEEL_PER_COMPLEXITY;
+  const defaultAssembleComponentCost =
+    defaultAssemblePackIds.length > 0 ? 1 + Math.floor(assembleProfile.totalComplexity / 4) : 1;
+
+  let assembleDisabledReason: string | null = null;
+  if (biotech.genepacks.length === 0) {
+    assembleDisabledReason = 'Extract or acquire at least 1 Genepack before assembling a Xenogerm.';
+  } else if (defaultAssemblePackIds.length === 0) {
+    assembleDisabledReason = 'Stored genepacks exceed -5 metabolism floor or base complexity 6.';
+  } else if (biotech.xenogerms.length >= MAX_XENOGERMS) {
+    assembleDisabledReason = `Xenogerm cryo-tray is full (${MAX_XENOGERMS}/${MAX_XENOGERMS}).`;
+  } else if (!power.gridPowered || power.availablePowerW < GENE_ASSEMBLER_POWER_W) {
+    assembleDisabledReason = `Gene Assembler requires ${GENE_ASSEMBLER_POWER_W}W power (${power.availablePowerW}W available).`;
+  } else if (colonySteel < defaultAssembleSteelCost || colonyComponents < defaultAssembleComponentCost) {
+    assembleDisabledReason = `Requires ${defaultAssembleSteelCost} Steel & ${defaultAssembleComponentCost} Components.`;
+  }
+
+  const defaultImplantCandidate =
+    colonists.find((c) => c.alive && !c.incapacitatedByComa && c.canImplant) ??
+    colonists.find((c) => c.alive && !c.incapacitatedByComa) ??
+    null;
+
+  // Mechanitor bandwidth summaries
+  const mechanitors: Wave66MechanitorSummaryVm[] = biotech.colonists
+    .filter((c) => c.isMechanitor)
+    .map((c) => {
+      const bw = computeMechanitorBandwidth(biotech, c.id);
+      return {
+        mechanitorId: c.id,
+        mechanitorName: sanitizeWave66BiotechLabel(c.name, 'Mechanitor', 20),
+        alive: c.alive,
+        mechlinkTier: c.mechlinkTier,
+        bandNodesLinked: c.bandNodesLinked,
+        usedBandwidth: bw.usedBandwidth,
+        totalBandwidth: bw.totalBandwidth,
+        freeBandwidth: bw.freeBandwidth,
+        overloaded: bw.overloaded,
+        activeMechCount: bw.activeMechCount,
+        totalCombatPower: bw.totalCombatPower,
+        bandwidthLabel: `${bw.usedBandwidth}/${bw.totalBandwidth} BW`,
+      };
+    });
+
+  const primaryMechanitor =
+    mechanitors.find((m) => m.alive && m.freeBandwidth > 0) ??
+    mechanitors.find((m) => m.alive) ??
+    mechanitors[0] ??
+    null;
+
+  const totalUsedBandwidth = mechanitors.reduce((acc, m) => acc + m.usedBandwidth, 0);
+  const totalMaxBandwidth = mechanitors.reduce((acc, m) => acc + m.totalBandwidth, 0);
+
+  const mechCountByType = new Map<CombatMechTypeId, number>();
+  for (const m of biotech.mechs) {
+    if (m.status !== 'destroyed') {
+      mechCountByType.set(m.mechType, (mechCountByType.get(m.mechType) ?? 0) + 1);
+    }
+  }
+
+  const combatMechOptions: Wave66CombatMechOptionVm[] = COMBAT_MECH_TYPE_IDS.map((mechType) => {
+    const spec = COMBAT_MECH_CATALOG[mechType];
+    const subcoreSpec = SUBCORE_TIER_CATALOG[spec.subcoreTier];
+    const subcoreStock = getWave66SubcoreCount(biotech, spec.subcoreTier);
+    const ownedCount = mechCountByType.get(mechType) ?? 0;
+
+    let disabledReason: string | null = null;
+    if (!primaryMechanitor || !primaryMechanitor.alive) {
+      disabledReason = 'Assign a living Mechanitor with a Mechlink first.';
+    } else if (biotech.mechs.length >= MAX_COMBAT_MECHS) {
+      disabledReason = `Combat mech bay full (${MAX_COMBAT_MECHS}/${MAX_COMBAT_MECHS}).`;
+    } else if (primaryMechanitor.freeBandwidth < spec.bandwidthCost) {
+      disabledReason = `Needs ${spec.bandwidthCost} BW (${primaryMechanitor.freeBandwidth} BW free of ${primaryMechanitor.totalBandwidth} BW).`;
+    } else if (!power.gridPowered || power.availablePowerW < spec.gestatorPowerW) {
+      disabledReason = `Gestator needs ${spec.gestatorPowerW}W grid power (${power.availablePowerW}W available).`;
+    } else if (subcoreStock < 1) {
+      disabledReason = `Needs 1 ${subcoreSpec.label} (0 in stock).`;
+    } else if (colonySteel < spec.steelCost || colonyComponents < spec.componentCost) {
+      disabledReason = `Needs ${spec.steelCost} Steel & ${spec.componentCost} Components.`;
+    }
+
+    return {
+      mechType,
+      label: spec.label,
+      roleLabel: spec.roleLabel,
+      bandwidthCost: spec.bandwidthCost,
+      subcoreTier: spec.subcoreTier,
+      subcoreLabel: subcoreSpec.label,
+      subcoreStock,
+      steelCost: spec.steelCost,
+      componentCost: spec.componentCost,
+      gestatorPowerW: spec.gestatorPowerW,
+      gestationWastepacks: spec.gestationWastepacks,
+      maxHp: spec.maxHp,
+      dps: spec.dps,
+      combatPower: spec.combatPower,
+      ownedCount,
+      canGestate: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  const colNameById = new Map<string, string>();
+  for (const col of effectiveColonists) {
+    colNameById.set(col.id, sanitizeWave66BiotechLabel(col.name, 'Mechanitor', 20));
+  }
+
+  const activeMechs: Wave66ActiveMechVm[] = biotech.mechs.map((m) => {
+    const spec = COMBAT_MECH_CATALOG[m.mechType];
+    return {
+      id: m.id,
+      name: sanitizeWave66BiotechLabel(m.name, spec.label, 18),
+      mechType: m.mechType,
+      typeLabel: spec.label,
+      mechanitorId: m.mechanitorId,
+      mechanitorName: colNameById.get(m.mechanitorId) ?? 'Unassigned',
+      bandwidthCost: spec.bandwidthCost,
+      hpPct: Math.round(m.hpPct),
+      energyPct: Math.round(m.energyPct),
+      status: m.status,
+      statusLabel: COMBAT_MECH_STATUS_LABELS[m.status] ?? 'Combat Ready',
+      combatPower: m.status === 'destroyed' ? 0 : spec.combatPower,
+    };
+  });
+
+  const totalMechCombatPower = activeMechs.reduce((acc, m) => acc + m.combatPower, 0);
+
+  // Toxic Wastepacks Freezer & Pollution Readout
+  const freezerActive = biotech.freezerPowered && biotech.freezerTempC <= 0;
+  const frozenWastepacks = freezerActive
+    ? Math.min(biotech.wastepacksStored, biotech.freezerCapacity)
+    : 0;
+  const unrefrigeratedWastepacks = Math.max(0, biotech.wastepacksStored - frozenWastepacks);
+  const pollFx = computePollutionEffects(biotech.tilePollutionPct);
+
+  let atomizeDisabledReason: string | null = null;
+  if (biotech.wastepacksStored <= 0) {
+    atomizeDisabledReason = 'No Toxic Wastepacks stored to atomize.';
+  } else if (!power.gridPowered || power.availablePowerW < ATOMIZER_POWER_W) {
+    atomizeDisabledReason = `Wastepack Atomizer requires ${ATOMIZER_POWER_W}W grid power (${power.availablePowerW}W available).`;
+  }
+
+  const pollution: Wave66WastepackPollutionVm = {
+    wastepacksStored: biotech.wastepacksStored,
+    freezerCapacity: biotech.freezerCapacity,
+    freezerPowered: biotech.freezerPowered,
+    freezerTempC: Math.round(biotech.freezerTempC),
+    frozenWastepacks,
+    unrefrigeratedWastepacks,
+    tilePollutionPct: Math.round(biotech.tilePollutionPct * 10) / 10,
+    pollutedTileCount: biotech.pollutedTileCount,
+    colonyToxicBuildupPct: Math.round(biotech.colonyToxicBuildupPct * 10) / 10,
+    toxicFalloutActive: pollFx.toxicFalloutActive,
+    pollutionMoodPenalty: pollFx.moodPenalty,
+    severityLabel: pollFx.severityLabel,
+    atomizerPowerW: ATOMIZER_POWER_W,
+    atomizerWorkPerPack: ATOMIZER_WORK_PER_PACK,
+    canAtomize: atomizeDisabledReason === null,
+    atomizeDisabledReason,
+  };
+
+  const alerts: string[] = [];
+  for (const col of colonists) {
+    if (col.lethalReExtractWarning) {
+      alerts.push(
+        `LETHAL WARNING: ${col.name} has Genes Regrowing (${col.genesRegrowingDays}d left) — re-extraction is fatal.`
+      );
+    }
+    if (col.incapacitatedByComa) {
+      alerts.push(`${col.name} is in Xenogerm Implantation Coma (${col.implantationComaDays}d left).`);
+    }
+  }
+  if (unrefrigeratedWastepacks > 0) {
+    alerts.push(
+      `${unrefrigeratedWastepacks} Toxic Wastepack${unrefrigeratedWastepacks === 1 ? '' : 's'} unrefrigerated — risk of daily rupture and tile pollution.`
+    );
+  }
+  if (pollFx.toxicFalloutActive) {
+    alerts.push(
+      `Toxic Fallout active at ${pollution.tilePollutionPct}% tile pollution (${pollFx.moodPenalty} mood).`
+    );
+  }
+
+  const headline = !persistedPresent
+    ? 'Biotech Xenogenetics & Mechanitor Bay standing by — build power and gather genepacks or subcores.'
+    : `Day ${day} Lab: ${genepacks.length} Genepacks · ${xenogerms.length} Xenogerms · ${totalUsedBandwidth}/${totalMaxBandwidth} BW · ${pollution.wastepacksStored} Wastepacks (${pollution.severityLabel}).`;
+
+  return {
+    day,
+    persistedPresent,
+    gridPowered: power.gridPowered,
+    availablePowerW: power.availablePowerW,
+    colonySteel,
+    colonyComponents,
+    colonyMedicine,
+    colonySilver,
+    mechlinks: biotech.stockpile.mechlinks,
+    basicSubcores: biotech.stockpile.basicSubcores,
+    standardSubcores: biotech.stockpile.standardSubcores,
+    highSubcores: biotech.stockpile.highSubcores,
+    geneCatalog,
+    metabolicScaleRangeLabel: '-5 (225% Hunger) to +5 (50% Hunger)',
+    metabolicScaleAnchors,
+    colonists,
+    genepacks,
+    maxGenepacks: MAX_GENEPACKS,
+    xenogerms,
+    maxXenogerms: MAX_XENOGERMS,
+    defaultAssemblePackIds,
+    defaultAssembleName: 'Vanguard Xenogerm',
+    defaultAssembleSteelCost,
+    defaultAssembleComponentCost,
+    defaultAssembleMetabolism: assembleProfile.effectiveMetabolism,
+    defaultAssembleHungerPct: Math.round(assembleProfile.hungerRateMultiplier * 100),
+    canAssembleDefault: assembleDisabledReason === null,
+    assembleDisabledReason,
+    defaultImplantColonistId: defaultImplantCandidate?.id ?? null,
+    defaultImplantColonistName: defaultImplantCandidate?.name ?? null,
+    defaultImplantXenogermId: firstXenogerm?.id ?? null,
+    canImplantDefault: Boolean(defaultImplantCandidate?.canImplant && firstXenogerm),
+    implantDisabledReason: defaultImplantCandidate?.implantDisabledReason ?? 'No eligible living colonist for implantation.',
+    mechanitors,
+    primaryMechanitor,
+    totalUsedBandwidth,
+    totalMaxBandwidth,
+    combatMechOptions,
+    activeMechs,
+    maxCombatMechs: MAX_COMBAT_MECHS,
+    totalMechCombatPower,
+    pollution,
+    extractorPowerW: GENE_EXTRACTOR_POWER_W,
+    assemblerPowerW: GENE_ASSEMBLER_POWER_W,
+    atomizerPowerW: ATOMIZER_POWER_W,
+    genesRegrowingDaysStandard: GENES_REGROWING_DAYS,
+    implantationComaDaysStandard: XENOGERM_COMA_DAYS,
+    totalExtractions: biotech.stats.totalExtractions,
+    totalExtractionFatalities: biotech.stats.totalExtractionFatalities,
+    totalMechsGestated: biotech.stats.totalMechsGestated,
+    totalWastepacksAtomized: biotech.stats.totalWastepacksAtomized,
+    headline,
+    alerts,
+  };
+}
+
+/**
+ * Atomic 400W Gene Extractor executor.
+ * Enforces real 400W grid power, sets 4-day Genes Regrowing, executes authentic LETHAL
+ * double-extraction if genes are already regrowing, and persists compact <= 850 B.
+ */
+export function executeWave66ExtractGene(
+  state: GameState,
+  colonistId: string,
+  opts: Wave66ExtractGeneOptions = {}
+): Wave66ExtractGeneActionResult {
+  const fail = (code: string, summary: string): Wave66ExtractGeneActionResult => ({
+    ok: false,
+    code,
+    colonistId,
+    colonistName: 'Settler',
+    genepackId: null,
+    extractedGeneLabels: [],
+    genesRegrowingDays: 0,
+    lethal: false,
+    colonistDied: false,
+    persistedBytes: 0,
+    summary: sanitizeWave66BiotechLabel(summary, 'Gene extraction aborted.', 180),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot operate the Gene Extractor after the campaign has ended.');
+  }
+
+  const power = readWave66ColonyPower(state);
+  const availW = opts.availablePowerW !== undefined ? Math.max(0, Math.floor(opts.availablePowerW)) : power.availablePowerW;
+  const powered = opts.availablePowerW !== undefined ? availW >= GENE_EXTRACTOR_POWER_W : power.gridPowered && availW >= GENE_EXTRACTOR_POWER_W;
+
+  if (!powered) {
+    return fail(
+      'insufficient_power',
+      `Gene Extractor requires at least ${GENE_EXTRACTOR_POWER_W}W grid power (${availW}W available).`
+    );
+  }
+
+  const { biotech, rawMeta } = readWave66BiotechXenoState(state);
+  const working = cloneWave66BiotechState(biotech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66BiotechSafeNum(state.day, working.day))));
+
+  const res = extractColonistGene(working, {
+    colonistId,
+    targetGeneId: opts.targetGeneId,
+    extractorPowered: true,
+    availablePowerW: availW,
+    geneBankRefrigerated: opts.geneBankRefrigerated ?? true,
+  });
+
+  if (!res.result.ok) {
+    return fail('extraction_rejected', res.result.reason ?? res.result.summary);
+  }
+
+  // Sync authentic lethal fatality onto live GameState pawn if present
+  if (res.result.colonistDied && Array.isArray(state.pawns)) {
+    const livePawn = state.pawns.find((p) => p.id === res.result.colonistId);
+    if (livePawn) {
+      livePawn.dead = true;
+      livePawn.hp = 0;
+    }
+  }
+
+  const persistedBytes = persistWave66BiotechCompact(state, res.state, rawMeta, {
+    keepColonistId: res.result.colonistId,
+    keepGenepackId: res.result.genepack?.id,
+  });
+
+  return {
+    ok: true,
+    code: res.result.lethal ? 'extracted_lethal' : 'extracted',
+    colonistId: res.result.colonistId,
+    colonistName: res.result.colonistName,
+    genepackId: res.result.genepack?.id ?? null,
+    extractedGeneLabels: res.result.extractedGeneLabels,
+    genesRegrowingDays: res.result.genesRegrowingDays,
+    lethal: res.result.lethal,
+    colonistDied: res.result.colonistDied,
+    persistedBytes,
+    summary: sanitizeWave66BiotechLabel(res.result.summary, 'Gene extracted.', 180),
+  };
+}
+
+/**
+ * Atomic paid 500W Xenogerm Assembler executor.
+ * Enforces -5 metabolic floor, complexity cap, real Steel & Component deductions from
+ * `state.resources`, zero mutation on shortfall/rejection, and <= 850 B compact persistence.
+ */
+export function executeWave66AssembleXenogerm(
+  state: GameState,
+  genepackIds: ReadonlyArray<string>,
+  opts: Wave66AssembleXenogermOptions = {}
+): Wave66AssembleXenogermActionResult {
+  const fail = (code: string, summary: string): Wave66AssembleXenogermActionResult => ({
+    ok: false,
+    code,
+    xenogermId: null,
+    xenogermName: sanitizeWave66BiotechLabel(opts.name ?? 'Custom Xenotype', 'Custom Xenotype', 20),
+    steelSpent: 0,
+    componentsSpent: 0,
+    effectiveMetabolism: 0,
+    hungerRateMultiplier: 1,
+    persistedBytes: 0,
+    summary: sanitizeWave66BiotechLabel(summary, 'Xenogerm assembly rejected.', 180),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot assemble xenogerms after the campaign has ended.');
+  }
+
+  const power = readWave66ColonyPower(state);
+  const availW = opts.availablePowerW !== undefined ? Math.max(0, Math.floor(opts.availablePowerW)) : power.availablePowerW;
+  const powered = opts.availablePowerW !== undefined ? availW >= GENE_ASSEMBLER_POWER_W : power.gridPowered && availW >= GENE_ASSEMBLER_POWER_W;
+
+  if (!powered) {
+    return fail(
+      'insufficient_power',
+      `Gene Assembler requires at least ${GENE_ASSEMBLER_POWER_W}W grid power (${availW}W available).`
+    );
+  }
+
+  const { biotech, rawMeta } = readWave66BiotechXenoState(state);
+  const working = cloneWave66BiotechState(biotech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66BiotechSafeNum(state.day, working.day))));
+
+  const colonySteel = Math.max(0, Math.floor(wave66BiotechSafeNum(state.resources?.steel, 0)));
+  const colonyComponents = Math.max(0, Math.floor(wave66BiotechSafeNum(state.resources?.component, 0)));
+  working.stockpile.steel = colonySteel;
+  working.stockpile.components = colonyComponents;
+
+  // Estimate work required for default 1-tap UI assembly (when a healthy adult is available)
+  const matchingGenes: BiotechGeneId[] = [];
+  for (const pid of genepackIds) {
+    const pack = working.genepacks.find((g) => g.id === pid);
+    if (pack) matchingGenes.push(...pack.geneIds);
+  }
+  const previewProfile = evaluateGeneSetProfile(matchingGenes);
+  const neededWork = XENOGERM_BASE_WORK + previewProfile.totalComplexity * XENOGERM_WORK_PER_COMPLEXITY;
+  const livingAdults = getWave66LivingAdults(state);
+  const workPointsProvided =
+    opts.workPointsProvided !== undefined
+      ? Math.max(0, Math.floor(opts.workPointsProvided))
+      : livingAdults.length > 0 || working.colonists.some((c) => c.alive)
+        ? neededWork
+        : 0;
+
+  const res = assembleXenogerm(working, {
+    name: opts.name ?? 'Vanguard Xenogerm',
+    genepackIds,
+    assemblerPowered: true,
+    availablePowerW: availW,
+    geneProcessors: opts.geneProcessors ?? 0,
+    workPointsProvided,
+  });
+
+  if (!res.result.ok || !res.result.xenogerm) {
+    const reasonText = res.result.reason ?? res.result.summary;
+    const lower = reasonText.toLowerCase();
+    const code = lower.includes('metabolic') || lower.includes('metabolism')
+      ? 'metabolism_floor'
+      : lower.includes('steel') || lower.includes('component')
+        ? 'insufficient_resources'
+        : 'assembly_rejected';
+    return fail(code, reasonText);
+  }
+
+  // Atomic commit: deduct real Steel & Components from colony resources
+  if (state.resources) {
+    state.resources.steel = Math.max(0, colonySteel - res.result.steelSpent);
+    state.resources.component = Math.max(0, colonyComponents - res.result.componentsSpent);
+  }
+
+  const persistedBytes = persistWave66BiotechCompact(state, res.state, rawMeta, {
+    keepXenogermId: res.result.xenogerm.id,
+  });
+
+  return {
+    ok: true,
+    code: 'assembled',
+    xenogermId: res.result.xenogerm.id,
+    xenogermName: res.result.xenogerm.name,
+    steelSpent: res.result.steelSpent,
+    componentsSpent: res.result.componentsSpent,
+    effectiveMetabolism: res.result.effectiveMetabolism,
+    hungerRateMultiplier: res.result.hungerRateMultiplier,
+    persistedBytes,
+    summary: sanitizeWave66BiotechLabel(res.result.summary, 'Xenogerm assembled.', 180),
+  };
+}
+
+/**
+ * Atomic paid Xenogerm Implantation executor.
+ * Deducts 1 real Medicine from `state.resources`, triggers authentic 2-day Implantation Coma,
+ * enforces -5 combined metabolism floor, and persists compact <= 850 B.
+ */
+export function executeWave66ImplantXenogerm(
+  state: GameState,
+  colonistId: string,
+  xenogermId: string,
+  opts: Wave66ImplantXenogermOptions = {}
+): Wave66ImplantXenogermActionResult {
+  const fail = (code: string, summary: string): Wave66ImplantXenogermActionResult => ({
+    ok: false,
+    code,
+    colonistId,
+    colonistName: 'Settler',
+    xenotypeName: 'Baseliner',
+    medicineSpent: 0,
+    implantationComaDays: 0,
+    hungerRateMultiplier: 1,
+    persistedBytes: 0,
+    summary: sanitizeWave66BiotechLabel(summary, 'Xenogerm implantation rejected.', 180),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot implant xenogerms after the campaign has ended.');
+  }
+
+  const colonyMedicine = Math.max(0, Math.floor(wave66BiotechSafeNum(state.resources?.medicine, 0)));
+  if (colonyMedicine < IMPLANTATION_MEDICINE_COST) {
+    return fail(
+      'insufficient_medicine',
+      `Xenogerm implantation requires ${IMPLANTATION_MEDICINE_COST} Medicine (${colonyMedicine} available).`
+    );
+  }
+
+  const { biotech, rawMeta } = readWave66BiotechXenoState(state);
+  let working = cloneWave66BiotechState(biotech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66BiotechSafeNum(state.day, working.day))));
+  working.stockpile.medicine = colonyMedicine;
+
+  // Auto-register a live colony adult as Baseliner in the working clone if not yet tracked
+  if (!working.colonists.some((c) => c.id === colonistId) && Array.isArray(state.pawns)) {
+    const livePawn = state.pawns.find((p) => p.id === colonistId && p.faction === 'colony' && !p.dead);
+    if (livePawn) {
+      working = registerBiotechColonist(working, {
+        id: livePawn.id,
+        name: sanitizeWave66BiotechLabel(livePawn.name, 'Settler', 20),
+        xenotypeName: 'Baseliner',
+      }).state;
+    }
+  }
+
+  const adults = getWave66LivingAdults(state);
+  const bestDoc = adults.reduce((max, p) => Math.max(max, p.medical), 6);
+  const res = implantXenogerm(working, {
+    colonistId,
+    xenogermId,
+    doctorSkill: opts.doctorSkill ?? bestDoc,
+  });
+
+  if (!res.result.ok) {
+    return fail('implantation_rejected', res.result.reason ?? res.result.summary);
+  }
+
+  if (state.resources) {
+    state.resources.medicine = Math.max(0, colonyMedicine - res.result.medicineSpent);
+  }
+
+  const persistedBytes = persistWave66BiotechCompact(state, res.state, rawMeta, {
+    keepColonistId: res.result.colonistId,
+  });
+
+  return {
+    ok: true,
+    code: 'implanted',
+    colonistId: res.result.colonistId,
+    colonistName: res.result.colonistName,
+    xenotypeName: res.result.xenotypeName,
+    medicineSpent: res.result.medicineSpent,
+    implantationComaDays: res.result.implantationComaDays,
+    hungerRateMultiplier: res.result.modifiers?.hungerRateMultiplier ?? 1,
+    persistedBytes,
+    summary: sanitizeWave66BiotechLabel(res.result.summary, 'Xenogerm implanted.', 180),
+  };
+}
+
+/**
+ * Atomic paid Combat Mech Gestation executor (Militor, Scorcher, Tunneler, Diabolus).
+ * Enforces living Mechanitor, Bandwidth cap, real Gestator power, real Steel/Components from
+ * `state.resources`, Subcore stock, authentic Toxic Wastepacks generation, and <= 850 B persistence.
+ */
+export function executeWave66GestateCombatMech(
+  state: GameState,
+  mechType: CombatMechTypeId,
+  opts: Wave66GestateMechOptions = {}
+): Wave66GestateMechActionResult {
+  const spec = COMBAT_MECH_CATALOG[mechType];
+  const fail = (code: string, summary: string): Wave66GestateMechActionResult => ({
+    ok: false,
+    code,
+    mechId: null,
+    mechType,
+    mechLabel: spec?.label ?? 'Combat Mech',
+    steelSpent: 0,
+    componentsSpent: 0,
+    subcoreSpent: null,
+    usedBandwidth: 0,
+    totalBandwidth: 0,
+    wastepacksGenerated: 0,
+    persistedBytes: 0,
+    summary: sanitizeWave66BiotechLabel(summary, 'Combat mech gestation blocked.', 180),
+  });
+
+  if (!spec) {
+    return fail('unknown_mech', 'Unknown combat mechanoid chassis requested.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot gestate combat mechanoids after the campaign has ended.');
+  }
+
+  const power = readWave66ColonyPower(state);
+  const availW = opts.availablePowerW !== undefined ? Math.max(0, Math.floor(opts.availablePowerW)) : power.availablePowerW;
+  const powered = opts.availablePowerW !== undefined ? availW >= spec.gestatorPowerW : power.gridPowered && availW >= spec.gestatorPowerW;
+
+  if (!powered) {
+    return fail(
+      'insufficient_power',
+      `Mech Gestator requires ${spec.gestatorPowerW}W grid power for ${spec.label} (${availW}W available).`
+    );
+  }
+
+  const { biotech, rawMeta } = readWave66BiotechXenoState(state);
+  const working = cloneWave66BiotechState(biotech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66BiotechSafeNum(state.day, working.day))));
+
+  const colonySteel = Math.max(0, Math.floor(wave66BiotechSafeNum(state.resources?.steel, 0)));
+  const colonyComponents = Math.max(0, Math.floor(wave66BiotechSafeNum(state.resources?.component, 0)));
+  working.stockpile.steel = colonySteel;
+  working.stockpile.components = colonyComponents;
+
+  const targetMechanitorId =
+    opts.mechanitorId ??
+    working.colonists.find((c) => c.alive && c.isMechanitor && computeMechanitorBandwidth(working, c.id).freeBandwidth >= spec.bandwidthCost)?.id ??
+    working.colonists.find((c) => c.alive && c.isMechanitor)?.id ??
+    '';
+
+  if (!targetMechanitorId) {
+    return fail('no_mechanitor', `Gestating ${spec.label} requires a living Mechanitor.`);
+  }
+
+  const res = gestateCombatMech(working, {
+    mechanitorId: targetMechanitorId,
+    mechType,
+    mechName: opts.mechName,
+    gestatorPowered: true,
+    availablePowerW: availW,
+  });
+
+  if (!res.result.ok || !res.result.mech) {
+    const reasonText = res.result.reason ?? res.result.summary;
+    const lower = reasonText.toLowerCase();
+    const code = lower.includes('bandwidth')
+      ? 'insufficient_bandwidth'
+      : lower.includes('steel') || lower.includes('component') || lower.includes('subcore')
+        ? 'insufficient_resources'
+        : 'gestation_rejected';
+    return fail(code, reasonText);
+  }
+
+  // Atomic commit: deduct real Steel & Components from colony resources
+  if (state.resources) {
+    state.resources.steel = Math.max(0, colonySteel - res.result.steelSpent);
+    state.resources.component = Math.max(0, colonyComponents - res.result.componentsSpent);
+  }
+
+  const persistedBytes = persistWave66BiotechCompact(state, res.state, rawMeta, {
+    keepColonistId: targetMechanitorId,
+    keepMechId: res.result.mech.id,
+  });
+
+  return {
+    ok: true,
+    code: 'gestated',
+    mechId: res.result.mech.id,
+    mechType: res.result.mechType,
+    mechLabel: res.result.mechLabel,
+    steelSpent: res.result.steelSpent,
+    componentsSpent: res.result.componentsSpent,
+    subcoreSpent: res.result.subcoreSpent,
+    usedBandwidth: res.result.usedBandwidth,
+    totalBandwidth: res.result.totalBandwidth,
+    wastepacksGenerated: res.result.wastepacksGenerated,
+    persistedBytes,
+    summary: sanitizeWave66BiotechLabel(res.result.summary, `Gestated ${spec.label}.`, 180),
+  };
+}
+
+/**
+ * Atomic 800W Wastepack Atomizer executor.
+ * Requires real >= 800W grid power, stored Toxic Wastepacks, and labor; persists <= 850 B.
+ */
+export function executeWave66AtomizeWastepacks(
+  state: GameState,
+  opts: Wave66AtomizeWastepacksOptions = {}
+): Wave66AtomizeWastepacksActionResult {
+  const fail = (code: string, summary: string): Wave66AtomizeWastepacksActionResult => ({
+    ok: false,
+    code,
+    atomizedCount: 0,
+    workSpent: 0,
+    wastepacksRemaining: 0,
+    tilePollutionPct: 0,
+    persistedBytes: 0,
+    summary: sanitizeWave66BiotechLabel(summary, 'Wastepack atomization blocked.', 180),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot operate the Wastepack Atomizer after the campaign has ended.');
+  }
+
+  const power = readWave66ColonyPower(state);
+  const availW = opts.availablePowerW !== undefined ? Math.max(0, Math.floor(opts.availablePowerW)) : power.availablePowerW;
+  const powered = opts.availablePowerW !== undefined ? availW >= ATOMIZER_POWER_W : power.gridPowered && availW >= ATOMIZER_POWER_W;
+
+  if (!powered) {
+    return fail(
+      'insufficient_power',
+      `Wastepack Atomizer requires ${ATOMIZER_POWER_W}W grid power (${availW}W available).`
+    );
+  }
+
+  const { biotech, rawMeta } = readWave66BiotechXenoState(state);
+  const working = cloneWave66BiotechState(biotech);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66BiotechSafeNum(state.day, working.day))));
+
+  if (working.wastepacksStored <= 0) {
+    return fail('no_wastepacks', 'No Toxic Wastepacks in storage to atomize.');
+  }
+
+  const targetCount = opts.count !== undefined ? Math.max(1, Math.floor(opts.count)) : Math.min(4, working.wastepacksStored);
+  const livingAdults = getWave66LivingAdults(state);
+  const workPointsProvided =
+    opts.workPointsProvided !== undefined
+      ? Math.max(0, Math.floor(opts.workPointsProvided))
+      : livingAdults.length > 0 || working.colonists.some((c) => c.alive)
+        ? targetCount * ATOMIZER_WORK_PER_PACK
+        : 0;
+
+  const res = atomizeWastepacks(working, {
+    count: targetCount,
+    atomizerPowered: true,
+    availablePowerW: availW,
+    workPointsProvided,
+  });
+
+  if (!res.result.ok) {
+    return fail('atomize_rejected', res.result.reason ?? res.result.summary);
+  }
+
+  const persistedBytes = persistWave66BiotechCompact(state, res.state, rawMeta);
+
+  return {
+    ok: true,
+    code: 'atomized',
+    atomizedCount: res.result.atomizedCount,
+    workSpent: res.result.workSpent,
+    wastepacksRemaining: res.result.wastepacksRemaining,
+    tilePollutionPct: res.result.tilePollutionPct,
+    persistedBytes,
+    summary: sanitizeWave66BiotechLabel(res.result.summary, 'Atomized Toxic Wastepacks.', 180),
+  };
+}
+
+export interface Wave66BiotechXenoSectionProps {
+  vm: Wave66BiotechXenoViewModel;
+  feedback: { ok: boolean; text: string } | null;
+  onExtractGene: (colonistId: string) => void;
+  onAssembleXenogerm: (genepackIds: ReadonlyArray<string>, name: string) => void;
+  onImplantXenogerm: (colonistId: string, xenogermId: string) => void;
+  onGestateCombatMech: (mechType: CombatMechTypeId, mechanitorId?: string) => void;
+  onAtomizeWastepacks: (count?: number) => void;
+}
+
+export const Wave66BiotechXenoSection: React.FC<Wave66BiotechXenoSectionProps> = ({
+  vm,
+  feedback,
+  onExtractGene,
+  onAssembleXenogerm,
+  onImplantXenogerm,
+  onGestateCombatMech,
+  onAtomizeWastepacks,
+}) => {
+  return (
+    <section
+      data-testid="wave66-biotech-xeno-panel"
+      className="rim-panel rounded-2xl border border-[#5CE1E6]/40 bg-[#142024]/95 p-3 sm:p-4 space-y-3 min-w-0"
+    >
+      {/* Mobile-first Header */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="w-9 h-9 rounded-xl bg-[#1A2F36] border border-[#5CE1E6]/55 flex items-center justify-center text-[#5CE1E6] shrink-0">
+            <FlaskConical className="w-4 h-4" aria-hidden />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#8EEFF2] break-words">
+              Biotech Lab · Xenogenetics &amp; Combat Mechanitor
+            </div>
+            <h3 className="rim-display text-sm sm:text-base font-bold text-[#F1EDE2] leading-tight break-words">
+              Biotech Xenogenetics &amp; Combat Mechanitor Lab
+            </h3>
+            <p className="text-[11px] text-[#AEC0C1] leading-snug break-words mt-0.5">
+              {vm.headline}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto shrink-0">
+          <span
+            data-testid="wave66-biotech-power-badge"
+            className={`px-2 py-0.5 rounded-lg border text-[11px] font-bold rf-nums ${
+              vm.gridPowered
+                ? 'bg-[#172821] border-[#71BD88]/50 text-[#9BE3B2]'
+                : 'bg-[#2E2419] border-[#F1A543]/50 text-[#F5BE6B]'
+            }`}
+          >
+            {vm.gridPowered ? `${vm.availablePowerW}W Grid Ready` : 'Grid Offline (0W)'}
+          </span>
+          <span
+            data-testid="wave66-mechanitor-bw-badge"
+            className="px-2 py-0.5 rounded-lg border border-[#5CE1E6]/45 bg-[#16272B] text-[11px] font-bold text-[#8EEFF2] rf-nums"
+          >
+            Bandwidth {vm.totalUsedBandwidth}/{vm.totalMaxBandwidth} BW
+          </span>
+          <span
+            data-testid="wave66-wastepacks-badge"
+            className={`px-2 py-0.5 rounded-lg border text-[11px] font-bold rf-nums ${
+              vm.pollution.unrefrigeratedWastepacks > 0 || vm.pollution.toxicFalloutActive
+                ? 'bg-[#351B1E] border-[#E56358]/60 text-[#F59B93]'
+                : 'bg-[#182428] border-white/15 text-[#D7E0DF]'
+            }`}
+          >
+            {vm.pollution.wastepacksStored} Wastepacks · {vm.pollution.tilePollutionPct}% Pollution
+          </span>
+        </div>
+      </div>
+
+      {/* Feedback Banner */}
+      {feedback && (
+        <div
+          data-testid="wave66-biotech-feedback"
+          className={`rounded-xl border px-3 py-2 text-xs font-semibold break-words ${
+            feedback.ok
+              ? 'bg-[#172821] border-[#71BD88]/55 text-[#A7E6BA]'
+              : 'bg-[#331E1E] border-[#E56358]/55 text-[#F6A59E]'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Alerts Strip */}
+      {vm.alerts.length > 0 && (
+        <div
+          data-testid="wave66-biotech-alerts"
+          className="rounded-xl bg-[#341A1D]/90 border border-[#E56358]/55 p-2.5 space-y-1 min-w-0"
+        >
+          {vm.alerts.map((alert, idx) => (
+            <div key={idx} className="flex items-start gap-1.5 text-[11px] font-semibold text-[#F7B2AC] min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#F1A543] shrink-0 mt-0.5" aria-hidden />
+              <span className="min-w-0 break-words">{alert}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* 1. 12 Heritable Genes & -5..+5 Metabolic Efficiency Hunger Scale */}
+      <div
+        data-testid="wave66-genes-metabolism-section"
+        className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2.5 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+          <div className="text-xs font-bold text-[#F1EDE2] break-words">
+            12 Heritable Genes &amp; Metabolic Efficiency (-5..+5)
+          </div>
+          <span className="text-[11px] font-bold text-[#8EEFF2] rf-nums break-words">
+            Hunger Scale: {vm.metabolicScaleRangeLabel}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5 min-w-0">
+          {vm.metabolicScaleAnchors.map((anchor) => (
+            <span
+              key={anchor.level}
+              className={`px-2 py-0.5 rounded-md border text-[10px] font-bold rf-nums ${
+                anchor.level <= -3
+                  ? 'bg-[#331E1E] border-[#E56358]/45 text-[#F6A59E]'
+                  : anchor.level >= 2
+                    ? 'bg-[#172821] border-[#71BD88]/45 text-[#9BE3B2]'
+                    : 'bg-[#1A252A] border-white/15 text-[#D7E0DF]'
+              }`}
+            >
+              {anchor.label} Met → {anchor.hungerPct}% Hunger
+            </span>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 min-w-0">
+          {vm.geneCatalog.map((gene) => (
+            <div
+              key={gene.id}
+              data-testid={`wave66-gene-card-${gene.id.replace(/_/g, '-')}`}
+              className={`rounded-xl border p-2 space-y-1 min-w-0 ${
+                gene.polarity === 'positive'
+                  ? 'bg-[#162328] border-[#5CE1E6]/25'
+                  : 'bg-[#241E1C] border-[#F1A543]/30'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-1.5 min-w-0">
+                <span className="text-xs font-bold text-[#F1EDE2] leading-tight break-words min-w-0">
+                  {gene.label}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold rf-nums shrink-0 ${
+                    gene.metabolism < 0
+                      ? 'bg-[#331E1E] text-[#F6A59E]'
+                      : 'bg-[#172821] text-[#9BE3B2]'
+                  }`}
+                >
+                  {gene.metabolismLabel}
+                </span>
+              </div>
+              <div className="text-[11px] text-[#AEC0C1] leading-snug break-words">
+                {gene.effectSummary}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-semibold text-[#9CB3B5] rf-nums">
+                <span>Complexity {gene.complexity}</span>
+                <span>
+                  {gene.carrierCount} Carriers · {gene.inLibraryCount} Packs
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 2. 400W Gene Extractor & Colonist Xenotype Profiles */}
+      <div
+        data-testid="wave66-gene-extractor-section"
+        className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2.5 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+          <div className="text-xs font-bold text-[#F1EDE2] break-words">
+            400W Gene Extractor &amp; Settler Xenotypes
+          </div>
+          <span className="text-[11px] font-semibold text-[#F5BE6B] break-words">
+            Genes Regrowing ({vm.genesRegrowingDaysStandard}d): Re-extracting early is LETHAL
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+          {vm.colonists.map((col) => (
+            <div
+              key={col.id}
+              data-testid={`wave66-colonist-card-${col.id}`}
+              className={`rounded-xl border p-2.5 flex flex-col justify-between gap-2 min-w-0 ${
+                !col.alive
+                  ? 'bg-[#261718] border-[#E56358]/50'
+                  : col.lethalReExtractWarning
+                    ? 'bg-[#2D1A1C] border-[#E56358]/60'
+                    : 'bg-[#162226] border-white/10'
+              }`}
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                  <div className="text-xs font-bold text-[#F1EDE2] break-words min-w-0">
+                    {col.name}{' '}
+                    <span className="text-[#8EEFF2] font-semibold">· {col.xenotypeName}</span>
+                  </div>
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#1E2E33] text-[#D7E0DF] rf-nums self-start sm:self-auto shrink-0">
+                    {col.metabolismLabel} · {col.hungerRatePct}% Hunger
+                  </span>
+                </div>
+
+                <div className="text-[11px] text-[#AEC0C1] break-words">
+                  {col.allGeneIds.length > 0
+                    ? `Genes: ${[...col.endogeneLabels, ...col.xenogeneLabels].join(', ')}`
+                    : 'Baseliner genome (no specialized genes)'}
+                </div>
+
+                {col.lethalReExtractWarning && (
+                  <div
+                    data-testid={`wave66-lethal-warning-${col.id}`}
+                    className="rounded-lg bg-[#3E181C] border border-[#E56358]/70 px-2 py-1 text-[11px] font-bold text-[#FFB4AD] break-words"
+                  >
+                    LETHAL RISK: Genes Regrowing ({col.genesRegrowingDays}d left) — Extracting now will kill {col.name}!
+                  </div>
+                )}
+
+                {col.incapacitatedByComa && (
+                  <div
+                    data-testid={`wave66-coma-badge-${col.id}`}
+                    className="rounded-lg bg-[#2B2235] border border-[#A799D6]/60 px-2 py-1 text-[11px] font-bold text-[#CFC6F0] break-words"
+                  >
+                    Xenogerm Implantation Coma ({col.implantationComaDays}d remaining)
+                  </div>
+                )}
+
+                {!col.alive && (
+                  <div className="text-[11px] font-bold text-[#F59B93] break-words">
+                    Deceased{col.causeOfDeath ? ` — ${col.causeOfDeath}` : ''}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                data-testid={`wave66-extract-gene-btn-${col.id}`}
+                disabled={!col.canExtract}
+                title={col.extractDisabledReason ?? `Extract a gene from ${col.name}`}
+                onClick={() => {
+                  if (col.canExtract) onExtractGene(col.id);
+                }}
+                className={`w-full min-h-[44px] px-3 py-2 rounded-xl text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 ${
+                  col.lethalReExtractWarning
+                    ? 'bg-[#6E1F27] border border-[#E56358] text-[#FFE0DC] hover:bg-[#82252F]'
+                    : 'rim-btn-brass'
+                }`}
+              >
+                {col.extractButtonLabel}
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 3. Genepack Library, Assemble Xenogerm & Implant Xenogerm (2-Day Coma Notice) */}
+      <div
+        data-testid="wave66-genepack-xenogerm-section"
+        className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2.5 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+          <div className="text-xs font-bold text-[#F1EDE2] break-words">
+            Genepack Library ({vm.genepacks.length}/{vm.maxGenepacks}) &amp; Xenogerm Assembler ({vm.assemblerPowerW}W)
+          </div>
+          <span className="text-[11px] font-semibold text-[#CFC6F0] break-words">
+            Implanting costs {IMPLANTATION_MEDICINE_COST} Medicine &amp; causes {vm.implantationComaDaysStandard}-Day Coma
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 min-w-0">
+          {/* Genepack Library + Assemble */}
+          <div className="rounded-xl bg-[#162226] border border-white/10 p-2.5 flex flex-col justify-between gap-2 min-w-0">
+            <div className="space-y-1.5 min-w-0">
+              <div className="text-xs font-bold text-[#8EEFF2]">Genepack Library</div>
+              {vm.genepacks.length > 0 ? (
+                <ul className="space-y-1">
+                  {vm.genepacks.map((gp) => (
+                    <li
+                      key={gp.id}
+                      className="rounded-lg bg-[#11191C]/80 border border-white/10 px-2 py-1.5 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0"
+                    >
+                      <span className="font-semibold text-[#F1EDE2] break-words min-w-0">
+                        {gp.geneLabels.join(' + ')}
+                      </span>
+                      <span className="text-[10px] font-bold text-[#AEC0C1] rf-nums shrink-0">
+                        {gp.metabolismLabel} · Cpx {gp.totalComplexity} · {gp.refrigerated ? 'Frozen' : 'Warm'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-[11px] text-[#AEC0C1] break-words">
+                  No Genepacks banked yet. Use the 400W Gene Extractor on a xenotype carrier to harvest genes.
+                </p>
+              )}
+              <div className="text-[10px] text-[#9CB3B5] rf-nums break-words">
+                Next Assembly: {vm.defaultAssembleSteelCost} Steel · {vm.defaultAssembleComponentCost} Components · {formatWave66Metabolism(vm.defaultAssembleMetabolism)} ({vm.defaultAssembleHungerPct}% Hunger)
+              </div>
+            </div>
+
+            <button
+              type="button"
+              data-testid="wave66-assemble-xenogerm-btn"
+              disabled={!vm.canAssembleDefault}
+              title={vm.assembleDisabledReason ?? 'Assemble selected genepacks into a Xenogerm'}
+              onClick={() => {
+                if (vm.canAssembleDefault) {
+                  onAssembleXenogerm(vm.defaultAssemblePackIds, vm.defaultAssembleName);
+                }
+              }}
+              className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+            >
+              Assemble Xenogerm ({vm.defaultAssembleSteelCost} Steel · {vm.defaultAssembleComponentCost} Comp)
+            </button>
+          </div>
+
+          {/* Ready Xenogerms + Implant */}
+          <div className="rounded-xl bg-[#162226] border border-white/10 p-2.5 flex flex-col justify-between gap-2 min-w-0">
+            <div className="space-y-1.5 min-w-0">
+              <div className="text-xs font-bold text-[#CFC6F0]">
+                Ready Xenogerms ({vm.xenogerms.length}/{vm.maxXenogerms})
+              </div>
+              {vm.xenogerms.length > 0 ? (
+                <div className="space-y-2">
+                  {vm.xenogerms.map((xg) => (
+                    <div
+                      key={xg.id}
+                      className="rounded-lg bg-[#11191C]/80 border border-[#A799D6]/35 p-2 space-y-1.5 min-w-0"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                        <span className="text-xs font-bold text-[#F1EDE2] break-words">{xg.name}</span>
+                        <span className="text-[10px] font-bold text-[#CFC6F0] rf-nums shrink-0">
+                          {xg.metabolismLabel} · {xg.hungerRatePct}% Hunger
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#AEC0C1] break-words">
+                        {xg.geneLabels.join(', ')} · {xg.comaDays}-Day Implantation Coma Notice
+                      </div>
+                      <button
+                        type="button"
+                        data-testid={`wave66-implant-xenogerm-btn-${xg.id}`}
+                        disabled={!vm.canImplantDefault || !vm.defaultImplantColonistId}
+                        title={vm.implantDisabledReason ?? `Implant ${xg.name} (${xg.comaDays}-day coma)`}
+                        onClick={() => {
+                          if (vm.canImplantDefault && vm.defaultImplantColonistId) {
+                            onImplantXenogerm(vm.defaultImplantColonistId, xg.id);
+                          }
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                      >
+                        Implant Xenogerm{vm.defaultImplantColonistName ? ` into ${vm.defaultImplantColonistName}` : ''} (1 Med · 2d Coma)
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-[#AEC0C1] break-words">
+                    No assembled Xenogerms in cryo-tray. Implanting grants permanent xenogenes and places the recipient into a 2-day coma.
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="wave66-implant-xenogerm-btn"
+                    disabled
+                    title={vm.implantDisabledReason ?? 'Assemble a Xenogerm before implanting.'}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                  >
+                    Implant Xenogerm (1 Med · 2-Day Coma)
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 4. Combat Mechanitor Bandwidth & 4 Combat Mechs */}
+      <div
+        data-testid="wave66-mechanitor-mechs-section"
+        className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2.5 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Bot className="w-4 h-4 text-[#5CE1E6] shrink-0" aria-hidden />
+            <span className="text-xs font-bold text-[#F1EDE2] break-words">
+              Combat Mechanitor Bandwidth &amp; 4 Combat Mechs
+            </span>
+          </div>
+          <span className="text-[11px] font-bold text-[#8EEFF2] rf-nums break-words">
+            Subcores: Basic {vm.basicSubcores} · Standard {vm.standardSubcores} · High {vm.highSubcores}
+          </span>
+        </div>
+
+        {/* Mechanitor Bandwidth Readout */}
+        {vm.mechanitors.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+            {vm.mechanitors.map((m) => (
+              <div
+                key={m.mechanitorId}
+                data-testid={`wave66-mechanitor-card-${m.mechanitorId}`}
+                className="rounded-xl bg-[#16272B] border border-[#5CE1E6]/35 p-2.5 space-y-1 min-w-0"
+              >
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <span className="text-xs font-bold text-[#F1EDE2] break-words">{m.mechanitorName}</span>
+                  <span className="text-xs font-extrabold text-[#5CE1E6] rf-nums shrink-0">
+                    {m.bandwidthLabel}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+                  Mechlink Tier {m.mechlinkTier} · {m.bandNodesLinked} Band Nodes (+{m.bandNodesLinked * BANDWIDTH_PER_BAND_NODE} BW) · {m.activeMechCount} Mechs · Power {m.totalCombatPower}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-[11px] text-[#AEC0C1] break-words">
+            No Mechanitor linked yet ({vm.totalUsedBandwidth}/{vm.totalMaxBandwidth} BW). Link a Mechlink implant to command combat mechanoids.
+          </p>
+        )}
+
+        {/* Active Combat Mech Squad */}
+        {vm.activeMechs.length > 0 && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0">
+            {vm.activeMechs.map((mech) => (
+              <div
+                key={mech.id}
+                className="rounded-lg bg-[#162226] border border-white/10 px-2.5 py-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] min-w-0"
+              >
+                <span className="font-bold text-[#F1EDE2] break-words">
+                  {mech.name} ({mech.typeLabel} · {mech.bandwidthCost} BW)
+                </span>
+                <span className="text-[#8EEFF2] font-semibold rf-nums shrink-0">
+                  HP {mech.hpPct}% · Energy {mech.energyPct}% · {mech.statusLabel}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* All 4 Combat Mechs Paid Gestation Cards */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+          {vm.combatMechOptions.map((opt) => (
+            <div
+              key={opt.mechType}
+              data-testid={`wave66-mech-option-${opt.mechType}`}
+              className="rounded-xl bg-[#162226] border border-white/10 p-2.5 flex flex-col justify-between gap-2 min-w-0"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-start justify-between gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-[#F1EDE2] break-words">{opt.label}</div>
+                    <div className="text-[10px] font-semibold text-[#8EEFF2] break-words">
+                      {opt.roleLabel} · {opt.ownedCount} Active
+                    </div>
+                  </div>
+                  <span className="px-1.5 py-0.5 rounded bg-[#1E2E33] text-[10px] font-bold text-[#E8AD55] rf-nums shrink-0">
+                    {opt.bandwidthCost} BW
+                  </span>
+                </div>
+                <div className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+                  HP {opt.maxHp} · DPS {opt.dps} · Power {opt.combatPower} · +{opt.gestationWastepacks} Wastepacks
+                </div>
+                <div className="text-[10px] text-[#9CB3B5] rf-nums break-words">
+                  Cost: {opt.steelCost} Steel · {opt.componentCost} Comp · 1 {opt.subcoreLabel} ({opt.subcoreStock} owned) · {opt.gestatorPowerW}W
+                </div>
+              </div>
+
+              <button
+                type="button"
+                data-testid={`wave66-gestate-mech-btn-${opt.mechType}`}
+                disabled={!opt.canGestate}
+                title={opt.disabledReason ?? `Gestate ${opt.label}`}
+                onClick={() => {
+                  if (opt.canGestate) {
+                    onGestateCombatMech(opt.mechType, vm.primaryMechanitor?.mechanitorId);
+                  }
+                }}
+                className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+              >
+                Gestate Combat Mech ({opt.label})
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* 5. Toxic Wastepacks Freezer, Pollution Readout & 800W Atomizer */}
+      <div
+        data-testid="wave66-wastepacks-pollution-section"
+        className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0"
+      >
+        <div className="space-y-1 min-w-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="text-xs font-bold text-[#F1EDE2] break-words">
+              Toxic Wastepacks Freezer &amp; Pollution Monitor
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${
+                vm.pollution.toxicFalloutActive
+                  ? 'bg-[#3E181C] border-[#E56358]/60 text-[#FFB4AD]'
+                  : vm.pollution.tilePollutionPct > 0
+                    ? 'bg-[#2E2419] border-[#F1A543]/50 text-[#F5BE6B]'
+                    : 'bg-[#172821] border-[#71BD88]/45 text-[#9BE3B2]'
+              }`}
+            >
+              {vm.pollution.severityLabel}
+            </span>
+          </div>
+          <div className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+            Stored: {vm.pollution.wastepacksStored} Packs ({vm.pollution.frozenWastepacks}/{vm.pollution.freezerCapacity} Frozen at {vm.pollution.freezerTempC}°C · {vm.pollution.freezerPowered ? 'Freezer Powered' : 'Freezer Offline'}) · Unrefrigerated: {vm.pollution.unrefrigeratedWastepacks}
+          </div>
+          <div className="text-[11px] text-[#9CB3B5] rf-nums break-words">
+            Tile Pollution: {vm.pollution.tilePollutionPct}% ({vm.pollution.pollutedTileCount} tiles) · Toxic Buildup: {vm.pollution.colonyToxicBuildupPct}% · Mood Impact: {vm.pollution.pollutionMoodPenalty}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          data-testid="wave66-atomize-wastepacks-btn"
+          disabled={!vm.pollution.canAtomize}
+          title={vm.pollution.atomizeDisabledReason ?? `Atomize Toxic Wastepacks (${vm.atomizerPowerW}W)`}
+          onClick={() => {
+            if (vm.pollution.canAtomize) onAtomizeWastepacks();
+          }}
+          className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+        >
+          Atomize Wastepacks ({vm.atomizerPowerW}W)
+        </button>
       </div>
     </section>
   );

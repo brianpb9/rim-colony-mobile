@@ -356,6 +356,42 @@ import {
   type CropPlot,
   type SoilTierId,
 } from '../game/systems/rimworldAgriTamingCaravans';
+import {
+  IDEOLOGY_MEME_CATALOG,
+  IDEOLOGY_MEME_IDS,
+  MAX_ACTIVE_MEMES,
+  MORAL_CONVERSION_COOLDOWN_DAYS,
+  PRECEPT_CATALOG,
+  PRECEPT_IDS,
+  RELIC_CLUES_REQUIRED,
+  RELIC_STATUS_LABELS,
+  RITUAL_CATALOG,
+  RITUAL_COOLDOWN_DAYS,
+  RITUAL_IDS,
+  ROOM_IMPRESSIVENESS_LABELS,
+  SACRED_RELIC_CATALOG,
+  SACRED_RELIC_IDS,
+  calculateRitualQuality,
+  createIdeologyPreceptsState,
+  deserializeIdeologyPreceptsFromSave,
+  enshrineSacredRelic,
+  getEnshrinedRelicBonuses,
+  getMoralConversionCooldownRemainingDays,
+  getRitualCooldownRemainingDays,
+  performIdeologyRitual,
+  performMoralConversion,
+  recoverSacredRelic,
+  sanitizePlainEnglishLabel as sanitizeWave66IdeoLabel,
+  serializeIdeologyPreceptsForSave,
+  type IdeologyMemeId,
+  type IdeologyRitualId,
+  type PreceptId,
+  type RelicStatus,
+  type RimworldIdeologyPreceptsState,
+  type RitualOutcomeTier,
+  type RoomImpressivenessTier,
+  type SacredRelicId,
+} from '../game/systems/rimworldIdeologyPrecepts';
 
 export type DynastyPhaseId = 'camp' | 'homestead' | 'town' | 'frontier_power';
 
@@ -10004,6 +10040,1382 @@ const pillCls = 'bg-[#65B5CE]/15 text-[#A1DCEB] px-2 py-0.5 rounded-md text-xs f
 const subCardCls = 'rounded-xl bg-[#11191C]/80 border border-white/10 p-2.5 space-y-1.5';
 const hintCls = 'text-[#B3C7C8] text-xs leading-relaxed';
 
+// ============================================================================
+// Wave 66 Track 2: Deep Ideology Memes, Altar Rituals & Sacred Relics Sanctuary
+// ============================================================================
+
+export const WAVE66_IDEOLOGY_MAX_PERSIST_BYTES = 850;
+
+const WAVE66_IDEO_CORE_KEYS = new Set<string>([
+  'v',
+  's',
+  'd',
+  'cr',
+  'mg',
+  'al',
+  'fs',
+  'rc',
+  'rl',
+  'pg',
+  'hi',
+  'st',
+  'cp',
+  'co',
+  'ch',
+]);
+
+type StateWithWave66Ideology = GameState & {
+  livingExpansion?: {
+    ideologyPrecepts?: unknown;
+    [key: string]: unknown;
+  };
+};
+
+export interface Wave66IdeologyMemeVm {
+  id: IdeologyMemeId;
+  label: string;
+  tagline: string;
+  active: boolean;
+  conflictsWithLabels: string[];
+  hasConflictRule: boolean;
+  conflictNote: string | null;
+}
+
+export interface Wave66PreceptBadgeVm {
+  id: PreceptId;
+  label: string;
+  stance: string;
+  stanceLabel: string;
+  impactBadge: string;
+  isHighlighted: boolean;
+}
+
+export interface Wave66IdeologyColonistCertaintyVm {
+  id: string;
+  name: string;
+  creedId: string;
+  creedName: string;
+  followsColonyCreed: boolean;
+  certaintyPct: number;
+  ritualMoodDelta: number;
+  ritualMoodRemainingDays: number;
+  isMoralGuide: boolean;
+  canConvert: boolean;
+  convertDisabledReason: string | null;
+}
+
+export interface Wave66AltarRitualVm {
+  id: IdeologyRitualId;
+  label: string;
+  description: string;
+  cooldownDays: number;
+  cooldownRemainingDays: number;
+  onCooldown: boolean;
+  expectedQualityPct: number;
+  expectedOutcomeTier: RitualOutcomeTier;
+  expectedOutcomeLabel: string;
+  mealCost: number;
+  woodCost: number;
+  silverCost: number;
+  teaBrewCost: number;
+  requiresEnshrinedRelic: boolean;
+  requiresDissenterTarget: boolean;
+  synergyMemeLabel: string | null;
+  synergyActive: boolean;
+  shortfallReasons: string[];
+  canHost: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave66SacredRelicVm {
+  id: SacredRelicId;
+  label: string;
+  title: string;
+  description: string;
+  status: RelicStatus;
+  statusLabel: string;
+  cluesFound: number;
+  cluesRequired: number;
+  cluesProgressLabel: string;
+  recoveryMinPower: number;
+  colonyExpeditionPower: number;
+  silverCost: number;
+  mealsCost: number;
+  ritualQualityBonusPct: number;
+  pilgrimageGoodwillBonus: number;
+  colonyMoodBonus: number;
+  canLaunchExpedition: boolean;
+  expeditionDisabledReason: string | null;
+  canEnshrine: boolean;
+  enshrineDisabledReason: string | null;
+}
+
+export interface Wave66IdeologyPreceptsViewModel {
+  day: number;
+  persistedPresent: boolean;
+  creedId: string;
+  creedName: string;
+  developmentPoints: number;
+  reformsCompleted: number;
+  activeMemes: Wave66IdeologyMemeVm[];
+  allMemes: Wave66IdeologyMemeVm[];
+  activeMemeCount: number;
+  maxActiveMemes: number;
+  hasTranshumanistActive: boolean;
+  hasFleshPurityActive: boolean;
+  transhumanistFleshPurityConflictLabel: string;
+  preceptBadges: Wave66PreceptBadgeVm[];
+  moralGuideId: string | null;
+  moralGuideName: string | null;
+  moralGuideSocialSkill: number;
+  conversionCooldownDays: number;
+  conversionCooldownRemainingDays: number;
+  colonists: Wave66IdeologyColonistCertaintyVm[];
+  adherentCount: number;
+  dissenterCount: number;
+  avgCertaintyPct: number;
+  defaultConversionTargetId: string | null;
+  defaultConversionTargetName: string | null;
+  canPerformConversion: boolean;
+  conversionDisabledReason: string | null;
+  hasAltar: boolean;
+  hasIdeogram: boolean;
+  roomTier: RoomImpressivenessTier;
+  roomTierLabel: string;
+  reliquarySlots: number;
+  enshrinedRelicCount: number;
+  enshrinedRitualBonusPct: number;
+  pilgrimageGoodwill: number;
+  colonyMeals: number;
+  colonyWood: number;
+  colonySilver: number;
+  colonyTeaBrew: number;
+  participantCount: number;
+  colonyExpeditionPower: number;
+  rituals: Wave66AltarRitualVm[];
+  relics: Wave66SacredRelicVm[];
+  totalConversions: number;
+  totalRitualsHeld: number;
+  totalUnforgettableRituals: number;
+  totalRelicsRecovered: number;
+  headline: string;
+  alerts: string[];
+}
+
+export interface Wave66MoralConversionOptions {
+  guideColonistId?: string;
+  guideSocialSkill?: number;
+  targetStubbornnessPct?: number;
+  targetMoodPct?: number;
+}
+
+export interface Wave66MoralConversionActionResult {
+  ok: boolean;
+  code: string;
+  guideId: string | null;
+  guideName: string | null;
+  targetId: string;
+  targetName: string | null;
+  resisted: boolean;
+  converted: boolean;
+  certaintyBefore: number;
+  certaintyAfter: number;
+  cooldownDaysApplied: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave66HostRitualOptions {
+  targetDissenterId?: string;
+  participantCount?: number;
+  guideSocialSkill?: number;
+  roomTierOverride?: RoomImpressivenessTier;
+  hasAltarOverride?: boolean;
+}
+
+export interface Wave66HostRitualActionResult {
+  ok: boolean;
+  code: string;
+  ritualId: IdeologyRitualId;
+  ritualLabel: string;
+  qualityPct: number;
+  outcomeTier: RitualOutcomeTier | null;
+  outcomeLabel: string | null;
+  moodDelta: number;
+  developmentPointsAwarded: number;
+  mealsSpent: number;
+  woodSpent: number;
+  silverSpent: number;
+  teaBrewSpent: number;
+  cooldownDaysApplied: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave66LaunchRelicExpeditionOptions {
+  expeditionPower?: number;
+  autoEnshrine?: boolean;
+}
+
+export interface Wave66LaunchRelicExpeditionActionResult {
+  ok: boolean;
+  code: string;
+  relicId: SacredRelicId;
+  relicLabel: string;
+  recovered: boolean;
+  enshrined: boolean;
+  repelledByGuardians: boolean;
+  expeditionPower: number;
+  requiredPower: number;
+  silverSpent: number;
+  mealsSpent: number;
+  developmentPointsAwarded: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+export interface Wave66EnshrineRelicActionResult {
+  ok: boolean;
+  code: string;
+  relicId: SacredRelicId;
+  relicLabel: string;
+  enshrinedCount: number;
+  ritualQualityBonusPct: number;
+  pilgrimageGoodwillDelta: number;
+  persistedBytes: number;
+  summary: string;
+}
+
+function wave66IdeoSafeNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function wave66IdeoUtf8Bytes(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function wave66IdeoDeriveSeed(state: GameState | null | undefined): number {
+  const base = Math.floor(wave66IdeoSafeNum(state?.mapSeed, 6404));
+  const day = Math.max(1, Math.floor(wave66IdeoSafeNum(state?.day, 1)));
+  return ((base >>> 0) ^ Math.imul(day, 2654435761)) >>> 0;
+}
+
+function cloneWave66IdeologyState(
+  src: Readonly<RimworldIdeologyPreceptsState>
+): RimworldIdeologyPreceptsState {
+  const relics = {} as RimworldIdeologyPreceptsState['relics'];
+  for (const rid of SACRED_RELIC_IDS) {
+    const entry = src.relics?.[rid];
+    relics[rid] = entry
+      ? {
+          ...entry,
+          clueSourceHashes: Array.isArray(entry.clueSourceHashes) ? [...entry.clueSourceHashes] : [],
+        }
+      : {
+          id: rid,
+          status: 'rumored',
+          cluesFound: 0,
+          clueSourceHashes: [],
+          discoveredDay: 0,
+          recoveredDay: 0,
+          enshrinedDay: 0,
+        };
+  }
+  const ritualLastPerformedDay = {} as Record<IdeologyRitualId, number>;
+  for (const rid of RITUAL_IDS) {
+    ritualLastPerformedDay[rid] = Math.max(0, wave66IdeoSafeNum(src.ritualLastPerformedDay?.[rid], 0));
+  }
+
+  return {
+    version: src.version,
+    seed: src.seed,
+    day: src.day,
+    creed: {
+      ...src.creed,
+      memes: Array.isArray(src.creed?.memes) ? [...src.creed.memes] : ['collectivist'],
+      precepts: { ...src.creed.precepts },
+    },
+    moralGuideId: src.moralGuideId ?? null,
+    lastMoralConversionDay: src.lastMoralConversionDay,
+    altar: { ...src.altar },
+    festivalStockpile: { ...src.festivalStockpile },
+    ritualLastPerformedDay,
+    relics,
+    pilgrimageGoodwill: src.pilgrimageGoodwill,
+    history: { ...src.history },
+    colonists: Array.isArray(src.colonists) ? src.colonists.map((c) => ({ ...c })) : [],
+    chronicle: Array.isArray(src.chronicle) ? src.chronicle.map((e) => ({ ...e })) : [],
+    totalConversionAttempts: src.totalConversionAttempts,
+    totalConversions: src.totalConversions,
+    totalConversionResistances: src.totalConversionResistances,
+    totalRitualsHeld: src.totalRitualsHeld,
+    totalUnforgettableRituals: src.totalUnforgettableRituals,
+    totalInspiredRecruits: src.totalInspiredRecruits,
+    totalCluesDiscovered: src.totalCluesDiscovered,
+    totalRelicsRecovered: src.totalRelicsRecovered,
+  };
+}
+
+function isFullWave66IdeologyState(obj: Record<string, unknown>): boolean {
+  return (
+    Boolean(obj.creed && typeof obj.creed === 'object') &&
+    Boolean(obj.altar && typeof obj.altar === 'object') &&
+    Boolean(obj.relics && typeof obj.relics === 'object') &&
+    Array.isArray(obj.colonists)
+  );
+}
+
+function isCompactWave66IdeologyObject(obj: Record<string, unknown>): boolean {
+  return (
+    Array.isArray(obj.cr) ||
+    Array.isArray(obj.al) ||
+    Array.isArray(obj.rl) ||
+    Array.isArray(obj.rc) ||
+    Array.isArray(obj.co)
+  );
+}
+
+function readWave66IdeologyPreceptsState(state: GameState | null | undefined): {
+  ideo: RimworldIdeologyPreceptsState;
+  persistedPresent: boolean;
+  rawMeta: Record<string, number | boolean>;
+} {
+  const safeDay = Math.max(1, Math.floor(wave66IdeoSafeNum(state?.day, 1)));
+  const fallback = (): {
+    ideo: RimworldIdeologyPreceptsState;
+    persistedPresent: boolean;
+    rawMeta: Record<string, number | boolean>;
+  } => ({
+    ideo: createIdeologyPreceptsState({
+      seed: wave66IdeoDeriveSeed(state),
+      day: safeDay,
+    }),
+    persistedPresent: false,
+    rawMeta: {},
+  });
+
+  const host = state as StateWithWave66Ideology | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.ideologyPrecepts;
+  if (!candidate) return fallback();
+
+  const rawMeta: Record<string, number | boolean> = {};
+  const captureMeta = (rec: Record<string, unknown>): void => {
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === 'p' || WAVE66_IDEO_CORE_KEYS.has(k)) continue;
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        rawMeta[k] = v;
+      } else if (typeof v === 'boolean') {
+        rawMeta[k] = v;
+      }
+    }
+  };
+
+  const decodeInner = (val: unknown): RimworldIdeologyPreceptsState | null => {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (!trimmed.startsWith('{')) return null;
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+        return decodeInner(parsed);
+      } catch {
+        return null;
+      }
+    }
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return null;
+    const obj = val as Record<string, unknown>;
+    captureMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return decodeInner(obj.p);
+    }
+    if (isFullWave66IdeologyState(obj)) {
+      return cloneWave66IdeologyState(obj as unknown as RimworldIdeologyPreceptsState);
+    }
+    if (isCompactWave66IdeologyObject(obj)) {
+      return deserializeIdeologyPreceptsFromSave(obj);
+    }
+    return null;
+  };
+
+  const decoded = decodeInner(candidate);
+  if (!decoded) return fallback();
+  return {
+    ideo: decoded,
+    persistedPresent: true,
+    rawMeta,
+  };
+}
+
+function getWave66IdeoLivingAdults(state: GameState | null | undefined): Pawn[] {
+  if (!state || !Array.isArray(state.pawns)) return [];
+  return state.pawns.filter(
+    (p) => p && p.faction === 'colony' && !p.dead && !p.downed && !p.isYouth && !p.awayOnExpeditionId
+  );
+}
+
+function computeWave66GuideSocialSkill(
+  state: GameState | null | undefined,
+  guideId: string | null
+): number {
+  if (!state || !Array.isArray(state.pawns) || !guideId) return 8;
+  const pawn = state.pawns.find((p) => p && p.id === guideId && !p.dead);
+  if (!pawn) return 8;
+  const intel = Math.max(0, Math.floor(wave66IdeoSafeNum(pawn.skills?.intellectual, 6)));
+  const traitBonus = pawn.trait === 'Kind' || pawn.trait === 'Optimist' ? 3 : 0;
+  return Math.max(2, Math.min(20, intel + traitBonus));
+}
+
+function computeWave66ColonyExpeditionPower(state: GameState | null | undefined): number {
+  const adults = getWave66IdeoLivingAdults(state);
+  let total = 0;
+  for (const p of adults) {
+    const shooting = Math.max(0, wave66IdeoSafeNum(p.skills?.shooting, 0));
+    const melee = Math.max(0, wave66IdeoSafeNum(p.skills?.melee, 0));
+    const armedBonus = p.weapon && p.weapon !== 'fists' ? 6 : 0;
+    const armorBonus = p.hasArmor ? 6 : 0;
+    total += 10 + shooting * 1.1 + melee * 0.7 + armedBonus + armorBonus;
+  }
+  return Math.round(total);
+}
+
+function computeWave66RitualEffectiveCost(
+  ideo: Readonly<RimworldIdeologyPreceptsState>,
+  ritualId: IdeologyRitualId
+): {
+  mealCost: number;
+  woodCost: number;
+  silverCost: number;
+  teaBrewFromStock: number;
+  teaBrewSubstituted: number;
+} {
+  const spec = RITUAL_CATALOG[ritualId];
+  const needTea = spec.resourceCost.teaBrew;
+  const stockTea = Math.max(0, Math.floor(ideo.festivalStockpile.teaBrew));
+  const teaBrewFromStock = Math.min(needTea, stockTea);
+  const teaBrewSubstituted = Math.max(0, needTea - teaBrewFromStock);
+  // Zero freebies: any missing Tea Brew is freshly provisioned using +1 Meal & +5 Silver each
+  return {
+    mealCost: spec.resourceCost.meals + teaBrewSubstituted,
+    woodCost: spec.resourceCost.wood,
+    silverCost: spec.resourceCost.silver + teaBrewSubstituted * 5,
+    teaBrewFromStock,
+    teaBrewSubstituted,
+  };
+}
+
+function describeWave66PreceptImpact(pid: PreceptId, stance: string): {
+  impactBadge: string;
+  isHighlighted: boolean;
+} {
+  if (pid === 'bionics_stance') {
+    if (stance === 'abhorred') return { impactBadge: 'Natural +5 Mood · Bionics -8', isHighlighted: true };
+    if (stance === 'demanded') return { impactBadge: 'Bionics +6 · Aging Flesh -5', isHighlighted: true };
+    if (stance === 'approved') return { impactBadge: 'Bionics +3 Mood', isHighlighted: true };
+    return { impactBadge: 'Neutral on Implants', isHighlighted: false };
+  }
+  if (pid === 'raiding_stance') {
+    if (stance === 'required') return { impactBadge: 'Raid +6 · Peaceful >12d -6', isHighlighted: true };
+    if (stance === 'prohibited') return { impactBadge: 'Peaceful Colony Stance', isHighlighted: true };
+    return { impactBadge: 'Standard Frontier Raids', isHighlighted: false };
+  }
+  if (pid === 'research_speed') {
+    if (stance === 'zealous') return { impactBadge: '+20% Void/Archive Research', isHighlighted: true };
+    if (stance === 'accelerated') return { impactBadge: '+15% Lab Research Speed', isHighlighted: true };
+    if (stance === 'slowed') return { impactBadge: 'Traditional Study Pace', isHighlighted: false };
+    return { impactBadge: '100% Research Pace', isHighlighted: false };
+  }
+  if (pid === 'mining_yield') {
+    if (stance === 'revered') return { impactBadge: '+25% Mining Yield · Underground +4', isHighlighted: true };
+    if (stance === 'proficient') return { impactBadge: '+12% Mining Yield', isHighlighted: true };
+    return { impactBadge: 'Standard Ore Yield', isHighlighted: false };
+  }
+  if (pid === 'tree_cutting') {
+    if (stance === 'prohibited') return { impactBadge: 'Grove +5 · Mass Felling -6', isHighlighted: true };
+    if (stance === 'disapproved') return { impactBadge: 'Heavy Logging -3 Mood', isHighlighted: true };
+    return { impactBadge: 'Unrestricted Timber', isHighlighted: false };
+  }
+  if (pid === 'darkness_comfort') {
+    if (stance === 'preferred') return { impactBadge: 'Darkness +3 · No Dark Penalty', isHighlighted: true };
+    if (stance === 'tolerated') return { impactBadge: 'No Darkness Penalty', isHighlighted: true };
+    return { impactBadge: 'Prefers Lit Rooms', isHighlighted: false };
+  }
+  if (pid === 'feast_expectation') {
+    if (stance === 'celebratory') return { impactBadge: 'Tea Brew +5 · +10% Craft Trade', isHighlighted: true };
+    if (stance === 'austere') return { impactBadge: '+12% Work Drive · Humble +3', isHighlighted: true };
+    return { impactBadge: 'Standard Festival Tempo', isHighlighted: false };
+  }
+  if (pid === 'combat_fervor') {
+    if (stance === 'zealous') return { impactBadge: 'Battle Morale & Discipline +10%', isHighlighted: true };
+    if (stance === 'steadfast') return { impactBadge: 'Steady Defense Composure', isHighlighted: false };
+    return { impactBadge: 'Defensive Posture', isHighlighted: false };
+  }
+  if (pid === 'anomaly_study') {
+    if (stance === 'embrace') return { impactBadge: 'Monolith Study +5 · Suppress -6', isHighlighted: true };
+    if (stance === 'suppress') return { impactBadge: 'Strict Containment Doctrine', isHighlighted: true };
+    return { impactBadge: 'Cautious Observation', isHighlighted: false };
+  }
+  if (pid === 'charity_stance') {
+    if (stance === 'essential') return { impactBadge: 'Aiding Travelers +5 Mood', isHighlighted: true };
+    if (stance === 'worthwhile') return { impactBadge: 'Aiding Travelers +2 Mood', isHighlighted: false };
+    return { impactBadge: 'Optional Charity', isHighlighted: false };
+  }
+  if (pid === 'slavery_stance') {
+    if (stance === 'horrible') return { impactBadge: 'Captive Labor Abhorred', isHighlighted: true };
+    if (stance === 'honorable') return { impactBadge: 'Captive Labor Accepted', isHighlighted: false };
+    return { impactBadge: 'Free Settler Preference', isHighlighted: false };
+  }
+  if (stance === 'abhorrent') return { impactBadge: 'Executions Abhorred', isHighlighted: true };
+  if (stance === 'respected') return { impactBadge: 'Harsh Frontier Justice', isHighlighted: false };
+  return { impactBadge: 'Guilty Executions Only', isHighlighted: false };
+}
+
+function persistWave66IdeologyCompact(
+  state: GameState,
+  next: Readonly<RimworldIdeologyPreceptsState>,
+  rawMeta: Record<string, number | boolean>,
+  opts: { keepColonistIds?: ReadonlyArray<string> } = {}
+): number {
+  const compact = JSON.parse(serializeIdeologyPreceptsForSave(next)) as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rawMeta)) {
+    if (!WAVE66_IDEO_CORE_KEYS.has(k)) {
+      compact[k] = v;
+    }
+  }
+
+  const protectedIds = new Set<string>(opts.keepColonistIds ?? []);
+  if (next.moralGuideId) protectedIds.add(next.moralGuideId);
+
+  const measure = (): number => wave66IdeoUtf8Bytes(JSON.stringify(compact));
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first (preserves 100% of mechanical state & 32-char IDs)
+  if (bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES && Array.isArray(compact.ch)) {
+    const ch = compact.ch as unknown[];
+    while (bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES && ch.length > 0) {
+      ch.shift();
+      bytes = measure();
+    }
+  }
+
+  // 2. Gently shorten display names (NEVER truncate 32-char colonist IDs in co[i][0] or mg[0]!)
+  if (bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES) {
+    if (Array.isArray(compact.cr) && typeof compact.cr[1] === 'string') {
+      compact.cr[1] = compact.cr[1].slice(0, 20);
+    }
+    if (Array.isArray(compact.co)) {
+      for (const row of compact.co as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    if (Array.isArray(compact.cp)) {
+      for (const row of compact.cp as unknown[][]) {
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 14);
+      }
+    }
+    bytes = measure();
+  }
+
+  // 3. Drop clueSourceHashes on relics whose 3/3 location is already revealed/recovered/enshrined
+  if (bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES && Array.isArray(compact.rl)) {
+    for (const row of compact.rl as unknown[][]) {
+      if (Number(row?.[0] ?? 0) >= 2 && Array.isArray(row?.[2]) && row[2].length > 0) {
+        row[2] = [];
+      }
+    }
+    bytes = measure();
+  }
+
+  // 4. Trim non-protected adherents first (keep Moral Guide, protected targets & dissenters with full 32-char IDs!)
+  if (bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES && Array.isArray(compact.co)) {
+    const co = compact.co as unknown[][];
+    for (let pass = 0; pass < 2 && bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES; pass += 1) {
+      for (let i = co.length - 1; i >= 0 && bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES; i -= 1) {
+        const cid = String(co[i]?.[0] ?? '');
+        const palIdx = Number(co[i]?.[2] ?? 0);
+        if (protectedIds.has(cid)) continue;
+        if (pass === 0 && palIdx !== 0) continue; // Keep dissenters during pass 0
+        co.splice(i, 1);
+        bytes = measure();
+      }
+    }
+
+    // Re-index creed palette cleanly if unused foreign creeds remain
+    if (bytes > WAVE66_IDEOLOGY_MAX_PERSIST_BYTES && Array.isArray(compact.cp)) {
+      const cp = compact.cp as unknown[][];
+      const usedPalette = new Set<number>([0]);
+      for (const row of co) {
+        usedPalette.add(Number(row?.[2] ?? 0));
+      }
+      const nextPalette: unknown[][] = [];
+      const remap = new Map<number, number>();
+      for (let idx = 0; idx < cp.length; idx += 1) {
+        if (usedPalette.has(idx)) {
+          remap.set(idx, nextPalette.length);
+          nextPalette.push(cp[idx]);
+        }
+      }
+      for (const row of co) {
+        const oldIdx = Number(row?.[2] ?? 0);
+        row[2] = remap.get(oldIdx) ?? 0;
+      }
+      compact.cp = nextPalette;
+      bytes = measure();
+    }
+  }
+
+  const host = state as StateWithWave66Ideology;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.ideologyPrecepts = compact;
+  return bytes;
+}
+
+/**
+ * Pure zero-mutation Wave 66 Deep Ideology Memes, Altar Rituals & Sacred Relics ViewModel.
+ * Reads `livingExpansion?.ideologyPrecepts` across all 5 wire formats and sparse legacy saves.
+ */
+export function buildWave66IdeologyPreceptsViewModel(
+  state: GameState | null | undefined
+): Wave66IdeologyPreceptsViewModel {
+  const { ideo, persistedPresent } = readWave66IdeologyPreceptsState(state);
+  const day = Math.max(1, Math.floor(wave66IdeoSafeNum(state?.day, ideo.day)));
+  const evalIdeo: RimworldIdeologyPreceptsState = {
+    ...ideo,
+    day: Math.max(ideo.day, day),
+  };
+
+  const colonyMeals = Math.max(
+    0,
+    Math.floor(wave66IdeoSafeNum(state?.resources?.meal, ideo.festivalStockpile.meals))
+  );
+  const colonyWood = Math.max(
+    0,
+    Math.floor(wave66IdeoSafeNum(state?.resources?.wood, ideo.festivalStockpile.wood))
+  );
+  const colonySilver = Math.max(
+    0,
+    Math.floor(wave66IdeoSafeNum(state?.resources?.silver, ideo.festivalStockpile.silver))
+  );
+  const colonyTeaBrew = Math.max(0, Math.floor(ideo.festivalStockpile.teaBrew));
+
+  const activeMemeSet = new Set<IdeologyMemeId>(ideo.creed.memes.slice(0, MAX_ACTIVE_MEMES));
+  const hasTranshumanistActive = activeMemeSet.has('transhumanist');
+  const hasFleshPurityActive = activeMemeSet.has('flesh_purity');
+
+  const allMemes: Wave66IdeologyMemeVm[] = IDEOLOGY_MEME_IDS.map((mid) => {
+    const spec = IDEOLOGY_MEME_CATALOG[mid];
+    const active = activeMemeSet.has(mid);
+    const conflictsWithLabels = spec.conflictsWith.map((cid) => IDEOLOGY_MEME_CATALOG[cid].label);
+    const hasConflictRule = spec.conflictsWith.length > 0;
+    let conflictNote: string | null = null;
+    if (mid === 'transhumanist') {
+      conflictNote = hasFleshPurityActive
+        ? 'Blocked by active Flesh Purity meme'
+        : 'Mutually exclusive with Flesh Purity';
+    } else if (mid === 'flesh_purity') {
+      conflictNote = hasTranshumanistActive
+        ? 'Blocked by active Transhumanist meme'
+        : 'Mutually exclusive with Transhumanist';
+    }
+    return {
+      id: mid,
+      label: spec.label,
+      tagline: spec.tagline,
+      active,
+      conflictsWithLabels,
+      hasConflictRule,
+      conflictNote,
+    };
+  });
+  const activeMemes = allMemes.filter((m) => m.active);
+
+  const transhumanistFleshPurityConflictLabel = hasTranshumanistActive
+    ? 'Transhumanist Active · Flesh Purity Excluded (Mutual Conflict)'
+    : hasFleshPurityActive
+      ? 'Flesh Purity Active · Transhumanist Excluded (Mutual Conflict)'
+      : 'Conflict Rule: Transhumanist & Flesh Purity are Mutually Exclusive';
+
+  const preceptBadges: Wave66PreceptBadgeVm[] = PRECEPT_IDS.map((pid) => {
+    const spec = PRECEPT_CATALOG[pid];
+    const stance = String(ideo.creed.precepts[pid] ?? spec.defaultStance);
+    const stanceLabel =
+      (spec.stanceLabels as Record<string, string>)[stance] ??
+      sanitizeWave66IdeoLabel(stance, 'Standard', 24);
+    const impact = describeWave66PreceptImpact(pid, stance);
+    return {
+      id: pid,
+      label: spec.label,
+      stance,
+      stanceLabel,
+      impactBadge: impact.impactBadge,
+      isHighlighted: impact.isHighlighted,
+    };
+  });
+
+  // Read-only colonist list (preferring registered ideology colonists, falling back to living camp adults)
+  const rawColonists =
+    ideo.colonists.length > 0
+      ? ideo.colonists
+      : getWave66IdeoLivingAdults(state)
+          .slice(0, 6)
+          .map((p) => ({
+            id: p.id,
+            name: sanitizeWave66IdeoLabel(p.name, 'Settler', 24),
+            creedId: ideo.creed.id,
+            creedName: ideo.creed.name,
+            certaintyPct: 75,
+            ritualMoodDelta: 0,
+            ritualMoodRemainingDays: 0,
+            lastConvertedDay: 0,
+          }));
+
+  const moralGuideRec = ideo.moralGuideId
+    ? rawColonists.find((c) => c.id === ideo.moralGuideId && c.creedId === ideo.creed.id) ?? null
+    : null;
+  const moralGuideSocialSkill = computeWave66GuideSocialSkill(state, moralGuideRec?.id ?? null);
+  const conversionCooldownRemainingDays = getMoralConversionCooldownRemainingDays(evalIdeo);
+
+  const colonists: Wave66IdeologyColonistCertaintyVm[] = rawColonists.map((c) => {
+    const followsColonyCreed = c.creedId === ideo.creed.id;
+    const isMoralGuide = Boolean(moralGuideRec && c.id === moralGuideRec.id);
+    let convertDisabledReason: string | null = null;
+    if (followsColonyCreed) {
+      convertDisabledReason = `Already follows ${ideo.creed.name}.`;
+    } else if (!moralGuideRec) {
+      convertDisabledReason = 'Assign an adherent Moral Guide before leading conversion.';
+    } else if (conversionCooldownRemainingDays > 0) {
+      convertDisabledReason = `Moral Conversion on cooldown (${conversionCooldownRemainingDays}d left).`;
+    }
+    return {
+      id: c.id,
+      name: sanitizeWave66IdeoLabel(c.name, 'Settler', 24),
+      creedId: c.creedId,
+      creedName: sanitizeWave66IdeoLabel(c.creedName, 'Frontier Creed', 32),
+      followsColonyCreed,
+      certaintyPct: Math.round(c.certaintyPct),
+      ritualMoodDelta: Math.round(c.ritualMoodDelta),
+      ritualMoodRemainingDays: Math.round(c.ritualMoodRemainingDays * 10) / 10,
+      isMoralGuide,
+      canConvert: convertDisabledReason === null,
+      convertDisabledReason,
+    };
+  });
+
+  const adherentCount = colonists.filter((c) => c.followsColonyCreed).length;
+  const dissenterCount = colonists.length - adherentCount;
+  const avgCertaintyPct =
+    colonists.length > 0
+      ? Math.round(colonists.reduce((acc, c) => acc + c.certaintyPct, 0) / colonists.length)
+      : 0;
+
+  const firstDissenter = colonists.find((c) => !c.followsColonyCreed) ?? null;
+  const canPerformConversion = Boolean(firstDissenter && firstDissenter.canConvert);
+  const conversionDisabledReason = firstDissenter
+    ? firstDissenter.convertDisabledReason
+    : 'All settlers already follow the colony creed.';
+
+  const enshrinedBonuses = getEnshrinedRelicBonuses(evalIdeo);
+  const livingAdults = getWave66IdeoLivingAdults(state);
+  const participantCount = Math.max(livingAdults.length, colonists.length);
+  const colonyExpeditionPower = computeWave66ColonyExpeditionPower(state);
+
+  // Build all 5 Altar Rituals with live expected Ritual Quality % & real shortfall checks
+  const rituals: Wave66AltarRitualVm[] = RITUAL_IDS.map((rid) => {
+    const spec = RITUAL_CATALOG[rid];
+    const cooldownRemainingDays = getRitualCooldownRemainingDays(evalIdeo, rid);
+    const onCooldown = cooldownRemainingDays > 0;
+    const cost = computeWave66RitualEffectiveCost(evalIdeo, rid);
+
+    const quality = calculateRitualQuality(evalIdeo, {
+      ritualId: rid,
+      participantCount,
+      moralGuidePresent: Boolean(moralGuideRec),
+      guideSocialSkill: moralGuideSocialSkill,
+      serveTeaBrewToast: spec.resourceCost.teaBrew > 0,
+    });
+
+    const shortfallReasons: string[] = [];
+    if (colonyMeals < cost.mealCost) shortfallReasons.push(`Need ${cost.mealCost - colonyMeals} more Meal`);
+    if (colonyWood < cost.woodCost) shortfallReasons.push(`Need ${cost.woodCost - colonyWood} more Wood`);
+    if (colonySilver < cost.silverCost) shortfallReasons.push(`Need ${cost.silverCost - colonySilver} more Silver`);
+
+    let disabledReason: string | null = null;
+    if (onCooldown) {
+      disabledReason = `On cooldown (${cooldownRemainingDays}d remaining of ${spec.cooldownDays}d).`;
+    } else if (participantCount <= 0) {
+      disabledReason = 'Requires at least 1 living settler to attend.';
+    } else if (spec.requiresEnshrinedRelic && enshrinedBonuses.enshrinedCount <= 0) {
+      disabledReason = 'Enshrine at least 1 Sacred Relic on the Altar first.';
+    } else if (spec.requiresDissenterTarget && dissenterCount <= 0) {
+      disabledReason = 'Requires a dissenting settler from another creed.';
+    } else if (shortfallReasons.length > 0) {
+      disabledReason = shortfallReasons.join(' · ');
+    }
+
+    const synergyMemeLabel = spec.synergyMeme ? IDEOLOGY_MEME_CATALOG[spec.synergyMeme].label : null;
+    const synergyActive = Boolean(spec.synergyMeme && activeMemeSet.has(spec.synergyMeme));
+
+    return {
+      id: rid,
+      label: spec.label,
+      description: spec.description,
+      cooldownDays: spec.cooldownDays,
+      cooldownRemainingDays,
+      onCooldown,
+      expectedQualityPct: Math.round(quality.qualityPct),
+      expectedOutcomeTier: quality.expectedTier,
+      expectedOutcomeLabel: quality.expectedTierLabel,
+      mealCost: cost.mealCost,
+      woodCost: cost.woodCost,
+      silverCost: cost.silverCost,
+      teaBrewCost: spec.resourceCost.teaBrew,
+      requiresEnshrinedRelic: spec.requiresEnshrinedRelic,
+      requiresDissenterTarget: spec.requiresDissenterTarget,
+      synergyMemeLabel,
+      synergyActive,
+      shortfallReasons,
+      canHost: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  // Build all 3 Sacred Relic Hunt Chains
+  const relics: Wave66SacredRelicVm[] = SACRED_RELIC_IDS.map((rid) => {
+    const spec = SACRED_RELIC_CATALOG[rid];
+    const prog = evalIdeo.relics[rid];
+    const statusLabel = RELIC_STATUS_LABELS[prog.status] ?? 'Rumored';
+
+    let expeditionDisabledReason: string | null = null;
+    if (prog.status === 'recovered' || prog.status === 'enshrined') {
+      expeditionDisabledReason = `${spec.label} has already been recovered.`;
+    } else if (prog.cluesFound < spec.cluesRequired || prog.status !== 'location_revealed') {
+      expeditionDisabledReason = `Gather ${spec.cluesRequired - prog.cluesFound} more verified clue(s) (${prog.cluesFound}/${spec.cluesRequired}).`;
+    } else if (colonySilver < spec.recoveryCostSilver || colonyMeals < spec.recoveryCostMeals) {
+      expeditionDisabledReason = `Requires ${spec.recoveryCostSilver} Silver & ${spec.recoveryCostMeals} Meals.`;
+    }
+
+    let enshrineDisabledReason: string | null = null;
+    if (prog.status === 'enshrined') {
+      enshrineDisabledReason = 'Already enshrined on the Altar.';
+    } else if (prog.status !== 'recovered') {
+      enshrineDisabledReason = 'Recover this Sacred Relic via expedition first.';
+    } else if (!evalIdeo.altar.hasAltar) {
+      enshrineDisabledReason = 'Consecrate a colony Altar before enshrining relics.';
+    } else if (enshrinedBonuses.enshrinedCount >= evalIdeo.altar.reliquarySlots) {
+      enshrineDisabledReason = `All ${evalIdeo.altar.reliquarySlots} Altar reliquary slots are full.`;
+    }
+
+    return {
+      id: rid,
+      label: spec.label,
+      title: spec.title,
+      description: spec.description,
+      status: prog.status,
+      statusLabel,
+      cluesFound: prog.cluesFound,
+      cluesRequired: spec.cluesRequired,
+      cluesProgressLabel: `${prog.cluesFound}/${spec.cluesRequired} Clues`,
+      recoveryMinPower: spec.recoveryMinPower,
+      colonyExpeditionPower,
+      silverCost: spec.recoveryCostSilver,
+      mealsCost: spec.recoveryCostMeals,
+      ritualQualityBonusPct: spec.ritualQualityBonusPct,
+      pilgrimageGoodwillBonus: spec.pilgrimageGoodwillBonus,
+      colonyMoodBonus: spec.colonyMoodBonus,
+      canLaunchExpedition: expeditionDisabledReason === null,
+      expeditionDisabledReason,
+      canEnshrine: enshrineDisabledReason === null,
+      enshrineDisabledReason,
+    };
+  });
+
+  const alerts: string[] = [];
+  if (dissenterCount > 0) {
+    alerts.push(
+      `${dissenterCount} dissenting settler${dissenterCount === 1 ? '' : 's'} follow an outside creed — Moral Guide conversion available.`
+    );
+  }
+  const revealedRelics = relics.filter((r) => r.status === 'location_revealed');
+  if (revealedRelics.length > 0) {
+    alerts.push(
+      `Vault coordinates revealed for ${revealedRelics.map((r) => r.label).join(', ')} (3/3 Clues) — launch paid Relic Expedition.`
+    );
+  }
+  const recoveredRelics = relics.filter((r) => r.status === 'recovered');
+  if (recoveredRelics.length > 0) {
+    alerts.push(
+      `${recoveredRelics.map((r) => r.label).join(', ')} recovered and ready to Enshrine on the Altar (+10% Ritual Quality).`
+    );
+  }
+
+  const creedName = sanitizeWave66IdeoLabel(ideo.creed.name, 'Frontier Charter', 36);
+  const roomTierLabel = ROOM_IMPRESSIVENESS_LABELS[evalIdeo.altar.roomTier] ?? 'Mediocre';
+  const headline = !persistedPresent
+    ? `${creedName}: ${activeMemes.map((m) => m.label).join(' · ')} — consecrate an Altar to unlock high-quality rituals and Sacred Relic shrines.`
+    : `${creedName} (${activeMemes.length}/${MAX_ACTIVE_MEMES} Memes) · ${roomTierLabel} Sanctuary · ${enshrinedBonuses.enshrinedCount}/3 Relics Enshrined (+${enshrinedBonuses.ritualQualityBonusPct}% Ritual Quality).`;
+
+  return {
+    day,
+    persistedPresent,
+    creedId: ideo.creed.id,
+    creedName,
+    developmentPoints: ideo.creed.developmentPoints,
+    reformsCompleted: ideo.creed.reformsCompleted,
+    activeMemes,
+    allMemes,
+    activeMemeCount: activeMemes.length,
+    maxActiveMemes: MAX_ACTIVE_MEMES,
+    hasTranshumanistActive,
+    hasFleshPurityActive,
+    transhumanistFleshPurityConflictLabel,
+    preceptBadges,
+    moralGuideId: moralGuideRec?.id ?? null,
+    moralGuideName: moralGuideRec ? sanitizeWave66IdeoLabel(moralGuideRec.name, 'Moral Guide', 24) : null,
+    moralGuideSocialSkill,
+    conversionCooldownDays: MORAL_CONVERSION_COOLDOWN_DAYS,
+    conversionCooldownRemainingDays,
+    colonists,
+    adherentCount,
+    dissenterCount,
+    avgCertaintyPct,
+    defaultConversionTargetId: firstDissenter?.id ?? null,
+    defaultConversionTargetName: firstDissenter?.name ?? null,
+    canPerformConversion,
+    conversionDisabledReason,
+    hasAltar: evalIdeo.altar.hasAltar,
+    hasIdeogram: evalIdeo.altar.hasIdeogram,
+    roomTier: evalIdeo.altar.roomTier,
+    roomTierLabel,
+    reliquarySlots: evalIdeo.altar.reliquarySlots,
+    enshrinedRelicCount: enshrinedBonuses.enshrinedCount,
+    enshrinedRitualBonusPct: enshrinedBonuses.ritualQualityBonusPct,
+    pilgrimageGoodwill: Math.round(evalIdeo.pilgrimageGoodwill),
+    colonyMeals,
+    colonyWood,
+    colonySilver,
+    colonyTeaBrew,
+    participantCount,
+    colonyExpeditionPower,
+    rituals,
+    relics,
+    totalConversions: evalIdeo.totalConversions,
+    totalRitualsHeld: evalIdeo.totalRitualsHeld,
+    totalUnforgettableRituals: evalIdeo.totalUnforgettableRituals,
+    totalRelicsRecovered: evalIdeo.totalRelicsRecovered,
+    headline,
+    alerts,
+  };
+}
+
+/**
+ * Atomic Moral Guide conversion executor (3-day cooldown, real Certainty & resistance).
+ * Rejects cleanly with ZERO state mutation on cooldown/missing guide/already adherent.
+ */
+export function executeWave66MoralConversion(
+  state: GameState,
+  targetColonistId: string,
+  opts: Wave66MoralConversionOptions = {}
+): Wave66MoralConversionActionResult {
+  const fail = (code: string, summary: string): Wave66MoralConversionActionResult => ({
+    ok: false,
+    code,
+    guideId: null,
+    guideName: null,
+    targetId: targetColonistId,
+    targetName: null,
+    resisted: false,
+    converted: false,
+    certaintyBefore: 0,
+    certaintyAfter: 0,
+    cooldownDaysApplied: 0,
+    persistedBytes: 0,
+    summary: sanitizeWave66IdeoLabel(summary, 'Moral conversion blocked.', 180),
+  });
+
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot perform moral conversion after the campaign has ended.');
+  }
+
+  const { ideo, rawMeta } = readWave66IdeologyPreceptsState(state);
+  const working = cloneWave66IdeologyState(ideo);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66IdeoSafeNum(state.day, working.day))));
+
+  const guideId = opts.guideColonistId ?? working.moralGuideId;
+  const guideSocialSkill =
+    opts.guideSocialSkill !== undefined
+      ? Math.max(0, Math.min(20, Math.floor(opts.guideSocialSkill)))
+      : computeWave66GuideSocialSkill(state, guideId);
+
+  const liveTarget = Array.isArray(state.pawns)
+    ? state.pawns.find((p) => p && p.id === targetColonistId)
+    : undefined;
+
+  const res = performMoralConversion(working, {
+    targetColonistId,
+    guideColonistId: guideId ?? undefined,
+    guideSocialSkill,
+    targetStubbornnessPct: opts.targetStubbornnessPct ?? 10,
+    targetMoodPct: opts.targetMoodPct ?? (liveTarget ? wave66IdeoSafeNum(liveTarget.mood, 55) : 55),
+  });
+
+  if (!res.result.ok) {
+    const lower = (res.result.reason ?? res.result.summary).toLowerCase();
+    const code = lower.includes('cooldown')
+      ? 'on_cooldown'
+      : lower.includes('guide')
+        ? 'no_guide'
+        : 'conversion_rejected';
+    return fail(code, res.result.reason ?? res.result.summary);
+  }
+
+  const persistedBytes = persistWave66IdeologyCompact(state, res.state, rawMeta, {
+    keepColonistIds: [res.result.targetId, ...(res.result.guideId ? [res.result.guideId] : [])],
+  });
+
+  return {
+    ok: true,
+    code: res.result.converted ? 'converted' : res.result.resisted ? 'resisted' : 'certainty_lowered',
+    guideId: res.result.guideId,
+    guideName: res.result.guideName,
+    targetId: res.result.targetId,
+    targetName: res.result.targetName,
+    resisted: res.result.resisted,
+    converted: res.result.converted,
+    certaintyBefore: res.result.certaintyBefore,
+    certaintyAfter: res.result.certaintyAfter,
+    cooldownDaysApplied: res.result.cooldownDaysApplied,
+    persistedBytes,
+    summary: sanitizeWave66IdeoLabel(res.result.summary, 'Moral conversion sermon completed.', 180),
+  };
+}
+
+/**
+ * Atomic paid Altar Ritual executor covering all 5 rituals (6-day cooldown + real
+ * meal/wood/silver deductions from `state.resources`, zero freebies, <= 850 B persistence).
+ */
+export function executeWave66HostAltarRitual(
+  state: GameState,
+  ritualId: IdeologyRitualId,
+  opts: Wave66HostRitualOptions = {}
+): Wave66HostRitualActionResult {
+  const spec = RITUAL_CATALOG[ritualId];
+  const fail = (code: string, summary: string): Wave66HostRitualActionResult => ({
+    ok: false,
+    code,
+    ritualId,
+    ritualLabel: spec?.label ?? 'Altar Ritual',
+    qualityPct: 0,
+    outcomeTier: null,
+    outcomeLabel: null,
+    moodDelta: 0,
+    developmentPointsAwarded: 0,
+    mealsSpent: 0,
+    woodSpent: 0,
+    silverSpent: 0,
+    teaBrewSpent: 0,
+    cooldownDaysApplied: 0,
+    persistedBytes: 0,
+    summary: sanitizeWave66IdeoLabel(summary, 'Altar ritual blocked.', 180),
+  });
+
+  if (!spec) {
+    return fail('unknown_ritual', 'Unknown Altar Ritual requested.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot host Altar Rituals after the campaign has ended.');
+  }
+
+  const { ideo, rawMeta } = readWave66IdeologyPreceptsState(state);
+  const working = cloneWave66IdeologyState(ideo);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66IdeoSafeNum(state.day, working.day))));
+
+  const cooldownRem = getRitualCooldownRemainingDays(working, ritualId);
+  if (cooldownRem > 0) {
+    return fail('on_cooldown', `${spec.label} is on cooldown for ${cooldownRem} more days.`);
+  }
+
+  const colonyMeals = Math.max(0, Math.floor(wave66IdeoSafeNum(state.resources?.meal, 0)));
+  const colonyWood = Math.max(0, Math.floor(wave66IdeoSafeNum(state.resources?.wood, 0)));
+  const colonySilver = Math.max(0, Math.floor(wave66IdeoSafeNum(state.resources?.silver, 0)));
+  const effCost = computeWave66RitualEffectiveCost(working, ritualId);
+
+  const missing: string[] = [];
+  if (colonyMeals < effCost.mealCost) missing.push(`${effCost.mealCost - colonyMeals} Meal`);
+  if (colonyWood < effCost.woodCost) missing.push(`${effCost.woodCost - colonyWood} Wood`);
+  if (colonySilver < effCost.silverCost) missing.push(`${effCost.silverCost - colonySilver} Silver`);
+  if (missing.length > 0) {
+    return fail(
+      'insufficient_resources',
+      `${spec.label} requires ${effCost.mealCost} Meal, ${effCost.woodCost} Wood, and ${effCost.silverCost} Silver (short: ${missing.join(', ')}).`
+    );
+  }
+
+  const livingAdults = getWave66IdeoLivingAdults(state);
+  const participantCount =
+    opts.participantCount !== undefined
+      ? Math.max(0, Math.floor(opts.participantCount))
+      : Math.max(livingAdults.length, working.colonists.length);
+
+  const guideSocialSkill =
+    opts.guideSocialSkill !== undefined
+      ? Math.max(0, Math.min(20, Math.floor(opts.guideSocialSkill)))
+      : computeWave66GuideSocialSkill(state, working.moralGuideId);
+
+  const res = performIdeologyRitual(working, {
+    ritualId,
+    participantCount,
+    moralGuidePresent: Boolean(working.moralGuideId),
+    guideSocialSkill,
+    targetDissenterId: opts.targetDissenterId,
+    availableResources: {
+      meals: colonyMeals,
+      wood: colonyWood,
+      silver: colonySilver,
+      teaBrew: spec.resourceCost.teaBrew,
+    },
+    serveTeaBrewToast: spec.resourceCost.teaBrew > 0,
+    hasAltarOverride: opts.hasAltarOverride,
+    roomTierOverride: opts.roomTierOverride,
+  });
+
+  if (!res.result.ok) {
+    const lower = (res.result.reason ?? res.result.summary).toLowerCase();
+    const code = lower.includes('relic')
+      ? 'relic_required'
+      : lower.includes('dissent')
+        ? 'dissenter_required'
+        : 'ritual_rejected';
+    return fail(code, res.result.reason ?? res.result.summary);
+  }
+
+  // Atomic commit: deduct real Meal, Wood, Silver from state.resources & stocked Tea Brew
+  if (state.resources) {
+    state.resources.meal = Math.max(0, colonyMeals - effCost.mealCost);
+    state.resources.wood = Math.max(0, colonyWood - effCost.woodCost);
+    state.resources.silver = Math.max(0, colonySilver - effCost.silverCost);
+  }
+  res.state.festivalStockpile.teaBrew = Math.max(
+    0,
+    res.state.festivalStockpile.teaBrew - effCost.teaBrewFromStock
+  );
+
+  const persistedBytes = persistWave66IdeologyCompact(state, res.state, rawMeta, {
+    keepColonistIds: opts.targetDissenterId ? [opts.targetDissenterId] : [],
+  });
+
+  return {
+    ok: true,
+    code: 'ritual_completed',
+    ritualId: res.result.ritualId,
+    ritualLabel: res.result.ritualLabel,
+    qualityPct: Math.round(res.result.quality?.qualityPct ?? 0),
+    outcomeTier: res.result.outcomeTier,
+    outcomeLabel: res.result.outcomeLabel,
+    moodDelta: res.result.moodDelta,
+    developmentPointsAwarded: res.result.developmentPointsAwarded,
+    mealsSpent: effCost.mealCost,
+    woodSpent: effCost.woodCost,
+    silverSpent: effCost.silverCost,
+    teaBrewSpent: effCost.teaBrewFromStock,
+    cooldownDaysApplied: res.result.cooldownDaysApplied,
+    persistedBytes,
+    summary: sanitizeWave66IdeoLabel(res.result.summary, `${spec.label} completed.`, 180),
+  };
+}
+
+/**
+ * Atomic paid Sacred Relic Expedition executor.
+ * Requires 3/3 clues (`location_revealed`) and real Silver & Meal provisions; enforces
+ * unnerfed ancient vault guardian power checks; persists compact <= 850 B.
+ */
+export function executeWave66LaunchRelicExpedition(
+  state: GameState,
+  relicId: SacredRelicId,
+  opts: Wave66LaunchRelicExpeditionOptions = {}
+): Wave66LaunchRelicExpeditionActionResult {
+  const spec = SACRED_RELIC_CATALOG[relicId];
+  const fail = (
+    code: string,
+    summary: string,
+    extra?: Partial<Wave66LaunchRelicExpeditionActionResult>
+  ): Wave66LaunchRelicExpeditionActionResult => ({
+    ok: false,
+    code,
+    relicId,
+    relicLabel: spec?.label ?? 'Sacred Relic',
+    recovered: false,
+    enshrined: false,
+    repelledByGuardians: false,
+    expeditionPower: 0,
+    requiredPower: spec?.recoveryMinPower ?? 50,
+    silverSpent: 0,
+    mealsSpent: 0,
+    developmentPointsAwarded: 0,
+    persistedBytes: 0,
+    summary: sanitizeWave66IdeoLabel(summary, 'Relic expedition aborted.', 180),
+    ...extra,
+  });
+
+  if (!spec) {
+    return fail('unknown_relic', 'Unknown Sacred Relic requested.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot launch Sacred Relic expeditions after the campaign has ended.');
+  }
+
+  const { ideo, rawMeta } = readWave66IdeologyPreceptsState(state);
+  const working = cloneWave66IdeologyState(ideo);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66IdeoSafeNum(state.day, working.day))));
+
+  const prog = working.relics[relicId];
+  if (prog.status === 'recovered' || prog.status === 'enshrined') {
+    return fail('already_recovered', `${spec.label} has already been recovered.`);
+  }
+  if (prog.cluesFound < spec.cluesRequired || prog.status !== 'location_revealed') {
+    return fail(
+      'clues_incomplete',
+      `${spec.label} needs ${spec.cluesRequired} verified clues before launching an expedition (${prog.cluesFound}/${spec.cluesRequired}).`
+    );
+  }
+
+  const colonySilver = Math.max(0, Math.floor(wave66IdeoSafeNum(state.resources?.silver, 0)));
+  const colonyMeals = Math.max(0, Math.floor(wave66IdeoSafeNum(state.resources?.meal, 0)));
+  if (colonySilver < spec.recoveryCostSilver || colonyMeals < spec.recoveryCostMeals) {
+    return fail(
+      'insufficient_resources',
+      `Relic expedition for ${spec.label} requires ${spec.recoveryCostSilver} Silver and ${spec.recoveryCostMeals} Meals.`
+    );
+  }
+
+  const expeditionPower =
+    opts.expeditionPower !== undefined
+      ? Math.max(0, Math.round(opts.expeditionPower))
+      : computeWave66ColonyExpeditionPower(state);
+
+  const res = recoverSacredRelic(working, {
+    relicId,
+    expeditionPower,
+    availableResources: {
+      silver: colonySilver,
+      meals: colonyMeals,
+    },
+    autoEnshrine: opts.autoEnshrine,
+  });
+
+  // Deduct real expedition provisions whenever the party actually deployed (including guardian repulsion)
+  if (res.result.silverSpent > 0 || res.result.mealsSpent > 0) {
+    if (state.resources) {
+      state.resources.silver = Math.max(0, colonySilver - res.result.silverSpent);
+      state.resources.meal = Math.max(0, colonyMeals - res.result.mealsSpent);
+    }
+    const persistedBytes = persistWave66IdeologyCompact(state, res.state, rawMeta);
+    if (!res.result.ok) {
+      return fail('repelled_by_guardians', res.result.summary, {
+        repelledByGuardians: res.result.repelledByGuardians,
+        expeditionPower: res.result.expeditionPower,
+        requiredPower: res.result.requiredPower,
+        silverSpent: res.result.silverSpent,
+        mealsSpent: res.result.mealsSpent,
+        persistedBytes,
+      });
+    }
+
+    return {
+      ok: true,
+      code: res.result.enshrined ? 'recovered_and_enshrined' : 'recovered',
+      relicId: res.result.relicId,
+      relicLabel: res.result.relicLabel,
+      recovered: res.result.recovered,
+      enshrined: res.result.enshrined,
+      repelledByGuardians: false,
+      expeditionPower: res.result.expeditionPower,
+      requiredPower: res.result.requiredPower,
+      silverSpent: res.result.silverSpent,
+      mealsSpent: res.result.mealsSpent,
+      developmentPointsAwarded: res.result.developmentPointsAwarded,
+      persistedBytes,
+      summary: sanitizeWave66IdeoLabel(res.result.summary, `Recovered ${spec.label}.`, 180),
+    };
+  }
+
+  return fail('expedition_rejected', res.result.reason ?? res.result.summary);
+}
+
+/**
+ * Atomic Enshrine Relic executor placing a recovered Sacred Relic on the colony Altar
+ * (+10% Ritual Quality & +8 Pilgrimage Goodwill), persisting compact <= 850 B.
+ */
+export function executeWave66EnshrineRelic(
+  state: GameState,
+  relicId: SacredRelicId
+): Wave66EnshrineRelicActionResult {
+  const spec = SACRED_RELIC_CATALOG[relicId];
+  const fail = (code: string, summary: string): Wave66EnshrineRelicActionResult => ({
+    ok: false,
+    code,
+    relicId,
+    relicLabel: spec?.label ?? 'Sacred Relic',
+    enshrinedCount: 0,
+    ritualQualityBonusPct: 0,
+    pilgrimageGoodwillDelta: 0,
+    persistedBytes: 0,
+    summary: sanitizeWave66IdeoLabel(summary, 'Relic enshrinement blocked.', 180),
+  });
+
+  if (!spec) {
+    return fail('unknown_relic', 'Unknown Sacred Relic requested.');
+  }
+  if (!state || state.gameOver || state.victory) {
+    return fail('campaign_ended', 'Cannot enshrine Sacred Relics after the campaign has ended.');
+  }
+
+  const { ideo, rawMeta } = readWave66IdeologyPreceptsState(state);
+  const working = cloneWave66IdeologyState(ideo);
+  working.day = Math.max(working.day, Math.max(1, Math.floor(wave66IdeoSafeNum(state.day, working.day))));
+
+  const res = enshrineSacredRelic(working, relicId);
+  if (!res.result.ok) {
+    const lower = (res.result.reason ?? res.result.summary).toLowerCase();
+    const code = lower.includes('altar')
+      ? 'altar_required'
+      : lower.includes('recovered')
+        ? 'not_recovered'
+        : 'enshrine_rejected';
+    return fail(code, res.result.reason ?? res.result.summary);
+  }
+
+  const persistedBytes = persistWave66IdeologyCompact(state, res.state, rawMeta);
+
+  return {
+    ok: true,
+    code: 'enshrined',
+    relicId: res.result.relicId,
+    relicLabel: res.result.relicLabel,
+    enshrinedCount: res.result.enshrinedCount,
+    ritualQualityBonusPct: res.result.ritualQualityBonusPct,
+    pilgrimageGoodwillDelta: res.result.pilgrimageGoodwillDelta,
+    persistedBytes,
+    summary: sanitizeWave66IdeoLabel(res.result.summary, `Enshrined ${spec.label} on the Altar.`, 180),
+  };
+}
+
 /**
  * Reusable interactive Frontier Inn & Seasonal Travellers panel used inside both
  * SocietyModal (dedicated Frontier Inn section) and CivicDynastyTab.
@@ -10252,11 +11664,13 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const [courtMechsOpen, setCourtMechsOpen] = useState(true);
   const [dynastyInnovOpen, setDynastyInnovOpen] = useState(true);
   const [agriAnimalsOpen, setAgriAnimalsOpen] = useState(true);
+  const [ideologyPreceptsOpen, setIdeologyPreceptsOpen] = useState(true);
   const [regimeFeedback, setRegimeFeedback] = useState<string | null>(null);
   const [petsStableFeedback, setPetsStableFeedback] = useState<string | null>(null);
   const [courtMechsFeedback, setCourtMechsFeedback] = useState<string | null>(null);
   const [dynastyInnovFeedback, setDynastyInnovFeedback] = useState<string | null>(null);
   const [agriAnimalsFeedback, setAgriAnimalsFeedback] = useState<string | null>(null);
+  const [ideologyPreceptsFeedback, setIdeologyPreceptsFeedback] = useState<string | null>(null);
   const [selectedHookActions, setSelectedHookActions] = useState<Record<string, HookActionKind>>({});
 
   const depthVm = useMemo(() => buildCivilizationDepthUiViewModel(s), [s, panelTick]);
@@ -10264,6 +11678,7 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const courtMechsVm = useMemo(() => buildWave39CourtMechsViewModel(s), [s, panelTick]);
   const dynastyInnovVm = useMemo(() => buildWave43DynastyInnovViewModel(s), [s, panelTick]);
   const agriAnimalsVm = useMemo(() => buildWave63AgriAnimalsViewModel(s), [s, panelTick]);
+  const ideologyPreceptsVm = useMemo(() => buildWave66IdeologyPreceptsViewModel(s), [s, panelTick]);
   const vm = useMemo(() => buildCivicDynastyViewModel(s), [s, panelTick]);
   const charterVm = useMemo(() => buildCivicCharterEdictsViewModel(s), [s, panelTick]);
   const festivalsVm = useMemo(() => buildFrontierFestivalsViewModel(s), [s, panelTick]);
@@ -10281,6 +11696,8 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
   const activePatient =
     depthVm.clinic.patients.find((p) => p.pawnId === activePatientId) ?? null;
 
+  const showIdeologyPrecepts =
+    filter === 'all' || filter === 'faith' || filter === 'politics' || filter === 'civic';
   const showFaith = filter === 'all' || filter === 'faith' || filter === 'politics';
   const showRegimes = filter === 'all' || filter === 'politics' || filter === 'faith';
   const showAgriAnimals =
@@ -10411,6 +11828,12 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
     if (ok) save?.();
   };
 
+  const notifyIdeologyPrecepts = (message: string, ok: boolean) => {
+    setIdeologyPreceptsFeedback(message);
+    setPanelTick((t) => t + 1);
+    if (ok) save?.();
+  };
+
   return (
     <div className="space-y-3 overflow-x-hidden" data-testid="civic-dynasty-tab">
       {/* Compact mobile section filter (>= 44px touch targets) */}
@@ -10434,6 +11857,423 @@ export function CivicDynastyTab({ s, save }: { s: GameState; save?: () => void }
           </button>
         ))}
       </div>
+
+      {/* ================================================================= */}
+      {/* WAVE 66 DECK: IDEOLIGION MEMES, ALTAR RITUALS & SACRED RELICS     */}
+      {/* ================================================================= */}
+      {showIdeologyPrecepts && (
+        <section className={cardCls} data-testid="wave66-ideology-precepts-panel">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+            <h3 className={`${headingCls} min-w-0 break-words`}>
+              <Sparkles size={18} className="shrink-0 text-[#E8AD55]" aria-hidden="true" />
+              <span className="min-w-0 break-words">
+                Ideoligion Memes, Altar Rituals &amp; Sacred Relics Sanctuary
+              </span>
+            </h3>
+            <div className="flex flex-wrap items-center gap-1.5 self-start sm:self-auto shrink-0">
+              <span
+                data-testid="wave66-ideology-summary-badge"
+                className={`${pillCls} whitespace-nowrap shrink-0`}
+              >
+                {ideologyPreceptsVm.creedName} · {ideologyPreceptsVm.activeMemeCount}/{ideologyPreceptsVm.maxActiveMemes} Memes · {ideologyPreceptsVm.enshrinedRelicCount}/3 Relics
+              </span>
+              <span
+                data-testid="wave66-pilgrimage-goodwill-pill"
+                className="px-2 py-0.5 rounded-md text-xs font-bold bg-[#1A2923] text-[#9BE3B2] border border-[#71BD88]/45 rf-nums whitespace-nowrap shrink-0"
+              >
+                Goodwill {ideologyPreceptsVm.pilgrimageGoodwill}
+              </span>
+              <button
+                type="button"
+                data-testid="wave66-ideology-toggle"
+                onClick={() => setIdeologyPreceptsOpen((v) => !v)}
+                aria-expanded={ideologyPreceptsOpen}
+                className="min-h-[44px] px-3 rounded-xl rim-btn-steel text-xs font-bold flex items-center gap-1 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+              >
+                {ideologyPreceptsOpen ? (
+                  <>
+                    <ChevronUp size={15} aria-hidden="true" /> Hide
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown size={15} aria-hidden="true" /> Expand
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          <p className={`${hintCls} break-words`}>{ideologyPreceptsVm.headline}</p>
+
+          {ideologyPreceptsFeedback && (
+            <div
+              data-testid="wave66-ideology-feedback"
+              className="rounded-xl bg-[#18272B] border border-[#65B5CE]/45 px-3 py-2 text-xs font-semibold text-[#D6F1F7] break-words"
+            >
+              {ideologyPreceptsFeedback}
+            </div>
+          )}
+
+          {ideologyPreceptsVm.alerts.length > 0 && (
+            <div
+              data-testid="wave66-ideology-alerts"
+              className="rounded-xl bg-[#2A2218] border border-[#E8AD55]/45 p-2.5 space-y-1 min-w-0"
+            >
+              {ideologyPreceptsVm.alerts.map((alert, idx) => (
+                <div key={idx} className="flex items-start gap-1.5 text-[11px] font-semibold text-[#F8D18E] min-w-0">
+                  <AlertTriangle size={14} className="shrink-0 mt-0.5 text-[#E8AD55]" aria-hidden="true" />
+                  <span className="min-w-0 break-words">{alert}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {ideologyPreceptsOpen && (
+            <div className="space-y-3 min-w-0">
+              {/* 1. Active Memes (<= 3, Transhumanist/Flesh Purity Conflict) & Precept Impact Badges */}
+              <div
+                data-testid="wave66-memes-precepts-section"
+                className={`${subCardCls} space-y-2 min-w-0`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <span className="text-xs font-bold text-[#F5EFE5] break-words">
+                    Active Memes ({ideologyPreceptsVm.activeMemeCount}/{ideologyPreceptsVm.maxActiveMemes}) &amp; Precept Impacts
+                  </span>
+                  <span
+                    data-testid="wave66-meme-conflict-indicator"
+                    className={`px-2 py-0.5 rounded-md border text-[11px] font-bold break-words self-start sm:self-auto ${
+                      ideologyPreceptsVm.hasTranshumanistActive || ideologyPreceptsVm.hasFleshPurityActive
+                        ? 'bg-[#2E2219] border-[#F1A543]/55 text-[#F8C87A]'
+                        : 'bg-[#182428] border-white/15 text-[#B3C7C8]'
+                    }`}
+                  >
+                    {ideologyPreceptsVm.transhumanistFleshPurityConflictLabel}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+                  {ideologyPreceptsVm.activeMemes.map((meme) => (
+                    <div
+                      key={meme.id}
+                      data-testid={`wave66-active-meme-${meme.id.replace(/_/g, '-')}`}
+                      className="rounded-xl bg-[#182428] border border-[#E8AD55]/40 p-2 space-y-1 min-w-0"
+                    >
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <strong className="text-xs text-[#FFCA80] break-words min-w-0">{meme.label}</strong>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#E8AD55]/20 text-[#FFCA80] shrink-0">
+                          Active
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#C2D1D1] leading-snug break-words">{meme.tagline}</p>
+                      {meme.conflictNote && (
+                        <p className="text-[10px] font-semibold text-[#F49766] break-words">
+                          {meme.conflictNote}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 min-w-0">
+                  {ideologyPreceptsVm.preceptBadges.map((precept) => (
+                    <div
+                      key={precept.id}
+                      data-testid={`wave66-precept-badge-${precept.id.replace(/_/g, '-')}`}
+                      className={`rounded-lg border px-2 py-1.5 flex flex-col gap-0.5 min-w-0 ${
+                        precept.isHighlighted
+                          ? 'bg-[#19282D] border-[#65B5CE]/45'
+                          : 'bg-[#141D20] border-white/10'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <span className="text-[11px] font-bold text-[#F1EDE2] break-words min-w-0">
+                          {precept.label}
+                        </span>
+                        <span className="text-[10px] font-bold text-[#A1DCEB] shrink-0">
+                          {precept.stanceLabel}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-[#B3C7C8] break-words">{precept.impactBadge}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 2. Moral Guide & Settler Certainty + Perform Moral Conversion (3-day cooldown) */}
+              <div
+                data-testid="wave66-moral-guide-section"
+                className={`${subCardCls} space-y-2 min-w-0`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <div className="text-xs font-bold text-[#F5EFE5] break-words">
+                    Moral Guide &amp; Certainty ·{' '}
+                    <span className="text-[#FFCA80]">
+                      {ideologyPreceptsVm.moralGuideName
+                        ? `${ideologyPreceptsVm.moralGuideName} (Social ${ideologyPreceptsVm.moralGuideSocialSkill})`
+                        : 'No Moral Guide Assigned'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold rf-nums shrink-0">
+                    <span className="px-2 py-0.5 rounded bg-[#18262A] text-[#A1DCEB]">
+                      {ideologyPreceptsVm.adherentCount} Adherents · {ideologyPreceptsVm.dissenterCount} Dissenters · Avg {ideologyPreceptsVm.avgCertaintyPct}%
+                    </span>
+                    <span
+                      data-testid="wave66-conversion-cooldown-pill"
+                      className={`px-2 py-0.5 rounded ${
+                        ideologyPreceptsVm.conversionCooldownRemainingDays > 0
+                          ? 'bg-[#332219] text-[#F5BE6B]'
+                          : 'bg-[#172821] text-[#9BE3B2]'
+                      }`}
+                    >
+                      {ideologyPreceptsVm.conversionCooldownRemainingDays > 0
+                        ? `Cooldown ${ideologyPreceptsVm.conversionCooldownRemainingDays}d / ${ideologyPreceptsVm.conversionCooldownDays}d`
+                        : `Conversion Ready (${ideologyPreceptsVm.conversionCooldownDays}d CD)`}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                  {ideologyPreceptsVm.colonists.map((col) => (
+                    <div
+                      key={col.id}
+                      data-testid={`wave66-ideo-colonist-${col.id}`}
+                      className={`rounded-xl border p-2 flex flex-col justify-between gap-2 min-w-0 ${
+                        col.followsColonyCreed
+                          ? 'bg-[#162226] border-white/10'
+                          : 'bg-[#281E1A] border-[#F1A543]/45'
+                      }`}
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <span className="text-xs font-bold text-[#F1EDE2] break-words min-w-0">
+                            {col.name}
+                            {col.isMoralGuide ? ' · Moral Guide' : ''}
+                          </span>
+                          <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums shrink-0">
+                            {col.certaintyPct}% Certainty
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-[#B3C7C8] break-words">
+                          Creed: {col.creedName}
+                          {col.ritualMoodRemainingDays > 0
+                            ? ` · Ritual Mood ${col.ritualMoodDelta >= 0 ? `+${col.ritualMoodDelta}` : col.ritualMoodDelta} (${col.ritualMoodRemainingDays}d)`
+                            : ''}
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-[#11191C] border border-white/10 overflow-hidden">
+                          <div
+                            className="h-full rounded-full"
+                            style={{
+                              width: `${Math.max(0, Math.min(100, col.certaintyPct))}%`,
+                              backgroundColor: col.followsColonyCreed ? '#71BD88' : '#F1A543',
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      {!col.followsColonyCreed && (
+                        <button
+                          type="button"
+                          data-testid={`wave66-convert-colonist-btn-${col.id}`}
+                          disabled={!col.canConvert}
+                          title={col.convertDisabledReason ?? `Perform Moral Conversion on ${col.name}`}
+                          onClick={() => {
+                            const res = executeWave66MoralConversion(s, col.id);
+                            notifyIdeologyPrecepts(res.summary, res.ok);
+                          }}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          Perform Moral Conversion ({col.name})
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                {ideologyPreceptsVm.dissenterCount === 0 && (
+                  <button
+                    type="button"
+                    data-testid="wave66-convert-colonist-btn"
+                    disabled
+                    title={ideologyPreceptsVm.conversionDisabledReason ?? 'All settlers follow the colony creed.'}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                  >
+                    Perform Moral Conversion (No Dissenters · {ideologyPreceptsVm.conversionCooldownDays}d Cooldown)
+                  </button>
+                )}
+              </div>
+
+              {/* 3. All 5 Altar Rituals with Live Expected Quality % & Real Meal/Wood/Silver Shortfalls */}
+              <div
+                data-testid="wave66-altar-rituals-section"
+                className={`${subCardCls} space-y-2 min-w-0`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <span className="text-xs font-bold text-[#F5EFE5] break-words">
+                    Altar Sanctuary ({ideologyPreceptsVm.hasAltar ? 'Altar Consecrated' : ideologyPreceptsVm.hasIdeogram ? 'Ideogram Active' : 'No Altar Yet'} · {ideologyPreceptsVm.roomTierLabel}) &amp; 5 Altar Rituals
+                  </span>
+                  <span className="text-[11px] font-bold text-[#A1DCEB] rf-nums break-words">
+                    Stores: {ideologyPreceptsVm.colonyMeals} Meal · {ideologyPreceptsVm.colonyWood} Wood · {ideologyPreceptsVm.colonySilver} Silver · +{ideologyPreceptsVm.enshrinedRitualBonusPct}% Relic Shrine
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                  {ideologyPreceptsVm.rituals.map((rit) => (
+                    <div
+                      key={rit.id}
+                      data-testid={`wave66-ritual-card-${rit.id.replace(/_/g, '-')}`}
+                      className="rounded-xl bg-[#162226] border border-white/10 p-2.5 flex flex-col justify-between gap-2 min-w-0"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 min-w-0">
+                          <strong className="text-xs text-[#F5EFE5] break-words min-w-0">{rit.label}</strong>
+                          <span
+                            data-testid={`wave66-ritual-quality-${rit.id.replace(/_/g, '-')}`}
+                            className="px-2 py-0.5 rounded bg-[#1E2E33] text-[11px] font-bold text-[#FFCA80] rf-nums self-start sm:self-auto shrink-0"
+                          >
+                            {rit.expectedQualityPct}% Quality · {rit.expectedOutcomeLabel}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#B3C7C8] leading-snug break-words">{rit.description}</p>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-semibold text-[#A1DCEB] rf-nums">
+                          <span>
+                            Cost: {rit.mealCost} Meal · {rit.woodCost} Wood · {rit.silverCost} Silver
+                          </span>
+                          <span>
+                            {rit.onCooldown
+                              ? `Cooldown ${rit.cooldownRemainingDays}d / ${rit.cooldownDays}d`
+                              : `Ready (${rit.cooldownDays}d CD)`}
+                          </span>
+                        </div>
+                        {rit.disabledReason && (
+                          <div className="text-[10px] font-semibold text-[#F49766] break-words">
+                            {rit.disabledReason}
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid={`wave66-host-ritual-btn-${rit.id.replace(/_/g, '-')}`}
+                        disabled={!rit.canHost}
+                        title={rit.disabledReason ?? `Host ${rit.label}`}
+                        onClick={() => {
+                          if (rit.canHost) {
+                            const res = executeWave66HostAltarRitual(s, rit.id, {
+                              targetDissenterId: ideologyPreceptsVm.defaultConversionTargetId ?? undefined,
+                            });
+                            notifyIdeologyPrecepts(res.summary, res.ok);
+                          }
+                        }}
+                        className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                      >
+                        Host Altar Ritual ({rit.label})
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* 4. 3 Sacred Relic Hunt Chains (3/3 Clues, Paid Launch Relic Expedition & Enshrine Relic) */}
+              <div
+                data-testid="wave66-sacred-relics-section"
+                className={`${subCardCls} space-y-2 min-w-0`}
+              >
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 min-w-0">
+                  <span className="text-xs font-bold text-[#F5EFE5] break-words">
+                    3 Sacred Relic Hunt Chains &amp; Altar Reliquaries ({ideologyPreceptsVm.enshrinedRelicCount}/{ideologyPreceptsVm.reliquarySlots} Enshrined)
+                  </span>
+                  <span className="text-[11px] font-bold text-[#9BE3B2] rf-nums break-words">
+                    Colony Expedition Power: {ideologyPreceptsVm.colonyExpeditionPower} · +10% Quality &amp; +8 Goodwill per Relic
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 min-w-0">
+                  {ideologyPreceptsVm.relics.map((rel) => (
+                    <div
+                      key={rel.id}
+                      data-testid={`wave66-relic-card-${rel.id.replace(/_/g, '-')}`}
+                      className={`rounded-xl border p-2.5 flex flex-col justify-between gap-2 min-w-0 ${
+                        rel.status === 'enshrined'
+                          ? 'bg-[#172821] border-[#71BD88]/55'
+                          : rel.status === 'recovered' || rel.status === 'location_revealed'
+                            ? 'bg-[#232219] border-[#E8AD55]/55'
+                            : 'bg-[#162226] border-white/10'
+                      }`}
+                    >
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-start justify-between gap-1.5 min-w-0">
+                          <strong className="text-xs text-[#FFCA80] leading-tight break-words min-w-0">
+                            {rel.label}
+                          </strong>
+                          <span className="px-1.5 py-0.5 rounded bg-[#11191C] text-[10px] font-bold text-[#A1DCEB] shrink-0">
+                            {rel.statusLabel}
+                          </span>
+                        </div>
+
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[10px] font-bold rf-nums">
+                            <span className="text-[#C2D1D1]">Investigation</span>
+                            <span className="text-[#FFCA80]">{rel.cluesProgressLabel}</span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-[#11191C] border border-white/10 overflow-hidden">
+                            <div
+                              className="h-full rounded-full bg-[#E8AD55]"
+                              style={{
+                                width: `${Math.round((rel.cluesFound / Math.max(1, rel.cluesRequired)) * 100)}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] text-[#B3C7C8] leading-snug break-words">
+                          Expedition: {rel.silverCost} Silver · {rel.mealsCost} Meals · Min Power {rel.recoveryMinPower}
+                        </p>
+                        <p className="text-[10px] font-semibold text-[#9BE3B2] break-words">
+                          Shrine Bonus: +{rel.ritualQualityBonusPct}% Ritual Quality · +{rel.pilgrimageGoodwillBonus} Goodwill
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          data-testid={`wave66-relic-expedition-btn-${rel.id.replace(/_/g, '-')}`}
+                          disabled={!rel.canLaunchExpedition}
+                          title={rel.expeditionDisabledReason ?? `Launch Relic Expedition for ${rel.label}`}
+                          onClick={() => {
+                            if (rel.canLaunchExpedition) {
+                              const res = executeWave66LaunchRelicExpedition(s, rel.id);
+                              notifyIdeologyPrecepts(res.summary, res.ok);
+                            }
+                          }}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-brass text-xs font-bold break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          Launch Relic Expedition ({rel.silverCost}s · {rel.mealsCost} Meal)
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid={`wave66-enshrine-relic-btn-${rel.id.replace(/_/g, '-')}`}
+                          disabled={!rel.canEnshrine}
+                          title={rel.enshrineDisabledReason ?? `Enshrine ${rel.label} on the Altar`}
+                          onClick={() => {
+                            if (rel.canEnshrine) {
+                              const res = executeWave66EnshrineRelic(s, rel.id);
+                              notifyIdeologyPrecepts(res.summary, res.ok);
+                            }
+                          }}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-xl rim-btn-steel text-xs font-bold text-[#F5EFE5] break-words transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+                        >
+                          Enshrine Relic
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* ================================================================= */}
       {/* WAVE 63 DECK: SOIL FERTILITY, CROP BLIGHT & ANIMAL TRAINING       */}

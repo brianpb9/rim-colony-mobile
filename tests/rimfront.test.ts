@@ -337,6 +337,10 @@ import { runWave65LiveMechRoyaltyBridgeTests } from './wave65LiveMechRoyaltyBrid
 import { runWave65UiMechRoyaltyTests } from './wave65UiMechRoyalty.test';
 import { runWave65AutoLlmMechRoyaltyTests } from './wave65AutoLlmMechRoyalty.test';
 import { runWave65RendererMechRoyaltyFxTests } from './wave65RendererMechRoyaltyFx.test';
+import { runWave66LiveBiotechIdeoBridgeTests } from './wave66LiveBiotechIdeoBridge.test';
+import { runWave66UiBiotechIdeoTests } from './wave66UiBiotechIdeo.test';
+import { runWave66AutoLlmBiotechIdeoTests } from './wave66AutoLlmBiotechIdeo.test';
+import { runWave66RendererBiotechIdeoFxTests } from './wave66RendererBiotechIdeoFx.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6262,6 +6266,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 385 (Wave 65 Mobile Mechanoid Cluster Tactical Radar/Strike Deck in WorldModal & Imperial Title/Throne/8 Psycasts/3 Permits Deck in CharacterProfileModal — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave65UiMechRoyaltyTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 386 (Wave 65 Autopilot Mechanoid EMP/Assault/Salvage & Royalty Bestowing/Psycasts/Meditation + Leader LLM Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave65AutoLlmMechRoyaltyTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 387 (Wave 65 2.5D Volumetric Mechanoid Clusters, High/Low Bullet Shield Domes, Psychic Suppressor Waves, 4 Mech Silhouettes & Imperial Crown/Throne/Psycast FX in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave65RendererMechRoyaltyFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 388 (Wave 66 Live Biotech Xenogenetics / 4 Combat Mechs / Wastepacks & Deep Ideology Precepts / 5 Altar Rituals / 3 Sacred Relic Hunts Bridge + <9.6KB Diet — 30Hz===60Hz & <115KB Save)',fn:async()=>{const r=await runWave66LiveBiotechIdeoBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 389 (Wave 66 Mobile Biotech Xenogenetics & Combat Mechanitor Deck in ResearchTradeModal & Deep Ideology Precepts / Rituals / Relics Deck in CivicDynastyTab — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave66UiBiotechIdeoTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 390 (Wave 66 Autopilot Biotech Wastepack Atomizer / Gene Extraction / Combat Mechs & Ideology Altar Rituals / Relic Hunts + Leader LLM Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave66AutoLlmBiotechIdeoTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 391 (Wave 66 2.5D Volumetric Xenogerm DNA Helix, 4 Combat Mechs, Wastepacks/Pollution & Ideology Altar Sanctuary / Sacred Relic Halos / Moral Guide Lantern in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave66RendererBiotechIdeoFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

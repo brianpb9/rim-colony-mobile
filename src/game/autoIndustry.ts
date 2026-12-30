@@ -289,6 +289,47 @@ import {
   type RimworldRoyaltyPsycastsState,
   type RoyaltyColonistRecord,
 } from './systems/rimworldRoyaltyPsycasts';
+import {
+  ATOMIZER_POWER_W,
+  ATOMIZER_WORK_PER_PACK,
+  BAG_POLLUTION_WORK_PER_PACK,
+  COMBAT_MECH_CATALOG,
+  MAX_COMBAT_MECHS,
+  SUBCORE_TIER_CATALOG,
+  assignMechanitor,
+  atomizeWastepacks,
+  bagPollutedTerrain,
+  computeMechanitorBandwidth,
+  craftMechSubcore,
+  createBiotechXenogeneticsState,
+  deserializeBiotechXenogeneticsFromSave,
+  gestateCombatMech,
+  getBiotechXenogeneticsDigest,
+  registerBiotechColonist,
+  serializeBiotechXenogeneticsForSave,
+  type CombatMechTypeId,
+  type RimworldBiotechXenogeneticsState,
+  type SubcoreTierId,
+} from './systems/rimworldBiotechXenogenetics';
+import {
+  RELIC_CLUES_REQUIRED,
+  RITUAL_CATALOG,
+  SACRED_RELIC_CATALOG,
+  SACRED_RELIC_IDS,
+  createIdeologyPreceptsState,
+  deserializeIdeologyPreceptsFromSave,
+  getMoralConversionCooldownRemainingDays,
+  getRitualCooldownRemainingDays,
+  performIdeologyRitual,
+  performMoralConversion,
+  recoverSacredRelic,
+  registerIdeologyColonist,
+  serializeIdeologyPreceptsForSave,
+  type IdeologyRitualId,
+  type RimworldIdeologyPreceptsState,
+  type RitualOutcomeTier,
+  type SacredRelicId,
+} from './systems/rimworldIdeologyPrecepts';
 import type { GameState, Pawn, Tile, RoleType, StructureType, TechId, WeaponType } from './types';
 
 type Tool=KitKind;
@@ -382,6 +423,11 @@ const mechSalvageCooldown=new WeakMap<GameState,number>();
 const royaltyBestowCooldown=new WeakMap<GameState,number>();
 const royaltyPsycastCooldown=new WeakMap<GameState,number>();
 const royaltyMeditateCooldown=new WeakMap<GameState,number>();
+const biotechAtomizerCooldown=new WeakMap<GameState,number>();
+const biotechCombatMechCooldown=new WeakMap<GameState,number>();
+const ideoRitualCooldown=new WeakMap<GameState,number>();
+const ideoConversionCooldown=new WeakMap<GameState,number>();
+const ideoRelicCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -483,6 +529,11 @@ export function releaseIndustry(s:GameState) {
   royaltyBestowCooldown.delete(s);
   royaltyPsycastCooldown.delete(s);
   royaltyMeditateCooldown.delete(s);
+  biotechAtomizerCooldown.delete(s);
+  biotechCombatMechCooldown.delete(s);
+  ideoRitualCooldown.delete(s);
+  ideoConversionCooldown.delete(s);
+  ideoRelicCooldown.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -10401,6 +10452,1572 @@ export function stepAutopilotMechAndRoyaltyCare(s: GameState): AutoMechRoyaltyCa
   return { acted: false, reason: blockedByCooldown ? 'cooldown' : (skipReason ?? 'no_mech_royalty_action') };
 }
 
+// ── WAVE 66 TRACK 3: AUTOPILOT BIOTECH XENOGENETICS / WASTEPACK / COMBAT MECH & DEEP IDEOLOGY CARE ──
+
+export const AUTO_BIOTECH_IDEO_MIN_DAY = 10;
+export const AUTO_BIOTECH_MECH_MIN_DAY = 12;
+export const AUTO_IDEO_CARE_MIN_DAY = 12;
+export const AUTO_WASTEPACK_UNFROZEN_TRIGGER = 3;
+export const AUTO_POLLUTION_TRIGGER_PCT = 15;
+export const AUTO_ATOMIZER_MIN_SURPLUS_W = ATOMIZER_POWER_W; // 800 W
+export const AUTO_ATOMIZER_COOLDOWN_SEC = 45;
+export const AUTO_COMBAT_MECH_MIN_STEEL = 90;
+export const AUTO_COMBAT_MECH_MIN_COMPONENTS = 4;
+export const AUTO_COMBAT_MECH_COOLDOWN_SEC = 90;
+export const AUTO_IDEO_MOOD_TRIGGER = 62;
+export const AUTO_IDEO_RITUAL_MIN_MEALS = 18;
+export const AUTO_IDEO_RITUAL_MIN_WOOD = 35;
+export const AUTO_IDEO_RITUAL_MIN_SILVER = 45;
+export const AUTO_IDEO_RITUAL_TEA_BREW_MEAL_COST = 1;
+export const AUTO_IDEO_RITUAL_TEA_BREW_SILVER_COST = 3;
+export const AUTO_IDEO_RITUAL_COOLDOWN_SEC = 120;
+export const AUTO_IDEO_CONVERSION_MAX_CERTAINTY_PCT = 65;
+export const AUTO_IDEO_CONVERSION_COOLDOWN_SEC = 90;
+export const AUTO_IDEO_RELIC_MIN_SQUAD = 3;
+export const AUTO_IDEO_RELIC_MIN_SILVER = 100;
+export const AUTO_IDEO_RELIC_MIN_HP_RATIO = 0.7;
+export const AUTO_IDEO_RELIC_COOLDOWN_SEC = 120;
+export const AUTO_WAVE66_COMPACT_MAX_BYTES = 850;
+
+export interface AutoBiotechIdeoCareResult {
+  acted: boolean;
+  kind?:
+    | 'biotech_atomize'
+    | 'biotech_assign_mechanitor'
+    | 'biotech_gestate_mech'
+    | 'ideology_ritual'
+    | 'ideology_conversion'
+    | 'ideology_relic_recovery';
+  atomizedCount?: number;
+  baggedCount?: number;
+  wastepacksRemaining?: number;
+  tilePollutionPct?: number;
+  surplusPowerW?: number;
+  colonistId?: string;
+  colonistName?: string;
+  mechId?: string;
+  mechType?: CombatMechTypeId;
+  subcoreCrafted?: SubcoreTierId | null;
+  subcoreSpent?: SubcoreTierId | null;
+  steelSpent?: number;
+  componentsSpent?: number;
+  usedBandwidth?: number;
+  totalBandwidth?: number;
+  ritualId?: IdeologyRitualId;
+  outcomeTier?: RitualOutcomeTier;
+  moodDelta?: number;
+  mealsSpent?: number;
+  woodSpent?: number;
+  silverSpent?: number;
+  targetColonistId?: string;
+  targetColonistName?: string;
+  converted?: boolean;
+  resisted?: boolean;
+  certaintyAfter?: number;
+  relicId?: SacredRelicId;
+  recovered?: boolean;
+  enshrined?: boolean;
+  repelledByGuardians?: boolean;
+  squadIds?: string[];
+  note?: string;
+  reason?: string;
+}
+
+/** Pure read-only decoder for `livingExpansion.biotechXeno` (supports JSON string, `{ p }` wrapper, compact obj, or full state). */
+function readAutoBiotechXenoState(s: GameState): {
+  state: RimworldBiotechXenogeneticsState;
+  persisted: boolean;
+  bridgeMeta: AutoWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6403));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.biotechXeno;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeBiotechXenogeneticsFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAutoWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeBiotechXenogeneticsFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (
+      Array.isArray(obj.st) &&
+      (Array.isArray(obj.co) || Array.isArray(obj.mc) || Array.isArray(obj.gp) || typeof obj.v === 'number')
+    ) {
+      return {
+        state: deserializeBiotechXenogeneticsFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.colonists) || Array.isArray(obj.mechs)) {
+      const base = createBiotechXenogeneticsState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: RimworldBiotechXenogeneticsState = {
+        ...base,
+        ...(obj as Partial<RimworldBiotechXenogeneticsState>),
+        stockpile:
+          obj.stockpile && typeof obj.stockpile === 'object'
+            ? { ...base.stockpile, ...(obj.stockpile as Partial<RimworldBiotechXenogeneticsState['stockpile']>) }
+            : base.stockpile,
+        colonists: Array.isArray(obj.colonists)
+          ? (obj.colonists as RimworldBiotechXenogeneticsState['colonists']).map((c) => ({
+              ...c,
+              endogenes: Array.isArray(c.endogenes) ? [...c.endogenes] : [],
+              xenogenes: Array.isArray(c.xenogenes) ? [...c.xenogenes] : [],
+            }))
+          : [],
+        genepacks: Array.isArray(obj.genepacks)
+          ? (obj.genepacks as RimworldBiotechXenogeneticsState['genepacks']).map((g) => ({
+              ...g,
+              geneIds: Array.isArray(g.geneIds) ? [...g.geneIds] : [],
+            }))
+          : [],
+        xenogerms: Array.isArray(obj.xenogerms)
+          ? (obj.xenogerms as RimworldBiotechXenogeneticsState['xenogerms']).map((x) => ({
+              ...x,
+              geneIds: Array.isArray(x.geneIds) ? [...x.geneIds] : [],
+            }))
+          : [],
+        mechs: Array.isArray(obj.mechs)
+          ? (obj.mechs as RimworldBiotechXenogeneticsState['mechs']).map((m) => ({ ...m }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as RimworldBiotechXenogeneticsState['chronicle']).map((e) => ({ ...e }))
+          : [],
+        stats:
+          obj.stats && typeof obj.stats === 'object'
+            ? { ...base.stats, ...(obj.stats as Partial<RimworldBiotechXenogeneticsState['stats']>) }
+            : base.stats,
+      };
+      return {
+        state: deserializeBiotechXenogeneticsFromSave(serializeBiotechXenogeneticsForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createBiotechXenogeneticsState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 850 B` UTF-8) under `livingExpansion.biotechXeno`, preserving full 32-char colonist IDs & bridge metadata. */
+function persistAutoBiotechXenoState(
+  s: GameState,
+  nextSt: RimworldBiotechXenogeneticsState,
+  bridgeMeta?: AutoWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(serializeBiotechXenogeneticsForSave(nextSt)) as Record<string, unknown>;
+  attachAutoWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  const resolveMechMasters = (): string[] => {
+    const coArr = Array.isArray(payloadObj.co) ? (payloadObj.co as Array<unknown[]>) : [];
+    const mcArr = Array.isArray(payloadObj.mc) ? (payloadObj.mc as Array<unknown[]>) : [];
+    return mcArr.map((m) => {
+      if (!Array.isArray(m)) return '';
+      const ref = m[3];
+      if (typeof ref === 'number' && Number.isInteger(ref) && ref >= 0 && ref < coArr.length) {
+        return String(coArr[ref]?.[0] ?? '');
+      }
+      return typeof ref === 'string' ? ref : '';
+    });
+  };
+  const reindexMechMasters = (masters: string[]): void => {
+    const coArr = Array.isArray(payloadObj.co) ? (payloadObj.co as Array<unknown[]>) : [];
+    const mcArr = Array.isArray(payloadObj.mc) ? (payloadObj.mc as Array<unknown[]>) : [];
+    const idToIdx = new Map<string, number>();
+    coArr.forEach((row, idx) => {
+      if (Array.isArray(row) && typeof row[0] === 'string') idToIdx.set(row[0], idx);
+    });
+    for (let i = 0; i < mcArr.length; i += 1) {
+      const m = mcArr[i];
+      const masterId = masters[i];
+      if (!Array.isArray(m) || !masterId) continue;
+      const mapped = idToIdx.get(masterId);
+      m[3] = mapped !== undefined ? mapped : masterId;
+    }
+  };
+
+  // 1. Trim oldest chronicle entries first (NEVER truncate 32-char colonist IDs!)
+  while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length === 0) {
+    delete payloadObj.ch;
+    bytes = measure();
+  }
+  // 2. Drop destroyed combat mechs (statusIdx === 3)
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.mc)) {
+    payloadObj.mc = (payloadObj.mc as Array<unknown[]>).filter((m) => !Array.isArray(m) || Number(m[6]) !== 3);
+    bytes = measure();
+  }
+  // 3. Shorten verbose display names cleanly (NEVER touch 32-char colonist ID at co[i][0]!)
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES) {
+    if (Array.isArray(payloadObj.co)) {
+      for (const row of payloadObj.co as Array<unknown[]>) {
+        if (!Array.isArray(row)) continue;
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+        if (typeof row[2] === 'string') row[2] = row[2].slice(0, 10);
+        if (typeof row[11] === 'string') row[11] = row[11].slice(0, 20);
+      }
+    }
+    if (Array.isArray(payloadObj.mc)) {
+      for (const row of payloadObj.mc as Array<unknown[]>) {
+        if (!Array.isArray(row)) continue;
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+        if (typeof row[4] === 'number') row[4] = Math.round(row[4]);
+        if (typeof row[5] === 'number') row[5] = Math.round(row[5]);
+      }
+    }
+    if (Array.isArray(payloadObj.gp)) {
+      for (const row of payloadObj.gp as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[2] === 'string') row[2] = row[2].slice(0, 8);
+      }
+    }
+    if (Array.isArray(payloadObj.xg)) {
+      for (const row of payloadObj.xg as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+      }
+    }
+    bytes = measure();
+  }
+  // 4. Trim oldest genepacks & xenogerms
+  while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.gp) && payloadObj.gp.length > 0) {
+    payloadObj.gp.shift();
+    bytes = measure();
+  }
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.gp) && payloadObj.gp.length === 0) {
+    delete payloadObj.gp;
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.xg) && payloadObj.xg.length > 0) {
+    payloadObj.xg.shift();
+    bytes = measure();
+  }
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.xg) && payloadObj.xg.length === 0) {
+    delete payloadObj.xg;
+    bytes = measure();
+  }
+  // 5. Drop unreferenced non-mechanitor baseliner colonists while remapping mechanitor indices cleanly
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.co)) {
+    const masters = resolveMechMasters();
+    const refSet = new Set(masters.filter(Boolean));
+    const coArr = payloadObj.co as Array<unknown[]>;
+    while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && coArr.length > 1) {
+      let dropIdx = -1;
+      let lowestScore = Infinity;
+      for (let i = 0; i < coArr.length; i += 1) {
+        const row = coArr[i];
+        if (!Array.isArray(row)) continue;
+        const cid = String(row[0] ?? '');
+        const flags = Number(row[8]) || 0;
+        const isMechanitor = (flags & 2) !== 0;
+        const isAlive = (flags & 1) !== 0;
+        const hasGenes = (Number(row[3]) || 0) !== 0 || (Number(row[4]) || 0) !== 0;
+        const score =
+          (refSet.has(cid) ? 10000 : 0) +
+          (isMechanitor ? 5000 : 0) +
+          (hasGenes ? 500 : 0) +
+          (isAlive ? 100 : 0) +
+          Number(row[9] ?? 0) * 10;
+        if (score <= lowestScore) {
+          lowestScore = score;
+          dropIdx = i;
+        }
+      }
+      if (dropIdx < 0) break;
+      const dropRow = coArr[dropIdx];
+      const dropCid = Array.isArray(dropRow) ? String(dropRow[0] ?? '') : '';
+      if (refSet.has(dropCid)) break;
+      coArr.splice(dropIdx, 1);
+      reindexMechMasters(masters);
+      bytes = measure();
+    }
+  }
+  // 6. Final hard cap safety fallback: drop oldest excess combat mechs while preserving mechanitor & 32-char IDs
+  while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.mc) && payloadObj.mc.length > 1) {
+    payloadObj.mc.shift();
+    bytes = measure();
+  }
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.co)) {
+    const masters = resolveMechMasters();
+    const coArr = payloadObj.co as Array<unknown[]>;
+    while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && coArr.length > 1) {
+      coArr.pop();
+      reindexMechMasters(masters);
+      bytes = measure();
+    }
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.biotechXeno = payloadObj;
+}
+
+/** Pure read-only decoder for `livingExpansion.ideologyPrecepts` (supports JSON string, `{ p }` wrapper, compact obj, or full state). */
+function readAutoIdeologyPreceptsState(s: GameState): {
+  state: RimworldIdeologyPreceptsState;
+  persisted: boolean;
+  bridgeMeta: AutoWave65BridgeMeta;
+} {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6404));
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const raw = aug.livingExpansion?.ideologyPrecepts;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeIdeologyPreceptsFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta = extractAutoWave65BridgeMeta(obj);
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeIdeologyPreceptsFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (
+      Array.isArray(obj.cr) &&
+      (Array.isArray(obj.rl) || Array.isArray(obj.rc) || Array.isArray(obj.al) || typeof obj.v === 'number')
+    ) {
+      return {
+        state: deserializeIdeologyPreceptsFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (obj.creed && typeof obj.creed === 'object') {
+      const base = createIdeologyPreceptsState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const rawCreed = obj.creed as Partial<RimworldIdeologyPreceptsState['creed']>;
+      const merged: RimworldIdeologyPreceptsState = {
+        ...base,
+        ...(obj as Partial<RimworldIdeologyPreceptsState>),
+        creed: {
+          ...base.creed,
+          ...rawCreed,
+          memes: Array.isArray(rawCreed.memes) ? [...rawCreed.memes] : base.creed.memes,
+          precepts:
+            rawCreed.precepts && typeof rawCreed.precepts === 'object'
+              ? { ...base.creed.precepts, ...rawCreed.precepts }
+              : base.creed.precepts,
+        },
+        altar:
+          obj.altar && typeof obj.altar === 'object'
+            ? { ...base.altar, ...(obj.altar as Partial<RimworldIdeologyPreceptsState['altar']>) }
+            : base.altar,
+        festivalStockpile:
+          obj.festivalStockpile && typeof obj.festivalStockpile === 'object'
+            ? {
+                ...base.festivalStockpile,
+                ...(obj.festivalStockpile as Partial<RimworldIdeologyPreceptsState['festivalStockpile']>),
+              }
+            : base.festivalStockpile,
+        ritualLastPerformedDay:
+          obj.ritualLastPerformedDay && typeof obj.ritualLastPerformedDay === 'object'
+            ? {
+                ...base.ritualLastPerformedDay,
+                ...(obj.ritualLastPerformedDay as Partial<RimworldIdeologyPreceptsState['ritualLastPerformedDay']>),
+              }
+            : base.ritualLastPerformedDay,
+        relics:
+          obj.relics && typeof obj.relics === 'object'
+            ? {
+                solar_chalice: {
+                  ...base.relics.solar_chalice,
+                  ...((obj.relics as RimworldIdeologyPreceptsState['relics']).solar_chalice ?? {}),
+                },
+                archon_codex: {
+                  ...base.relics.archon_codex,
+                  ...((obj.relics as RimworldIdeologyPreceptsState['relics']).archon_codex ?? {}),
+                },
+                hearthstone_crown: {
+                  ...base.relics.hearthstone_crown,
+                  ...((obj.relics as RimworldIdeologyPreceptsState['relics']).hearthstone_crown ?? {}),
+                },
+              }
+            : base.relics,
+        history:
+          obj.history && typeof obj.history === 'object'
+            ? { ...base.history, ...(obj.history as Partial<RimworldIdeologyPreceptsState['history']>) }
+            : base.history,
+        colonists: Array.isArray(obj.colonists)
+          ? (obj.colonists as RimworldIdeologyPreceptsState['colonists']).map((c) => ({ ...c }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as RimworldIdeologyPreceptsState['chronicle']).map((e) => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeIdeologyPreceptsFromSave(serializeIdeologyPreceptsForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createIdeologyPreceptsState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 850 B` UTF-8) under `livingExpansion.ideologyPrecepts`, preserving full 32-char colonist IDs & bridge metadata. */
+function persistAutoIdeologyPreceptsState(
+  s: GameState,
+  nextSt: RimworldIdeologyPreceptsState,
+  bridgeMeta?: AutoWave65BridgeMeta,
+): void {
+  const payloadObj = JSON.parse(serializeIdeologyPreceptsForSave(nextSt)) as Record<string, unknown>;
+  attachAutoWave65BridgeMeta(payloadObj, bridgeMeta);
+
+  const encoder = new TextEncoder();
+  const measure = () => encoder.encode(JSON.stringify(payloadObj)).length;
+  let bytes = measure();
+
+  // 1. Trim oldest chronicle entries first (NEVER truncate 32-char colonist IDs!)
+  while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = measure();
+  }
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length === 0) {
+    delete payloadObj.ch;
+    bytes = measure();
+  }
+  // 2. Shorten verbose display names & round decimals (NEVER touch 32-char IDs at co[i][0] or mg[0]!)
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES) {
+    if (Array.isArray(payloadObj.cr) && typeof payloadObj.cr[1] === 'string') {
+      payloadObj.cr[1] = payloadObj.cr[1].slice(0, 18);
+    }
+    if (Array.isArray(payloadObj.cp)) {
+      for (const entry of payloadObj.cp as Array<unknown[]>) {
+        if (Array.isArray(entry) && typeof entry[1] === 'string') entry[1] = entry[1].slice(0, 14);
+      }
+    }
+    if (Array.isArray(payloadObj.co)) {
+      for (const row of payloadObj.co as Array<unknown[]>) {
+        if (!Array.isArray(row)) continue;
+        if (typeof row[1] === 'string') row[1] = row[1].slice(0, 10);
+        if (typeof row[3] === 'number') row[3] = Math.round(row[3]);
+        if (typeof row[4] === 'number') row[4] = Math.round(row[4]);
+        if (typeof row[5] === 'number') row[5] = Math.round(row[5]);
+        if (typeof row[6] === 'number') row[6] = Math.round(row[6]);
+      }
+    }
+    if (typeof payloadObj.d === 'number') payloadObj.d = Math.round(payloadObj.d);
+    if (typeof payloadObj.pg === 'number') payloadObj.pg = Math.round(payloadObj.pg);
+    if (Array.isArray(payloadObj.mg) && typeof payloadObj.mg[1] === 'number') {
+      payloadObj.mg[1] = Math.round(payloadObj.mg[1]);
+    }
+    if (Array.isArray(payloadObj.rc)) {
+      payloadObj.rc = (payloadObj.rc as number[]).map((n) => Math.round(Number(n) || 0));
+    }
+    if (Array.isArray(payloadObj.hi)) {
+      payloadObj.hi = (payloadObj.hi as number[]).map((n) => Math.round(Number(n) || 0));
+    }
+    if (Array.isArray(payloadObj.rl)) {
+      for (const row of payloadObj.rl as Array<unknown[]>) {
+        if (!Array.isArray(row)) continue;
+        if (typeof row[3] === 'number') row[3] = Math.round(row[3]);
+        if (typeof row[4] === 'number') row[4] = Math.round(row[4]);
+        if (typeof row[5] === 'number') row[5] = Math.round(row[5]);
+      }
+    }
+    bytes = measure();
+  }
+  // 3. Clear clue source hashes on already-recovered/enshrined relics (statusIdx >= 3)
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.rl)) {
+    for (const row of payloadObj.rl as Array<unknown[]>) {
+      if (Array.isArray(row) && Number(row[0]) >= 3 && Array.isArray(row[2])) {
+        row[2] = [];
+      }
+    }
+    bytes = measure();
+  }
+  // 4. Trim excess ordinary adherents from co[], strictly keeping Moral Guide (mg[0]) & active dissenters
+  const guideId =
+    Array.isArray(payloadObj.mg) && typeof payloadObj.mg[0] === 'string' ? payloadObj.mg[0] : '';
+  while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.co) && payloadObj.co.length > 1) {
+    const coArr = payloadObj.co as Array<unknown[]>;
+    let dropIdx = -1;
+    let lowestScore = Infinity;
+    for (let i = 0; i < coArr.length; i += 1) {
+      const row = coArr[i];
+      if (!Array.isArray(row)) continue;
+      const cid = String(row[0] ?? '');
+      const isGuide = guideId.length > 0 && cid === guideId;
+      const isDissenter = Number(row[2]) !== 0;
+      const hasRitualMood = Number(row[5]) > 0 && Number(row[4]) !== 0;
+      const score = (isGuide ? 10000 : 0) + (isDissenter ? 2000 : 0) + (hasRitualMood ? 200 : 0);
+      if (score <= lowestScore) {
+        lowestScore = score;
+        dropIdx = i;
+      }
+    }
+    if (dropIdx < 0) break;
+    const dropRow = coArr[dropIdx];
+    if (Array.isArray(dropRow) && guideId.length > 0 && String(dropRow[0] ?? '') === guideId) {
+      break;
+    }
+    coArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+  // 5. Compact unused creed palette entries & tighten names if still slightly above 850 B
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.co)) {
+    for (const row of payloadObj.co as Array<unknown[]>) {
+      if (Array.isArray(row) && typeof row[1] === 'string') row[1] = row[1].slice(0, 6);
+    }
+    if (Array.isArray(payloadObj.cr) && typeof payloadObj.cr[1] === 'string') {
+      payloadObj.cr[1] = payloadObj.cr[1].slice(0, 12);
+    }
+    if (Array.isArray(payloadObj.cp)) {
+      for (const entry of payloadObj.cp as Array<unknown[]>) {
+        if (Array.isArray(entry) && typeof entry[1] === 'string') entry[1] = entry[1].slice(0, 10);
+      }
+    }
+    bytes = measure();
+  }
+  if (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.rl)) {
+    for (const row of payloadObj.rl as Array<unknown[]>) {
+      if (Array.isArray(row) && Array.isArray(row[2]) && row[2].length > 0) {
+        row[2] = [];
+      }
+    }
+    bytes = measure();
+  }
+  while (bytes > AUTO_WAVE66_COMPACT_MAX_BYTES && Array.isArray(payloadObj.co) && payloadObj.co.length > 1) {
+    const coArr = payloadObj.co as Array<unknown[]>;
+    let dropIdx = coArr.length - 1;
+    if (guideId.length > 0 && Array.isArray(coArr[dropIdx]) && String(coArr[dropIdx][0] ?? '') === guideId) {
+      dropIdx = 0;
+    }
+    coArr.splice(dropIdx, 1);
+    bytes = measure();
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.ideologyPrecepts = payloadObj;
+}
+
+function getAutoSubcoreStock(st: RimworldBiotechXenogeneticsState['stockpile'], tier: SubcoreTierId): number {
+  if (tier === 'basic') return Math.max(0, Math.floor(st.basicSubcores));
+  if (tier === 'standard') return Math.max(0, Math.floor(st.standardSubcores));
+  return Math.max(0, Math.floor(st.highSubcores));
+}
+
+function computeAutoRelicSquadPower(squad: readonly Pawn[]): number {
+  let total = 0;
+  for (const p of squad) {
+    const weaponPower =
+      p.weapon === 'charge_rifle'
+        ? 26
+        : p.weapon === 'rifle'
+          ? 20
+          : p.weapon === 'smg'
+            ? 16
+            : p.weapon === 'pistol'
+              ? 13
+              : p.weapon === 'bow' || p.weapon === 'knife' || p.weapon === 'club'
+                ? 10
+                : 0;
+    const skillBonus = Math.round(((p.skills.shooting ?? 4) + (p.skills.melee ?? 4)) * 0.6);
+    const armorBonus = (p.hasArmor ? 6 : 0) + (p.helmet && p.helmet.condition > 20 ? 3 : 0);
+    total += weaponPower + skillBonus + armorBonus;
+  }
+  return total;
+}
+
+/**
+ * Wave 66 Track 3 — Autopilot Biotech Xenogenetics / Wastepack / Combat Mech Care & Deep Ideology Ritual / Conversion / Relic Care.
+ * Strictly Day 1-9 untouched (`AUTO_BIOTECH_IDEO_MIN_DAY = 10`), respects Autopilot (`permitted(s)`), `!s.care?.active` (Suite 61),
+ * active raid/fire/unsafe shields, and `weaponQueue` shields (Suites 61/64/106/110/295/304/358/364/374/378/386) with ZERO freebies,
+ * ZERO enemy nerfs, ZERO non-seeded RNG, full 32-char colonist IDs, `<= 850 B` compact persistence, and 100% plain English:
+ *
+ * - Priority 1 (Day 10+): If unrefrigerated Toxic Wastepacks >= 3 or tile pollution >= 15% and colony has >= 800W surplus power,
+ *   runs `atomizeWastepacks` (bagging polluted soil first only when ground pollution >= 15% with 0 stored packs; zero freebies).
+ * - Priority 2 (Day 12+): If no Mechanitor is linked yet and `mechlinks > 0`, assigns best eligible adult colonist;
+ *   if a Mechanitor has free Bandwidth and reserves allow (`steel >= 90`, `component >= 4`), gestates next Combat Mech
+ *   (`militor -> scorcher -> tunneler`, deducting real Steel/Components/Subcore).
+ * - Priority 3 (Day 12+): If colony average mood < 62, Altar Ritual cooldown is clear, and reserves allow
+ *   (`meal >= 18`, `wood >= 35`, `silver >= 45`), hosts paid `lantern_festival`; if a non-adherent colonist has low certainty
+ *   and Moral Guide cooldown is ready, runs `performMoralConversion`; if a Sacred Relic has `3/3` clues and >= 3 healthy armed
+ *   adults & `silver >= 100`, launches paid Relic recovery!
+ */
+export function stepAutopilotBiotechAndIdeologyCare(s: GameState): AutoBiotechIdeoCareResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_BIOTECH_IDEO_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (s.care?.active) {
+    return { acted: false, reason: 'care_active' };
+  }
+  if (s.pendingEvent || s.pendingRaidNegotiation || s.shipLaunch?.active) {
+    return { acted: false, reason: 'pending_modal' };
+  }
+
+  const readBiotech = readAutoBiotechXenoState(s);
+  const readIdeo = readAutoIdeologyPreceptsState(s);
+  if (!readBiotech.persisted && !readIdeo.persisted) {
+    return { acted: false, reason: 'no_biotech_ideo_state' };
+  }
+
+  const idx = getColonyIndex(s);
+  const activeFireTiles = idx.fireTiles.filter((t) => (t.fire ?? 0) > 0.05);
+  const activeHostileRaiders = s.pawns.filter(
+    (p) => !p.dead && !p.downed && !p.fleeing && isAtCamp(p) && p.faction === 'raider',
+  );
+  if (Boolean(s.defense) || activeHostileRaiders.length > 0) {
+    return { acted: false, reason: 'active_raid' };
+  }
+  if (activeFireTiles.length > 0) {
+    return { acted: false, reason: 'active_fire' };
+  }
+  if (unsafeForBiomeResilience(s)) {
+    return { acted: false, reason: 'unsafe' };
+  }
+
+  // Suite 106/110/295/304/358/364 shield: active weapon forging blocks paid Biotech/Ideology ops
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  const localCrew = s.pawns.filter(local);
+  const localById = new Map<string, Pawn>(localCrew.map((p) => [p.id, p]));
+  const capableCrew = localCrew.filter(
+    (p) => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime,
+  );
+  if (capableCrew.length === 0) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  const powerSnap = getColonyPower(s);
+  const powerBreak = getColonyPowerBreakdown(s);
+  const solarFlare = s.weather?.type === 'solar_flare';
+  const gridPowered = !solarFlare && powerSnap.powered;
+  const surplusPowerW = gridPowered ? Math.max(0, Math.floor(powerBreak.netW)) : 0;
+
+  const steelBefore = Number(s.resources.steel ?? 0);
+  const compBefore = Number(s.resources.component ?? 0);
+  const silverBefore = Number(s.resources.silver ?? 0);
+  const mealBefore = Number(s.resources.meal ?? 0);
+  const woodBefore = Number(s.resources.wood ?? 0);
+  const availSteel = Math.max(0, Math.floor(steelBefore));
+  const availComp = Math.max(0, Math.floor(compBefore));
+  const availSilver = Math.max(0, Math.floor(silverBefore));
+  const availMeal = Math.max(0, Math.floor(mealBefore));
+  const availWood = Math.max(0, Math.floor(woodBefore));
+
+  let blockedByCooldown = false;
+  let skipReason: string | undefined;
+
+  // ── Priority 1 (Day 10+): Toxic Wastepack Atomization (unfrozen >= 3 or tile pollution >= 15% with >= 800W surplus power) ──
+  if (readBiotech.persisted) {
+    const bioDigest = getBiotechXenogeneticsDigest(readBiotech.state);
+    const unfrozenPacks = bioDigest.unrefrigeratedWastepacks;
+    const tilePollutionPct = readBiotech.state.tilePollutionPct;
+    const storedPacks = readBiotech.state.wastepacksStored;
+    const needsAtomizer =
+      unfrozenPacks >= AUTO_WASTEPACK_UNFROZEN_TRIGGER ||
+      tilePollutionPct >= AUTO_POLLUTION_TRIGGER_PCT;
+
+    if (needsAtomizer && (storedPacks > 0 || tilePollutionPct >= AUTO_POLLUTION_TRIGGER_PCT)) {
+      if (surplusPowerW < AUTO_ATOMIZER_MIN_SURPLUS_W) {
+        skipReason = 'insufficient_power';
+      } else if (s.gameTime < (biotechAtomizerCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const operator = [...capableCrew].sort((a, b) => {
+          const aSk = Math.max(a.skills.intellectual ?? 0, a.skills.construction ?? 0);
+          const bSk = Math.max(b.skills.intellectual ?? 0, b.skills.construction ?? 0);
+          if (bSk !== aSk) return bSk - aSk;
+          return a.id.localeCompare(b.id);
+        })[0];
+        const prevRest = operator.rest;
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevBiotechEntry = aug.livingExpansion?.biotechXeno;
+
+        const rollbackAtomize = () => {
+          operator.rest = prevRest;
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevBiotechEntry === undefined) {
+                if ('biotechXeno' in aug.livingExpansion) delete aug.livingExpansion.biotechXeno;
+              } else if (aug.livingExpansion.biotechXeno !== prevBiotechEntry) {
+                aug.livingExpansion.biotechXeno = prevBiotechEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; operator rest restored above.
+          }
+        };
+
+        try {
+          let workingBio: RimworldBiotechXenogeneticsState = {
+            ...readBiotech.state,
+            day: Math.max(readBiotech.state.day, dayInt),
+          };
+          let baggedCount = 0;
+          if (workingBio.wastepacksStored <= 0 && workingBio.tilePollutionPct >= AUTO_POLLUTION_TRIGGER_PCT) {
+            const bagRes = bagPollutedTerrain(workingBio, {
+              packsToBag: 2,
+              workPointsProvided: BAG_POLLUTION_WORK_PER_PACK * 2,
+            });
+            if (bagRes.result.ok && bagRes.result.packsCreated > 0) {
+              workingBio = bagRes.state;
+              baggedCount = bagRes.result.packsCreated;
+            }
+          }
+
+          const targetPacks = Math.min(
+            workingBio.wastepacksStored,
+            Math.max(1, Math.min(4, unfrozenPacks > 0 ? unfrozenPacks : workingBio.wastepacksStored)),
+          );
+          const workPointsProvided = targetPacks * ATOMIZER_WORK_PER_PACK;
+          const atomRes = atomizeWastepacks(workingBio, {
+            count: targetPacks,
+            atomizerPowered: gridPowered,
+            availablePowerW: surplusPowerW,
+            workPointsProvided,
+          });
+          if (!atomRes.result.ok || atomRes.result.atomizedCount <= 0) {
+            rollbackAtomize();
+          } else {
+            operator.rest = Math.max(5, Math.round((prevRest - Math.min(12, atomRes.result.atomizedCount * 2 + baggedCount)) * 100) / 100);
+            atomRes.state.day = Math.max(atomRes.state.day, dayInt);
+            persistAutoBiotechXenoState(s, atomRes.state, readBiotech.bridgeMeta);
+            biotechAtomizerCooldown.set(s, s.gameTime + AUTO_ATOMIZER_COOLDOWN_SEC);
+
+            const opClean = sanitizeAutoPlainEnglish(operator.name, 20) || 'Technician';
+            const bagClause = baggedCount > 0 ? `bagged ${baggedCount} polluted packs and ` : '';
+            const note = `${opClean} ${bagClause}atomized ${atomRes.result.atomizedCount} Toxic Wastepack${atomRes.result.atomizedCount === 1 ? '' : 's'} using ${ATOMIZER_POWER_W}W grid power (${atomRes.result.wastepacksRemaining} remaining).`;
+
+            if (s.living) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: operator.id,
+                plan: `auto-biotech-atomize-d${dayInt}`,
+                decision: 'Wastepack Atomization',
+                action: 'atomize_wastepacks',
+                text: note,
+                before: `${storedPacks} Toxic Wastepacks (${Math.round(tilePollutionPct)}% pollution)`,
+                after: `${atomRes.result.wastepacksRemaining} Toxic Wastepacks remaining`,
+                x: Math.floor(operator.x),
+                y: Math.floor(operator.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'biotech_atomize',
+              colonistId: operator.id,
+              colonistName: opClean,
+              atomizedCount: atomRes.result.atomizedCount,
+              baggedCount,
+              wastepacksRemaining: atomRes.result.wastepacksRemaining,
+              tilePollutionPct: atomRes.result.tilePollutionPct,
+              surplusPowerW,
+              note,
+            };
+          }
+        } catch {
+          rollbackAtomize();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+  }
+
+  // ── Priority 2 (Day 12+): Mechanitor Assignment (if mechlinks > 0) & Combat Mech Gestation (militor -> scorcher -> tunneler) ──
+  if (dayInt >= AUTO_BIOTECH_MECH_MIN_DAY && readBiotech.persisted) {
+    const bioEvalDay = Math.max(readBiotech.state.day, dayInt);
+    const livingMechanitors = readBiotech.state.colonists.filter((c) => c.alive && c.isMechanitor);
+
+    // 2A: No Mechanitor yet & colony holds a real Mechlink implant -> assign best eligible colonist
+    if (livingMechanitors.length === 0 && readBiotech.state.stockpile.mechlinks > 0) {
+      const adultCandidates = capableCrew
+        .filter((p) => {
+          if (p.isYouth || (p.age ?? 18) < 18) return false;
+          const existingRec = readBiotech.state.colonists.find((c) => c.id === p.id);
+          if (existingRec && (!existingRec.alive || existingRec.implantationComaDays > 0)) return false;
+          return true;
+        })
+        .sort((a, b) => {
+          const aScore = (a.skills.intellectual ?? 0) * 2 + (a.skills.shooting ?? 0) + (a.skills.construction ?? 0);
+          const bScore = (b.skills.intellectual ?? 0) * 2 + (b.skills.shooting ?? 0) + (b.skills.construction ?? 0);
+          if (bScore !== aScore) return bScore - aScore;
+          return a.id.localeCompare(b.id);
+        });
+
+      if (adultCandidates.length > 0) {
+        if (s.gameTime < (biotechCombatMechCooldown.get(s) ?? -Infinity)) {
+          blockedByCooldown = true;
+        } else {
+          const chosen = adultCandidates[0];
+          const chosenClean = sanitizeAutoPlainEnglish(chosen.name, 20) || 'Settler';
+          const prevLivingExisted = Boolean(aug.livingExpansion);
+          const prevBiotechEntry = aug.livingExpansion?.biotechXeno;
+
+          const rollbackAssign = () => {
+            try {
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevBiotechEntry === undefined) {
+                  if ('biotechXeno' in aug.livingExpansion) delete aug.livingExpansion.biotechXeno;
+                } else if (aug.livingExpansion.biotechXeno !== prevBiotechEntry) {
+                  aug.livingExpansion.biotechXeno = prevBiotechEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                delete aug.livingExpansion;
+              }
+            } catch {
+              // Persisted slot already threw; no colony resources were modified.
+            }
+          };
+
+          try {
+            let workingBio: RimworldBiotechXenogeneticsState = {
+              ...readBiotech.state,
+              day: bioEvalDay,
+            };
+            if (!workingBio.colonists.some((c) => c.id === chosen.id)) {
+              const regRes = registerBiotechColonist(workingBio, {
+                id: chosen.id,
+                name: chosenClean,
+              });
+              if (regRes.result.ok) {
+                workingBio = regRes.state;
+              }
+            }
+            const assignRes = assignMechanitor(workingBio, {
+              colonistId: chosen.id,
+              mechlinkTier: 1,
+              consumeMechlinkItem: true,
+            });
+            if (!assignRes.result.ok) {
+              rollbackAssign();
+            } else {
+              assignRes.state.day = bioEvalDay;
+              persistAutoBiotechXenoState(s, assignRes.state, readBiotech.bridgeMeta);
+              biotechCombatMechCooldown.set(s, s.gameTime + AUTO_COMBAT_MECH_COOLDOWN_SEC);
+
+              const note = `${chosenClean} installed a Colony Mechlink implant (${assignRes.result.totalBandwidth} Bandwidth online).`;
+              if (s.living) {
+                emitLiving(s, {
+                  kind: 'effect',
+                  actor: chosen.id,
+                  plan: `auto-biotech-mechanitor-${chosen.id.replace(/_/g, '-')}-d${dayInt}`,
+                  decision: 'Mechanitor Link Assignment',
+                  action: 'assign_mechanitor',
+                  text: note,
+                  before: 'No Mechanitor linked',
+                  after: `${chosenClean} linked (${assignRes.result.totalBandwidth} BW)`,
+                  x: Math.floor(chosen.x),
+                  y: Math.floor(chosen.y),
+                });
+              }
+
+              return {
+                acted: true,
+                kind: 'biotech_assign_mechanitor',
+                colonistId: chosen.id,
+                colonistName: chosenClean,
+                totalBandwidth: assignRes.result.totalBandwidth,
+                note,
+              };
+            }
+          } catch {
+            rollbackAssign();
+            return { acted: false, reason: 'persist_failed_rollback' };
+          }
+        }
+      }
+    }
+
+    // 2B: Linked Mechanitor with free Bandwidth & reserves (steel >= 90, component >= 4) -> gestate militor -> scorcher -> tunneler
+    if (livingMechanitors.length > 0 && readBiotech.state.mechs.length < MAX_COMBAT_MECHS) {
+      const readyMechanitors = livingMechanitors
+        .filter((rec) => {
+          if (rec.implantationComaDays > 0) return false;
+          const pawn = localById.get(rec.id);
+          if (!pawn || pawn.downed || pawn.drafted || pawn.mentalBreakUntil > s.gameTime) return false;
+          return computeMechanitorBandwidth(readBiotech.state, rec.id).freeBandwidth >= 1;
+        })
+        .map((rec) => ({
+          rec,
+          pawn: localById.get(rec.id)!,
+          bw: computeMechanitorBandwidth(readBiotech.state, rec.id),
+        }))
+        .sort((a, b) => b.bw.freeBandwidth - a.bw.freeBandwidth || a.rec.id.localeCompare(b.rec.id));
+
+      if (readyMechanitors.length > 0) {
+        if (availSteel < AUTO_COMBAT_MECH_MIN_STEEL || availComp < AUTO_COMBAT_MECH_MIN_COMPONENTS) {
+          if (!skipReason) skipReason = 'insufficient_reserves';
+        } else {
+          const chosenMechOwner = readyMechanitors[0];
+          const activeMechs = readBiotech.state.mechs.filter(
+            (m) => m.status === 'active' || m.status === 'recharging',
+          );
+          const militorCount = activeMechs.filter((m) => m.mechType === 'militor').length;
+          const scorcherCount = activeMechs.filter((m) => m.mechType === 'scorcher').length;
+          const tunnelerCount = activeMechs.filter((m) => m.mechType === 'tunneler').length;
+
+          // Respect 1 + 2 + 3 = 6 BW progression (militor -> scorcher -> tunneler)
+          let candidateOrder: CombatMechTypeId[];
+          if (militorCount === 0) {
+            candidateOrder = ['militor'];
+          } else if (scorcherCount === 0) {
+            candidateOrder = chosenMechOwner.bw.freeBandwidth >= 2 ? ['scorcher'] : ['militor'];
+          } else if (tunnelerCount === 0) {
+            candidateOrder =
+              chosenMechOwner.bw.freeBandwidth >= 3
+                ? ['tunneler']
+                : chosenMechOwner.bw.freeBandwidth >= 2
+                  ? ['scorcher', 'militor']
+                  : ['militor'];
+          } else {
+            const ladder: CombatMechTypeId[] = ['militor', 'scorcher', 'tunneler'];
+            const counts: Record<'militor' | 'scorcher' | 'tunneler', number> = {
+              militor: militorCount,
+              scorcher: scorcherCount,
+              tunneler: tunnelerCount,
+            };
+            candidateOrder = ladder.sort(
+              (a, b) =>
+                counts[a as 'militor' | 'scorcher' | 'tunneler'] -
+                counts[b as 'militor' | 'scorcher' | 'tunneler'],
+            );
+          }
+
+          let selectedPlan: {
+            mechType: CombatMechTypeId;
+            needCraftSubcore: boolean;
+            totalSteel: number;
+            totalComp: number;
+            reqPowerW: number;
+          } | null = null;
+
+          for (const mechType of candidateOrder) {
+            const spec = COMBAT_MECH_CATALOG[mechType];
+            if (chosenMechOwner.bw.freeBandwidth < spec.bandwidthCost) continue;
+            const hasSubcore = getAutoSubcoreStock(readBiotech.state.stockpile, spec.subcoreTier) >= 1;
+            const subSpec = SUBCORE_TIER_CATALOG[spec.subcoreTier];
+            const totalSteel = spec.steelCost + (hasSubcore ? 0 : subSpec.steelCost);
+            const totalComp = spec.componentCost + (hasSubcore ? 0 : subSpec.componentCost);
+            const reqPowerW = hasSubcore
+              ? spec.gestatorPowerW
+              : Math.max(spec.gestatorPowerW, subSpec.powerRequiredW);
+            if (!gridPowered || surplusPowerW < reqPowerW) {
+              if (!skipReason) skipReason = 'insufficient_power';
+              continue;
+            }
+            if (availSteel < totalSteel || availComp < totalComp) {
+              if (!skipReason) skipReason = 'insufficient_reserves';
+              continue;
+            }
+            selectedPlan = {
+              mechType,
+              needCraftSubcore: !hasSubcore,
+              totalSteel,
+              totalComp,
+              reqPowerW,
+            };
+            break;
+          }
+
+          if (selectedPlan) {
+            if (s.gameTime < (biotechCombatMechCooldown.get(s) ?? -Infinity)) {
+              blockedByCooldown = true;
+            } else {
+              const prevLivingExisted = Boolean(aug.livingExpansion);
+              const prevBiotechEntry = aug.livingExpansion?.biotechXeno;
+
+              const rollbackGestate = () => {
+                s.resources.steel = steelBefore;
+                s.resources.component = compBefore;
+                try {
+                  if (prevLivingExisted && aug.livingExpansion) {
+                    if (prevBiotechEntry === undefined) {
+                      if ('biotechXeno' in aug.livingExpansion) delete aug.livingExpansion.biotechXeno;
+                    } else if (aug.livingExpansion.biotechXeno !== prevBiotechEntry) {
+                      aug.livingExpansion.biotechXeno = prevBiotechEntry;
+                    }
+                  } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                    delete aug.livingExpansion;
+                  }
+                } catch {
+                  // Persisted slot already threw; colony resources restored above.
+                }
+              };
+
+              try {
+                let workingBio: RimworldBiotechXenogeneticsState = {
+                  ...readBiotech.state,
+                  day: bioEvalDay,
+                  stockpile: {
+                    ...readBiotech.state.stockpile,
+                    steel: availSteel,
+                    components: availComp,
+                  },
+                };
+                const spec = COMBAT_MECH_CATALOG[selectedPlan.mechType];
+                let subcoreCrafted: SubcoreTierId | null = null;
+                let totalSteelSpent = 0;
+                let totalCompSpent = 0;
+
+                if (selectedPlan.needCraftSubcore) {
+                  const subRes = craftMechSubcore(workingBio, {
+                    tier: spec.subcoreTier,
+                    encoderPowered: gridPowered,
+                    availablePowerW: surplusPowerW,
+                  });
+                  if (!subRes.result.ok) {
+                    rollbackGestate();
+                    workingBio = readBiotech.state;
+                  } else {
+                    workingBio = subRes.state;
+                    subcoreCrafted = spec.subcoreTier;
+                    totalSteelSpent += subRes.result.steelSpent;
+                    totalCompSpent += subRes.result.componentsSpent;
+                  }
+                }
+
+                if (!selectedPlan.needCraftSubcore || subcoreCrafted !== null) {
+                  const gestRes = gestateCombatMech(workingBio, {
+                    mechanitorId: chosenMechOwner.rec.id,
+                    mechType: selectedPlan.mechType,
+                    gestatorPowered: gridPowered,
+                    availablePowerW: surplusPowerW,
+                  });
+                  if (!gestRes.result.ok || !gestRes.result.mech) {
+                    rollbackGestate();
+                  } else {
+                    totalSteelSpent += gestRes.result.steelSpent;
+                    totalCompSpent += gestRes.result.componentsSpent;
+
+                    s.resources.steel = Math.max(0, Math.round((steelBefore - totalSteelSpent) * 100) / 100);
+                    s.resources.component = Math.max(0, Math.round((compBefore - totalCompSpent) * 100) / 100);
+                    gestRes.state.stockpile.steel = Math.max(0, Math.floor(s.resources.steel));
+                    gestRes.state.stockpile.components = Math.max(0, Math.floor(s.resources.component ?? 0));
+                    gestRes.state.day = bioEvalDay;
+
+                    persistAutoBiotechXenoState(s, gestRes.state, readBiotech.bridgeMeta);
+                    biotechCombatMechCooldown.set(s, s.gameTime + AUTO_COMBAT_MECH_COOLDOWN_SEC);
+
+                    const masterClean = sanitizeAutoPlainEnglish(chosenMechOwner.pawn.name, 20) || 'Mechanitor';
+                    const subLabel = SUBCORE_TIER_CATALOG[spec.subcoreTier].label;
+                    const note = `${masterClean} gestated ${spec.label} (${gestRes.result.usedBandwidth}/${gestRes.result.totalBandwidth} BW; -${totalSteelSpent} Steel, -${totalCompSpent} Comp, ${subcoreCrafted ? `crafted & used ${subLabel}` : `used ${subLabel}`}).`;
+
+                    if (s.living) {
+                      emitLiving(s, {
+                        kind: 'effect',
+                        actor: chosenMechOwner.pawn.id,
+                        plan: `auto-biotech-mech-${selectedPlan.mechType}-d${dayInt}`,
+                        decision: `Combat Mech Gestation: ${spec.label}`,
+                        action: 'gestate_combat_mech',
+                        text: note,
+                        before: `${chosenMechOwner.bw.usedBandwidth}/${chosenMechOwner.bw.totalBandwidth} BW`,
+                        after: `${gestRes.result.usedBandwidth}/${gestRes.result.totalBandwidth} BW`,
+                        x: Math.floor(chosenMechOwner.pawn.x),
+                        y: Math.floor(chosenMechOwner.pawn.y),
+                      });
+                    }
+
+                    return {
+                      acted: true,
+                      kind: 'biotech_gestate_mech',
+                      colonistId: chosenMechOwner.rec.id,
+                      colonistName: masterClean,
+                      mechId: gestRes.result.mech.id,
+                      mechType: selectedPlan.mechType,
+                      subcoreCrafted,
+                      subcoreSpent: gestRes.result.subcoreSpent,
+                      steelSpent: totalSteelSpent,
+                      componentsSpent: totalCompSpent,
+                      usedBandwidth: gestRes.result.usedBandwidth,
+                      totalBandwidth: gestRes.result.totalBandwidth,
+                      note,
+                    };
+                  }
+                }
+              } catch {
+                rollbackGestate();
+                return { acted: false, reason: 'persist_failed_rollback' };
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ── Priority 3 (Day 12+): Deep Ideology Care (Lantern Festival -> Moral Conversion -> Sacred Relic Recovery) ──
+  if (dayInt >= AUTO_IDEO_CARE_MIN_DAY && readIdeo.persisted) {
+    const ideoEvalDay = Math.max(readIdeo.state.day, dayInt);
+    const ideoWithDay: RimworldIdeologyPreceptsState = {
+      ...readIdeo.state,
+      day: ideoEvalDay,
+    };
+
+    // 3A: Low average mood (< 62), Lantern Festival cooldown clear & safe reserves (meal >= 18, wood >= 35, silver >= 45)
+    const avgMood =
+      localCrew.length > 0
+        ? localCrew.reduce((acc, p) => acc + (p.mood ?? 65), 0) / localCrew.length
+        : 65;
+    if (
+      avgMood < AUTO_IDEO_MOOD_TRIGGER &&
+      getRitualCooldownRemainingDays(ideoWithDay, 'lantern_festival') <= 0
+    ) {
+      const ritSpec = RITUAL_CATALOG.lantern_festival;
+      const cost = ritSpec.resourceCost;
+      const stockWood = Math.max(0, Math.floor(readIdeo.state.festivalStockpile.wood));
+      const stockTea = Math.max(0, Math.floor(readIdeo.state.festivalStockpile.teaBrew));
+      const woodFromStock = Math.min(stockWood, cost.wood);
+      const woodFromColony = cost.wood - woodFromStock;
+      const teaFromStock = Math.min(stockTea, cost.teaBrew);
+      const missingTea = cost.teaBrew - teaFromStock;
+      const totalMealDebit = cost.meals + missingTea * AUTO_IDEO_RITUAL_TEA_BREW_MEAL_COST;
+      const totalSilverDebit = cost.silver + missingTea * AUTO_IDEO_RITUAL_TEA_BREW_SILVER_COST;
+
+      if (
+        availMeal < AUTO_IDEO_RITUAL_MIN_MEALS ||
+        availWood < AUTO_IDEO_RITUAL_MIN_WOOD ||
+        availSilver < AUTO_IDEO_RITUAL_MIN_SILVER ||
+        availMeal < totalMealDebit ||
+        availWood < woodFromColony ||
+        availSilver < totalSilverDebit
+      ) {
+        if (!skipReason) skipReason = 'insufficient_reserves';
+      } else if (s.gameTime < (ideoRitualCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevIdeoEntry = aug.livingExpansion?.ideologyPrecepts;
+        const moodSnapshots = capableCrew.map((p) => ({
+          pawn: p,
+          mood: p.mood,
+          thoughts: p.thoughts.map((th) => ({ ...th })),
+        }));
+
+        const rollbackRitual = () => {
+          s.resources.meal = mealBefore;
+          s.resources.wood = woodBefore;
+          s.resources.silver = silverBefore;
+          for (const snap of moodSnapshots) {
+            snap.pawn.mood = snap.mood;
+            snap.pawn.thoughts = snap.thoughts;
+          }
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevIdeoEntry === undefined) {
+                if ('ideologyPrecepts' in aug.livingExpansion) delete aug.livingExpansion.ideologyPrecepts;
+              } else if (aug.livingExpansion.ideologyPrecepts !== prevIdeoEntry) {
+                aug.livingExpansion.ideologyPrecepts = prevIdeoEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; colony resources & mood restored above.
+          }
+        };
+
+        try {
+          let workingIdeo: RimworldIdeologyPreceptsState = {
+            ...readIdeo.state,
+            day: ideoEvalDay,
+          };
+          if (workingIdeo.colonists.length === 0) {
+            for (const p of capableCrew) {
+              workingIdeo = registerIdeologyColonist(workingIdeo, {
+                id: p.id,
+                name: sanitizeAutoPlainEnglish(p.name, 20) || 'Settler',
+              });
+            }
+          }
+          const guidePawn = workingIdeo.moralGuideId ? localById.get(workingIdeo.moralGuideId) : undefined;
+          const moralGuidePresent = Boolean(
+            guidePawn && !guidePawn.downed && !guidePawn.drafted && guidePawn.mentalBreakUntil <= s.gameTime,
+          );
+          const guideSocialSkill = guidePawn
+            ? Math.max(0, Math.min(20, Math.floor(guidePawn.origin?.socialSkill ?? guidePawn.skills.intellectual ?? 8)))
+            : 6;
+
+          const ritRes = performIdeologyRitual(workingIdeo, {
+            ritualId: 'lantern_festival',
+            participantIds: capableCrew.map((p) => p.id),
+            participantCount: capableCrew.length,
+            moralGuidePresent,
+            guideSocialSkill,
+            availableResources: {
+              meals: cost.meals,
+              wood: cost.wood,
+              silver: cost.silver,
+              teaBrew: cost.teaBrew,
+            },
+            serveTeaBrewToast: true,
+          });
+          if (!ritRes.result.ok || !ritRes.result.outcomeTier) {
+            rollbackRitual();
+          } else {
+            s.resources.meal = Math.max(0, Math.round((mealBefore - totalMealDebit) * 100) / 100);
+            s.resources.wood = Math.max(0, Math.round((woodBefore - woodFromColony) * 100) / 100);
+            s.resources.silver = Math.max(0, Math.round((silverBefore - totalSilverDebit) * 100) / 100);
+            if (woodFromStock > 0) {
+              ritRes.state.festivalStockpile.wood = Math.max(0, ritRes.state.festivalStockpile.wood - woodFromStock);
+            }
+            if (teaFromStock > 0) {
+              ritRes.state.festivalStockpile.teaBrew = Math.max(0, ritRes.state.festivalStockpile.teaBrew - teaFromStock);
+            }
+
+            if (ritRes.result.moodDelta !== 0) {
+              const durationSec = SECONDS_PER_DAY * Math.max(1, ritRes.result.moodDurationDays);
+              const thoughtLabel = `${ritSpec.label} (${ritRes.result.outcomeLabel ?? 'Completed'})`;
+              for (const p of capableCrew) {
+                p.mood = Math.max(0, Math.min(100, Math.round((p.mood ?? 65) + ritRes.result.moodDelta)));
+                addThought(
+                  p,
+                  'ideology_ritual_mood',
+                  thoughtLabel,
+                  ritRes.result.moodDelta,
+                  durationSec,
+                  s.gameTime,
+                );
+              }
+            }
+
+            ritRes.state.day = ideoEvalDay;
+            persistAutoIdeologyPreceptsState(s, ritRes.state, readIdeo.bridgeMeta);
+            ideoRitualCooldown.set(s, s.gameTime + AUTO_IDEO_RITUAL_COOLDOWN_SEC);
+
+            const hostPawn = guidePawn ?? capableCrew[0];
+            const moodSign = ritRes.result.moodDelta >= 0 ? `+${ritRes.result.moodDelta}` : `${ritRes.result.moodDelta}`;
+            const note = `Hosted ${ritSpec.label} (${ritRes.result.outcomeLabel ?? 'Completed'}, ${moodSign} mood for ${ritRes.result.moodDurationDays}d; -${totalMealDebit} Meals, -${woodFromColony} Wood, -${totalSilverDebit} Silver).`;
+
+            if (s.living && hostPawn) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: hostPawn.id,
+                plan: `auto-ideology-ritual-lantern-d${dayInt}`,
+                decision: `Altar Ritual: ${ritSpec.label}`,
+                action: 'host_ideology_ritual',
+                text: note,
+                before: `Colony average mood ${Math.round(avgMood)}`,
+                after: `${ritRes.result.outcomeLabel ?? 'Completed'} (${moodSign} mood)`,
+                x: Math.floor(hostPawn.x),
+                y: Math.floor(hostPawn.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'ideology_ritual',
+              ritualId: 'lantern_festival',
+              outcomeTier: ritRes.result.outcomeTier,
+              moodDelta: ritRes.result.moodDelta,
+              mealsSpent: totalMealDebit,
+              woodSpent: woodFromColony,
+              silverSpent: totalSilverDebit,
+              note,
+            };
+          }
+        } catch {
+          rollbackRitual();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+
+    // 3B: Moral Guide Conversion when a non-adherent colonist has low certainty & Moral Guide cooldown is ready
+    const guideId = readIdeo.state.moralGuideId;
+    const guidePawn = guideId ? localById.get(guideId) : undefined;
+    const guideCapable = Boolean(
+      guideId &&
+        guidePawn &&
+        !guidePawn.downed &&
+        !guidePawn.drafted &&
+        guidePawn.mentalBreakUntil <= s.gameTime &&
+        readIdeo.state.colonists.some((c) => c.id === guideId && c.creedId === readIdeo.state.creed.id),
+    );
+    if (guideCapable && guideId && guidePawn && getMoralConversionCooldownRemainingDays(ideoWithDay) <= 0) {
+      const lowCertaintyDissenters = readIdeo.state.colonists
+        .filter((c) => {
+          if (c.creedId === readIdeo.state.creed.id) return false;
+          if (c.id === guideId) return false;
+          if (c.certaintyPct > AUTO_IDEO_CONVERSION_MAX_CERTAINTY_PCT) return false;
+          const p = localById.get(c.id);
+          return Boolean(p && !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime);
+        })
+        .sort((a, b) => a.certaintyPct - b.certaintyPct || a.id.localeCompare(b.id));
+
+      if (lowCertaintyDissenters.length > 0) {
+        if (s.gameTime < (ideoConversionCooldown.get(s) ?? -Infinity)) {
+          blockedByCooldown = true;
+        } else {
+          const targetRec = lowCertaintyDissenters[0];
+          const targetPawn = localById.get(targetRec.id)!;
+          const prevLivingExisted = Boolean(aug.livingExpansion);
+          const prevIdeoEntry = aug.livingExpansion?.ideologyPrecepts;
+
+          const rollbackConv = () => {
+            try {
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevIdeoEntry === undefined) {
+                  if ('ideologyPrecepts' in aug.livingExpansion) delete aug.livingExpansion.ideologyPrecepts;
+                } else if (aug.livingExpansion.ideologyPrecepts !== prevIdeoEntry) {
+                  aug.livingExpansion.ideologyPrecepts = prevIdeoEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                delete aug.livingExpansion;
+              }
+            } catch {
+              // Persisted slot already threw; no colony resources were modified.
+            }
+          };
+
+          try {
+            const guideSocialSkill = Math.max(
+              0,
+              Math.min(20, Math.floor(guidePawn.origin?.socialSkill ?? guidePawn.skills.intellectual ?? 8)),
+            );
+            const convRes = performMoralConversion(ideoWithDay, {
+              targetColonistId: targetRec.id,
+              guideColonistId: guideId,
+              guideSocialSkill,
+              targetMoodPct: Math.max(0, Math.min(100, Math.round(targetPawn.mood ?? 55))),
+            });
+            if (!convRes.result.ok || !convRes.result.attempted) {
+              rollbackConv();
+            } else {
+              convRes.state.day = ideoEvalDay;
+              persistAutoIdeologyPreceptsState(s, convRes.state, readIdeo.bridgeMeta);
+              ideoConversionCooldown.set(s, s.gameTime + AUTO_IDEO_CONVERSION_COOLDOWN_SEC);
+
+              const guideClean = sanitizeAutoPlainEnglish(guidePawn.name, 20) || 'Moral Guide';
+              const targetClean = sanitizeAutoPlainEnglish(targetPawn.name, 20) || 'Settler';
+              const note = convRes.result.converted
+                ? `Moral Guide ${guideClean} converted ${targetClean} to ${readIdeo.state.creed.name} (${Math.round(convRes.result.certaintyAfter)}% certainty).`
+                : convRes.result.resisted
+                  ? `${targetClean} resisted Moral Guide ${guideClean}'s conversion sermon (${Math.round(convRes.result.certaintyAfter)}% certainty; 3d cooldown).`
+                  : `Moral Guide ${guideClean} lowered ${targetClean}'s certainty to ${Math.round(convRes.result.certaintyAfter)}%.`;
+
+              if (s.living) {
+                emitLiving(s, {
+                  kind: 'effect',
+                  actor: guidePawn.id,
+                  plan: `auto-ideology-convert-${targetRec.id.replace(/_/g, '-')}-d${dayInt}`,
+                  decision: 'Moral Guide Conversion Sermon',
+                  action: 'perform_moral_conversion',
+                  text: note,
+                  before: `${Math.round(convRes.result.certaintyBefore)}% certainty`,
+                  after: `${Math.round(convRes.result.certaintyAfter)}% certainty`,
+                  x: Math.floor(guidePawn.x),
+                  y: Math.floor(guidePawn.y),
+                });
+              }
+
+              return {
+                acted: true,
+                kind: 'ideology_conversion',
+                colonistId: guideId,
+                colonistName: guideClean,
+                targetColonistId: targetRec.id,
+                targetColonistName: targetClean,
+                converted: convRes.result.converted,
+                resisted: convRes.result.resisted,
+                certaintyAfter: convRes.result.certaintyAfter,
+                note,
+              };
+            }
+          } catch {
+            rollbackConv();
+            return { acted: false, reason: 'persist_failed_rollback' };
+          }
+        }
+      }
+    }
+
+    // 3C: Paid Sacred Relic Recovery when a Sacred Relic has 3/3 clues and >= 3 healthy armed adults & silver >= 100
+    const revealedRelics = SACRED_RELIC_IDS.filter((rid) => {
+      const prog = readIdeo.state.relics[rid];
+      return prog.cluesFound >= RELIC_CLUES_REQUIRED && prog.status === 'location_revealed';
+    }).sort(
+      (a, b) =>
+        SACRED_RELIC_CATALOG[a].recoveryMinPower - SACRED_RELIC_CATALOG[b].recoveryMinPower ||
+        a.localeCompare(b),
+    );
+
+    if (revealedRelics.length > 0) {
+      const targetRelicId = revealedRelics[0];
+      const relicSpec = SACRED_RELIC_CATALOG[targetRelicId];
+      const healthyArmed = capableCrew
+        .filter(
+          (p) =>
+            !p.isYouth &&
+            (p.age ?? 18) >= 18 &&
+            p.weapon !== 'fists' &&
+            p.hp >= Math.round((p.maxHp || 100) * AUTO_IDEO_RELIC_MIN_HP_RATIO) &&
+            p.bleeding <= 0.05 &&
+            p.food >= 28 &&
+            p.rest >= 35,
+        )
+        .sort((a, b) => {
+          const aScore = (a.skills.shooting ?? 0) + (a.skills.melee ?? 0) + (a.hasArmor ? 6 : 0);
+          const bScore = (b.skills.shooting ?? 0) + (b.skills.melee ?? 0) + (b.hasArmor ? 6 : 0);
+          if (bScore !== aScore) return bScore - aScore;
+          return a.id.localeCompare(b.id);
+        });
+
+      if (healthyArmed.length < AUTO_IDEO_RELIC_MIN_SQUAD) {
+        if (!skipReason) skipReason = 'insufficient_squad';
+      } else if (
+        availSilver < AUTO_IDEO_RELIC_MIN_SILVER ||
+        availSilver < relicSpec.recoveryCostSilver ||
+        availMeal < relicSpec.recoveryCostMeals
+      ) {
+        if (!skipReason) skipReason = 'insufficient_reserves';
+      } else if (s.gameTime < (ideoRelicCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const expeditionSquad = healthyArmed.slice(0, 6);
+        const squadRestSnap = expeditionSquad.map((p) => ({ pawn: p, rest: p.rest }));
+        const prevLivingExisted = Boolean(aug.livingExpansion);
+        const prevIdeoEntry = aug.livingExpansion?.ideologyPrecepts;
+
+        const rollbackRelic = () => {
+          s.resources.silver = silverBefore;
+          s.resources.meal = mealBefore;
+          for (const snap of squadRestSnap) {
+            snap.pawn.rest = snap.rest;
+          }
+          try {
+            if (prevLivingExisted && aug.livingExpansion) {
+              if (prevIdeoEntry === undefined) {
+                if ('ideologyPrecepts' in aug.livingExpansion) delete aug.livingExpansion.ideologyPrecepts;
+              } else if (aug.livingExpansion.ideologyPrecepts !== prevIdeoEntry) {
+                aug.livingExpansion.ideologyPrecepts = prevIdeoEntry;
+              }
+            } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+              delete aug.livingExpansion;
+            }
+          } catch {
+            // Persisted slot already threw; colony resources & squad rest restored above.
+          }
+        };
+
+        try {
+          const expeditionPower = computeAutoRelicSquadPower(expeditionSquad);
+          const recRes = recoverSacredRelic(ideoWithDay, {
+            relicId: targetRelicId,
+            expeditionPower,
+            availableResources: {
+              silver: availSilver,
+              meals: availMeal,
+            },
+            autoEnshrine: ideoWithDay.altar.hasAltar,
+          });
+          if (!recRes.result.ok && !recRes.result.repelledByGuardians) {
+            rollbackRelic();
+          } else {
+            s.resources.silver = Math.max(0, Math.round((silverBefore - recRes.result.silverSpent) * 100) / 100);
+            s.resources.meal = Math.max(0, Math.round((mealBefore - recRes.result.mealsSpent) * 100) / 100);
+            for (const p of expeditionSquad) {
+              p.rest = Math.max(5, Math.round((p.rest - 10) * 100) / 100);
+            }
+
+            recRes.state.day = ideoEvalDay;
+            persistAutoIdeologyPreceptsState(s, recRes.state, readIdeo.bridgeMeta);
+            ideoRelicCooldown.set(s, s.gameTime + AUTO_IDEO_RELIC_COOLDOWN_SEC);
+
+            const leadPawn = expeditionSquad[0];
+            const note = recRes.result.recovered
+              ? `Expedition (${expeditionSquad.length} armed settlers) recovered ${relicSpec.label}${recRes.result.enshrined ? ' and enshrined it on the Altar' : ''} (-${recRes.result.silverSpent} Silver, -${recRes.result.mealsSpent} Meals).`
+              : `Relic guardians repelled the ${expeditionSquad.length}-settler expedition for ${relicSpec.label} (${expeditionPower}/${recRes.result.requiredPower} strength; -${recRes.result.silverSpent} Silver, -${recRes.result.mealsSpent} Meals).`;
+
+            if (s.living && leadPawn) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: leadPawn.id,
+                plan: `auto-ideology-relic-${targetRelicId.replace(/_/g, '-')}-d${dayInt}`,
+                decision: `Sacred Relic Expedition: ${relicSpec.label}`,
+                action: 'recover_sacred_relic',
+                text: note,
+                before: `${relicSpec.label} (3/3 clues located)`,
+                after: recRes.result.enshrined
+                  ? 'Recovered & enshrined on Altar'
+                  : recRes.result.recovered
+                    ? 'Recovered from ancient vault'
+                    : 'Repelled by vault guardians',
+                x: Math.floor(leadPawn.x),
+                y: Math.floor(leadPawn.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'ideology_relic_recovery',
+              relicId: targetRelicId,
+              recovered: recRes.result.recovered,
+              enshrined: recRes.result.enshrined,
+              repelledByGuardians: recRes.result.repelledByGuardians,
+              silverSpent: recRes.result.silverSpent,
+              mealsSpent: recRes.result.mealsSpent,
+              squadIds: expeditionSquad.map((p) => p.id),
+              note,
+            };
+          }
+        } catch {
+          rollbackRelic();
+          return { acted: false, reason: 'persist_failed_rollback' };
+        }
+      }
+    }
+  }
+
+  return { acted: false, reason: blockedByCooldown ? 'cooldown' : (skipReason ?? 'no_biotech_ideo_action') };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafeForBiomeResilience);
@@ -10543,6 +12160,10 @@ export function stepAutoIndustry(s:GameState) {
   const agriCaravanCare=stepAutopilotAgriCaravanCare(s);
   if(agriCaravanCare.acted && agriCaravanCare.note){
     r.note=agriCaravanCare.note;
+  }
+  const biotechIdeoCare=stepAutopilotBiotechAndIdeologyCare(s);
+  if(biotechIdeoCare.acted && biotechIdeoCare.note){
+    r.note=biotechIdeoCare.note;
   }
   const civMission=stepAutonomousCivilizationMission(s);
   if(civMission.acted && civMission.note){

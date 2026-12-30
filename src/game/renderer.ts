@@ -10303,6 +10303,18 @@ export function renderGame(
     reducedMotion
   );
 
+  // Wave 66: Passive 2.5D Volumetric Biotech Xenogenetics DNA Helix/Coma, 4 Combat Mechs,
+  // Toxic/Frozen Wastepack Clusters & Deep Ideology Altar Sanctuary, Sacred Relics,
+  // Ritual Lantern Beams & Moral Guide Halo (0 draw calls when biotechXeno & ideologyPrecepts are absent/inactive)
+  drawLiveWave66BiotechIdeoFx(
+    ctx,
+    state,
+    { minX, maxX, minY, maxY, x: camera.x, y: camera.y, zoom: camera.zoom, width, height },
+    animTime,
+    lowPerf,
+    reducedMotion
+  );
+
   // Wave 22: Finished crafted parcels waiting on the floor display their real item sprite;
   // when picked up by a carrier, drawPawnBody renders the item cleanly gripped in the hauler's hands.
   if (Array.isArray(state.stockDelivery?.items) && state.stockDelivery.items.length) {
@@ -49722,6 +49734,2504 @@ export function drawLiveWave65MechRoyaltyFx(
   renderWave65MechClustersResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
   renderWave65RoyaltyResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
 }
+
+// =============================================================================
+// Wave 66 Track 4: 2.5D Volumetric Biotech Xenogenetics, 4 Combat Mechs,
+// Toxic/Frozen Wastepacks & Deep Ideology Altar Sanctuary, Sacred Relics,
+// Ritual Lantern Beams & Moral Guide Halo FX
+// -----------------------------------------------------------------------------
+// - Strictly read-only, zero state mutation, zero non-seeded RNG, zero bridge
+//   imports, zero Suite 203 / Wave 21 guarded hexes, zero canvas blur filters.
+// - Reads `state.livingExpansion?.biotechXeno` & `state.livingExpansion?.ideologyPrecepts`
+//   directly across all 5 wire formats (compact object, `{ p }` wrapper,
+//   JSON string, full state, empty/Day-1/malformed state).
+// - STRICT DAY-1 / INACTIVE ZERO-OP: exits immediately with 0 canvas calls
+//   when no active Biotech or Ideology visual records exist.
+// =============================================================================
+
+export type Wave66CombatMechType = 'militor' | 'scorcher' | 'tunneler' | 'diabolus';
+export type Wave66CombatMechStatus = 'active' | 'recharging' | 'unlinked' | 'destroyed';
+export type Wave66SacredRelicId = 'solar_chalice' | 'archon_codex' | 'hearthstone_crown';
+export type Wave66IdeologyRitualId =
+  | 'lantern_festival'
+  | 'duel_gladiator'
+  | 'conversion_ceremony'
+  | 'funeral_remembrance'
+  | 'relic_veneration';
+export type Wave66RoomTier =
+  | 'awful'
+  | 'dull'
+  | 'mediocre'
+  | 'decent'
+  | 'slightly_impressive'
+  | 'very_impressive'
+  | 'unbelievably_impressive';
+
+const WAVE66_BIOTECH_GENE_IDS: readonly string[] = [
+  'robust',
+  'very_fast_runner',
+  'super_immune',
+  'great_shooting',
+  'psychic_hypersensitive',
+  'fire_spew',
+  'cold_super_tolerance',
+  'heat_super_tolerance',
+  'darkvision',
+  'slow_study',
+  'sleepy',
+  'delicate',
+];
+
+const WAVE66_COMBAT_MECH_TYPES: readonly Wave66CombatMechType[] = [
+  'militor',
+  'scorcher',
+  'tunneler',
+  'diabolus',
+];
+
+const WAVE66_COMBAT_MECH_STATUSES: readonly Wave66CombatMechStatus[] = [
+  'active',
+  'recharging',
+  'unlinked',
+  'destroyed',
+];
+
+const WAVE66_SACRED_RELIC_IDS: readonly Wave66SacredRelicId[] = [
+  'solar_chalice',
+  'archon_codex',
+  'hearthstone_crown',
+];
+
+const WAVE66_RELIC_STATUSES: readonly string[] = [
+  'rumored',
+  'investigating',
+  'location_revealed',
+  'recovered',
+  'enshrined',
+];
+
+const WAVE66_RITUAL_IDS: readonly Wave66IdeologyRitualId[] = [
+  'lantern_festival',
+  'duel_gladiator',
+  'conversion_ceremony',
+  'funeral_remembrance',
+  'relic_veneration',
+];
+
+const WAVE66_ROOM_TIERS: readonly Wave66RoomTier[] = [
+  'awful',
+  'dull',
+  'mediocre',
+  'decent',
+  'slightly_impressive',
+  'very_impressive',
+  'unbelievably_impressive',
+];
+
+export interface Wave66XenohumanOverlay {
+  colonistId: string;
+  xenotypeName: string;
+  endoGeneCount: number;
+  xenoGeneCount: number;
+  geneCount: number;
+  hasFireSpew: boolean;
+  implantationComaDays: number;
+  inImplantationComa: boolean;
+  genesRegrowingDays: number;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave66CombatMechOverlay {
+  mechId: string;
+  mechType: Wave66CombatMechType;
+  mechanitorId: string;
+  hpPct: number;
+  energyPct: number;
+  status: Wave66CombatMechStatus;
+  mechanitorTileX: number;
+  mechanitorTileY: number;
+  slotIndex: number;
+  slotCount: number;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave66WastepackClusterOverlay {
+  wastepacksStored: number;
+  frozenWastepacks: number;
+  unfrozenWastepacks: number;
+  tilePollutionPct: number;
+  pollutedTileCount: number;
+  toxicFalloutActive: boolean;
+  freezerPowered: boolean;
+  freezerTempC: number;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave66AltarSanctuaryOverlay {
+  hasAltar: boolean;
+  hasIdeogram: boolean;
+  roomTier: Wave66RoomTier;
+  roomTierIdx: number;
+  reliquarySlots: number;
+  enshrinedRelics: Wave66SacredRelicId[];
+  ritualBeamActive: boolean;
+  recentRitualId: Wave66IdeologyRitualId | null;
+  ritualBeamIntensity: number;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave66MoralGuideOverlay {
+  colonistId: string;
+  recentConversionActive: boolean;
+  tileX: number;
+  tileY: number;
+  phase: number;
+}
+
+export interface Wave66BiotechIdeoVisualState {
+  xenohumans: Wave66XenohumanOverlay[];
+  combatMechs: Wave66CombatMechOverlay[];
+  wastepackCluster: Wave66WastepackClusterOverlay | null;
+  altar: Wave66AltarSanctuaryOverlay | null;
+  moralGuide: Wave66MoralGuideOverlay | null;
+}
+
+export interface Wave66XenogermDnaHelixOptions {
+  geneCount?: number;
+  inImplantationComa?: boolean;
+  implantationComaDays?: number;
+  genesRegrowingDays?: number;
+  hasFireSpew?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave66CombatMechDrawOptions {
+  mechType: Wave66CombatMechType;
+  status?: Wave66CombatMechStatus;
+  hpPct?: number;
+  energyPct?: number;
+  timeSec?: number;
+  phaseOffset?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave66WastepackClusterOptions {
+  wastepacksStored?: number;
+  frozenWastepacks?: number;
+  unfrozenWastepacks?: number;
+  tilePollutionPct?: number;
+  toxicFalloutActive?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave66AltarSanctuaryOptions {
+  hasAltar?: boolean;
+  hasIdeogram?: boolean;
+  roomTierIdx?: number;
+  enshrinedRelics?: readonly Wave66SacredRelicId[];
+  ritualBeamActive?: boolean;
+  recentRitualId?: Wave66IdeologyRitualId | null;
+  ritualBeamIntensity?: number;
+  timeSec?: number;
+  phaseOffset?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+export interface Wave66MoralGuideHaloOptions {
+  recentConversionActive?: boolean;
+  timeSec?: number;
+  phaseOffset?: number;
+  lowPerf?: boolean;
+  reducedMotion?: boolean;
+}
+
+function clampW66(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function hashStringW66(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function popcount12W66(mask: number): number {
+  let m = Math.floor(finiteOr(mask, 0)) & 0xfff;
+  let c = 0;
+  while (m > 0) {
+    m &= m - 1;
+    c++;
+  }
+  return c;
+}
+
+function encodeGeneListMaskW66(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.floor(raw) & 0xfff;
+  }
+  if (!Array.isArray(raw)) return 0;
+  let mask = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (typeof item === 'number' && Number.isFinite(item)) {
+      const idx = Math.floor(item);
+      if (idx >= 0 && idx < WAVE66_BIOTECH_GENE_IDS.length) {
+        mask |= 1 << idx;
+      }
+    } else if (typeof item === 'string') {
+      const clean = item.trim().toLowerCase();
+      const idx = WAVE66_BIOTECH_GENE_IDS.indexOf(clean);
+      if (idx >= 0) mask |= 1 << idx;
+    }
+  }
+  return mask & 0xfff;
+}
+
+function normalizeCombatMechTypeW66(raw: unknown): Wave66CombatMechType | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE66_COMBAT_MECH_TYPES.length
+      ? WAVE66_COMBAT_MECH_TYPES[idx]
+      : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE66_COMBAT_MECH_TYPES.length; i++) {
+      if (WAVE66_COMBAT_MECH_TYPES[i] === clean) return WAVE66_COMBAT_MECH_TYPES[i];
+    }
+  }
+  return null;
+}
+
+function normalizeCombatMechStatusW66(raw: unknown): Wave66CombatMechStatus {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE66_COMBAT_MECH_STATUSES.length
+      ? WAVE66_COMBAT_MECH_STATUSES[idx]
+      : 'active';
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE66_COMBAT_MECH_STATUSES.length; i++) {
+      if (WAVE66_COMBAT_MECH_STATUSES[i] === clean) return WAVE66_COMBAT_MECH_STATUSES[i];
+    }
+  }
+  return 'active';
+}
+
+function normalizeRoomTierW66(raw: unknown): { roomTier: Wave66RoomTier; roomTierIdx: number } {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = clampW66(Math.floor(raw), 0, WAVE66_ROOM_TIERS.length - 1);
+    return { roomTier: WAVE66_ROOM_TIERS[idx], roomTierIdx: idx };
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE66_ROOM_TIERS.length; i++) {
+      if (WAVE66_ROOM_TIERS[i] === clean) return { roomTier: WAVE66_ROOM_TIERS[i], roomTierIdx: i };
+    }
+  }
+  return { roomTier: 'mediocre', roomTierIdx: 2 };
+}
+
+function normalizeRitualIdW66(raw: unknown): Wave66IdeologyRitualId | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE66_RITUAL_IDS.length ? WAVE66_RITUAL_IDS[idx] : null;
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    for (let i = 0; i < WAVE66_RITUAL_IDS.length; i++) {
+      if (WAVE66_RITUAL_IDS[i] === clean) return WAVE66_RITUAL_IDS[i];
+    }
+  }
+  return null;
+}
+
+function normalizeRelicStatusW66(raw: unknown): string {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    const idx = Math.floor(raw);
+    return idx >= 0 && idx < WAVE66_RELIC_STATUSES.length ? WAVE66_RELIC_STATUSES[idx] : 'rumored';
+  }
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (WAVE66_RELIC_STATUSES.includes(clean)) return clean;
+  }
+  return 'rumored';
+}
+
+/**
+ * Pure read-only payload unwrapper for `state.livingExpansion?.biotechXeno` and
+ * `state.livingExpansion?.ideologyPrecepts`.
+ * Supports all 5 wire formats: compact object, `{ p }` wrapper (with string or object),
+ * JSON string, full state, and empty/Day-1/malformed input.
+ */
+function unwrapWave66Payload(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 4; depth++) {
+    if (typeof current === 'string') {
+      if (current.length < 2 || current.indexOf('{') < 0) return null;
+      try {
+        current = JSON.parse(current);
+      } catch {
+        return null;
+      }
+    }
+    if (!current || typeof current !== 'object' || Array.isArray(current)) {
+      return null;
+    }
+    const obj = current as Record<string, unknown>;
+    if (obj.p !== undefined && (typeof obj.p === 'object' || typeof obj.p === 'string')) {
+      current = obj.p;
+      continue;
+    }
+    if (
+      typeof obj.serialized === 'string' &&
+      obj.serialized.length >= 2 &&
+      obj.serialized.indexOf('{') >= 0
+    ) {
+      current = obj.serialized;
+      continue;
+    }
+    if (obj.state !== undefined && (typeof obj.state === 'object' || typeof obj.state === 'string')) {
+      current = obj.state;
+      continue;
+    }
+    if (obj.data !== undefined && (typeof obj.data === 'object' || typeof obj.data === 'string')) {
+      current = obj.data;
+      continue;
+    }
+    if (
+      obj.snapshot !== undefined &&
+      (typeof obj.snapshot === 'object' || typeof obj.snapshot === 'string')
+    ) {
+      current = obj.snapshot;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Deterministic seeded smooth orbital escort offset solver for Combat Mechs
+ * around their assigned Mechanitor.
+ * Zero teleports: continuous trigonometric escort orbit (`<= 0.005 tiles/frame` at 60Hz)
+ * and strictly frame-invariant when `reducedMotion = true`.
+ */
+export function computeWave66CombatMechPosition(
+  mechId: string,
+  mechType: Wave66CombatMechType,
+  mechanitorTileX: number,
+  mechanitorTileY: number,
+  slotIndex: number,
+  slotCount: number,
+  mapW: number,
+  mapH: number,
+  timeSec = 0,
+  reducedMotion = false,
+  status: Wave66CombatMechStatus = 'active'
+): { tileX: number; tileY: number } {
+  const safeW = Math.max(8, Math.floor(finiteOr(mapW, 32)));
+  const safeH = Math.max(8, Math.floor(finiteOr(mapH, 32)));
+  const mx = clampW66(finiteOr(mechanitorTileX, safeW * 0.5), 1.5, safeW - 1.5);
+  const my = clampW66(finiteOr(mechanitorTileY, safeH * 0.5), 1.5, safeH - 1.5);
+  const safeCount = Math.max(1, Math.floor(finiteOr(slotCount, 1)));
+  const safeSlot = Math.max(0, Math.floor(finiteOr(slotIndex, 0))) % safeCount;
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+
+  const h = hashStringW66(String(mechId || `mech-${safeSlot}`));
+  const baseSpacing = (safeSlot / safeCount) * Math.PI * 2;
+  const seedAngleOffset = ((h & 1023) / 1024) * 0.55;
+  const orbitSpeed = status === 'active' ? 0.16 : status === 'recharging' ? 0.04 : 0;
+  const angle = baseSpacing + seedAngleOffset + safeTime * orbitSpeed;
+
+  const chassisPad =
+    mechType === 'diabolus'
+      ? 0.34
+      : mechType === 'tunneler'
+        ? 0.22
+        : mechType === 'scorcher'
+          ? 0.12
+          : 0.0;
+  const radius = 0.96 + (safeSlot % 2) * 0.22 + chassisPad;
+  const tx = mx + Math.cos(angle) * radius;
+  const ty = my + Math.sin(angle) * (radius * 0.78);
+
+  return {
+    tileX: clampW66(tx, 1.2, safeW - 1.2),
+    tileY: clampW66(ty, 1.2, safeH - 1.2),
+  };
+}
+
+/**
+ * Pure Read-Only Zero-Mutation Visual State Extractor for Wave 66 Track 4.
+ *
+ * Reads `state.livingExpansion?.biotechXeno` & `state.livingExpansion?.ideologyPrecepts`
+ * directly across all 5 wire formats (compact object, `{ p }` wrapper, JSON string,
+ * full state, and empty/Day-1/malformed state).
+ *
+ * STRICT DAY-1 / INACTIVE ZERO-OP: returns `null` immediately when there are zero
+ * active xenohumans/coma colonists, zero non-destroyed combat mechs, zero wastepacks
+ * or pollution, zero active altar/relics/rituals, and zero assigned moral guide.
+ */
+export function extractWave66BiotechIdeoVisualState(
+  state: GameState
+): Wave66BiotechIdeoVisualState | null {
+  if (!state) return null;
+
+  const stateRec = state as unknown as {
+    livingExpansion?: {
+      biotechXeno?: unknown;
+      ideologyPrecepts?: unknown;
+      structuresTemp?: { placements?: Array<Record<string, unknown>> };
+      mayorPetsCiv?: { landmarks?: Array<Record<string, unknown>> };
+    };
+    biotechXeno?: unknown;
+    ideologyPrecepts?: unknown;
+    structuresTemp?: { placements?: Array<Record<string, unknown>> };
+    mayorPetsCiv?: { landmarks?: Array<Record<string, unknown>> };
+  };
+
+  const rawBiotech = stateRec.livingExpansion?.biotechXeno ?? stateRec.biotechXeno;
+  const rawIdeo = stateRec.livingExpansion?.ideologyPrecepts ?? stateRec.ideologyPrecepts;
+  if (!rawBiotech && !rawIdeo) return null;
+
+  const bioObj = rawBiotech ? unwrapWave66Payload(rawBiotech) : null;
+  const ideoObj = rawIdeo ? unwrapWave66Payload(rawIdeo) : null;
+  if (!bioObj && !ideoObj) return null;
+
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const colonyAnchor = resolveColonyAnchorW63(state);
+  const fallbackDay = Math.max(1, finiteOr(Number(state.day), 1));
+
+  // Shared read-only index of live camp pawns
+  const pawns = Array.isArray(state.pawns) ? state.pawns : [];
+  const pawnById = new Map<string, Pawn>();
+  const liveCampColonyPawns: Pawn[] = [];
+  for (let i = 0; i < pawns.length; i++) {
+    const p = pawns[i];
+    if (!p) continue;
+    pawnById.set(p.id, p);
+    if (!p.dead && p.faction === 'colony' && isAtCamp(p)) {
+      liveCampColonyPawns.push(p);
+    }
+  }
+
+  const resolveColonistAnchor = (
+    cid: string,
+    cname: string,
+    explicitX: number,
+    explicitY: number,
+    matchedSet: Set<string>,
+    slotIdx: number
+  ): { tileX: number; tileY: number } | null => {
+    const directPawn = cid ? pawnById.get(cid) : undefined;
+    if (directPawn) {
+      if (directPawn.dead || !isAtCamp(directPawn)) return null;
+      matchedSet.add(directPawn.id);
+      const a = pawnAnchor(state, directPawn);
+      if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+        return { tileX: a.x, tileY: a.y };
+      }
+    }
+    if (Number.isFinite(explicitX) && Number.isFinite(explicitY)) {
+      return {
+        tileX: clampW66(explicitX, 1, mapW - 1),
+        tileY: clampW66(explicitY, 1, mapH - 1),
+      };
+    }
+    if (cname) {
+      const lower = cname.toLowerCase();
+      const byName = liveCampColonyPawns.find(
+        (p) => !matchedSet.has(p.id) && String(p.name ?? '').toLowerCase() === lower
+      );
+      if (byName) {
+        matchedSet.add(byName.id);
+        const a = pawnAnchor(state, byName);
+        if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+          return { tileX: a.x, tileY: a.y };
+        }
+      }
+    }
+    const unmatched = liveCampColonyPawns.find((p) => !matchedSet.has(p.id));
+    if (unmatched) {
+      matchedSet.add(unmatched.id);
+      const a = pawnAnchor(state, unmatched);
+      if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+        return { tileX: a.x, tileY: a.y };
+      }
+    }
+    return {
+      tileX: clampW66(colonyAnchor.x + ((slotIdx % 3) - 1) * 1.4, 1.5, mapW - 1.5),
+      tileY: clampW66(colonyAnchor.y + Math.floor(slotIdx / 3) * 1.2, 1.5, mapH - 1.5),
+    };
+  };
+
+  // ── 1. Parse Biotech Xenogenetics, 4 Combat Mechs & Toxic/Frozen Wastepacks ──
+  const xenohumans: Wave66XenohumanOverlay[] = [];
+  const combatMechs: Wave66CombatMechOverlay[] = [];
+  let wastepackCluster: Wave66WastepackClusterOverlay | null = null;
+
+  if (bioObj) {
+    const bioMatchedPawns = new Set<string>();
+    const coIndexToId = new Map<number, string>();
+    const colonistAnchorById = new Map<string, { tileX: number; tileY: number }>();
+    const seenXenoIds = new Set<string>();
+
+    const rawColonists = bioObj.colonists ?? bioObj.co;
+    if (Array.isArray(rawColonists)) {
+      for (let ci = 0; ci < rawColonists.length && ci < 12; ci++) {
+        const entry = rawColonists[ci];
+        let cid = '';
+        let cname = '';
+        let xenotypeName = 'Baseliner';
+        let endoMask = 0;
+        let xenoMask = 0;
+        let regrowDays = 0;
+        let comaDays = 0;
+        let alive = true;
+        let isMechanitor = false;
+        let explicitX = Number.NaN;
+        let explicitY = Number.NaN;
+
+        if (Array.isArray(entry) && entry.length >= 9) {
+          cid = String(entry[0] ?? '').trim();
+          if (!cid) continue;
+          cname = String(entry[1] ?? '');
+          xenotypeName = String(entry[2] ?? 'Baseliner') || 'Baseliner';
+          endoMask = encodeGeneListMaskW66(entry[3]);
+          xenoMask = encodeGeneListMaskW66(entry[4]);
+          regrowDays = Math.max(0, Math.floor(finiteOr(Number(entry[5]), 0)));
+          comaDays = Math.max(0, Math.floor(finiteOr(Number(entry[6]), 0)));
+          const flags = Math.floor(finiteOr(Number(entry[8]), 1));
+          alive = (flags & 1) !== 0;
+          isMechanitor = (flags & 2) !== 0;
+        } else if (entry && typeof entry === 'object') {
+          const cObj = entry as Record<string, unknown>;
+          cid = String(cObj.id ?? cObj.colonistId ?? '').trim();
+          if (!cid) continue;
+          cname = String(cObj.name ?? '');
+          xenotypeName = String(cObj.xenotypeName ?? 'Baseliner') || 'Baseliner';
+          endoMask = encodeGeneListMaskW66(cObj.endogenes ?? cObj.endoMask ?? 0);
+          xenoMask = encodeGeneListMaskW66(cObj.xenogenes ?? cObj.xenoMask ?? 0);
+          regrowDays = Math.max(0, Math.floor(finiteOr(Number(cObj.genesRegrowingDays ?? 0), 0)));
+          comaDays = Math.max(0, Math.floor(finiteOr(Number(cObj.implantationComaDays ?? 0), 0)));
+          alive = cObj.alive === undefined ? true : Boolean(cObj.alive);
+          isMechanitor = Boolean(cObj.isMechanitor);
+          if (typeof cObj.x === 'number' && Number.isFinite(cObj.x)) explicitX = cObj.x;
+          if (typeof cObj.y === 'number' && Number.isFinite(cObj.y)) explicitY = cObj.y;
+        } else {
+          continue;
+        }
+
+        coIndexToId.set(ci, cid);
+        if (!alive) continue;
+
+        const endoCount = popcount12W66(endoMask);
+        const xenoCount = popcount12W66(xenoMask);
+        const unionMask = (endoMask | xenoMask) & 0xfff;
+        const geneCount = popcount12W66(unionMask);
+        const hasFireSpew = (unionMask & (1 << 5)) !== 0;
+        const hasXenoVisual = xenoCount > 0 || endoCount > 0 || comaDays > 0 || regrowDays > 0;
+
+        // Resolve anchor for Mechanitors and Xenohumans (Baseliners who are neither are skipped cleanly!)
+        if (!hasXenoVisual && !isMechanitor) continue;
+
+        const pos = resolveColonistAnchor(
+          cid,
+          cname,
+          explicitX,
+          explicitY,
+          bioMatchedPawns,
+          colonistAnchorById.size
+        );
+        if (!pos) continue;
+        colonistAnchorById.set(cid, pos);
+
+        if (hasXenoVisual && !seenXenoIds.has(cid) && xenohumans.length < 10) {
+          seenXenoIds.add(cid);
+          xenohumans.push({
+            colonistId: cid,
+            xenotypeName,
+            endoGeneCount: endoCount,
+            xenoGeneCount: xenoCount,
+            geneCount,
+            hasFireSpew,
+            implantationComaDays: comaDays,
+            inImplantationComa: comaDays > 0,
+            genesRegrowingDays: regrowDays,
+            tileX: pos.tileX,
+            tileY: pos.tileY,
+            phase: (hashStringW66(cid) & 255) * 0.025,
+          });
+        }
+      }
+    }
+
+    // 1b. Parse Combat Mechs (militor, scorcher, tunneler, diabolus) — skip destroyed
+    const rawMechs = bioObj.mechs ?? bioObj.mc;
+    if (Array.isArray(rawMechs)) {
+      interface ParsedRawMech {
+        mechId: string;
+        mechType: Wave66CombatMechType;
+        mechanitorId: string;
+        hpPct: number;
+        energyPct: number;
+        status: Wave66CombatMechStatus;
+        anchorX: number;
+        anchorY: number;
+      }
+      const parsedMechs: ParsedRawMech[] = [];
+      const countByAnchorKey = new Map<string, number>();
+      const seenMechIds = new Set<string>();
+
+      for (let mi = 0; mi < rawMechs.length && parsedMechs.length < 10; mi++) {
+        const entry = rawMechs[mi];
+        let mechId = '';
+        let mechType: Wave66CombatMechType | null = null;
+        let mechanitorId = '';
+        let hpPct = 100;
+        let energyPct = 100;
+        let status: Wave66CombatMechStatus = 'active';
+        let explicitX = Number.NaN;
+        let explicitY = Number.NaN;
+
+        if (Array.isArray(entry) && entry.length >= 7) {
+          mechId = String(entry[0] ?? `mech-${mi + 1}`).trim();
+          mechType = normalizeCombatMechTypeW66(entry[2]);
+          const ref = entry[3];
+          if (typeof ref === 'number' && Number.isInteger(ref) && coIndexToId.has(ref)) {
+            mechanitorId = coIndexToId.get(ref) ?? '';
+          } else if (typeof ref === 'string') {
+            mechanitorId = ref.trim();
+          }
+          hpPct = clampW66(finiteOr(Number(entry[4]), 100), 0, 100);
+          energyPct = clampW66(finiteOr(Number(entry[5]), 100), 0, 100);
+          status = normalizeCombatMechStatusW66(entry[6]);
+        } else if (entry && typeof entry === 'object') {
+          const mObj = entry as Record<string, unknown>;
+          mechId = String(mObj.id ?? mObj.mechId ?? `mech-${mi + 1}`).trim();
+          mechType = normalizeCombatMechTypeW66(mObj.mechType ?? mObj.type);
+          mechanitorId = String(mObj.mechanitorId ?? '').trim();
+          hpPct = clampW66(finiteOr(Number(mObj.hpPct ?? 100), 100), 0, 100);
+          energyPct = clampW66(finiteOr(Number(mObj.energyPct ?? 100), 100), 0, 100);
+          status = normalizeCombatMechStatusW66(mObj.status ?? 'active');
+          if (typeof mObj.x === 'number' && Number.isFinite(mObj.x)) explicitX = mObj.x;
+          if (typeof mObj.y === 'number' && Number.isFinite(mObj.y)) explicitY = mObj.y;
+        } else {
+          continue;
+        }
+
+        if (!mechId || !mechType || status === 'destroyed' || seenMechIds.has(mechId)) continue;
+        seenMechIds.add(mechId);
+
+        let anchor: { tileX: number; tileY: number } | null = null;
+        if (Number.isFinite(explicitX) && Number.isFinite(explicitY)) {
+          anchor = {
+            tileX: clampW66(explicitX, 1.5, mapW - 1.5),
+            tileY: clampW66(explicitY, 1.5, mapH - 1.5),
+          };
+        } else if (mechanitorId && colonistAnchorById.has(mechanitorId)) {
+          anchor = colonistAnchorById.get(mechanitorId) ?? null;
+        } else if (mechanitorId) {
+          const directMaster = pawnById.get(mechanitorId);
+          if (directMaster && !directMaster.dead && isAtCamp(directMaster)) {
+            const a = pawnAnchor(state, directMaster);
+            if (Number.isFinite(a.x) && Number.isFinite(a.y)) {
+              anchor = { tileX: a.x, tileY: a.y };
+            }
+          }
+        }
+        if (!anchor) {
+          anchor = {
+            tileX: clampW66(colonyAnchor.x + 1.0, 1.5, mapW - 1.5),
+            tileY: clampW66(colonyAnchor.y + 0.6, 1.5, mapH - 1.5),
+          };
+        }
+
+        const anchorKey = mechanitorId || `colony:${Math.round(anchor.tileX)}:${Math.round(anchor.tileY)}`;
+        countByAnchorKey.set(anchorKey, (countByAnchorKey.get(anchorKey) ?? 0) + 1);
+        parsedMechs.push({
+          mechId,
+          mechType,
+          mechanitorId,
+          hpPct,
+          energyPct,
+          status,
+          anchorX: anchor.tileX,
+          anchorY: anchor.tileY,
+        });
+      }
+
+      const assignedByAnchorKey = new Map<string, number>();
+      for (let i = 0; i < parsedMechs.length; i++) {
+        const pm = parsedMechs[i];
+        const anchorKey =
+          pm.mechanitorId || `colony:${Math.round(pm.anchorX)}:${Math.round(pm.anchorY)}`;
+        const slotIndex = assignedByAnchorKey.get(anchorKey) ?? 0;
+        assignedByAnchorKey.set(anchorKey, slotIndex + 1);
+        const slotCount = countByAnchorKey.get(anchorKey) ?? 1;
+        const basePos = computeWave66CombatMechPosition(
+          pm.mechId,
+          pm.mechType,
+          pm.anchorX,
+          pm.anchorY,
+          slotIndex,
+          slotCount,
+          mapW,
+          mapH,
+          0,
+          true,
+          pm.status
+        );
+        combatMechs.push({
+          mechId: pm.mechId,
+          mechType: pm.mechType,
+          mechanitorId: pm.mechanitorId,
+          hpPct: pm.hpPct,
+          energyPct: pm.energyPct,
+          status: pm.status,
+          mechanitorTileX: pm.anchorX,
+          mechanitorTileY: pm.anchorY,
+          slotIndex,
+          slotCount,
+          tileX: basePos.tileX,
+          tileY: basePos.tileY,
+          phase: (hashStringW66(pm.mechId) & 255) * 0.025,
+        });
+      }
+    }
+
+    // 1c. Parse Toxic / Frozen Wastepacks & Tile Pollution Haze
+    const stArr = Array.isArray(bioObj.st) ? bioObj.st : null;
+    const wastepacksStored = Math.max(
+      0,
+      Math.floor(
+        finiteOr(
+          Number(bioObj.wastepacksStored ?? (stArr && stArr.length > 8 ? stArr[8] : 0)),
+          0
+        )
+      )
+    );
+    const freezerCapacity = Math.max(
+      0,
+      Math.floor(
+        finiteOr(
+          Number(bioObj.freezerCapacity ?? (stArr && stArr.length > 9 ? stArr[9] : 0)),
+          0
+        )
+      )
+    );
+    const freezerPowered =
+      bioObj.freezerPowered !== undefined
+        ? Boolean(bioObj.freezerPowered)
+        : stArr && stArr.length > 10
+          ? Number(stArr[10]) === 1
+          : false;
+    const freezerTempC = clampW66(
+      finiteOr(
+        Number(bioObj.freezerTempC ?? (stArr && stArr.length > 11 ? stArr[11] : 18)),
+        18
+      ),
+      -30,
+      50
+    );
+    const tilePollutionPct = clampW66(
+      finiteOr(
+        Number(bioObj.tilePollutionPct ?? (stArr && stArr.length > 12 ? stArr[12] : 0)),
+        0
+      ),
+      0,
+      100
+    );
+    const pollutedTileCount = Math.max(
+      0,
+      Math.floor(
+        finiteOr(
+          Number(bioObj.pollutedTileCount ?? (stArr && stArr.length > 13 ? stArr[13] : 0)),
+          0
+        )
+      )
+    );
+
+    const isFreezing = freezerPowered && freezerTempC <= 0;
+    const computedFrozen = isFreezing ? Math.min(wastepacksStored, freezerCapacity) : 0;
+    const frozenWastepacks =
+      bioObj.frozenWastepacks !== undefined
+        ? Math.max(0, Math.floor(finiteOr(Number(bioObj.frozenWastepacks), 0)))
+        : computedFrozen;
+    const unfrozenWastepacks =
+      bioObj.unfrozenWastepacks !== undefined
+        ? Math.max(0, Math.floor(finiteOr(Number(bioObj.unfrozenWastepacks), 0)))
+        : Math.max(0, wastepacksStored - frozenWastepacks);
+    const totalPacks = Math.max(wastepacksStored, frozenWastepacks + unfrozenWastepacks);
+    const toxicFalloutActive =
+      bioObj.toxicFalloutActive !== undefined
+        ? Boolean(bioObj.toxicFalloutActive)
+        : tilePollutionPct >= 50;
+
+    if (totalPacks > 0 || tilePollutionPct > 0) {
+      let wx = Number.NaN;
+      let wy = Number.NaN;
+      if (typeof bioObj.wastepackX === 'number' && Number.isFinite(bioObj.wastepackX)) {
+        wx = bioObj.wastepackX;
+      }
+      if (typeof bioObj.wastepackY === 'number' && Number.isFinite(bioObj.wastepackY)) {
+        wy = bioObj.wastepackY;
+      }
+
+      // Prefer a real cooler / freezer tile when frozen wastepacks exist
+      if (!Number.isFinite(wx) || !Number.isFinite(wy)) {
+        const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+        let coolerTile: { x: number; y: number } | null = null;
+        let stockpileTile: { x: number; y: number } | null = null;
+        for (let ty = 0; ty < tiles.length && !coolerTile; ty++) {
+          const row = tiles[ty];
+          if (!Array.isArray(row)) continue;
+          for (let tx = 0; tx < row.length; tx++) {
+            const tile = row[tx];
+            const stType = String(tile?.structure?.type ?? '');
+            if (stType === 'cooler' || stType === 'passive_cooler' || stType === 'granary_freezer') {
+              coolerTile = { x: tx + 0.5, y: ty + 0.5 };
+              break;
+            }
+            if (!stockpileTile && (tile?.zone === 'stockpile' || stType === 'shelf')) {
+              stockpileTile = { x: tx + 0.5, y: ty + 0.5 };
+            }
+          }
+        }
+        if (frozenWastepacks > 0 && coolerTile) {
+          wx = coolerTile.x;
+          wy = coolerTile.y;
+        } else if (stockpileTile && unfrozenWastepacks > 0) {
+          wx = stockpileTile.x;
+          wy = stockpileTile.y;
+        } else if (frozenWastepacks > 0 && unfrozenWastepacks === 0) {
+          wx = colonyAnchor.x - 1.8;
+          wy = colonyAnchor.y + 1.4;
+        } else {
+          wx = colonyAnchor.x + 2.1;
+          wy = colonyAnchor.y + 1.7;
+        }
+      }
+
+      wastepackCluster = {
+        wastepacksStored: totalPacks,
+        frozenWastepacks,
+        unfrozenWastepacks,
+        tilePollutionPct,
+        pollutedTileCount,
+        toxicFalloutActive,
+        freezerPowered,
+        freezerTempC,
+        tileX: clampW66(wx, 1.5, mapW - 1.5),
+        tileY: clampW66(wy, 1.5, mapH - 1.5),
+        phase: (hashStringW66(`wp_${totalPacks}_${Math.round(tilePollutionPct)}`) & 255) * 0.025,
+      };
+    }
+  }
+
+  // ── 2. Parse Deep Ideology Altar Sanctuary, Sacred Relics, Ritual Beams & Moral Guide ──
+  let altar: Wave66AltarSanctuaryOverlay | null = null;
+  let moralGuide: Wave66MoralGuideOverlay | null = null;
+
+  if (ideoObj) {
+    const ideoDay = Math.max(
+      1,
+      finiteOr(Number(ideoObj.d ?? ideoObj.day ?? fallbackDay), fallbackDay)
+    );
+
+    // 2a. Altar Sanctuary config
+    let hasAltar = false;
+    let hasIdeogram = false;
+    let roomTier: Wave66RoomTier = 'mediocre';
+    let roomTierIdx = 2;
+    let reliquarySlots = 3;
+    let explicitAltarX = Number.NaN;
+    let explicitAltarY = Number.NaN;
+
+    if (Array.isArray(ideoObj.al) && ideoObj.al.length >= 4) {
+      hasAltar = Boolean(ideoObj.al[0]);
+      hasIdeogram = Boolean(ideoObj.al[1]);
+      const normTier = normalizeRoomTierW66(ideoObj.al[2]);
+      roomTier = normTier.roomTier;
+      roomTierIdx = normTier.roomTierIdx;
+      reliquarySlots = clampW66(Math.floor(finiteOr(Number(ideoObj.al[3]), 3)), 1, 3);
+    } else if (ideoObj.altar && typeof ideoObj.altar === 'object') {
+      const aObj = ideoObj.altar as Record<string, unknown>;
+      hasAltar = Boolean(aObj.hasAltar);
+      hasIdeogram = Boolean(aObj.hasIdeogram);
+      const normTier = normalizeRoomTierW66(aObj.roomTier ?? aObj.roomTierIdx ?? 2);
+      roomTier = normTier.roomTier;
+      roomTierIdx = normTier.roomTierIdx;
+      reliquarySlots = clampW66(Math.floor(finiteOr(Number(aObj.reliquarySlots ?? 3), 3)), 1, 3);
+      if (typeof aObj.x === 'number' && Number.isFinite(aObj.x)) explicitAltarX = aObj.x;
+      if (typeof aObj.y === 'number' && Number.isFinite(aObj.y)) explicitAltarY = aObj.y;
+    }
+    if (typeof ideoObj.altarX === 'number' && Number.isFinite(ideoObj.altarX)) {
+      explicitAltarX = ideoObj.altarX;
+    }
+    if (typeof ideoObj.altarY === 'number' && Number.isFinite(ideoObj.altarY)) {
+      explicitAltarY = ideoObj.altarY;
+    }
+
+    // 2b. Sacred Relics (1..3 enshrined relics -> 1..3 hovering golden/sapphire motes)
+    const enshrinedRelics: Wave66SacredRelicId[] = [];
+    if (Array.isArray(ideoObj.rl)) {
+      for (let ri = 0; ri < WAVE66_SACRED_RELIC_IDS.length && ri < ideoObj.rl.length; ri++) {
+        const row = ideoObj.rl[ri];
+        if (!Array.isArray(row) || row.length < 1) continue;
+        if (normalizeRelicStatusW66(row[0]) === 'enshrined') {
+          enshrinedRelics.push(WAVE66_SACRED_RELIC_IDS[ri]);
+        }
+      }
+    } else if (ideoObj.relics && typeof ideoObj.relics === 'object') {
+      if (Array.isArray(ideoObj.relics)) {
+        for (let ri = 0; ri < ideoObj.relics.length && enshrinedRelics.length < 3; ri++) {
+          const item = ideoObj.relics[ri];
+          if (!item || typeof item !== 'object') continue;
+          const rObj = item as Record<string, unknown>;
+          const rid = String(rObj.id ?? '').trim().toLowerCase() as Wave66SacredRelicId;
+          if (
+            WAVE66_SACRED_RELIC_IDS.includes(rid) &&
+            normalizeRelicStatusW66(rObj.status) === 'enshrined' &&
+            !enshrinedRelics.includes(rid)
+          ) {
+            enshrinedRelics.push(rid);
+          }
+        }
+      } else {
+        const rMap = ideoObj.relics as Record<string, unknown>;
+        for (let ri = 0; ri < WAVE66_SACRED_RELIC_IDS.length; ri++) {
+          const rid = WAVE66_SACRED_RELIC_IDS[ri];
+          const entry = rMap[rid];
+          if (!entry || typeof entry !== 'object') continue;
+          const rObj = entry as Record<string, unknown>;
+          if (normalizeRelicStatusW66(rObj.status) === 'enshrined') {
+            enshrinedRelics.push(rid);
+          }
+        }
+      }
+    }
+
+    // 2c. Active or Recently Completed Altar Ritual Beams
+    let recentRitualId: Wave66IdeologyRitualId | null = null;
+    let bestRitualDay = 0;
+    const explicitActiveRitual = normalizeRitualIdW66(
+      ideoObj.activeRitualId ?? ideoObj.activeRitual
+    );
+    if (explicitActiveRitual) {
+      recentRitualId = explicitActiveRitual;
+      bestRitualDay = ideoDay;
+    }
+
+    if (Array.isArray(ideoObj.rc)) {
+      for (let i = 0; i < WAVE66_RITUAL_IDS.length && i < ideoObj.rc.length; i++) {
+        const performedDay = finiteOr(Number(ideoObj.rc[i]), 0);
+        if (performedDay > 0 && performedDay >= bestRitualDay) {
+          bestRitualDay = performedDay;
+          recentRitualId = WAVE66_RITUAL_IDS[i];
+        }
+      }
+    } else if (ideoObj.ritualLastPerformedDay && typeof ideoObj.ritualLastPerformedDay === 'object') {
+      const rDays = ideoObj.ritualLastPerformedDay as Record<string, unknown>;
+      for (let i = 0; i < WAVE66_RITUAL_IDS.length; i++) {
+        const rid = WAVE66_RITUAL_IDS[i];
+        const performedDay = finiteOr(Number(rDays[rid]), 0);
+        if (performedDay > 0 && performedDay >= bestRitualDay) {
+          bestRitualDay = performedDay;
+          recentRitualId = rid;
+        }
+      }
+    }
+
+    let ritualBeamActive = false;
+    let ritualBeamIntensity = 0;
+    if (explicitActiveRitual) {
+      ritualBeamActive = true;
+      ritualBeamIntensity = 1.0;
+    } else if (recentRitualId && bestRitualDay > 0) {
+      const ageDays = ideoDay - bestRitualDay;
+      if (ageDays >= -0.05 && ageDays <= 2.5) {
+        ritualBeamActive = true;
+        ritualBeamIntensity = clampW66(1.0 - Math.max(0, ageDays) / 2.8, 0.35, 1.0);
+      }
+    }
+
+    // Secondary check: active positive ritual mood remaining when totalRitualsHeld > 0
+    if (!ritualBeamActive) {
+      const totalRitualsHeld = Array.isArray(ideoObj.st)
+        ? Math.max(0, Math.floor(finiteOr(Number(ideoObj.st[3]), 0)))
+        : Math.max(0, Math.floor(finiteOr(Number(ideoObj.totalRitualsHeld ?? 0), 0)));
+      const rawIdeoCols = ideoObj.colonists ?? ideoObj.co;
+      if (totalRitualsHeld > 0 && Array.isArray(rawIdeoCols)) {
+        let maxRemDays = 0;
+        for (let i = 0; i < rawIdeoCols.length; i++) {
+          const row = rawIdeoCols[i];
+          let moodDelta = 0;
+          let remDays = 0;
+          if (Array.isArray(row) && row.length >= 6) {
+            moodDelta = finiteOr(Number(row[4]), 0);
+            remDays = finiteOr(Number(row[5]), 0);
+          } else if (row && typeof row === 'object') {
+            const cObj = row as Record<string, unknown>;
+            moodDelta = finiteOr(Number(cObj.ritualMoodDelta ?? 0), 0);
+            remDays = finiteOr(Number(cObj.ritualMoodRemainingDays ?? 0), 0);
+          }
+          if (moodDelta > 0 && remDays > maxRemDays) {
+            maxRemDays = remDays;
+          }
+        }
+        if (maxRemDays > 0) {
+          ritualBeamActive = true;
+          recentRitualId = recentRitualId ?? 'lantern_festival';
+          ritualBeamIntensity = clampW66(0.45 + Math.min(maxRemDays, 4) * 0.12, 0.45, 0.95);
+        }
+      }
+    }
+
+    // Resolve Altar Sanctuary tile anchor ONLY when sanctuary is active
+    if (hasAltar || hasIdeogram || enshrinedRelics.length > 0 || ritualBeamActive) {
+      let ax = explicitAltarX;
+      let ay = explicitAltarY;
+
+      // Priority 2: Explicit altar/shrine structure tile in state.tiles
+      if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
+        const tiles = Array.isArray(state.tiles) ? state.tiles : [];
+        let fallbackHall: { x: number; y: number } | null = null;
+        for (let ty = 0; ty < tiles.length && !Number.isFinite(ax); ty++) {
+          const row = tiles[ty];
+          if (!Array.isArray(row)) continue;
+          for (let tx = 0; tx < row.length; tx++) {
+            const stType = String(row[tx]?.structure?.type ?? '');
+            if (!stType) continue;
+            if (
+              stType === 'frontier_altar' ||
+              stType === 'altar' ||
+              stType === 'ideogram' ||
+              stType === 'singularity_shrine' ||
+              stType === 'reliquary'
+            ) {
+              ax = tx + 0.5;
+              ay = ty + 0.5;
+              break;
+            }
+            if (!fallbackHall && (stType === 'game_hall' || stType === 'hearth_cafe' || stType === 'table')) {
+              fallbackHall = { x: tx + 0.5, y: ty + 0.5 };
+            }
+          }
+        }
+
+        // Priority 3: structuresTemp placements / mayorPetsCiv landmarks
+        if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
+          const placements = Array.isArray(
+            (stateRec.livingExpansion?.structuresTemp ?? stateRec.structuresTemp)?.placements
+          )
+            ? ((stateRec.livingExpansion?.structuresTemp ?? stateRec.structuresTemp)?.placements ?? [])
+            : [];
+          const landmarks = Array.isArray(
+            (stateRec.livingExpansion?.mayorPetsCiv ?? stateRec.mayorPetsCiv)?.landmarks
+          )
+            ? ((stateRec.livingExpansion?.mayorPetsCiv ?? stateRec.mayorPetsCiv)?.landmarks ?? [])
+            : [];
+          const combined = [...placements, ...landmarks];
+          for (let i = 0; i < combined.length; i++) {
+            const item = combined[i];
+            if (!item) continue;
+            const kind = String(item.id ?? item.kind ?? item.type ?? '');
+            if (
+              (kind === 'frontier_altar' ||
+                kind === 'altar' ||
+                kind === 'ideogram' ||
+                kind === 'singularity_shrine' ||
+                kind === 'reliquary') &&
+              typeof item.x === 'number' &&
+              Number.isFinite(item.x) &&
+              typeof item.y === 'number' &&
+              Number.isFinite(item.y)
+            ) {
+              ax = item.x + 0.5;
+              ay = item.y + 0.5;
+              break;
+            }
+          }
+        }
+
+        if ((!Number.isFinite(ax) || !Number.isFinite(ay)) && fallbackHall) {
+          ax = fallbackHall.x;
+          ay = fallbackHall.y;
+        }
+        if (!Number.isFinite(ax) || !Number.isFinite(ay)) {
+          ax = colonyAnchor.x - 1.4;
+          ay = colonyAnchor.y - 1.3;
+        }
+      }
+
+      altar = {
+        hasAltar: hasAltar || enshrinedRelics.length > 0 || ritualBeamActive,
+        hasIdeogram,
+        roomTier,
+        roomTierIdx,
+        reliquarySlots,
+        enshrinedRelics,
+        ritualBeamActive,
+        recentRitualId,
+        ritualBeamIntensity,
+        tileX: clampW66(ax, 1.5, mapW - 1.5),
+        tileY: clampW66(ay, 1.5, mapH - 1.5),
+        phase: (hashStringW66(`altar_${enshrinedRelics.join('_')}_${roomTierIdx}`) & 255) * 0.025,
+      };
+    }
+
+    // 2d. Moral Guide Lantern Halo
+    let moralGuideId = '';
+    let lastConvDay = 0;
+    if (Array.isArray(ideoObj.mg) && ideoObj.mg.length >= 1) {
+      moralGuideId = String(ideoObj.mg[0] ?? '').trim();
+      lastConvDay = Math.max(0, finiteOr(Number(ideoObj.mg[1] ?? 0), 0));
+    } else if (typeof ideoObj.moralGuideId === 'string') {
+      moralGuideId = ideoObj.moralGuideId.trim();
+      lastConvDay = Math.max(0, finiteOr(Number(ideoObj.lastMoralConversionDay ?? 0), 0));
+    }
+
+    if (moralGuideId) {
+      let guideName = '';
+      const rawIdeoCols = ideoObj.colonists ?? ideoObj.co;
+      if (Array.isArray(rawIdeoCols)) {
+        for (let i = 0; i < rawIdeoCols.length; i++) {
+          const row = rawIdeoCols[i];
+          if (Array.isArray(row) && String(row[0] ?? '').trim() === moralGuideId) {
+            guideName = String(row[1] ?? '');
+            break;
+          } else if (row && typeof row === 'object') {
+            const cObj = row as Record<string, unknown>;
+            if (String(cObj.id ?? cObj.colonistId ?? '').trim() === moralGuideId) {
+              guideName = String(cObj.name ?? '');
+              break;
+            }
+          }
+        }
+      }
+      const ideoMatched = new Set<string>();
+      const gPos = resolveColonistAnchor(
+        moralGuideId,
+        guideName,
+        Number.NaN,
+        Number.NaN,
+        ideoMatched,
+        0
+      );
+      if (gPos) {
+        const convAge = lastConvDay > 0 ? ideoDay - lastConvDay : 99;
+        moralGuide = {
+          colonistId: moralGuideId,
+          recentConversionActive: lastConvDay > 0 && convAge >= -0.05 && convAge <= 1.5,
+          tileX: gPos.tileX,
+          tileY: gPos.tileY,
+          phase: (hashStringW66(`mg_${moralGuideId}`) & 255) * 0.025,
+        };
+      }
+    }
+  }
+
+  // Strict Day-1 / inactive zero-op exit
+  if (
+    xenohumans.length === 0 &&
+    combatMechs.length === 0 &&
+    !wastepackCluster &&
+    !altar &&
+    !moralGuide
+  ) {
+    return null;
+  }
+
+  return {
+    xenohumans,
+    combatMechs,
+    wastepackCluster,
+    altar,
+    moralGuide,
+  };
+}
+
+/**
+ * Volumetric 2.5D Xenogerm DNA Helix Shimmer & Implantation Coma Pulse.
+ * - Active xenohumans: emerald-cyan double helix rising beside the colonist with
+ *   base-pair rungs and floating bio-luminescent motes.
+ * - 2-day Implantation Coma: switches to warm amber coma pulse rings & dormant
+ *   amber stasis helix around/beside the colonist.
+ */
+export function drawXenogermDnaHelix25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave66XenogermDnaHelixOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.timeSec ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const inComa = Boolean(opts.inImplantationComa || (opts.implantationComaDays ?? 0) > 0);
+  const geneCount = clampW66(Math.floor(finiteOr(opts.geneCount ?? 1, 1)), 1, 12);
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * (inComa ? 2.1 : 3.2) + phase);
+
+  ctx.save();
+
+  if (inComa) {
+    // Warm amber implantation coma stasis rings centered on the colonist
+    const comaRadius = 12.2 + pulse * 2.2;
+    if (!lowPerf) {
+      const aura = ctx.createRadialGradient(px, py - 3, 2.0, px, py - 3, comaRadius + 5);
+      aura.addColorStop(0, 'rgba(251, 191, 36, 0.28)');
+      aura.addColorStop(0.6, 'rgba(245, 158, 11, 0.14)');
+      aura.addColorStop(1, 'rgba(245, 158, 11, 0)');
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.ellipse(px, py - 3, comaRadius + 4, (comaRadius + 4) * 0.72, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Outer & inner warm amber coma pulse rings
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1.45;
+    ctx.globalAlpha = 0.62 + pulse * 0.28;
+    ctx.beginPath();
+    ctx.ellipse(px, py + 2.5, comaRadius, comaRadius * 0.44, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 1.05;
+    ctx.globalAlpha = 0.52 + pulse * 0.24;
+    ctx.beginPath();
+    ctx.ellipse(px, py - 11.5, 6.2 + pulse * 1.1, 2.8 + pulse * 0.45, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Coiled dormant amber helix glyph beside the colonist
+    const hx = px + 13.0;
+    const hyBottom = py + 4.5;
+    const helixH = 17.5;
+    const steps = lowPerf ? 5 : 9;
+    const amp = 3.0;
+
+    ctx.globalAlpha = 0.86;
+    ctx.strokeStyle = '#d97706';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const y = hyBottom - t * helixH;
+      const x = hx + Math.sin(t * Math.PI * 2.2 + phase + safeTime * 1.1) * amp;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fde68a';
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const y = hyBottom - t * helixH;
+      const x = hx - Math.sin(t * Math.PI * 2.2 + phase + safeTime * 1.1) * amp;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+
+    // Rungs for amber coma helix
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 0.85;
+    const rungCount = lowPerf ? 3 : 5;
+    for (let r = 1; r <= rungCount; r++) {
+      const t = r / (rungCount + 1);
+      const y = hyBottom - t * helixH;
+      const dx = Math.sin(t * Math.PI * 2.2 + phase + safeTime * 1.1) * amp;
+      ctx.beginPath();
+      ctx.moveTo(hx - dx, y);
+      ctx.lineTo(hx + dx, y);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Active emerald-cyan volumetric DNA Double Helix / Xenogerm Shimmer beside the colonist
+  const hx = px + 13.5;
+  const hyCenter = py - 5.5;
+  const helixH = 19.5 + Math.min(geneCount, 4) * 0.9;
+  const hyBottom = hyCenter + helixH * 0.5;
+  const amp = 3.5;
+  const spin = phase + safeTime * 2.4;
+
+  if (!lowPerf) {
+    const glow = ctx.createRadialGradient(hx, hyCenter, 1.2, hx, hyCenter, 11.5);
+    glow.addColorStop(0, 'rgba(34, 211, 238, 0.30)');
+    glow.addColorStop(0.55, 'rgba(16, 185, 129, 0.16)');
+    glow.addColorStop(1, 'rgba(16, 185, 129, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.ellipse(hx, hyCenter, 9.5, helixH * 0.62, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Base-pair ladder rungs connecting the two intertwined strands
+  const rungCount = lowPerf ? 4 : 6;
+  ctx.strokeStyle = '#a7f3d0';
+  ctx.lineWidth = 0.85;
+  ctx.globalAlpha = 0.65 + pulse * 0.22;
+  for (let r = 1; r <= rungCount; r++) {
+    const t = r / (rungCount + 1);
+    const y = hyBottom - t * helixH;
+    const dx = Math.sin(t * Math.PI * 2.6 + spin) * amp;
+    ctx.beginPath();
+    ctx.moveTo(hx - dx, y);
+    ctx.lineTo(hx + dx, y);
+    ctx.stroke();
+  }
+
+  // Emerald strand A
+  const steps = lowPerf ? 6 : 12;
+  ctx.strokeStyle = '#10b981';
+  ctx.lineWidth = 1.5;
+  ctx.globalAlpha = 0.92;
+  ctx.beginPath();
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const y = hyBottom - t * helixH;
+    const x = hx + Math.sin(t * Math.PI * 2.6 + spin) * amp;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  // Cyan strand B (180-degree opposite phase)
+  ctx.strokeStyle = '#22d3ee';
+  ctx.lineWidth = 1.45;
+  ctx.globalAlpha = 0.9;
+  ctx.beginPath();
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const y = hyBottom - t * helixH;
+    const x = hx - Math.sin(t * Math.PI * 2.6 + spin) * amp;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+
+  // Glowing helical shimmer motes
+  if (!lowPerf) {
+    const moteCount = Math.min(3, 1 + Math.ceil(geneCount / 3));
+    for (let m = 0; m < moteCount; m++) {
+      const mPhase = ((safeTime * 0.45 + phase * 0.3 + m / moteCount) % 1 + 1) % 1;
+      const my = hyBottom - mPhase * helixH;
+      const mx = hx + Math.cos(mPhase * Math.PI * 3 + m * 2.1) * (amp + 2.1);
+      ctx.fillStyle = m % 2 === 0 ? '#34d399' : '#67e8f9';
+      ctx.globalAlpha = 0.45 + Math.sin(mPhase * Math.PI) * 0.5;
+      ctx.beginPath();
+      ctx.arc(mx, my, 1.25, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    ctx.fillStyle = '#34d399';
+    ctx.globalAlpha = 0.8;
+    ctx.beginPath();
+    ctx.arc(hx, hyCenter - helixH * 0.35, 1.3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Subtle ember spark tip for fire_spew xenohumans
+  if (opts.hasFireSpew) {
+    ctx.fillStyle = '#fb923c';
+    ctx.globalAlpha = 0.72 + pulse * 0.25;
+    ctx.beginPath();
+    ctx.arc(hx, hyBottom - helixH - 1.8, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Shaded 2.5D Volumetric Combat Mech Silhouette renderer for all 4 Biotech Combat Mechs:
+ *  - `militor`: compact armored sentry with shotgun barrel & cyan optic visor
+ *  - `scorcher`: twin pressurized chemfuel flank tanks & flamer nozzle pilot flame
+ *  - `tunneler`: heavy broad drill chassis with hazard-gold bulwark & helical rotary drill
+ *  - `diabolus`: grand horned boss dreadnought with twin curved horns & molten Hellsphere core
+ */
+export function drawBiotechCombatMech25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave66CombatMechDrawOptions
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const mechType = opts.mechType;
+  const status = opts.status ?? 'active';
+  if (status === 'destroyed') return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.timeSec ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const hpPct = clampW66(finiteOr(opts.hpPct ?? 100, 100), 0, 100);
+  const energyPct = clampW66(finiteOr(opts.energyPct ?? 100, 100), 0, 100);
+  const bob =
+    reducedMotion || status === 'unlinked'
+      ? 0
+      : Math.sin(safeTime * (mechType === 'militor' ? 4.4 : 2.8) + phase) *
+        (mechType === 'diabolus' ? 0.65 : 1.0);
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 3.4 + phase);
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // Contact shadow sized per combat chassis class
+  const shadowRx =
+    mechType === 'diabolus'
+      ? 14.5
+      : mechType === 'tunneler'
+        ? 12.2
+        : mechType === 'scorcher'
+          ? 10.5
+          : 7.8;
+  const shadowRy = shadowRx * 0.44;
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.34)';
+  ctx.beginPath();
+  ctx.ellipse(0, 6.2, shadowRx, shadowRy, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const isUnlinked = status === 'unlinked';
+  const opticColor = isUnlinked ? '#94a3b8' : '#38bdf8';
+
+  if (mechType === 'militor') {
+    // Compact agile bipedal legs
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    ctx.moveTo(-3.2, 1.0 + bob);
+    ctx.lineTo(-4.2, 6.0);
+    ctx.moveTo(3.2, 1.0 + bob);
+    ctx.lineTo(4.2, 6.0);
+    ctx.stroke();
+
+    // Rounded titanium-slate sentry dome torso
+    if (!lowPerf) {
+      const grad = ctx.createLinearGradient(-6.5, -10 + bob, 6.5, 2 + bob);
+      grad.addColorStop(0, '#94a3b8');
+      grad.addColorStop(0.55, '#64748b');
+      grad.addColorStop(1, '#334155');
+      ctx.fillStyle = grad;
+    } else {
+      ctx.fillStyle = '#64748b';
+    }
+    ctx.beginPath();
+    ctx.ellipse(0, -3.5 + bob, 6.2, 5.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#1e293b';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // Shoulder-mounted compact shotgun barrel (right side)
+    ctx.fillStyle = '#334155';
+    ctx.fillRect(4.8, -5.2 + bob, 6.4, 2.4);
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(4.8, -5.2 + bob, 6.4, 2.4);
+
+    // Glowing cyan sentry visor slit
+    ctx.fillStyle = opticColor;
+    ctx.fillRect(-3.6, -5.2 + bob, 7.2, 2.1);
+
+    // Compact dorsal comms antenna
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.moveTo(-2.5, -8.8 + bob);
+    ctx.lineTo(-3.4, -13.2 + bob);
+    ctx.stroke();
+    ctx.fillStyle = opticColor;
+    ctx.beginPath();
+    ctx.arc(-3.4, -13.5 + bob, 1.2, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (mechType === 'scorcher') {
+    // Sturdy splayed flame-chassis legs
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(-4.8, 0.5 + bob);
+    ctx.lineTo(-6.5, 6.2);
+    ctx.moveTo(4.8, 0.5 + bob);
+    ctx.lineTo(6.5, 6.2);
+    ctx.stroke();
+
+    // Twin pressurized chemfuel flank tanks (left & right cylinders)
+    for (const side of [-1, 1]) {
+      const tx = side * 7.6;
+      if (!lowPerf) {
+        const tankGrad = ctx.createLinearGradient(tx - 2.6, -10 + bob, tx + 2.6, 1 + bob);
+        tankGrad.addColorStop(0, '#fb923c');
+        tankGrad.addColorStop(0.5, '#ea580c');
+        tankGrad.addColorStop(1, '#9a3412');
+        ctx.fillStyle = tankGrad;
+      } else {
+        ctx.fillStyle = '#ea580c';
+      }
+      ctx.beginPath();
+      ctx.roundRect(tx - 2.7, -9.8 + bob, 5.4, 10.6, 2.2);
+      ctx.fill();
+      ctx.strokeStyle = '#431407';
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+      // Hazard pressure band across tank
+      ctx.fillStyle = '#fde047';
+      ctx.fillRect(tx - 2.4, -5.2 + bob, 4.8, 1.5);
+    }
+
+    // Central soot-bronze armored hull
+    if (!lowPerf) {
+      const hullGrad = ctx.createLinearGradient(-6, -11 + bob, 6, 2 + bob);
+      hullGrad.addColorStop(0, '#78716c');
+      hullGrad.addColorStop(0.6, '#57534e');
+      hullGrad.addColorStop(1, '#292524');
+      ctx.fillStyle = hullGrad;
+    } else {
+      ctx.fillStyle = '#57534e';
+    }
+    ctx.beginPath();
+    ctx.roundRect(-5.8, -10.5 + bob, 11.6, 11.8, 3.0);
+    ctx.fill();
+    ctx.strokeStyle = '#1c1917';
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // Visor & forward flamer nozzle + warm pilot flame
+    ctx.fillStyle = isUnlinked ? '#94a3b8' : '#fb923c';
+    ctx.fillRect(-3.4, -7.8 + bob, 6.8, 2.0);
+    ctx.fillStyle = '#44403c';
+    ctx.fillRect(3.8, -3.5 + bob, 7.6, 2.8);
+    if (!isUnlinked) {
+      const flameR = 2.2 + pulse * 1.1;
+      ctx.fillStyle = '#f97316';
+      ctx.beginPath();
+      ctx.ellipse(12.6, -2.1 + bob, flameR + 0.8, flameR * 0.72, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fde047';
+      ctx.beginPath();
+      ctx.arc(12.0, -2.1 + bob, flameR * 0.45, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (mechType === 'tunneler') {
+    // Armored heavy crawler treads
+    ctx.fillStyle = '#0f172a';
+    ctx.beginPath();
+    ctx.roundRect(-10.5, 1.8, 7.2, 4.8, 2.0);
+    ctx.roundRect(3.3, 1.8, 7.2, 4.8, 2.0);
+    ctx.fill();
+
+    // Broad industrial heavy bulwark chassis
+    if (!lowPerf) {
+      const bodyGrad = ctx.createLinearGradient(-9.5, -13 + bob, 9.5, 3 + bob);
+      bodyGrad.addColorStop(0, '#64748b');
+      bodyGrad.addColorStop(0.5, '#475569');
+      bodyGrad.addColorStop(1, '#1e293b');
+      ctx.fillStyle = bodyGrad;
+    } else {
+      ctx.fillStyle = '#475569';
+    }
+    ctx.beginPath();
+    ctx.roundRect(-9.2, -12.6 + bob, 18.4, 15.0, 3.2);
+    ctx.fill();
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+
+    // Industrial hazard-gold shoulder bulwark plates
+    ctx.fillStyle = '#eab308';
+    ctx.fillRect(-9.0, -11.4 + bob, 4.6, 3.2);
+    ctx.fillRect(4.4, -11.4 + bob, 4.6, 3.2);
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(-7.6, -11.4 + bob, 1.4, 3.2);
+    ctx.fillRect(6.0, -11.4 + bob, 1.4, 3.2);
+
+    // Heavy forward conical rotary drill arm (right flank) with helical spiral flutes
+    const drillX = 8.4;
+    const drillY = -3.8 + bob;
+    ctx.fillStyle = '#cbd5e1';
+    ctx.beginPath();
+    ctx.moveTo(drillX, drillY - 3.6);
+    ctx.lineTo(drillX + 10.2, drillY);
+    ctx.lineTo(drillX, drillY + 3.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+
+    // Helical drill grooves
+    ctx.strokeStyle = '#475569';
+    ctx.lineWidth = 1.0;
+    for (let g = 1; g <= 3; g++) {
+      const gx = drillX + g * 2.4;
+      const halfH = 3.4 * (1 - g * 0.24);
+      ctx.beginPath();
+      ctx.moveTo(gx - 0.6, drillY - halfH);
+      ctx.lineTo(gx + 0.8, drillY + halfH);
+      ctx.stroke();
+    }
+
+    // Armored excavation visor & amber roof work beacon
+    ctx.fillStyle = opticColor;
+    ctx.fillRect(-3.8, -7.8 + bob, 7.6, 2.2);
+    ctx.fillStyle = isUnlinked ? '#64748b' : '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(0, -13.6 + bob, 1.7 + (isUnlinked ? 0 : pulse * 0.35), 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // `diabolus`: Ultra-Heavy Horned Boss Dreadnought Mech
+    // Heavy armored siege legs
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(-9.2, 0.5, 5.4, 6.2);
+    ctx.fillRect(3.8, 0.5, 5.4, 6.2);
+
+    // Massive obsidian-steel dreadnought hull with bronze-copper siege trim
+    if (!lowPerf) {
+      const bossGrad = ctx.createLinearGradient(-11, -17 + bob, 11, 3 + bob);
+      bossGrad.addColorStop(0, '#334155');
+      bossGrad.addColorStop(0.45, '#1e293b');
+      bossGrad.addColorStop(1, '#0f172a');
+      ctx.fillStyle = bossGrad;
+    } else {
+      ctx.fillStyle = '#1e293b';
+    }
+    ctx.beginPath();
+    ctx.moveTo(-11.4, -12.5 + bob);
+    ctx.lineTo(-7.8, -16.8 + bob);
+    ctx.lineTo(7.8, -16.8 + bob);
+    ctx.lineTo(11.4, -12.5 + bob);
+    ctx.lineTo(9.8, 2.2 + bob);
+    ctx.lineTo(-9.8, 2.2 + bob);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#b45309';
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    // Twin iconic curved demonic horns rising above the Diabolus crest
+    for (const side of [-1, 1]) {
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.moveTo(side * 5.2, -16.2 + bob);
+      ctx.quadraticCurveTo(side * 12.8, -19.5 + bob, side * 11.2, -25.8 + bob);
+      ctx.quadraticCurveTo(side * 9.0, -21.2 + bob, side * 3.0, -16.6 + bob);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = '#9a3412';
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+
+      // Heated horn tip accent
+      ctx.fillStyle = '#ea580c';
+      ctx.beginPath();
+      ctx.arc(side * 11.1, -25.2 + bob, 1.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Central molten Hellsphere Cannon core
+    const coreY = -7.2 + bob;
+    if (!lowPerf && !isUnlinked) {
+      const coreGlow = ctx.createRadialGradient(0, coreY, 1.0, 0, coreY, 7.6 + pulse * 1.6);
+      coreGlow.addColorStop(0, 'rgba(254, 240, 138, 0.92)');
+      coreGlow.addColorStop(0.45, 'rgba(249, 115, 22, 0.62)');
+      coreGlow.addColorStop(1, 'rgba(249, 115, 22, 0)');
+      ctx.fillStyle = coreGlow;
+      ctx.beginPath();
+      ctx.arc(0, coreY, 7.6 + pulse * 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = isUnlinked ? '#64748b' : '#f97316';
+    ctx.beginPath();
+    ctx.arc(0, coreY, 3.8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = isUnlinked ? '#94a3b8' : '#fef08a';
+    ctx.beginPath();
+    ctx.arc(0, coreY, 1.9 + (isUnlinked ? 0 : pulse * 0.4), 0, Math.PI * 2);
+    ctx.fill();
+
+    // Twin fiery optic eyes above Hellsphere core
+    ctx.fillStyle = isUnlinked ? '#94a3b8' : '#fbbf24';
+    ctx.fillRect(-5.0, -13.2 + bob, 3.2, 1.8);
+    ctx.fillRect(1.8, -13.2 + bob, 3.2, 1.8);
+  }
+
+  // Recharging status indicator arc (cyan-amber energy shimmer)
+  if (status === 'recharging') {
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.25;
+    ctx.globalAlpha = 0.72 + pulse * 0.25;
+    ctx.beginPath();
+    ctx.arc(0, -6.0 + bob, shadowRx + 2.5, Math.PI * 1.15, Math.PI * 1.85);
+    ctx.stroke();
+  }
+
+  // Compact HP/Energy status bar if mech is notably damaged or low-energy
+  if (hpPct < 85 || energyPct < 45) {
+    const barW = shadowRx * 1.3;
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.7)';
+    ctx.fillRect(-barW * 0.5, 9.2, barW, 2.2);
+    ctx.fillStyle = energyPct < 45 ? '#fbbf24' : '#34d399';
+    const ratio = energyPct < 45 ? energyPct / 100 : hpPct / 100;
+    ctx.fillRect(-barW * 0.5, 9.2, barW * clampW66(ratio, 0, 1), 2.2);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Shaded 2.5D Toxic Wastepack Barrel Cluster + Pollution Haze (unfrozen/polluted)
+ * & crisp frost-blue Frozen Barrel Highlight (frozen).
+ * - When `unfrozenWastepacks > 0` or `tilePollutionPct > 0`: renders lime-olive
+ *   pollution haze cloud, toxic seeping barrels, and fallout spores when >= 50%.
+ * - When `frozenWastepacks > 0`: renders crisp frost-blue frozen barrel highlight
+ *   (`#38bdf8`/`#7dd3fc`/`#bae6fd` — strictly zero Wave 21 sentinel hexes).
+ */
+export function drawWastepackClusterAndPollution25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave66WastepackClusterOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const frozenCount = Math.max(0, Math.floor(finiteOr(opts.frozenWastepacks ?? 0, 0)));
+  const unfrozenCount = Math.max(0, Math.floor(finiteOr(opts.unfrozenWastepacks ?? 0, 0)));
+  const totalStored = Math.max(
+    frozenCount + unfrozenCount,
+    Math.floor(finiteOr(opts.wastepacksStored ?? 0, 0))
+  );
+  const pollutionPct = clampW66(finiteOr(opts.tilePollutionPct ?? 0, 0), 0, 100);
+  if (totalStored <= 0 && pollutionPct <= 0) return;
+
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.timeSec ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const hasToxicHazard = unfrozenCount > 0 || pollutionPct > 0;
+  const hasFrozen = frozenCount > 0;
+  const toxicFallout = Boolean(opts.toxicFalloutActive || pollutionPct >= 50);
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 2.1 + phase);
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // 1. Toxic Lime-Olive Pollution Haze Cloud (ONLY when unfrozen wastepacks or tile pollution exist)
+  if (hasToxicHazard) {
+    const hazeIntensity = clampW66(
+      0.26 + (pollutionPct / 100) * 0.52 + Math.min(unfrozenCount, 8) * 0.04,
+      0.26,
+      0.88
+    );
+    const hazeRx = 22 + (pollutionPct / 100) * 28 + Math.min(unfrozenCount, 6) * 2.2;
+    const hazeRy = hazeRx * 0.62;
+
+    if (!lowPerf) {
+      const hazeGrad = ctx.createRadialGradient(0, 1.5, 3, 0, 1.5, hazeRx);
+      hazeGrad.addColorStop(0, `rgba(132, 204, 22, ${(hazeIntensity * 0.58).toFixed(3)})`);
+      hazeGrad.addColorStop(0.55, `rgba(101, 163, 13, ${(hazeIntensity * 0.34).toFixed(3)})`);
+      hazeGrad.addColorStop(1, 'rgba(77, 124, 15, 0)');
+      ctx.fillStyle = hazeGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 1.5, hazeRx, hazeRy, 0, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#65a30d';
+      ctx.globalAlpha = hazeIntensity * 0.28;
+      ctx.beginPath();
+      ctx.ellipse(0, 1.5, hazeRx * 0.85, hazeRy * 0.85, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+
+    // Lime-olive toxic ground seep perimeter
+    ctx.strokeStyle = '#84cc16';
+    ctx.lineWidth = 1.1;
+    ctx.globalAlpha = 0.38 + pulse * 0.2;
+    ctx.beginPath();
+    ctx.ellipse(0, 2.5, hazeRx * 0.52, hazeRy * 0.52, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  } else if (hasFrozen) {
+    // Crisp frost-blue cold storage mist aura (zero toxic lime haze!)
+    if (!lowPerf) {
+      const coldGrad = ctx.createRadialGradient(0, 1.5, 2, 0, 1.5, 21);
+      coldGrad.addColorStop(0, 'rgba(125, 211, 252, 0.30)');
+      coldGrad.addColorStop(0.6, 'rgba(56, 189, 248, 0.14)');
+      coldGrad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = coldGrad;
+      ctx.beginPath();
+      ctx.ellipse(0, 1.5, 21, 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#7dd3fc';
+    ctx.lineWidth = 1.05;
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    ctx.ellipse(0, 2.2, 14.5, 8.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  // 2. Shaded 2.5D Wastepack Barrel Cluster (1..5 drums based on stored packs)
+  const barrelSlots: ReadonlyArray<readonly [number, number]> = [
+    [-6.2, 2.4],
+    [5.8, 2.8],
+    [0.0, -1.6],
+    [-8.6, -2.8],
+    [8.2, -2.4],
+  ];
+  const barrelCount =
+    totalStored > 0 ? clampW66(Math.ceil(totalStored / 2), 1, barrelSlots.length) : 0;
+  const frozenBarrels =
+    totalStored > 0 && hasFrozen
+      ? unfrozenCount === 0
+        ? barrelCount
+        : clampW66(Math.round((frozenCount / totalStored) * barrelCount), 1, Math.max(1, barrelCount - 1))
+      : 0;
+
+  for (let i = 0; i < barrelCount; i++) {
+    const [bx, by] = barrelSlots[i];
+    const isBarrelFrozen = i < frozenBarrels;
+
+    // Ground drop shadow
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(bx, by + 4.4, 5.2, 2.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cylindrical 2.5D barrel body
+    if (!lowPerf) {
+      const bGrad = ctx.createLinearGradient(bx - 4.5, by - 5.5, bx + 4.5, by + 4.2);
+      if (isBarrelFrozen) {
+        bGrad.addColorStop(0, '#7dd3fc');
+        bGrad.addColorStop(0.5, '#0284c7');
+        bGrad.addColorStop(1, '#0c4a6e');
+      } else {
+        bGrad.addColorStop(0, '#65a30d');
+        bGrad.addColorStop(0.55, '#3f6212');
+        bGrad.addColorStop(1, '#1a2e05');
+      }
+      ctx.fillStyle = bGrad;
+    } else {
+      ctx.fillStyle = isBarrelFrozen ? '#0284c7' : '#4d7c0f';
+    }
+    ctx.beginPath();
+    ctx.roundRect(bx - 4.3, by - 5.6, 8.6, 9.6, 1.8);
+    ctx.fill();
+    ctx.strokeStyle = isBarrelFrozen ? '#0369a1' : '#1a2e05';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    // Center hazard / frost band
+    ctx.fillStyle = isBarrelFrozen ? '#bae6fd' : '#a3e635';
+    ctx.fillRect(bx - 4.0, by - 1.5, 8.0, 2.1);
+
+    // Top barrel lid ellipse + crisp frost-blue or toxic lime highlight rim
+    ctx.fillStyle = isBarrelFrozen ? '#38bdf8' : '#84cc16';
+    ctx.beginPath();
+    ctx.ellipse(bx, by - 5.5, 4.3, 1.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = isBarrelFrozen ? '#bae6fd' : '#bef264';
+    ctx.lineWidth = 0.95;
+    ctx.stroke();
+  }
+
+  // 3. Rising toxic lime spore wisps when unfrozen or during Toxic Fallout
+  if (hasToxicHazard && !lowPerf) {
+    const wispCount = toxicFallout ? 5 : 3;
+    for (let w = 0; w < wispCount; w++) {
+      const wt = ((safeTime * 0.35 + phase * 0.4 + w / wispCount) % 1 + 1) % 1;
+      const wx = Math.sin(wt * Math.PI * 2 + w * 1.9 + phase) * (9 + w * 2.4);
+      const wy = -4 - wt * (toxicFallout ? 22 : 14);
+      ctx.fillStyle = w % 2 === 0 ? '#a3e635' : '#bef264';
+      ctx.globalAlpha = 0.25 + Math.sin(wt * Math.PI) * 0.55;
+      ctx.beginPath();
+      ctx.arc(wx, wy, 1.4 + (toxicFallout ? 0.5 : 0), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Volumetric 2.5D Deep Ideology Altar / Reliquary Light Pedestal,
+ * Orbiting Sacred Relic Halos (1..3 golden/sapphire motes) &
+ * Rising Warm Altar Ritual Lantern / Consecration Beams.
+ */
+export function drawIdeologyAltarSanctuary25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave66AltarSanctuaryOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.timeSec ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const hasIdeogram = Boolean(opts.hasIdeogram);
+  const roomTierIdx = clampW66(Math.floor(finiteOr(opts.roomTierIdx ?? 2, 2)), 0, 6);
+  const enshrinedRelics = Array.isArray(opts.enshrinedRelics)
+    ? opts.enshrinedRelics.slice(0, 3)
+    : [];
+  const ritualBeamActive = Boolean(opts.ritualBeamActive);
+  const ritualIntensity = ritualBeamActive
+    ? clampW66(finiteOr(opts.ritualBeamIntensity ?? 0.85, 0.85), 0.2, 1.0)
+    : 0;
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 2.5 + phase);
+
+  ctx.save();
+  ctx.translate(px, py);
+
+  // 1. Golden-Ivory Sanctuary Floor Radiance & Optional Ideogram Sigil
+  const auraRadius = 18.5 + roomTierIdx * 1.4 + enshrinedRelics.length * 2.2;
+  if (!lowPerf) {
+    const floorGrad = ctx.createRadialGradient(0, 2, 2, 0, 2, auraRadius);
+    floorGrad.addColorStop(0, 'rgba(254, 243, 199, 0.42)');
+    floorGrad.addColorStop(0.55, 'rgba(251, 191, 36, 0.18)');
+    floorGrad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = floorGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, 2, auraRadius, auraRadius * 0.58, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = hasIdeogram ? 1.35 : 1.0;
+  ctx.globalAlpha = 0.55 + pulse * 0.2;
+  ctx.beginPath();
+  ctx.ellipse(0, 2.2, 14.5 + enshrinedRelics.length * 1.2, 8.2 + enshrinedRelics.length * 0.6, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (hasIdeogram) {
+    // Inscribed geometric golden Ideogram rays on sanctuary floor
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 0.95;
+    ctx.globalAlpha = 0.48;
+    for (let k = 0; k < 4; k++) {
+      const a = (k / 4) * Math.PI + Math.PI / 8;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * -12.5, 2.2 + Math.sin(a) * -7.0);
+      ctx.lineTo(Math.cos(a) * 12.5, 2.2 + Math.sin(a) * 7.0);
+      ctx.stroke();
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  // 2. Stepped Golden-Ivory 2.5D Altar / Reliquary Light Pedestal
+  // Contact shadow
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.26)';
+  ctx.beginPath();
+  ctx.ellipse(0, 5.8, 12.5, 5.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Lower marble plinth step
+  ctx.fillStyle = '#e7e5e4';
+  ctx.beginPath();
+  ctx.roundRect(-10.8, -0.5, 21.6, 6.2, 2.0);
+  ctx.fill();
+  ctx.strokeStyle = '#d97706';
+  ctx.lineWidth = 1.0;
+  ctx.stroke();
+
+  // Upper ivory altar table / reliquary column
+  if (!lowPerf) {
+    const pedGrad = ctx.createLinearGradient(-8.5, -10.5, 8.5, 0.5);
+    pedGrad.addColorStop(0, '#fefce8');
+    pedGrad.addColorStop(0.55, '#fef3c7');
+    pedGrad.addColorStop(1, '#d6d3d1');
+    ctx.fillStyle = pedGrad;
+  } else {
+    ctx.fillStyle = '#fef3c7';
+  }
+  ctx.beginPath();
+  ctx.roundRect(-8.2, -9.8, 16.4, 10.2, 2.2);
+  ctx.fill();
+  ctx.strokeStyle = '#b45309';
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  // Golden altar runner cloth & crest medallion
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(-3.0, -9.4, 6.0, 9.4);
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath();
+  ctx.arc(0, -5.0, 2.0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Top luminous light-pedestal rim
+  ctx.fillStyle = '#fefce8';
+  ctx.beginPath();
+  ctx.ellipse(0, -9.8, 8.4, 2.8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 1.1;
+  ctx.stroke();
+
+  // 3. Rising Warm Altar Ritual Lantern / Consecration Beams (when active/recent)
+  if (ritualBeamActive && ritualIntensity > 0) {
+    const beamH = 40 + ritualIntensity * 18;
+    const beamHalfTop = 10.5 + pulse * 2.2;
+    const beamHalfBot = 6.2;
+
+    if (!lowPerf) {
+      const beamGrad = ctx.createLinearGradient(0, -9.5, 0, -9.5 - beamH);
+      beamGrad.addColorStop(0, `rgba(253, 224, 71, ${(0.44 * ritualIntensity).toFixed(3)})`);
+      beamGrad.addColorStop(0.5, `rgba(251, 191, 36, ${(0.24 * ritualIntensity).toFixed(3)})`);
+      beamGrad.addColorStop(1, 'rgba(254, 243, 199, 0)');
+      ctx.fillStyle = beamGrad;
+    } else {
+      ctx.fillStyle = '#fde68a';
+      ctx.globalAlpha = 0.24 * ritualIntensity;
+    }
+    ctx.beginPath();
+    ctx.moveTo(-beamHalfBot, -9.5);
+    ctx.lineTo(-beamHalfTop, -9.5 - beamH);
+    ctx.lineTo(beamHalfTop, -9.5 - beamH);
+    ctx.lineTo(beamHalfBot, -9.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
+
+    // Inner ivory consecration core ray
+    ctx.strokeStyle = '#fef3c7';
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = 0.58 * ritualIntensity;
+    ctx.beginPath();
+    ctx.moveTo(0, -10.0);
+    ctx.lineTo(0, -10.0 - beamH * 0.88);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    // Ascending warm ritual lantern motes
+    const lanternCount = lowPerf ? 2 : 5;
+    for (let li = 0; li < lanternCount; li++) {
+      const lt = ((safeTime * 0.28 + phase * 0.35 + li / lanternCount) % 1 + 1) % 1;
+      const lx = Math.sin(lt * Math.PI * 2 + li * 1.7 + phase) * (4.5 + li * 1.4);
+      const ly = -12.5 - lt * (beamH * 0.85);
+      const lAlpha = Math.sin(lt * Math.PI) * ritualIntensity;
+      ctx.globalAlpha = clampW66(lAlpha, 0.18, 0.92);
+      ctx.fillStyle = li % 2 === 0 ? '#fbbf24' : '#f97316';
+      ctx.beginPath();
+      ctx.roundRect(lx - 1.7, ly - 2.3, 3.4, 4.4, 1.0);
+      ctx.fill();
+      ctx.fillStyle = '#fef3c7';
+      ctx.beginPath();
+      ctx.arc(lx, ly, 1.05, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // 4. Orbiting Sacred Relic Halos (1..3 enshrined relics = 1..3 hovering golden/sapphire relic motes)
+  if (enshrinedRelics.length > 0) {
+    const orbitRx = 11.8;
+    const orbitRy = 4.6;
+    const orbitCenterY = -17.5;
+
+    // Faint golden-sapphire orbital guide ring above the Altar
+    ctx.strokeStyle = '#93c5fd';
+    ctx.lineWidth = 0.85;
+    ctx.globalAlpha = 0.42;
+    ctx.beginPath();
+    ctx.ellipse(0, orbitCenterY, orbitRx, orbitRy, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    for (let ri = 0; ri < enshrinedRelics.length; ri++) {
+      const relicId = enshrinedRelics[ri];
+      const angle = (ri / enshrinedRelics.length) * Math.PI * 2 + safeTime * 0.9 + phase;
+      const rx = Math.cos(angle) * orbitRx;
+      const ry = orbitCenterY + Math.sin(angle) * orbitRy - (reducedMotion ? 0 : Math.sin(safeTime * 2.4 + ri) * 1.1);
+
+      const isSapphire = relicId === 'archon_codex';
+      const isDual = relicId === 'hearthstone_crown';
+      const coreFill = isSapphire ? '#38bdf8' : '#fde047';
+      const ringStroke = isSapphire ? '#2563eb' : isDual ? '#60a5fa' : '#f59e0b';
+      const innerHighlight = isSapphire ? '#93c5fd' : '#fef9c3';
+
+      if (!lowPerf) {
+        const rGlow = ctx.createRadialGradient(rx, ry, 0.8, rx, ry, 6.2);
+        rGlow.addColorStop(
+          0,
+          isSapphire ? 'rgba(56, 189, 248, 0.55)' : 'rgba(253, 224, 71, 0.58)'
+        );
+        rGlow.addColorStop(1, 'rgba(37, 99, 235, 0)');
+        ctx.fillStyle = rGlow;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 6.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Relic halo ring
+      ctx.strokeStyle = ringStroke;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 4.1, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Hovering golden/sapphire relic mote diamond
+      ctx.fillStyle = coreFill;
+      ctx.beginPath();
+      ctx.moveTo(rx, ry - 3.0);
+      ctx.lineTo(rx + 2.4, ry);
+      ctx.lineTo(rx, ry + 3.0);
+      ctx.lineTo(rx - 2.4, ry);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = innerHighlight;
+      ctx.beginPath();
+      ctx.arc(rx, ry, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  ctx.restore();
+}
+
+/**
+ * Subtle Volumetric 2.5D Moral Guide Lantern Halo above the assigned Moral Guide.
+ */
+export function drawMoralGuideLanternHalo25d(
+  ctx: CanvasRenderingContext2D,
+  px: number,
+  py: number,
+  opts: Wave66MoralGuideHaloOptions = {}
+): void {
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return;
+  const lowPerf = Boolean(opts.lowPerf);
+  const reducedMotion = Boolean(opts.reducedMotion);
+  const safeTime = reducedMotion ? 0 : finiteOr(opts.timeSec ?? 0, 0);
+  const phase = finiteOr(opts.phaseOffset ?? 0, 0);
+  const recentConv = Boolean(opts.recentConversionActive);
+  const hover = reducedMotion ? 0 : Math.sin(safeTime * 2.6 + phase) * 0.9;
+  const pulse = reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(safeTime * 3.1 + phase);
+  const hy = py - 17.5 + hover;
+
+  ctx.save();
+
+  if (!lowPerf) {
+    const haloGlow = ctx.createRadialGradient(px, hy, 1.0, px, hy, recentConv ? 10.5 : 8.2);
+    haloGlow.addColorStop(0, 'rgba(254, 243, 199, 0.50)');
+    haloGlow.addColorStop(0.55, 'rgba(251, 191, 36, 0.22)');
+    haloGlow.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = haloGlow;
+    ctx.beginPath();
+    ctx.arc(px, hy, recentConv ? 10.5 : 8.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Delicate golden-ivory consecration halo ellipse
+  ctx.strokeStyle = '#fde047';
+  ctx.lineWidth = 1.4;
+  ctx.globalAlpha = 0.78 + pulse * 0.2;
+  ctx.beginPath();
+  ctx.ellipse(px, hy, 6.8, 2.4, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#fef3c7';
+  ctx.lineWidth = 0.85;
+  ctx.globalAlpha = 0.72;
+  ctx.beginPath();
+  ctx.ellipse(px, hy, 4.9, 1.6, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Miniature warm lantern crest jewel at halo apex
+  ctx.globalAlpha = 0.94;
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.roundRect(px - 1.8, hy - 5.2, 3.6, 4.2, 1.1);
+  ctx.fill();
+  ctx.fillStyle = '#fef9c3';
+  ctx.beginPath();
+  ctx.arc(px, hy - 3.1, 1.15, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Extra subtle radiating consecration micro-rays after a recent conversion
+  if (recentConv) {
+    ctx.strokeStyle = '#fbbf24';
+    ctx.lineWidth = 0.95;
+    ctx.globalAlpha = 0.65 + pulse * 0.25;
+    for (let r = 0; r < 4; r++) {
+      const a = -Math.PI * 0.82 + (r / 3) * (Math.PI * 0.64);
+      ctx.beginPath();
+      ctx.moveTo(px + Math.cos(a) * 4.2, hy - 3.1 + Math.sin(a) * 4.2);
+      ctx.lineTo(px + Math.cos(a) * 7.2, hy - 3.1 + Math.sin(a) * 7.2);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+function renderWave66BiotechResolved(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  visual: Wave66BiotechIdeoVisualState,
+  cam: Wave50CameraCullBounds | Camera | null | undefined,
+  timeSec: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (
+    visual.xenohumans.length === 0 &&
+    visual.combatMechs.length === 0 &&
+    !visual.wastepackCluster
+  ) {
+    return;
+  }
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const mapW = Math.max(8, Math.floor(finiteOr(Number(state.width), 32)));
+  const mapH = Math.max(8, Math.floor(finiteOr(Number(state.height), 32)));
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+
+  // 1. Wastepack Barrel Cluster + Pollution Haze (ground layer first)
+  if (visual.wastepackCluster) {
+    const wp = visual.wastepackCluster;
+    const wpMargin = 3.2;
+    if (
+      wp.tileX >= view.minX - wpMargin &&
+      wp.tileX <= view.maxX + wpMargin &&
+      wp.tileY >= view.minY - wpMargin &&
+      wp.tileY <= view.maxY + wpMargin
+    ) {
+      drawWastepackClusterAndPollution25d(ctx, wp.tileX * TILE_SIZE, wp.tileY * TILE_SIZE, {
+        wastepacksStored: wp.wastepacksStored,
+        frozenWastepacks: wp.frozenWastepacks,
+        unfrozenWastepacks: wp.unfrozenWastepacks,
+        tilePollutionPct: wp.tilePollutionPct,
+        toxicFalloutActive: wp.toxicFalloutActive,
+        timeSec: safeTime,
+        phaseOffset: wp.phase,
+        lowPerf,
+        reducedMotion,
+      });
+    }
+  }
+
+  // 2. Smoothly Positioned 4 Combat Mechs around their Mechanitor (zero teleports!)
+  const mechMargin = 2.4;
+  for (let i = 0; i < visual.combatMechs.length; i++) {
+    const mech = visual.combatMechs[i];
+    const livePos = computeWave66CombatMechPosition(
+      mech.mechId,
+      mech.mechType,
+      mech.mechanitorTileX,
+      mech.mechanitorTileY,
+      mech.slotIndex,
+      mech.slotCount,
+      mapW,
+      mapH,
+      safeTime,
+      reducedMotion,
+      mech.status
+    );
+    if (
+      livePos.tileX < view.minX - mechMargin ||
+      livePos.tileX > view.maxX + mechMargin ||
+      livePos.tileY < view.minY - mechMargin ||
+      livePos.tileY > view.maxY + mechMargin
+    ) {
+      continue;
+    }
+    drawBiotechCombatMech25d(ctx, livePos.tileX * TILE_SIZE, livePos.tileY * TILE_SIZE, {
+      mechType: mech.mechType,
+      status: mech.status,
+      hpPct: mech.hpPct,
+      energyPct: mech.energyPct,
+      timeSec: safeTime,
+      phaseOffset: mech.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+
+  // 3. Xenohuman DNA Helix Shimmer & 2-Day Implantation Coma Pulse
+  const xenoMargin = 2.0;
+  for (let i = 0; i < visual.xenohumans.length; i++) {
+    const xh = visual.xenohumans[i];
+    if (
+      xh.tileX < view.minX - xenoMargin ||
+      xh.tileX > view.maxX + xenoMargin ||
+      xh.tileY < view.minY - xenoMargin ||
+      xh.tileY > view.maxY + xenoMargin
+    ) {
+      continue;
+    }
+    drawXenogermDnaHelix25d(ctx, xh.tileX * TILE_SIZE, xh.tileY * TILE_SIZE, {
+      geneCount: xh.geneCount,
+      inImplantationComa: xh.inImplantationComa,
+      implantationComaDays: xh.implantationComaDays,
+      genesRegrowingDays: xh.genesRegrowingDays,
+      hasFireSpew: xh.hasFireSpew,
+      timeSec: safeTime,
+      phaseOffset: xh.phase,
+      lowPerf,
+      reducedMotion,
+    });
+  }
+}
+
+function renderWave66IdeologyResolved(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  visual: Wave66BiotechIdeoVisualState,
+  cam: Wave50CameraCullBounds | Camera | null | undefined,
+  timeSec: number,
+  lowPerf: boolean,
+  reducedMotion: boolean
+): void {
+  if (!visual.altar && !visual.moralGuide) return;
+  const view = resolveExoplanetViewW51(ctx, state, cam);
+  if (!view) return;
+
+  const safeTime = reducedMotion ? 0 : finiteOr(timeSec, 0);
+
+  // 1. Altar / Reliquary Light Pedestal, Orbiting Sacred Relics & Rising Ritual Beams
+  if (visual.altar) {
+    const al = visual.altar;
+    const altarMargin = 3.2;
+    if (
+      al.tileX >= view.minX - altarMargin &&
+      al.tileX <= view.maxX + altarMargin &&
+      al.tileY >= view.minY - altarMargin &&
+      al.tileY <= view.maxY + altarMargin
+    ) {
+      drawIdeologyAltarSanctuary25d(ctx, al.tileX * TILE_SIZE, al.tileY * TILE_SIZE, {
+        hasAltar: al.hasAltar,
+        hasIdeogram: al.hasIdeogram,
+        roomTierIdx: al.roomTierIdx,
+        enshrinedRelics: al.enshrinedRelics,
+        ritualBeamActive: al.ritualBeamActive,
+        recentRitualId: al.recentRitualId,
+        ritualBeamIntensity: al.ritualBeamIntensity,
+        timeSec: safeTime,
+        phaseOffset: al.phase,
+        lowPerf,
+        reducedMotion,
+      });
+    }
+  }
+
+  // 2. Moral Guide Lantern Halo
+  if (visual.moralGuide) {
+    const mg = visual.moralGuide;
+    const mgMargin = 2.0;
+    if (
+      mg.tileX >= view.minX - mgMargin &&
+      mg.tileX <= view.maxX + mgMargin &&
+      mg.tileY >= view.minY - mgMargin &&
+      mg.tileY <= view.maxY + mgMargin
+    ) {
+      drawMoralGuideLanternHalo25d(ctx, mg.tileX * TILE_SIZE, mg.tileY * TILE_SIZE, {
+        recentConversionActive: mg.recentConversionActive,
+        timeSec: safeTime,
+        phaseOffset: mg.phase,
+        lowPerf,
+        reducedMotion,
+      });
+    }
+  }
+}
+
+/**
+ * Passive Wave 66 Track 4 Biotech Xenogenetics, 4 Combat Mechs & Wastepacks FX renderer.
+ * STRICT ZERO-OP when no active xenohumans, combat mechs, or wastepacks/pollution exist.
+ */
+export function drawWave66BiotechXenoFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = extractWave66BiotechIdeoVisualState(state);
+  if (
+    !visual ||
+    (visual.xenohumans.length === 0 &&
+      visual.combatMechs.length === 0 &&
+      !visual.wastepackCluster)
+  ) {
+    return;
+  }
+  renderWave66BiotechResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+}
+
+/**
+ * Passive Wave 66 Track 4 Deep Ideology Altar Sanctuary, Sacred Relics,
+ * Ritual Lantern Beams & Moral Guide Lantern Halo FX renderer.
+ * STRICT ZERO-OP when no active altar/relics/rituals or moral guide exist.
+ */
+export function drawWave66IdeologyPreceptsFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = extractWave66BiotechIdeoVisualState(state);
+  if (!visual || (!visual.altar && !visual.moralGuide)) return;
+  renderWave66IdeologyResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+}
+
+/**
+ * Unified Wave 66 Track 4 live FX pass wired passively into `renderGame`.
+ * Parses visual state at most once per frame and exits immediately with strictly 0 canvas
+ * operations on Day-1 / inactive worlds.
+ */
+export function drawLiveWave66BiotechIdeoFx(
+  ctx: CanvasRenderingContext2D,
+  state: GameState,
+  cam?: Wave50CameraCullBounds | Camera | null,
+  timeSec = 0,
+  lowPerf = false,
+  reducedMotion = false
+): void {
+  const visual = extractWave66BiotechIdeoVisualState(state);
+  if (!visual) return;
+  renderWave66BiotechResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+  renderWave66IdeologyResolved(ctx, state, visual, cam, timeSec, lowPerf, reducedMotion);
+}
+
 
 
 
