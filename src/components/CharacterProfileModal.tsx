@@ -183,6 +183,66 @@ import {
   type TownFestivalResourceKey,
   type TownSeasonType,
 } from '../game/systems/livingTownMemoirs';
+import {
+  BIONIC_IMPLANT_CATALOG,
+  BIONIC_IMPLANT_IDS,
+  CRAFT_CATEGORY_LABELS,
+  DISEASE_CATALOG,
+  IMMUNITY_BONUS_BED_REST,
+  IMMUNITY_BONUS_CLEAN_ROOM,
+  IMMUNITY_BONUS_HOSPITAL_BED,
+  IMMUNITY_BONUS_VITALS_MONITOR,
+  MEDICINE_CATALOG,
+  QUALITY_TIER_CATALOG,
+  computeImmunityGainFactor,
+  computeQualityMarketValue,
+  computeSurgerySuccessChance,
+  createMedicalSupplyPool,
+  createRimworldMedicalQualityState,
+  createSurgerySupplyPool,
+  deserializeMedicalQualityFromSave,
+  getColonistBionicBonuses,
+  getColonistMedicalDebuffs,
+  performBionicSurgery,
+  serializeMedicalQualityForSave,
+  tendColonistDisease,
+  type BionicImplantId,
+  type BionicStatBonuses,
+  type CraftQualityTier,
+  type CraftedMasterworkRecord,
+  type DiseaseId,
+  type MedicineTier,
+  type RimworldMedicalQualityState,
+  type SurgeryOutcomeKind,
+  type SurgeryResourceCost,
+  type SurgerySupplyPool,
+} from '../game/systems/rimworldMedicalQuality';
+import {
+  CATHARSIS_MOOD_BONUS,
+  EXTREME_BREAK_THRESHOLD,
+  INSPIRATION_CATALOG,
+  INSPIRATION_IDS,
+  JOY_KIND_CATALOG,
+  JOY_KINDS,
+  MAJOR_BREAK_THRESHOLD,
+  MENTAL_BREAK_CATALOG,
+  MINOR_BREAK_THRESHOLD,
+  computeJoyToleranceMultiplier,
+  computeJoyVarietyMoodDelta,
+  consumeColonistInspiration,
+  createRimworldMoodMentalState,
+  deserializeMoodMentalFromSave,
+  getJoyFreshnessLabel,
+  sanitizePlainEnglishLabel,
+  serializeMoodMentalForSave,
+  type ColonistMoodMentalRecord,
+  type InspirationId,
+  type JoyFreshnessLabel,
+  type JoyKind,
+  type MentalBreakId,
+  type MentalBreakSeverity,
+  type RimworldMoodMentalState,
+} from '../game/systems/rimworldMoodMental';
 import type {
   BodyPartSlot,
   ColonyMemorial,
@@ -2070,6 +2130,1466 @@ export function buildGearMaintenanceUiViewModel(
 }
 
 // ============================================================================
+// Wave 62 Track 2: RimWorld Clinic, Bionic Organs, Mental State & Inspirations
+// Pure zero-mutation view-model + atomic paid zero-freebie medical tending and
+// bionic surgery actions backed strictly by rimworldMedicalQuality & rimworldMoodMental.
+// ============================================================================
+
+type StateWithWave62MedMood = GameState & {
+  livingExpansion?: {
+    rimworldMedQual?: unknown;
+    rimworldMoodMental?: unknown;
+    structuresTemp?: {
+      placements?: Array<{
+        id?: string;
+        x?: number;
+        y?: number;
+        hp?: number;
+        quality?: string;
+      }>;
+    };
+    [key: string]: unknown;
+  };
+};
+
+export interface Wave62DiseaseCaseVm {
+  diseaseId: DiseaseId;
+  diseaseLabel: string;
+  lethal: boolean;
+  lethalBadge: string;
+  severityPct: number;
+  immunityPct: number;
+  gapPct: number;
+  raceStatus: 'winning' | 'close' | 'critical' | 'chronic';
+  statusLabel: string;
+  tendedToday: boolean;
+  tendStatusLabel: string;
+  tendQualityPct: number;
+  tendCount: number;
+  contractedDay: number;
+  description: string;
+}
+
+export interface Wave62CareBonusPillVm {
+  id: string;
+  label: string;
+  bonusText: string;
+  active: boolean;
+}
+
+export interface Wave62CareBreakdownVm {
+  immunityGainFactor: number;
+  immunityGainPct: number;
+  inBedRest: boolean;
+  inHospitalBed: boolean;
+  hasVitalsMonitor: boolean;
+  cleanRoom: boolean;
+  bionicImmunityBonusPct: number;
+  ageYears: number;
+  ageFactorPct: number;
+  bonusPills: Wave62CareBonusPillVm[];
+}
+
+export interface Wave62InstalledBionicVm {
+  id: BionicImplantId;
+  label: string;
+  bodySlotLabel: string;
+  bonusSummary: string;
+}
+
+export interface Wave62BionicCostShortfallVm {
+  resource: 'steel' | 'component' | 'medicine' | 'silver';
+  label: string;
+  missing: number;
+}
+
+export interface Wave62BionicSurgeryActionVm {
+  implantId: BionicImplantId;
+  label: string;
+  bodySlotLabel: string;
+  description: string;
+  bonusSummary: string;
+  cost: SurgeryResourceCost;
+  costLabel: string;
+  shortfalls: Wave62BionicCostShortfallVm[];
+  successChancePct: number;
+  installed: boolean;
+  canInstall: boolean;
+  disabledReason: string | null;
+}
+
+export interface Wave62JoyKindRowVm {
+  id: JoyKind;
+  label: string;
+  tolerancePct: number;
+  freshness: JoyFreshnessLabel;
+  multiplier: number;
+  multiplierLabel: string;
+  linkedVenuesLabel: string;
+}
+
+export interface Wave62AuthoredWorkVm {
+  id: string;
+  itemName: string;
+  categoryLabel: string;
+  quality: CraftQualityTier;
+  qualityLabel: string;
+  engravingTitle: string;
+  engravingDescription: string;
+  day: number;
+  marketValueSilver: number;
+}
+
+export interface Wave62ColonistMedMoodViewModel {
+  pawnId: string;
+  colonistName: string;
+  day: number;
+  hasLiveMedQualState: boolean;
+  hasLiveMoodMentalState: boolean;
+  clinic: {
+    activeDiseases: Wave62DiseaseCaseVm[];
+    hasActiveDisease: boolean;
+    hasLethalDisease: boolean;
+    careBreakdown: Wave62CareBreakdownVm;
+    bestDoctorName: string;
+    bestDoctorSkill: number;
+    medicineStock: number;
+    canTendDisease: boolean;
+    tendDisabledReason: string | null;
+    painPct: number;
+    movingPenaltyPct: number;
+    manipulationPenaltyPct: number;
+    hungerRatePct: number;
+  };
+  bionics: {
+    installed: Wave62InstalledBionicVm[];
+    installedCount: number;
+    legacyServoArmInstalled: boolean;
+    bonuses: BionicStatBonuses;
+    bonusSummaryLabel: string;
+    supplies: SurgerySupplyPool;
+    surgeonName: string;
+    surgeonSkill: number;
+    surgeonInspired: boolean;
+    hospitalReady: boolean;
+    vitalsMonitorReady: boolean;
+    actions: Wave62BionicSurgeryActionVm[];
+  };
+  mental: {
+    effectiveMood: number;
+    breakRiskTier: 'stable' | 'minor' | 'major' | 'extreme';
+    breakRiskLabel: string;
+    breakThresholdsLabel: string;
+    activeBreak: {
+      id: MentalBreakId;
+      label: string;
+      severity: MentalBreakSeverity;
+      severityLabel: string;
+      remainingDays: number;
+      description: string;
+    } | null;
+    catharsis: {
+      moodBonus: number;
+      remainingDays: number;
+      sourceBreakLabel: string;
+      badgeText: string;
+    } | null;
+    insultPenalty: number;
+    joyLevelPct: number;
+    distinctJoyKinds: number;
+    joyVarietyMoodDelta: number;
+    joyVarietyLabel: string;
+    joyKinds: Wave62JoyKindRowVm[];
+    topBoredomKind: {
+      id: JoyKind;
+      label: string;
+      tolerancePct: number;
+      freshness: JoyFreshnessLabel;
+      multiplierLabel: string;
+    } | null;
+    boredomWarning: string | null;
+    inspiration: {
+      id: InspirationId;
+      label: string;
+      bonusBadge: string;
+      remainingDays: number;
+      consumptionModeLabel: string;
+      description: string;
+    } | null;
+  };
+  craftedWorks: {
+    items: Wave62AuthoredWorkVm[];
+    masterworkCount: number;
+    legendaryCount: number;
+    emptyNotice: string;
+  };
+}
+
+export interface Wave62TendDiseaseUiResult {
+  ok: boolean;
+  diseaseId: DiseaseId | null;
+  tendQualityPct: number;
+  medicineSpent: number;
+  summary: string;
+}
+
+export interface Wave62BionicSurgeryUiResult {
+  ok: boolean;
+  installed: boolean;
+  outcome: SurgeryOutcomeKind | 'rejected_unavailable';
+  implantId: BionicImplantId;
+  implantLabel: string;
+  successChancePct: number;
+  injuryDamage: number;
+  costPaid: SurgeryResourceCost;
+  summary: string;
+}
+
+function wave62SafeNum(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function wave62PlainEnglish(raw: unknown, fallback: string, maxLen = 140): string {
+  const base = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b/g, (token) =>
+      token
+        .split('_')
+        .filter((part) => part.length > 0)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(' ')
+    )
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const clean = sanitizePlainEnglishLabel(base, fallback, maxLen);
+  return clean || fallback;
+}
+
+function cloneWave62MedicalState(
+  src: Readonly<RimworldMedicalQualityState>
+): RimworldMedicalQualityState {
+  return {
+    version: src.version,
+    seed: src.seed,
+    day: src.day,
+    colonyName: src.colonyName,
+    actionSeq: src.actionSeq,
+    activeCases: Array.isArray(src.activeCases) ? src.activeCases.map((c) => ({ ...c })) : [],
+    bionicLoadouts: Array.isArray(src.bionicLoadouts)
+      ? src.bionicLoadouts.map((b) => ({ ...b, implants: [...(b.implants ?? [])] }))
+      : [],
+    fatalities: Array.isArray(src.fatalities) ? src.fatalities.map((f) => ({ ...f })) : [],
+    artWorks: Array.isArray(src.artWorks)
+      ? src.artWorks.map((w) => ({ ...w, engraving: { ...w.engraving } }))
+      : [],
+    recentEvents: Array.isArray(src.recentEvents) ? src.recentEvents.map((e) => ({ ...e })) : [],
+    stats: { ...src.stats },
+  };
+}
+
+function cloneWave62MoodState(
+  src: Readonly<RimworldMoodMentalState>
+): RimworldMoodMentalState {
+  return {
+    ...src,
+    colonists: Array.isArray(src.colonists)
+      ? src.colonists.map((c) => ({
+          ...c,
+          joyTolerance: { ...c.joyTolerance },
+          activeBreak: c.activeBreak ? { ...c.activeBreak } : null,
+          catharsis: c.catharsis ? { ...c.catharsis } : null,
+          inspiration: c.inspiration ? { ...c.inspiration } : null,
+        }))
+      : [],
+    rooms: Array.isArray(src.rooms) ? src.rooms.map((r) => ({ ...r })) : [],
+    chronicle: Array.isArray(src.chronicle) ? src.chronicle.map((e) => ({ ...e })) : [],
+  };
+}
+
+function readWave62MedicalQualityState(
+  state: GameState | null | undefined
+): RimworldMedicalQualityState | null {
+  const host = state as StateWithWave62MedMood | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.rimworldMedQual;
+  if (!candidate) return null;
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeMedicalQualityFromSave(trimmed);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') {
+          return deserializeMedicalQualityFromSave(inner);
+        }
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const rec = inner as Record<string, unknown>;
+          if (Array.isArray(rec.activeCases) && Array.isArray(rec.bionicLoadouts)) {
+            return cloneWave62MedicalState(rec as unknown as RimworldMedicalQualityState);
+          }
+          return deserializeMedicalQualityFromSave(JSON.stringify(rec));
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.activeCases) && Array.isArray(obj.bionicLoadouts)) {
+      return cloneWave62MedicalState(obj as unknown as RimworldMedicalQualityState);
+    }
+    if (Array.isArray(obj.ac) || Array.isArray(obj.bi) || Array.isArray(obj.st)) {
+      try {
+        return deserializeMedicalQualityFromSave(JSON.stringify(obj));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function readWave62MoodMentalState(
+  state: GameState | null | undefined
+): RimworldMoodMentalState | null {
+  const host = state as StateWithWave62MedMood | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.rimworldMoodMental;
+  if (!candidate) return null;
+
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeMoodMentalFromSave(trimmed);
+    } catch {
+      return null;
+    }
+  }
+
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') {
+          return deserializeMoodMentalFromSave(inner);
+        }
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const rec = inner as Record<string, unknown>;
+          if (Array.isArray(rec.colonists) && Array.isArray(rec.rooms)) {
+            return cloneWave62MoodState(rec as unknown as RimworldMoodMentalState);
+          }
+          return deserializeMoodMentalFromSave(rec);
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.colonists) && Array.isArray(obj.rooms)) {
+      return cloneWave62MoodState(obj as unknown as RimworldMoodMentalState);
+    }
+    if (Array.isArray(obj.co) || Array.isArray(obj.rm) || Array.isArray(obj.st)) {
+      try {
+        return deserializeMoodMentalFromSave(obj);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function formatWave62BionicBonusSummary(bonuses: Readonly<BionicStatBonuses>): string {
+  const parts: string[] = [];
+  if (bonuses.moving > 0) parts.push(`+${Math.round(bonuses.moving * 100)}% Moving`);
+  if (bonuses.manipulation > 0) parts.push(`+${Math.round(bonuses.manipulation * 100)}% Manipulation`);
+  if (bonuses.sight > 0) parts.push(`+${Math.round(bonuses.sight * 100)}% Sight`);
+  if (bonuses.research > 0) parts.push(`+${Math.round(bonuses.research * 100)}% Research`);
+  if (bonuses.immunity > 0) parts.push(`+${Math.round(bonuses.immunity * 100)}% Immunity`);
+  return parts.length > 0 ? parts.join(' · ') : 'No bionic bonuses active yet';
+}
+
+function formatWave62SurgeryCostLabel(cost: SurgeryResourceCost): string {
+  return `${cost.steel} Steel · ${cost.component} ${cost.component === 1 ? 'Component' : 'Components'} · ${cost.medicine} Medicine · ${cost.silver} Silver`;
+}
+
+function formatWave62InspirationBonusBadge(id: InspirationId): string {
+  const spec = INSPIRATION_CATALOG[id];
+  switch (id) {
+    case 'inspired_creativity':
+      return `${spec.label} +${spec.qualityTierBoost} Quality`;
+    case 'inspired_surgery':
+      return `${spec.label} +${Math.round(spec.surgerySafetyBonus * 100)}% Safety`;
+    case 'inspired_taming':
+      return `${spec.label} · Guaranteed Calm`;
+    case 'go_frenzy':
+      return `${spec.label} +${spec.moveSpeedBonusPct}% Move Speed`;
+    case 'shoot_frenzy':
+      return `${spec.label} +${spec.accuracyBonusPct}% Accuracy`;
+    case 'inspired_trade':
+      return `${spec.label} +${spec.tradeMarginBonusPct}% Margin`;
+  }
+}
+
+function resolveWave62DiseaseIdFromName(rawName: string): DiseaseId {
+  const lower = String(rawName ?? '').toLowerCase();
+  if (lower.includes('plague')) return 'plague';
+  if (lower.includes('malaria')) return 'malaria';
+  if (lower.includes('gut') || lower.includes('worm')) return 'gut_worms';
+  if (lower.includes('muscle') || lower.includes('parasite')) return 'muscle_parasites';
+  return 'flu';
+}
+
+function resolveWave62MentalBreakIdFromRaw(raw: string | undefined): MentalBreakId {
+  const lower = String(raw ?? '').toLowerCase();
+  if (lower.includes('berserk')) return 'berserk_rage';
+  if (lower.includes('tantrum')) return 'tantrum';
+  if (lower.includes('insult')) return 'insulting_spree';
+  if (lower.includes('binge') || lower.includes('food')) return 'food_binge';
+  if (lower.includes('hide')) return 'hide_in_room';
+  if (lower.includes('daze')) return 'daze';
+  return 'sad_wander';
+}
+
+function resolveWave62InspirationIdFromRaw(raw: string | undefined): InspirationId | null {
+  const lower = String(raw ?? '').toLowerCase().trim();
+  if (!lower) return null;
+  for (const id of INSPIRATION_IDS) {
+    if (lower === id || lower.includes(id)) return id;
+  }
+  if (lower.includes('creativ')) return 'inspired_creativity';
+  if (lower.includes('surg')) return 'inspired_surgery';
+  if (lower.includes('tam')) return 'inspired_taming';
+  if (lower.includes('go frenzy') || lower.includes('move')) return 'go_frenzy';
+  if (lower.includes('shoot')) return 'shoot_frenzy';
+  if (lower.includes('trade')) return 'inspired_trade';
+  return null;
+}
+
+interface Wave62ClinicContext {
+  inBedRest: boolean;
+  inHospitalBed: boolean;
+  hasVitalsMonitor: boolean;
+  cleanRoom: boolean;
+  roomCleanliness: number;
+  roomLight: number;
+  hospitalReady: boolean;
+  vitalsMonitorReady: boolean;
+  bestDoctorId: string | null;
+  bestDoctorName: string;
+  bestDoctorSkill: number;
+  surgeonInspired: boolean;
+}
+
+function resolveWave62ClinicContext(
+  state: GameState | null | undefined,
+  pawn: Pawn | null | undefined,
+  moodState: RimworldMoodMentalState | null
+): Wave62ClinicContext {
+  const host = state as StateWithWave62MedMood | null | undefined;
+  const placements = Array.isArray(host?.livingExpansion?.structuresTemp?.placements)
+    ? host!.livingExpansion!.structuresTemp!.placements!
+    : [];
+
+  let hospitalReady = false;
+  let vitalsMonitorReady = false;
+  let inHospitalBed = false;
+  let hasVitalsMonitor = false;
+
+  const px = pawn ? Math.floor(wave62SafeNum(pawn.x, -1)) : -1;
+  const py = pawn ? Math.floor(wave62SafeNum(pawn.y, -1)) : -1;
+
+  for (const pl of placements) {
+    if (!pl || (typeof pl.hp === 'number' && pl.hp <= 0)) continue;
+    const pid = String(pl.id ?? '');
+    const plx = Math.floor(wave62SafeNum(pl.x, -99));
+    const ply = Math.floor(wave62SafeNum(pl.y, -99));
+    if (pid === 'hospital_bed' || pid === 'med_bed') {
+      hospitalReady = true;
+      if (px >= 0 && Math.abs(plx - px) <= 1 && Math.abs(ply - py) <= 1) {
+        inHospitalBed = true;
+      }
+    }
+    if (pid === 'vitals_monitor') {
+      vitalsMonitorReady = true;
+      if (px >= 0 && Math.abs(plx - px) <= 2 && Math.abs(ply - py) <= 2) {
+        hasVitalsMonitor = true;
+      }
+    }
+  }
+
+  let filthSum = 0;
+  let filthSamples = 0;
+  let nearLight = false;
+  const tiles = Array.isArray(state?.tiles) ? state!.tiles : [];
+  for (let y = 0; y < tiles.length; y += 1) {
+    const row = tiles[y];
+    if (!Array.isArray(row)) continue;
+    for (let x = 0; x < row.length; x += 1) {
+      const t = row[x];
+      if (!t) continue;
+      const stType = String(t.structure?.type ?? '');
+      const stHp = wave62SafeNum(t.structure?.hp, 0);
+      if (stHp > 0) {
+        if (stType === 'med_bed' || stType === 'hospital_bed') {
+          hospitalReady = true;
+          if (px >= 0 && Math.abs(x - px) <= 1 && Math.abs(y - py) <= 1) {
+            inHospitalBed = true;
+          }
+        } else if (stType === 'vitals_monitor') {
+          vitalsMonitorReady = true;
+          if (px >= 0 && Math.abs(x - px) <= 2 && Math.abs(y - py) <= 2) {
+            hasVitalsMonitor = true;
+          }
+        }
+        if (
+          px >= 0 &&
+          Math.abs(x - px) <= 4 &&
+          Math.abs(y - py) <= 4 &&
+          (stType === 'lamp' || stType === 'torch' || stType === 'sun_lamp' || stType === 'heater')
+        ) {
+          nearLight = true;
+        }
+      }
+      if (px >= 0 && Math.abs(x - px) <= 1 && Math.abs(y - py) <= 1) {
+        filthSum += Math.max(0, Math.min(1, wave62SafeNum(t.filth, 0)));
+        filthSamples += 1;
+      }
+    }
+  }
+
+  const avgFilth = filthSamples > 0 ? filthSum / filthSamples : 0;
+  const trackedHospital = moodState?.rooms?.find((r) => r.role === 'hospital');
+  const roomCleanliness =
+    avgFilth > 0.05
+      ? Math.max(-2.0, Math.min(1.0, 0.55 - avgFilth * 2.8))
+      : trackedHospital
+        ? Math.max(-2.0, Math.min(1.0, trackedHospital.cleanliness))
+        : 0.4;
+  const cleanRoom = roomCleanliness >= 0 && avgFilth < 0.2;
+
+  const hour = wave62SafeNum(state?.hour, 12);
+  const roomLight = nearLight || (hour >= 6 && hour <= 20) ? 1.0 : 0.65;
+
+  const inBedRest = Boolean(
+    pawn &&
+      (isResting(pawn) ||
+        pawn.job?.type === 'sleep' ||
+        pawn.downed ||
+        inHospitalBed ||
+        /rest|heal|recover|bed|hospital|treat/i.test(String(pawn.job?.label ?? '')))
+  );
+
+  // Best available colony doctor
+  const candidates = (Array.isArray(state?.pawns) ? state!.pawns : []).filter(
+    (p) => Boolean(p && p.faction === 'colony' && !p.dead && !p.downed && !p.awayOnExpeditionId)
+  );
+  candidates.sort((a, b) => {
+    const diff = wave62SafeNum(b.skills?.medical, 0) - wave62SafeNum(a.skills?.medical, 0);
+    if (diff !== 0) return diff;
+    return String(a.id).localeCompare(String(b.id));
+  });
+  const bestDoc = candidates[0] ?? null;
+  const bestDoctorId = bestDoc?.id ?? null;
+  const bestDoctorName = wave62PlainEnglish(bestDoc?.name ?? 'Colony Medic', 'Colony Medic', 24);
+  const bestDoctorSkill = Math.max(0, Math.min(20, Math.round(wave62SafeNum(bestDoc?.skills?.medical, 0))));
+
+  const docMoodRec = bestDoctorId
+    ? moodState?.colonists?.find((c) => c.id === bestDoctorId)
+    : undefined;
+  const surgeonInspired = Boolean(
+    docMoodRec?.inspiration &&
+      docMoodRec.inspiration.id === 'inspired_surgery' &&
+      docMoodRec.inspiration.remainingDays > 0
+  );
+
+  return {
+    inBedRest,
+    inHospitalBed,
+    hasVitalsMonitor,
+    cleanRoom,
+    roomCleanliness,
+    roomLight,
+    hospitalReady,
+    vitalsMonitorReady,
+    bestDoctorId,
+    bestDoctorName,
+    bestDoctorSkill,
+    surgeonInspired,
+  };
+}
+
+/**
+ * Pure zero-mutation Wave 62 view-model builder for CharacterProfileModal:
+ * RimWorld Clinic (Disease & Immunity Race + Hospital/Vitals/Cleanliness breakdown),
+ * Installed Bionic Organs + 6 Bionic Surgery Actions, Mental Health / Catharsis /
+ * 7-Kind Joy Variety / High-Mood Inspirations, and Authored Masterwork/Legendary Works.
+ */
+export function buildWave62ColonistMedMoodViewModel(
+  state: GameState | null | undefined,
+  pawnId: string
+): Wave62ColonistMedMoodViewModel {
+  const pawns = Array.isArray(state?.pawns) ? state!.pawns : [];
+  const pawn = pawns.find((p) => p && p.id === pawnId) ?? null;
+  const colonistName = wave62PlainEnglish(pawn?.name ?? 'Frontier Settler', 'Frontier Settler', 28);
+  const day = Math.max(1, Math.floor(wave62SafeNum(state?.day, 1)));
+
+  const liveMedQual = readWave62MedicalQualityState(state);
+  const liveMoodMental = readWave62MoodMentalState(state);
+  const medState =
+    liveMedQual ??
+    createRimworldMedicalQualityState(6101, day, wave62PlainEnglish(state?.colonyName, 'Frontier Haven', 22));
+  const moodState = liveMoodMental ?? createRimworldMoodMentalState({ seed: 6102, day });
+
+  const clinicCtx = resolveWave62ClinicContext(state, pawn, liveMoodMental);
+
+  // 1. Active Disease & Immunity Race + Care Breakdown
+  const medCases = medState.activeCases.filter((c) => c.colonistId === pawnId);
+  const seenDiseases = new Set<DiseaseId>();
+  const activeDiseases: Wave62DiseaseCaseVm[] = [];
+
+  for (const c of medCases) {
+    const spec = DISEASE_CATALOG[c.diseaseId];
+    if (!spec) continue;
+    seenDiseases.add(spec.id);
+    const severityPct = Math.max(0, Math.min(100, Math.round(c.severity * 100)));
+    const immunityPct = Math.max(0, Math.min(100, Math.round(c.immunity * 100)));
+    const gapPct = immunityPct - severityPct;
+    const tendedToday = c.tendRemainingDays > 0 || (c.lastTendedDay >= day && c.activeTendQuality > 0);
+    const tendQualityPct = Math.max(0, Math.min(135, Math.round(c.activeTendQuality * 100)));
+    let raceStatus: Wave62DiseaseCaseVm['raceStatus'];
+    let statusLabel: string;
+    if (!spec.lethal) {
+      raceStatus = 'chronic';
+      statusLabel = 'Chronic Treatment';
+    } else if (c.severity >= 0.78 && c.immunity < c.severity) {
+      raceStatus = 'critical';
+      statusLabel = 'Critical Danger';
+    } else if (c.immunity >= c.severity + 0.05) {
+      raceStatus = 'winning';
+      statusLabel = 'Winning Immunity Race';
+    } else {
+      raceStatus = 'close';
+      statusLabel = 'Close Immunity Race';
+    }
+
+    activeDiseases.push({
+      diseaseId: spec.id,
+      diseaseLabel: spec.label,
+      lethal: spec.lethal,
+      lethalBadge: spec.lethal ? 'Lethal Threat' : 'Non-Lethal Chronic',
+      severityPct,
+      immunityPct,
+      gapPct,
+      raceStatus,
+      statusLabel,
+      tendedToday,
+      tendStatusLabel: tendedToday
+        ? `Tended Today (${tendQualityPct}% quality)`
+        : 'Untended — Needs Medical Care',
+      tendQualityPct,
+      tendCount: Math.max(0, Math.floor(c.tendCount)),
+      contractedDay: Math.max(1, Math.floor(c.contractedDay)),
+      description: spec.description,
+    });
+  }
+
+  // Fallback to native pawn.illness when not already tracked in rimworldMedQual
+  if (
+    pawn?.illness &&
+    Number.isFinite(pawn.illness.severity) &&
+    pawn.illness.severity > 0.01
+  ) {
+    const inferredId = resolveWave62DiseaseIdFromName(pawn.illness.name);
+    if (!seenDiseases.has(inferredId)) {
+      const spec = DISEASE_CATALOG[inferredId];
+      const severityPct = Math.max(0, Math.min(100, Math.round(pawn.illness.severity * 100)));
+      const immunityPct = Math.max(0, Math.min(100, Math.round(wave62SafeNum(pawn.illness.immunity, 0) * 100)));
+      const gapPct = immunityPct - severityPct;
+      const tendedToday = Boolean(
+        typeof pawn.medicalRecoveryUntil === 'number' &&
+          pawn.medicalRecoveryUntil > wave62SafeNum(state?.gameTime, 0)
+      );
+      const raceStatus: Wave62DiseaseCaseVm['raceStatus'] = !spec.lethal
+        ? 'chronic'
+        : severityPct >= 78 && immunityPct < severityPct
+          ? 'critical'
+          : immunityPct >= severityPct + 5
+            ? 'winning'
+            : 'close';
+      const statusLabel =
+        raceStatus === 'chronic'
+          ? 'Chronic Treatment'
+          : raceStatus === 'critical'
+            ? 'Critical Danger'
+            : raceStatus === 'winning'
+              ? 'Winning Immunity Race'
+              : 'Close Immunity Race';
+      activeDiseases.push({
+        diseaseId: spec.id,
+        diseaseLabel: wave62PlainEnglish(pawn.illness.name, spec.label, 28),
+        lethal: spec.lethal,
+        lethalBadge: spec.lethal ? 'Lethal Threat' : 'Non-Lethal Chronic',
+        severityPct,
+        immunityPct,
+        gapPct,
+        raceStatus,
+        statusLabel,
+        tendedToday,
+        tendStatusLabel: tendedToday ? 'Tended Today (Stabilized)' : 'Untended — Needs Medical Care',
+        tendQualityPct: tendedToday ? 80 : 0,
+        tendCount: tendedToday ? 1 : 0,
+        contractedDay: day,
+        description: spec.description,
+      });
+    }
+  }
+
+  activeDiseases.sort((a, b) => {
+    if (a.lethal !== b.lethal) return a.lethal ? -1 : 1;
+    return b.severityPct - a.severityPct;
+  });
+
+  // 2. Installed Bionic Organs + 6 Bionic Surgery Actions
+  const bionicBonuses = getColonistBionicBonuses(medState, pawnId);
+  const bionicRecord = medState.bionicLoadouts.find((b) => b.colonistId === pawnId);
+  const installedIds = bionicRecord ? [...bionicRecord.implants] : [];
+  const installedSet = new Set<BionicImplantId>(installedIds);
+  const installed: Wave62InstalledBionicVm[] = installedIds
+    .map((id) => {
+      const spec = BIONIC_IMPLANT_CATALOG[id];
+      if (!spec) return null;
+      return {
+        id: spec.id,
+        label: spec.label,
+        bodySlotLabel: spec.bodySlotLabel,
+        bonusSummary: formatWave62BionicBonusSummary(spec.bonuses),
+      };
+    })
+    .filter((item): item is Wave62InstalledBionicVm => item !== null);
+
+  const res = (state?.resources ?? {}) as unknown as Record<string, unknown>;
+  const supplies = createSurgerySupplyPool({
+    steel: Math.floor(wave62SafeNum(res.steel, 0)),
+    component: Math.floor(wave62SafeNum(res.component, 0)),
+    medicine: Math.floor(wave62SafeNum(res.medicine, 0)),
+    silver: Math.floor(wave62SafeNum(res.silver, 0)),
+  });
+
+  const campaignLocked = Boolean(state?.gameOver || state?.victory);
+  const isAliveAtCamp = Boolean(pawn && pawn.faction === 'colony' && !pawn.dead && !pawn.awayOnExpeditionId);
+
+  const ageYears = Math.max(1, Math.min(120, Math.round(wave62SafeNum(pawn?.age, 30))));
+  const ageFactorPct = ageYears <= 53 ? 100 : Math.max(50, Math.round((1 - (ageYears - 53) * 0.01) * 100));
+  const immunityGainFactor = computeImmunityGainFactor({
+    inBedRest: clinicCtx.inBedRest,
+    inHospitalBed: clinicCtx.inHospitalBed,
+    hasVitalsMonitor: clinicCtx.hasVitalsMonitor,
+    cleanRoom: clinicCtx.cleanRoom,
+    bionicImmunityBonus: bionicBonuses.immunity,
+    ageYears,
+  });
+  const bionicImmunityBonusPct = Math.round(bionicBonuses.immunity * 100);
+  const bonusPills: Wave62CareBonusPillVm[] = [
+    {
+      id: 'bed-rest',
+      label: 'Bed Rest',
+      bonusText: `+${Math.round(IMMUNITY_BONUS_BED_REST * 100)}%`,
+      active: clinicCtx.inBedRest,
+    },
+    {
+      id: 'hospital-bed',
+      label: 'Hospital Bed',
+      bonusText: `+${Math.round(IMMUNITY_BONUS_HOSPITAL_BED * 100)}%`,
+      active: clinicCtx.inHospitalBed,
+    },
+    {
+      id: 'vitals-monitor',
+      label: 'Vitals Monitor',
+      bonusText: `+${Math.round(IMMUNITY_BONUS_VITALS_MONITOR * 100)}%`,
+      active: clinicCtx.hasVitalsMonitor,
+    },
+    {
+      id: 'clean-room',
+      label: 'Clean Room',
+      bonusText: `+${Math.round(IMMUNITY_BONUS_CLEAN_ROOM * 100)}%`,
+      active: clinicCtx.cleanRoom,
+    },
+  ];
+  if (bionicImmunityBonusPct > 0) {
+    bonusPills.push({
+      id: 'bionic-immunity',
+      label: 'Bionic Immunity',
+      bonusText: `+${bionicImmunityBonusPct}%`,
+      active: true,
+    });
+  }
+
+  const debuffs = getColonistMedicalDebuffs(medState, pawnId);
+  const medicineStock = supplies.medicine;
+  let tendDisabledReason: string | null = null;
+  if (campaignLocked) {
+    tendDisabledReason = 'Campaign ended';
+  } else if (!isAliveAtCamp) {
+    tendDisabledReason = pawn?.dead
+      ? 'Colonist deceased'
+      : pawn?.awayOnExpeditionId
+        ? 'Colonist away on expedition'
+        : 'Colonist unavailable';
+  } else if (activeDiseases.length === 0) {
+    tendDisabledReason = 'No active illness to tend';
+  } else if (medicineStock < 1) {
+    tendDisabledReason = 'Need 1 Medicine';
+  }
+
+  const actions: Wave62BionicSurgeryActionVm[] = BIONIC_IMPLANT_IDS.map((implantId) => {
+    const spec = BIONIC_IMPLANT_CATALOG[implantId];
+    const isInstalled = installedSet.has(implantId);
+    const shortfalls: Wave62BionicCostShortfallVm[] = [];
+    if (supplies.steel < spec.cost.steel) {
+      shortfalls.push({ resource: 'steel', label: 'Steel', missing: spec.cost.steel - supplies.steel });
+    }
+    if (supplies.component < spec.cost.component) {
+      shortfalls.push({
+        resource: 'component',
+        label: spec.cost.component - supplies.component === 1 ? 'Component' : 'Components',
+        missing: spec.cost.component - supplies.component,
+      });
+    }
+    if (supplies.medicine < spec.cost.medicine) {
+      shortfalls.push({
+        resource: 'medicine',
+        label: 'Medicine',
+        missing: spec.cost.medicine - supplies.medicine,
+      });
+    }
+    if (supplies.silver < spec.cost.silver) {
+      shortfalls.push({
+        resource: 'silver',
+        label: 'Silver',
+        missing: spec.cost.silver - supplies.silver,
+      });
+    }
+
+    const successChance = computeSurgerySuccessChance({
+      implantId,
+      doctorSkill: clinicCtx.bestDoctorSkill,
+      inHospitalBed: clinicCtx.inHospitalBed || clinicCtx.hospitalReady,
+      hasVitalsMonitor: clinicCtx.hasVitalsMonitor || clinicCtx.vitalsMonitorReady,
+      roomCleanliness: clinicCtx.roomCleanliness,
+      roomLight: clinicCtx.roomLight,
+      medicineTier: 'industrial',
+      inspiredSurgery: clinicCtx.surgeonInspired,
+    });
+
+    let disabledReason: string | null = null;
+    if (isInstalled) {
+      disabledReason = 'Already installed';
+    } else if (campaignLocked) {
+      disabledReason = 'Campaign ended';
+    } else if (!isAliveAtCamp) {
+      disabledReason = pawn?.dead
+        ? 'Colonist deceased'
+        : pawn?.awayOnExpeditionId
+          ? 'Away on expedition'
+          : 'Colonist unavailable';
+    } else if (shortfalls.length > 0) {
+      disabledReason = `Need ${shortfalls.map((sf) => `${sf.missing} ${sf.label}`).join(', ')}`;
+    }
+
+    return {
+      implantId,
+      label: spec.label,
+      bodySlotLabel: spec.bodySlotLabel,
+      description: spec.description,
+      bonusSummary: formatWave62BionicBonusSummary(spec.bonuses),
+      cost: { ...spec.cost },
+      costLabel: formatWave62SurgeryCostLabel(spec.cost),
+      shortfalls,
+      successChancePct: Math.round(successChance * 100),
+      installed: isInstalled,
+      canInstall: disabledReason === null,
+      disabledReason,
+    };
+  });
+
+  // 3. Mental Health, Break Risk Tier, Catharsis, 7-Kind Joy Variety & High-Mood Inspirations
+  const moodRec: ColonistMoodMentalRecord | undefined = moodState.colonists.find(
+    (c) => c.id === pawnId
+  );
+
+  // Catharsis (live moodMental record or fallback pawn thought)
+  let catharsisVm: Wave62ColonistMedMoodViewModel['mental']['catharsis'] = null;
+  if (moodRec?.catharsis && moodRec.catharsis.remainingDays > 0) {
+    const srcSpec = MENTAL_BREAK_CATALOG[moodRec.catharsis.sourceBreakId];
+    catharsisVm = {
+      moodBonus: moodRec.catharsis.moodBonus || CATHARSIS_MOOD_BONUS,
+      remainingDays: Math.round(moodRec.catharsis.remainingDays * 10) / 10,
+      sourceBreakLabel: srcSpec ? srcSpec.label : 'Mental Break',
+      badgeText: `Catharsis (+${moodRec.catharsis.moodBonus || CATHARSIS_MOOD_BONUS} mood)`,
+    };
+  } else if (Array.isArray(pawn?.thoughts)) {
+    const cathThought = pawn!.thoughts.find(
+      (th) =>
+        th &&
+        wave62SafeNum(th.expiresAt, 0) > wave62SafeNum(state?.gameTime, 0) &&
+        /catharsis/i.test(`${th.id ?? ''} ${th.label ?? ''}`)
+    );
+    if (cathThought) {
+      const bonus = Math.max(CATHARSIS_MOOD_BONUS, Math.round(wave62SafeNum(cathThought.moodDelta, CATHARSIS_MOOD_BONUS)));
+      catharsisVm = {
+        moodBonus: bonus,
+        remainingDays: 2.0,
+        sourceBreakLabel: 'Recent Recovery',
+        badgeText: `Catharsis (+${bonus} mood)`,
+      };
+    }
+  }
+
+  // Active Mental Break (live moodMental record or fallback pawn.mentalBreakUntil)
+  let activeBreakVm: Wave62ColonistMedMoodViewModel['mental']['activeBreak'] = null;
+  if (moodRec?.activeBreak && moodRec.activeBreak.remainingDays > 0) {
+    const bSpec = MENTAL_BREAK_CATALOG[moodRec.activeBreak.id];
+    activeBreakVm = {
+      id: moodRec.activeBreak.id,
+      label: bSpec ? bSpec.label : wave62PlainEnglish(moodRec.activeBreak.label, 'Mental Break', 32),
+      severity: moodRec.activeBreak.severity,
+      severityLabel: bSpec ? bSpec.severityLabel : 'Minor',
+      remainingDays: Math.round(moodRec.activeBreak.remainingDays * 10) / 10,
+      description: bSpec ? bSpec.description : 'Temporarily overwhelmed and unable to perform duties.',
+    };
+  } else if (
+    pawn &&
+    wave62SafeNum(pawn.mentalBreakUntil, 0) > wave62SafeNum(state?.gameTime, 0)
+  ) {
+    const fallbackBreakId = resolveWave62MentalBreakIdFromRaw(
+      (pawn as unknown as { mentalBreakKind?: string }).mentalBreakKind
+    );
+    const bSpec = MENTAL_BREAK_CATALOG[fallbackBreakId];
+    activeBreakVm = {
+      id: bSpec.id,
+      label: bSpec.label,
+      severity: bSpec.severity,
+      severityLabel: bSpec.severityLabel,
+      remainingDays: 1.0,
+      description: bSpec.description,
+    };
+  }
+
+  const effectiveMood = Math.max(
+    0,
+    Math.min(100, Math.round(wave62SafeNum(pawn?.mood, 65)))
+  );
+  let breakRiskTier: 'stable' | 'minor' | 'major' | 'extreme' = 'stable';
+  let breakRiskLabel = 'Stable Mood';
+  if (effectiveMood < EXTREME_BREAK_THRESHOLD) {
+    breakRiskTier = 'extreme';
+    breakRiskLabel = `Extreme Break Risk (<${EXTREME_BREAK_THRESHOLD})`;
+  } else if (effectiveMood < MAJOR_BREAK_THRESHOLD) {
+    breakRiskTier = 'major';
+    breakRiskLabel = `Major Break Risk (<${MAJOR_BREAK_THRESHOLD})`;
+  } else if (effectiveMood < MINOR_BREAK_THRESHOLD) {
+    breakRiskTier = 'minor';
+    breakRiskLabel = `Minor Break Risk (<${MINOR_BREAK_THRESHOLD})`;
+  }
+
+  const rawTol: Record<JoyKind, number> = {
+    social_hearth: Math.max(0, Math.min(100, Math.round(wave62SafeNum(moodRec?.joyTolerance?.social_hearth, 0)))),
+    solitary_walk: Math.max(0, Math.min(100, Math.round(wave62SafeNum(moodRec?.joyTolerance?.solitary_walk, 0)))),
+    dexterity_games: Math.max(0, Math.min(100, Math.round(wave62SafeNum(moodRec?.joyTolerance?.dexterity_games, 0)))),
+    cerebral_chess: Math.max(0, Math.min(100, Math.round(wave62SafeNum(moodRec?.joyTolerance?.cerebral_chess, 0)))),
+    tavern_brew: Math.max(0, Math.min(100, Math.round(wave62SafeNum(moodRec?.joyTolerance?.tavern_brew, 0)))),
+    art_gallery: Math.max(0, Math.min(100, Math.round(wave62SafeNum(moodRec?.joyTolerance?.art_gallery, 0)))),
+    cosmic_dream_dome: Math.max(0, Math.min(100, Math.round(wave62SafeNum(moodRec?.joyTolerance?.cosmic_dream_dome, 0)))),
+  };
+
+  const joyKinds: Wave62JoyKindRowVm[] = JOY_KINDS.map((kind) => {
+    const spec = JOY_KIND_CATALOG[kind];
+    const tolerancePct = rawTol[kind];
+    const freshness = getJoyFreshnessLabel(tolerancePct);
+    const multiplier = computeJoyToleranceMultiplier(tolerancePct);
+    return {
+      id: kind,
+      label: spec.label,
+      tolerancePct,
+      freshness,
+      multiplier,
+      multiplierLabel: `${multiplier.toFixed(2)}×`,
+      linkedVenuesLabel: spec.linkedVenues.join(', '),
+    };
+  });
+
+  const sortedByTolerance = [...joyKinds].sort((a, b) => b.tolerancePct - a.tolerancePct);
+  const topKind = sortedByTolerance[0] ?? null;
+  const topBoredomKind =
+    topKind && topKind.tolerancePct > 0
+      ? {
+          id: topKind.id,
+          label: topKind.label,
+          tolerancePct: topKind.tolerancePct,
+          freshness: topKind.freshness,
+          multiplierLabel: topKind.multiplierLabel,
+        }
+      : null;
+
+  const freshSuggestions = joyKinds
+    .filter((k) => k.id !== topKind?.id && k.tolerancePct < 20)
+    .slice(0, 2)
+    .map((k) => k.label);
+
+  const boredomWarning =
+    topKind && topKind.tolerancePct >= 45
+      ? `${topKind.label} is ${topKind.freshness} (${topKind.tolerancePct}% tolerance · ${topKind.multiplierLabel} joy gain)${
+          freshSuggestions.length > 0
+            ? ` — rotate to ${freshSuggestions.join(' or ')}.`
+            : ' — diversify colony recreation venues.'
+        }`
+      : null;
+
+  const variety = computeJoyVarietyMoodDelta(moodRec?.recentJoyKindsMask ?? 0, rawTol);
+  const joyLevelPct = Math.max(
+    0,
+    Math.min(100, Math.round(moodRec ? moodRec.joyLevel : wave62SafeNum(pawn?.joy, 70)))
+  );
+
+  // Active High-Mood Inspiration
+  let inspirationVm: Wave62ColonistMedMoodViewModel['mental']['inspiration'] = null;
+  if (moodRec?.inspiration && moodRec.inspiration.remainingDays > 0) {
+    const iSpec = INSPIRATION_CATALOG[moodRec.inspiration.id];
+    if (iSpec) {
+      inspirationVm = {
+        id: iSpec.id,
+        label: iSpec.label,
+        bonusBadge: formatWave62InspirationBonusBadge(iSpec.id),
+        remainingDays: Math.round(moodRec.inspiration.remainingDays * 10) / 10,
+        consumptionModeLabel: iSpec.consumptionMode === 'single_use' ? 'Next Action' : 'Timed Surge',
+        description: iSpec.description,
+      };
+    }
+  } else if (pawn) {
+    const duckInsp = (pawn as unknown as { inspiration?: unknown }).inspiration;
+    let fallbackInspId: InspirationId | null = null;
+    let fallbackRemDays = 3.0;
+    if (typeof duckInsp === 'string') {
+      fallbackInspId = resolveWave62InspirationIdFromRaw(duckInsp);
+    } else if (duckInsp && typeof duckInsp === 'object') {
+      const rec = duckInsp as Record<string, unknown>;
+      fallbackInspId = resolveWave62InspirationIdFromRaw(
+        String(rec.id ?? rec.kind ?? rec.type ?? '')
+      );
+      fallbackRemDays = Math.max(0.5, Math.round(wave62SafeNum(rec.remainingDays, 3) * 10) / 10);
+    }
+    if (!fallbackInspId && Array.isArray(pawn.thoughts)) {
+      for (const th of pawn.thoughts) {
+        if (!th || wave62SafeNum(th.expiresAt, 0) <= wave62SafeNum(state?.gameTime, 0)) continue;
+        const found = resolveWave62InspirationIdFromRaw(`${th.id ?? ''} ${th.label ?? ''}`);
+        if (found) {
+          fallbackInspId = found;
+          break;
+        }
+      }
+    }
+    if (fallbackInspId) {
+      const iSpec = INSPIRATION_CATALOG[fallbackInspId];
+      inspirationVm = {
+        id: iSpec.id,
+        label: iSpec.label,
+        bonusBadge: formatWave62InspirationBonusBadge(iSpec.id),
+        remainingDays: fallbackRemDays,
+        consumptionModeLabel: iSpec.consumptionMode === 'single_use' ? 'Next Action' : 'Timed Surge',
+        description: iSpec.description,
+      };
+    }
+  }
+
+  // 4. Masterwork & Legendary Crafted Works / Engravings authored by this colonist
+  const authoredItems: Wave62AuthoredWorkVm[] = [];
+  const seenWorkKeys = new Set<string>();
+  const targetLower = colonistName.toLowerCase();
+
+  for (let i = 0; i < medState.artWorks.length; i += 1) {
+    const work: CraftedMasterworkRecord = medState.artWorks[i];
+    if (work.quality !== 'masterwork' && work.quality !== 'legendary') continue;
+    const crafterClean = wave62PlainEnglish(work.crafterName, '', 28).toLowerCase();
+    if (!crafterClean || crafterClean !== targetLower) continue;
+    const qSpec = QUALITY_TIER_CATALOG[work.quality];
+    const cleanItemName = wave62PlainEnglish(work.itemName, CRAFT_CATEGORY_LABELS[work.itemCategory] ?? 'Crafted Work', 36);
+    const cleanTitle = wave62PlainEnglish(work.engraving?.title, `Work of ${colonistName}`, 52);
+    const cleanDesc = wave62PlainEnglish(
+      work.engraving?.description,
+      `This ${qSpec.label} ${cleanItemName} by ${colonistName} commemorates colony craft on Day ${work.day}.`,
+      180
+    );
+    const key = `${work.quality}:${cleanItemName.toLowerCase()}:${cleanTitle.toLowerCase()}`;
+    if (seenWorkKeys.has(key)) continue;
+    seenWorkKeys.add(key);
+
+    const valuation = computeQualityMarketValue({
+      baseValue: 280,
+      quality: work.quality,
+      itemCategory: work.itemCategory,
+    });
+    authoredItems.push({
+      id: `mw-${work.artSeed}-${i}`,
+      itemName: cleanItemName,
+      categoryLabel: CRAFT_CATEGORY_LABELS[work.itemCategory] ?? 'Craftwork',
+      quality: work.quality,
+      qualityLabel: qSpec.label,
+      engravingTitle: cleanTitle,
+      engravingDescription: cleanDesc,
+      day: Math.max(1, Math.floor(work.day)),
+      marketValueSilver: valuation.marketValue,
+    });
+  }
+
+  // Also include Masterwork colony sculptures sculpted by this colonist
+  if (Array.isArray(state?.sculptures)) {
+    for (let i = 0; i < state!.sculptures!.length; i += 1) {
+      const sc = state!.sculptures![i];
+      if (!sc || sc.quality !== 'masterwork') continue;
+      if (wave62PlainEnglish(sc.artist, '', 28).toLowerCase() !== targetLower) continue;
+      const cleanTitle = wave62PlainEnglish(sc.title, 'Frontier Sculpture', 52);
+      const key = `masterwork:sculpture:${cleanTitle.toLowerCase()}`;
+      if (seenWorkKeys.has(key)) continue;
+      seenWorkKeys.add(key);
+      authoredItems.push({
+        id: `sc-${sc.id || i}`,
+        itemName: 'Sculpture',
+        categoryLabel: 'Sculpture',
+        quality: 'masterwork',
+        qualityLabel: 'Masterwork',
+        engravingTitle: cleanTitle,
+        engravingDescription: `Carved by ${colonistName} on Day ${Math.max(1, Math.floor(sc.createdDay || 1))}, radiating +${Math.round(wave62SafeNum(sc.beauty, 20))} room beauty.`,
+        day: Math.max(1, Math.floor(sc.createdDay || 1)),
+        marketValueSilver: Math.max(10, Math.round(wave62SafeNum(sc.silverValue, 672))),
+      });
+    }
+  }
+
+  authoredItems.sort((a, b) => {
+    const rankDiff =
+      QUALITY_TIER_CATALOG[b.quality].index - QUALITY_TIER_CATALOG[a.quality].index;
+    if (rankDiff !== 0) return rankDiff;
+    return b.day - a.day;
+  });
+
+  const masterworkCount = authoredItems.filter((w) => w.quality === 'masterwork').length;
+  const legendaryCount = authoredItems.filter((w) => w.quality === 'legendary').length;
+
+  return {
+    pawnId,
+    colonistName,
+    day,
+    hasLiveMedQualState: liveMedQual !== null,
+    hasLiveMoodMentalState: liveMoodMental !== null,
+    clinic: {
+      activeDiseases,
+      hasActiveDisease: activeDiseases.length > 0,
+      hasLethalDisease: activeDiseases.some((d) => d.lethal),
+      careBreakdown: {
+        immunityGainFactor,
+        immunityGainPct: Math.round(immunityGainFactor * 100),
+        inBedRest: clinicCtx.inBedRest,
+        inHospitalBed: clinicCtx.inHospitalBed,
+        hasVitalsMonitor: clinicCtx.hasVitalsMonitor,
+        cleanRoom: clinicCtx.cleanRoom,
+        bionicImmunityBonusPct,
+        ageYears,
+        ageFactorPct,
+        bonusPills,
+      },
+      bestDoctorName: clinicCtx.bestDoctorName,
+      bestDoctorSkill: clinicCtx.bestDoctorSkill,
+      medicineStock,
+      canTendDisease: tendDisabledReason === null,
+      tendDisabledReason,
+      painPct: Math.round(debuffs.pain * 100),
+      movingPenaltyPct: Math.round(debuffs.movingPenalty * 100),
+      manipulationPenaltyPct: Math.round(debuffs.manipulationPenalty * 100),
+      hungerRatePct: Math.round(debuffs.hungerRateMultiplier * 100),
+    },
+    bionics: {
+      installed,
+      installedCount: installed.length,
+      legacyServoArmInstalled: Boolean(pawn?.hasBionic),
+      bonuses: bionicBonuses,
+      bonusSummaryLabel: formatWave62BionicBonusSummary(bionicBonuses),
+      supplies,
+      surgeonName: clinicCtx.bestDoctorName,
+      surgeonSkill: clinicCtx.bestDoctorSkill,
+      surgeonInspired: clinicCtx.surgeonInspired,
+      hospitalReady: clinicCtx.hospitalReady,
+      vitalsMonitorReady: clinicCtx.vitalsMonitorReady,
+      actions,
+    },
+    mental: {
+      effectiveMood,
+      breakRiskTier,
+      breakRiskLabel,
+      breakThresholdsLabel: `Minor <${MINOR_BREAK_THRESHOLD} · Major <${MAJOR_BREAK_THRESHOLD} · Extreme <${EXTREME_BREAK_THRESHOLD}`,
+      activeBreak: activeBreakVm,
+      catharsis: catharsisVm,
+      insultPenalty: Math.round(wave62SafeNum(moodRec?.insultPenalty, 0)),
+      joyLevelPct,
+      distinctJoyKinds: variety.distinctKinds,
+      joyVarietyMoodDelta: variety.moodDelta,
+      joyVarietyLabel: variety.label,
+      joyKinds,
+      topBoredomKind,
+      boredomWarning,
+      inspiration: inspirationVm,
+    },
+    craftedWorks: {
+      items: authoredItems,
+      masterworkCount,
+      legendaryCount,
+      emptyNotice: `No Masterwork or Legendary engraved works authored by ${colonistName} yet. High skill or Inspired Creativity produces signed frontier masterpieces.`,
+    },
+  };
+}
+
+/**
+ * Atomic paid disease tending executor for CharacterProfileModal.
+ * Strictly spends 1 real colony Medicine with zero freebies on shortfall.
+ */
+export function executeWave62TendColonistDisease(
+  state: GameState,
+  pawnId: string,
+  medicineTier: MedicineTier = 'industrial'
+): Wave62TendDiseaseUiResult {
+  const vm = buildWave62ColonistMedMoodViewModel(state, pawnId);
+  if (!vm.clinic.canTendDisease || vm.clinic.activeDiseases.length === 0) {
+    return {
+      ok: false,
+      diseaseId: vm.clinic.activeDiseases[0]?.diseaseId ?? null,
+      tendQualityPct: 0,
+      medicineSpent: 0,
+      summary: vm.clinic.tendDisabledReason ?? 'Unable to tend illness right now.',
+    };
+  }
+
+  const day = Math.max(1, Math.floor(wave62SafeNum(state?.day, 1)));
+  const medState =
+    readWave62MedicalQualityState(state) ??
+    createRimworldMedicalQualityState(6101, day, wave62PlainEnglish(state?.colonyName, 'Frontier Haven', 22));
+  const moodState = readWave62MoodMentalState(state);
+  const pawn = state.pawns.find((p) => p.id === pawnId) ?? null;
+  const clinicCtx = resolveWave62ClinicContext(state, pawn, moodState);
+
+  const primaryDisease = vm.clinic.activeDiseases[0];
+  if (!medState.activeCases.some((c) => c.colonistId === pawnId && c.diseaseId === primaryDisease.diseaseId)) {
+    medState.activeCases.push({
+      colonistId: pawnId,
+      colonistName: vm.colonistName,
+      diseaseId: primaryDisease.diseaseId,
+      severity: Math.max(0.05, Math.min(0.99, primaryDisease.severityPct / 100)),
+      immunity: Math.max(0, Math.min(0.99, primaryDisease.immunityPct / 100)),
+      contractedDay: primaryDisease.contractedDay,
+      lastTendedDay: 0,
+      activeTendQuality: 0,
+      tendRemainingDays: 0,
+      tendCount: 0,
+      ageYears: vm.clinic.careBreakdown.ageYears,
+    });
+  }
+
+  const availMed = Math.max(0, Math.floor(wave62SafeNum(state.resources?.medicine, 0)));
+  const medStock = createMedicalSupplyPool({ [medicineTier]: availMed });
+  const res = tendColonistDisease(medState, {
+    colonistId: pawnId,
+    diseaseId: primaryDisease.diseaseId,
+    medicineTier,
+    doctorSkill: clinicCtx.bestDoctorSkill,
+    doctorName: clinicCtx.bestDoctorName,
+    inHospitalBed: clinicCtx.inHospitalBed,
+    hasVitalsMonitor: clinicCtx.hasVitalsMonitor,
+    cleanRoom: clinicCtx.cleanRoom,
+    medicineStock: medStock,
+    day,
+  });
+
+  if (!res.ok || !res.medicineConsumed) {
+    return {
+      ok: false,
+      diseaseId: res.diseaseId,
+      tendQualityPct: 0,
+      medicineSpent: 0,
+      summary: wave62PlainEnglish(res.summary, 'Insufficient Medicine to tend illness.', 120),
+    };
+  }
+
+  state.resources.medicine = Math.max(0, availMed - 1);
+  if (pawn?.illness) {
+    pawn.illness.immunity = Math.min(1, pawn.illness.immunity + 0.04 * res.tendQuality);
+    pawn.medicalRecoveryUntil = Math.max(pawn.medicalRecoveryUntil ?? 0, wave62SafeNum(state.gameTime, 0) + 18);
+  }
+
+  const host = state as StateWithWave62MedMood;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.rimworldMedQual = JSON.parse(serializeMedicalQualityForSave(medState));
+
+  return {
+    ok: true,
+    diseaseId: res.diseaseId,
+    tendQualityPct: Math.round(res.tendQuality * 100),
+    medicineSpent: 1,
+    summary: wave62PlainEnglish(res.summary, `Tended ${vm.colonistName} (${MEDICINE_CATALOG[medicineTier].label}).`, 140),
+  };
+}
+
+/**
+ * Atomic paid bionic surgery executor for CharacterProfileModal.
+ * Deducts exact real Steel, Components, Medicine & Silver via performBionicSurgery
+ * with zero freebies on shortfall and authentic failure trauma on botched operations.
+ */
+export function executeWave62BionicSurgery(
+  state: GameState,
+  pawnId: string,
+  implantId: BionicImplantId
+): Wave62BionicSurgeryUiResult {
+  const spec = BIONIC_IMPLANT_CATALOG[implantId];
+  const zeroCost: SurgeryResourceCost = { steel: 0, component: 0, medicine: 0, silver: 0 };
+  if (!spec) {
+    return {
+      ok: false,
+      installed: false,
+      outcome: 'rejected_invalid_implant',
+      implantId,
+      implantLabel: 'Unknown Implant',
+      successChancePct: 0,
+      injuryDamage: 0,
+      costPaid: zeroCost,
+      summary: 'Surgery cancelled because the requested implant is not recognized.',
+    };
+  }
+
+  const vm = buildWave62ColonistMedMoodViewModel(state, pawnId);
+  const actionVm = vm.bionics.actions.find((a) => a.implantId === implantId);
+  if (!actionVm || !actionVm.canInstall) {
+    return {
+      ok: false,
+      installed: false,
+      outcome: actionVm?.installed
+        ? 'rejected_already_installed'
+        : actionVm && actionVm.shortfalls.length > 0
+          ? 'rejected_insufficient_resources'
+          : 'rejected_unavailable',
+      implantId,
+      implantLabel: spec.label,
+      successChancePct: actionVm?.successChancePct ?? 0,
+      injuryDamage: 0,
+      costPaid: zeroCost,
+      summary: actionVm?.disabledReason ?? `Cannot perform ${spec.label} surgery right now.`,
+    };
+  }
+
+  const day = Math.max(1, Math.floor(wave62SafeNum(state?.day, 1)));
+  const medState =
+    readWave62MedicalQualityState(state) ??
+    createRimworldMedicalQualityState(6101, day, wave62PlainEnglish(state?.colonyName, 'Frontier Haven', 22));
+  const moodState = readWave62MoodMentalState(state);
+  const pawn = state.pawns.find((p) => p.id === pawnId) ?? null;
+  const clinicCtx = resolveWave62ClinicContext(state, pawn, moodState);
+
+  const supplies = createSurgerySupplyPool({
+    steel: Math.floor(wave62SafeNum(state.resources?.steel, 0)),
+    component: Math.floor(wave62SafeNum(state.resources?.component, 0)),
+    medicine: Math.floor(wave62SafeNum(state.resources?.medicine, 0)),
+    silver: Math.floor(wave62SafeNum(state.resources?.silver, 0)),
+  });
+
+  const res = performBionicSurgery(medState, {
+    colonistId: pawnId,
+    colonistName: vm.colonistName,
+    implantId,
+    doctorSkill: clinicCtx.bestDoctorSkill,
+    doctorName: clinicCtx.bestDoctorName,
+    supplies,
+    inHospitalBed: clinicCtx.inHospitalBed || clinicCtx.hospitalReady,
+    hasVitalsMonitor: clinicCtx.hasVitalsMonitor || clinicCtx.vitalsMonitorReady,
+    roomCleanliness: clinicCtx.roomCleanliness,
+    roomLight: clinicCtx.roomLight,
+    medicineTier: 'industrial',
+    inspiredSurgery: clinicCtx.surgeonInspired,
+    day,
+  });
+
+  if (
+    res.outcome === 'rejected_insufficient_resources' ||
+    res.outcome === 'rejected_already_installed' ||
+    res.outcome === 'rejected_invalid_implant'
+  ) {
+    return {
+      ok: false,
+      installed: false,
+      outcome: res.outcome,
+      implantId,
+      implantLabel: spec.label,
+      successChancePct: Math.round(res.successChance * 100),
+      injuryDamage: 0,
+      costPaid: zeroCost,
+      summary: wave62PlainEnglish(res.summary, 'Surgery could not proceed.', 140),
+    };
+  }
+
+  // Commit exact atomic supply deductions (even on genuine failure — zero freebies)
+  state.resources.steel = Math.max(0, supplies.steel);
+  state.resources.component = Math.max(0, supplies.component);
+  state.resources.medicine = Math.max(0, supplies.medicine);
+  state.resources.silver = Math.max(0, supplies.silver);
+
+  if (pawn) {
+    if (res.installed) {
+      pawn.hasBionic = true;
+    } else if (res.injuryDamage > 0) {
+      pawn.hp = Math.max(1, Math.round(pawn.hp - res.injuryDamage));
+    }
+  }
+
+  const host = state as StateWithWave62MedMood;
+  if (!host.livingExpansion || typeof host.livingExpansion !== 'object') {
+    host.livingExpansion = {};
+  }
+  host.livingExpansion.rimworldMedQual = JSON.parse(serializeMedicalQualityForSave(medState));
+
+  if (clinicCtx.surgeonInspired && clinicCtx.bestDoctorId && moodState) {
+    const consumed = consumeColonistInspiration(moodState, {
+      colonistId: clinicCtx.bestDoctorId,
+      expectedInspiration: 'inspired_surgery',
+      baseSurgerySuccessChance: res.successChance,
+    });
+    if (consumed.result.consumed) {
+      host.livingExpansion.rimworldMoodMental = JSON.parse(
+        serializeMoodMentalForSave(consumed.state)
+      );
+    }
+  }
+
+  return {
+    ok: res.ok,
+    installed: res.installed,
+    outcome: res.outcome,
+    implantId,
+    implantLabel: spec.label,
+    successChancePct: Math.round(res.successChance * 100),
+    injuryDamage: res.injuryDamage,
+    costPaid: res.costPaid,
+    summary: wave62PlainEnglish(res.summary, `${spec.label} surgery completed.`, 160),
+  };
+}
+
+// ============================================================================
 // Wave 53 Track 2: Colonist Life-Story Memoirs, Memorial Hall & Town Festivals
 // Pure zero-mutation view-model + atomic paid zero-freebie festival hosting
 // with compact ({ v: 1, d, p }) persistence into livingExpansion.townMemoirs.
@@ -2809,6 +4329,11 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     text: string;
   } | null>(null);
   const [townMemoirTick, setTownMemoirTick] = useState(0);
+  const [wave62Feedback, setWave62Feedback] = useState<{
+    tone: 'good' | 'warn';
+    text: string;
+  } | null>(null);
+  const [wave62MedMoodTick, setWave62MedMoodTick] = useState(0);
 
   useEffect(() => {
     setActiveTab(initialTab ?? 'overview');
@@ -2828,6 +4353,7 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
     }
     setHelmetFeedback(null);
     setTownFestivalFeedback(null);
+    setWave62Feedback(null);
   }, [pawn?.id]);
 
   // Keyboard shortcuts: Escape to close, Left/Right to cycle living colonists
@@ -2901,11 +4427,35 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   const selectedLivePart = pawn.bodyParts?.[selectedPart];
   const selectedDerived = derivedParts[selectedPart];
 
+  const wave62MedMoodVm = useMemo(
+    () => buildWave62ColonistMedMoodViewModel(state, pawn.id),
+    [state, pawn.id, wave62MedMoodTick]
+  );
+  const handleWave62TendDisease = () => {
+    const res = executeWave62TendColonistDisease(state, pawn.id, 'industrial');
+    setWave62Feedback({
+      tone: res.ok ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setWave62MedMoodTick((t) => t + 1);
+    if (res.ok) onMutate();
+  };
+  const handleWave62BionicSurgery = (implantId: BionicImplantId) => {
+    const res = executeWave62BionicSurgery(state, pawn.id, implantId);
+    setWave62Feedback({
+      tone: res.installed ? 'good' : 'warn',
+      text: res.summary,
+    });
+    setWave62MedMoodTick((t) => t + 1);
+    if (res.ok || res.costPaid.steel > 0 || res.injuryDamage > 0) onMutate();
+  };
+
   const hasHealthAlert =
     !pawn.dead &&
     (pawn.downed ||
       pawn.bleeding > 0.05 ||
       Boolean(pawn.illness) ||
+      wave62MedMoodVm.clinic.hasActiveDisease ||
       impairment.woundedParts.length > 0);
   const soulModel = buildCharacterProfileSoulModel(state, pawn);
   const familyLineage = buildPawnFamilyLineageViewModel(state, pawn);
@@ -2932,7 +4482,11 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
   };
   const hasMindAlert =
     isAliveColony &&
-    (pawn.mood < 35 || pawn.mentalBreakUntil > state.gameTime || soulModel.mind.stress >= 100);
+    (pawn.mood < 35 ||
+      pawn.mentalBreakUntil > state.gameTime ||
+      wave62MedMoodVm.mental.activeBreak !== null ||
+      wave62MedMoodVm.mental.breakRiskTier !== 'stable' ||
+      soulModel.mind.stress >= 100);
 
   const capacityFirst = capacity.link==='quick' || capacity.link==='health' || hasMindAlert ||
     (pawn.mourning?.until??0)>state.gameTime || pawn.food<=14 || pawn.rest<20;
@@ -3112,6 +4666,484 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
       icon: <HeartHandshake className="w-3.5 h-3.5 text-[#E8AD55]" />,
     },
   ];
+
+  const renderWave62MentalJoyBlock = (testId: string) => {
+    const m = wave62MedMoodVm.mental;
+    return (
+      <div
+        data-testid={testId}
+        className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2.5 min-w-0"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Brain className="w-4 h-4 text-[#A799D6] shrink-0" />
+            <h4 className="rim-display text-xs font-bold uppercase tracking-wider text-[#E8AD55] break-words">
+              Mental Health &amp; Joy Variety
+            </h4>
+          </div>
+          <span
+            data-testid="wave62-break-risk-badge"
+            className={`inline-flex items-center self-start sm:self-auto px-2 py-0.5 rounded-md border text-[11px] font-bold leading-tight shrink-0 ${
+              m.breakRiskTier === 'extreme'
+                ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                : m.breakRiskTier === 'major'
+                  ? 'bg-[#312119] border-[#F08076]/65 text-[#FFC5BE]'
+                  : m.breakRiskTier === 'minor'
+                    ? 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                    : 'bg-[#172821] border-[#71BD88]/55 text-[#9CE3B2]'
+            }`}
+          >
+            {m.breakRiskLabel}
+          </span>
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px] text-[#AEC0C1] min-w-0">
+          <span className="break-words">
+            Mood: <strong className="text-[#F1EDE2] rf-nums">{m.effectiveMood}%</strong> ·{' '}
+            {m.breakThresholdsLabel}
+          </span>
+          <span className="rf-nums font-semibold text-[#C9D6D9] shrink-0">
+            Joy {m.joyLevelPct}% · {m.distinctJoyKinds}/7 Kinds (
+            {m.joyVarietyMoodDelta >= 0 ? `+${m.joyVarietyMoodDelta}` : m.joyVarietyMoodDelta} mood)
+          </span>
+        </div>
+
+        {m.activeBreak && (
+          <div
+            data-testid="wave62-active-break-banner"
+            className="rounded-lg bg-[#351E19]/90 border border-[#E56358]/65 px-2.5 py-2 space-y-1 min-w-0"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+              <span className="flex items-center gap-1.5 text-xs font-bold text-[#FFB4AC] min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 text-[#E56358] shrink-0" />
+                <span className="break-words">
+                  Active {m.activeBreak.severityLabel} Mental Break: {m.activeBreak.label}
+                </span>
+              </span>
+              <span className="text-[11px] font-bold rf-nums text-[#FFD08A] shrink-0">
+                {m.activeBreak.remainingDays}d remaining
+              </span>
+            </div>
+            <p className="text-[11px] text-[#E6CBC2] leading-snug break-words">
+              {m.activeBreak.description}
+            </p>
+          </div>
+        )}
+
+        {m.catharsis && (
+          <div
+            data-testid="wave62-catharsis-badge"
+            className="rounded-lg bg-[#172821]/90 border border-[#71BD88]/60 px-2.5 py-1.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px] min-w-0"
+          >
+            <span className="font-bold text-[#9CE3B2] break-words">
+              {m.catharsis.badgeText} · Recovered from {m.catharsis.sourceBreakLabel}
+            </span>
+            <span className="rf-nums font-semibold text-[#C8F3D6] shrink-0">
+              {m.catharsis.remainingDays}d left
+            </span>
+          </div>
+        )}
+
+        {m.inspiration && (
+          <div
+            data-testid="wave62-inspiration-banner"
+            className="rounded-lg bg-[#2A2210]/95 border border-[#E8AD55]/75 px-2.5 py-2 space-y-1 min-w-0"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+              <span className="flex items-center gap-1.5 text-xs font-extrabold text-[#FDE047] min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" />
+                <span className="break-words">{m.inspiration.bonusBadge}</span>
+              </span>
+              <span className="text-[11px] font-bold rf-nums text-[#FFD08A] shrink-0">
+                {m.inspiration.consumptionModeLabel} · {m.inspiration.remainingDays}d left
+              </span>
+            </div>
+            <p className="text-[11px] text-[#F1EDE2] leading-snug break-words">
+              {m.inspiration.description}
+            </p>
+          </div>
+        )}
+
+        {m.boredomWarning && (
+          <div
+            data-testid="wave62-boredom-warning"
+            className="rounded-lg bg-[#2B2016]/90 border border-[#F1A543]/60 px-2.5 py-1.5 flex items-start gap-1.5 text-[11px] text-[#FFD08A] min-w-0"
+          >
+            <AlertTriangle className="w-3.5 h-3.5 text-[#F1A543] shrink-0 mt-0.5" />
+            <span className="leading-snug break-words">
+              Boredom Tolerance Warning: {m.boredomWarning}
+            </span>
+          </div>
+        )}
+
+        <div
+          data-testid="wave62-joy-kinds-grid"
+          className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 min-w-0"
+        >
+          {m.joyKinds.map((jk) => (
+            <div
+              key={jk.id}
+              data-testid={`wave62-joy-kind-${jk.id}`}
+              className="rounded-lg bg-[#182327]/90 border border-white/10 px-2 py-1.5 flex items-center justify-between gap-2 text-[11px] min-w-0"
+            >
+              <span className="font-semibold text-[#E2EAEA] break-words min-w-0">{jk.label}</span>
+              <span
+                className={`rf-nums font-bold shrink-0 ${
+                  jk.freshness === 'Bored'
+                    ? 'text-[#F08076]'
+                    : jk.freshness === 'Stale'
+                      ? 'text-[#FFD08A]'
+                      : jk.freshness === 'Familiar'
+                        ? 'text-[#98DBEC]'
+                        : 'text-[#9CE3B2]'
+                }`}
+              >
+                {jk.freshness} {jk.tolerancePct}% ({jk.multiplierLabel})
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  };
+
+  const renderWave62MedMoodCard = () => {
+    const clinic = wave62MedMoodVm.clinic;
+    const bionics = wave62MedMoodVm.bionics;
+    const works = wave62MedMoodVm.craftedWorks;
+    return (
+      <section
+        data-testid="wave62-med-mood-card"
+        className="rounded-2xl bg-[#1C282D] border border-[#65B5CE]/45 p-3.5 space-y-3.5 min-w-0"
+      >
+        {/* Header */}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+          <div className="min-w-0">
+            <h3 className="rim-display text-sm font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5">
+              <HeartPulse className="w-4 h-4 text-[#71BD88] shrink-0" />
+              <span className="break-words">RimWorld Clinic, Bionic Organs &amp; Mental State</span>
+            </h3>
+            <p className="text-[11px] text-[#AEC0C1] break-words mt-0.5">
+              Immunity Rate{' '}
+              <strong className="text-[#F1EDE2] rf-nums">
+                {clinic.careBreakdown.immunityGainPct}%
+              </strong>{' '}
+              · Best Medic: <strong className="text-[#F1EDE2]">{clinic.bestDoctorName}</strong>{' '}
+              (Lv.{clinic.bestDoctorSkill}) · Stock:{' '}
+              <strong className="text-[#F1EDE2] rf-nums">{clinic.medicineStock} Med</strong>
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <span
+              data-testid="wave62-clinic-status-pill"
+              className={`px-2 py-0.5 rounded-md border text-[11px] font-bold ${
+                clinic.hasLethalDisease
+                  ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                  : clinic.hasActiveDisease
+                    ? 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                    : 'bg-[#172821] border-[#71BD88]/55 text-[#9CE3B2]'
+              }`}
+            >
+              {clinic.hasLethalDisease
+                ? 'Lethal Outbreak Active'
+                : clinic.hasActiveDisease
+                  ? 'Chronic Illness Active'
+                  : 'Clinic Clear'}
+            </span>
+            <span className="px-2 py-0.5 rounded-md bg-[#13262E] border border-[#65B5CE]/50 text-[11px] font-bold text-[#98DBEC] rf-nums">
+              {bionics.installedCount}/6 Bionics
+            </span>
+          </div>
+        </div>
+
+        {wave62Feedback && (
+          <div
+            role="status"
+            data-testid="wave62-clinic-feedback"
+            className={`rounded-xl px-3 py-2 text-xs font-semibold border break-words ${
+              wave62Feedback.tone === 'good'
+                ? 'bg-[#172821] border-[#71BD88]/55 text-[#9CE3B2]'
+                : 'bg-[#2B2016] border-[#F1A543]/60 text-[#FFD08A]'
+            }`}
+          >
+            {wave62Feedback.text}
+          </div>
+        )}
+
+        {/* 1. Active Disease & Immunity Race + Care Breakdown */}
+        <div
+          data-testid="wave62-disease-race-section"
+          className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2.5 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 min-w-0">
+            <h4 className="rim-display text-xs font-bold uppercase tracking-wider text-[#9CE3B2] break-words">
+              Disease &amp; Immunity Race
+            </h4>
+            {clinic.hasActiveDisease && (
+              <button
+                type="button"
+                data-testid="wave62-tend-disease-btn"
+                disabled={!clinic.canTendDisease}
+                title={clinic.tendDisabledReason ?? 'Tend active illness (1 Medicine)'}
+                onClick={handleWave62TendDisease}
+                className="min-h-[44px] w-full sm:w-auto px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1.5 shrink-0 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+              >
+                <HeartPulse className="w-3.5 h-3.5 shrink-0" />
+                <span>Tend Illness (1 Medicine)</span>
+              </button>
+            )}
+          </div>
+
+          {clinic.activeDiseases.length === 0 ? (
+            <p className="text-xs text-[#9CE3B2] break-words">
+              No active diseases detected. Hospital rest, Vitals Monitor links, and clean floors
+              prepare {wave62MedMoodVm.colonistName} for future outbreaks.
+            </p>
+          ) : (
+            <div className="space-y-2.5">
+              {clinic.activeDiseases.map((dis) => (
+                <div
+                  key={dis.diseaseId}
+                  data-testid={`wave62-disease-card-${dis.diseaseId}`}
+                  className="rounded-lg bg-[#182327]/95 border border-[#E56358]/45 p-2.5 space-y-2 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-bold text-[#F1EDE2] break-words">
+                        {dis.diseaseLabel}
+                      </span>
+                      <span
+                        data-testid={`wave62-disease-lethal-${dis.diseaseId}`}
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                          dis.lethal
+                            ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                            : 'bg-[#2B2016] border-[#F1A543]/65 text-[#FFD08A]'
+                        }`}
+                      >
+                        {dis.lethalBadge}
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-bold text-[#98DBEC] shrink-0">
+                      {dis.statusLabel}
+                    </span>
+                  </div>
+
+                  {/* Severity % vs Immunity % Dual Race Bars */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+                    <div className="min-w-0">
+                      <div className="flex justify-between text-[11px] mb-1">
+                        <span className="text-[#F08076] font-semibold">Severity</span>
+                        <span className="rf-nums font-bold text-[#F1EDE2]">{dis.severityPct}%</span>
+                      </div>
+                      <div className="w-full h-2 bg-[#26363B] rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#E56358]"
+                          style={{ width: `${dis.severityPct}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex justify-between text-[11px] mb-1">
+                        <span className="text-[#71BD88] font-semibold">Immunity</span>
+                        <span className="rf-nums font-bold text-[#F1EDE2]">{dis.immunityPct}%</span>
+                      </div>
+                      <div className="w-full h-2 bg-[#26363B] rounded-full overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#71BD88]"
+                          style={{ width: `${dis.immunityPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px] text-[#AEC0C1] min-w-0">
+                    <span className="font-semibold text-[#CBD8D9] break-words">
+                      Tend Status: {dis.tendStatusLabel}
+                    </span>
+                    <span className="rf-nums shrink-0">
+                      Gap {dis.gapPct >= 0 ? `+${dis.gapPct}%` : `${dis.gapPct}%`} · Day{' '}
+                      {dis.contractedDay}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Hospital / Vitals / Cleanliness Bonus Breakdown */}
+          <div
+            data-testid="wave62-care-breakdown"
+            className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10 min-w-0"
+          >
+            {clinic.careBreakdown.bonusPills.map((pill) => (
+              <span
+                key={pill.id}
+                className={`px-2 py-0.5 rounded-md border text-[10px] font-bold rf-nums ${
+                  pill.active
+                    ? 'bg-[#172821] border-[#71BD88]/55 text-[#9CE3B2]'
+                    : 'bg-[#182327] border-white/10 text-[#8FA3A8]'
+                }`}
+              >
+                {pill.label} {pill.bonusText} {pill.active ? 'Active' : 'Inactive'}
+              </span>
+            ))}
+            <span className="px-2 py-0.5 rounded-md bg-[#182327] border border-white/10 text-[10px] font-semibold text-[#CBD8D9] rf-nums">
+              Age {clinic.careBreakdown.ageYears} ({clinic.careBreakdown.ageFactorPct}% rate)
+            </span>
+          </div>
+        </div>
+
+        {/* 2. Installed Bionic Organs + 6 Bionic Surgery Actions */}
+        <div
+          data-testid="wave62-bionic-surgery-section"
+          className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2.5 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 min-w-0">
+            <h4 className="rim-display text-xs font-bold uppercase tracking-wider text-[#65B5CE] flex items-center gap-1.5 min-w-0">
+              <Cpu className="w-3.5 h-3.5 shrink-0" />
+              <span className="break-words">Bionic Organs &amp; Surgical Suite</span>
+            </h4>
+            <span className="text-[11px] text-[#AEC0C1] rf-nums break-words">
+              Stock: {bionics.supplies.steel} Steel · {bionics.supplies.component} Comp ·{' '}
+              {bionics.supplies.medicine} Med · {bionics.supplies.silver} Silver
+            </span>
+          </div>
+
+          <div
+            data-testid="wave62-installed-bionics"
+            className="rounded-lg bg-[#182327]/90 border border-[#65B5CE]/30 px-2.5 py-2 space-y-1.5 min-w-0"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-[11px] min-w-0">
+              <span className="font-bold text-[#98DBEC]">Installed Bionic Organs</span>
+              <span className="text-[#CBD8D9] break-words">{bionics.bonusSummaryLabel}</span>
+            </div>
+            {bionics.installed.length === 0 ? (
+              <p className="text-[11px] text-[#8FA3A8] break-words">
+                {bionics.legacyServoArmInstalled
+                  ? 'Legacy Bionic Servo-Arm active. Select any of the 6 RimWorld bionic organ implants below.'
+                  : 'No bionic organs implanted yet.'}
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {bionics.installed.map((imp) => (
+                  <span
+                    key={imp.id}
+                    className="px-2 py-0.5 rounded-md bg-[#13262E] border border-[#65B5CE]/55 text-[11px] font-bold text-[#BAE6FD]"
+                  >
+                    {imp.label} ({imp.bodySlotLabel})
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 min-w-0">
+            {bionics.actions.map((act) => (
+              <div
+                key={act.implantId}
+                data-testid={`wave62-bionic-row-${act.implantId}`}
+                className="rounded-lg bg-[#182327]/90 border border-white/10 p-2.5 flex flex-col justify-between gap-2 min-w-0"
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                    <span className="text-xs font-bold text-[#F1EDE2] break-words">
+                      {act.label}
+                    </span>
+                    <span className="text-[11px] font-bold rf-nums text-[#9CE3B2] shrink-0">
+                      {act.installed ? 'Installed' : `${act.successChancePct}% Success`}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-[#98DBEC] break-words">
+                    {act.bodySlotLabel} · {act.bonusSummary}
+                  </div>
+                  <div className="text-[10px] text-[#AEC0C1] rf-nums break-words">
+                    Cost: {act.costLabel}
+                  </div>
+                  {act.disabledReason && !act.installed && (
+                    <div className="text-[10px] font-semibold text-[#FFD08A] break-words">
+                      {act.disabledReason}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid={`wave62-bionic-btn-${act.implantId}`}
+                  disabled={!act.canInstall}
+                  title={act.disabledReason ?? `Implant ${act.label} (${act.costLabel})`}
+                  onClick={() => handleWave62BionicSurgery(act.implantId)}
+                  className="min-h-[44px] w-full px-3 rounded-xl rim-btn-brass text-xs font-bold flex items-center justify-center gap-1.5 transition disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80 disabled:cursor-not-allowed"
+                >
+                  <Cpu className="w-3.5 h-3.5 shrink-0" />
+                  <span>{act.installed ? `${act.label} Installed` : `Implant ${act.label}`}</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* 3. Mental Health, Break Risk, Catharsis, 7-Kind Joy Variety & Active Inspiration */}
+        {renderWave62MentalJoyBlock('wave62-mental-joy-section')}
+
+        {/* 4. Masterwork & Legendary Crafted Works / Engravings */}
+        <div
+          data-testid="wave62-authored-works-section"
+          className="rounded-xl bg-[#11191C]/85 border border-white/10 p-3 space-y-2 min-w-0"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+            <h4 className="rim-display text-xs font-bold uppercase tracking-wider text-[#E8AD55] flex items-center gap-1.5 min-w-0">
+              <Award className="w-3.5 h-3.5 shrink-0" />
+              <span className="break-words">Masterwork &amp; Legendary Engravings</span>
+            </h4>
+            <span className="text-[11px] font-bold rf-nums text-[#CBD8D9] shrink-0">
+              {works.legendaryCount} Legendary · {works.masterworkCount} Masterwork
+            </span>
+          </div>
+
+          {works.items.length === 0 ? (
+            <p
+              data-testid="wave62-authored-works-empty"
+              className="text-xs text-[#AEC0C1] break-words"
+            >
+              {works.emptyNotice}
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {works.items.map((w) => (
+                <div
+                  key={w.id}
+                  data-testid={`wave62-authored-work-${w.quality}`}
+                  className="rounded-lg bg-[#182327]/95 border border-[#E8AD55]/45 p-2.5 space-y-1 min-w-0"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                          w.quality === 'legendary'
+                            ? 'bg-[#31240C] border-[#FDE047]/75 text-[#FDE047]'
+                            : 'bg-[#282014] border-[#E8AD55]/65 text-[#FFD08A]'
+                        }`}
+                      >
+                        {w.qualityLabel}
+                      </span>
+                      <span className="text-xs font-bold text-[#F1EDE2] break-words">
+                        {w.itemName} — &ldquo;{w.engravingTitle}&rdquo;
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-semibold rf-nums text-[#9CE3B2] shrink-0">
+                      {w.marketValueSilver} Silver · Day {w.day}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#CBD8D9] leading-snug break-words">
+                    {w.engravingDescription}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  };
 
   return (
     <div
@@ -3777,6 +5809,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                 </div>
               </div>
 
+              {/* Wave 62: RimWorld Clinic, Bionic Organs, Mental State & Inspirations */}
+              {renderWave62MedMoodCard()}
+
               {/* Wave 53 Quick Jump: Life-Story Memoirs & Town Festivals */}
               <div
                 data-testid="wave53-overview-memoir-jump"
@@ -4017,6 +6052,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                   <p className="text-[11px] text-[#AEC0C1]">{medkitReason}</p>
                 </div>
               )}
+
+              {/* Wave 62: RimWorld Clinic, Bionic Organs, Mental State & Inspirations */}
+              {renderWave62MedMoodCard()}
             </>
           )}
 
@@ -6266,6 +8304,9 @@ export const CharacterProfileModal: React.FC<CharacterProfileModalProps> = ({
                     </p>
                   </div>
                 </div>
+
+                {/* Wave 62: Mental Health, Break Risk, Catharsis, 7-Kind Joy Variety & Inspirations */}
+                {renderWave62MentalJoyBlock('wave62-mind-mood-card')}
 
                 {/* 3. All 8 CK3 Personality Vector Bidirectional Bars (-100..+100) */}
                 <div

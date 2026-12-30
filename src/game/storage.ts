@@ -829,6 +829,192 @@ function compactRivalGeopoliticsForSave(raw: unknown, aggressivePrune: boolean):
   return trimRivalGeopoliticsPayloadObject(obj, aggressivePrune, null);
 }
 
+const WAVE62_MED_MOOD_NORMAL_MAX_BYTES = 890;
+const WAVE62_MED_MOOD_PRUNE_MAX_BYTES = 540;
+
+function trimRimworldMedQualPayloadObject(
+  srcPayload: Record<string, unknown>,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const limit = aggressivePrune ? WAVE62_MED_MOOD_PRUNE_MAX_BYTES : WAVE62_MED_MOOD_NORMAL_MAX_BYTES;
+  const p: Record<string, unknown> = { ...srcPayload };
+  if (Array.isArray(srcPayload.ev)) {
+    p.ev = (tailCap(srcPayload.ev, aggressivePrune ? 1 : 2) as unknown[]).map((row) =>
+      Array.isArray(row) ? [...row] : row
+    );
+  }
+  if (Array.isArray(srcPayload.ft)) {
+    p.ft = (tailCap(srcPayload.ft, aggressivePrune ? 1 : 3) as unknown[]).map((row) =>
+      Array.isArray(row) ? [...row] : row
+    );
+  }
+  if (Array.isArray(srcPayload.aw)) {
+    p.aw = (tailCap(srcPayload.aw, aggressivePrune ? 2 : 3) as unknown[]).map((row) =>
+      Array.isArray(row) ? [...row] : row
+    );
+  }
+  if (Array.isArray(srcPayload.ac)) {
+    p.ac = srcPayload.ac.slice(0, 8).map((row) => (Array.isArray(row) ? [...row] : row));
+  }
+  if (Array.isArray(srcPayload.bi)) {
+    p.bi = srcPayload.bi.slice(0, aggressivePrune ? 8 : 12).map((row) =>
+      Array.isArray(row) ? [...row] : row
+    );
+  }
+
+  let bytes = getByteLength(JSON.stringify(p));
+  while (bytes > limit && Array.isArray(p.ev) && p.ev.length > 0) {
+    p.ev.shift();
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  if (bytes > limit && Array.isArray(p.aw)) {
+    for (const row of p.aw) {
+      if (Array.isArray(row)) {
+        if (typeof row[7] === 'string' && row[7].length > 0) row[7] = '';
+        if (typeof row[8] === 'string' && row[8].length > 10) row[8] = row[8].slice(0, 10).trim();
+        if (typeof row[5] === 'string' && row[5].length > 10) row[5] = row[5].slice(0, 10).trim();
+      }
+    }
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  while (bytes > limit && Array.isArray(p.ft) && p.ft.length > 1) {
+    p.ft.shift();
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  while (bytes > limit && Array.isArray(p.aw) && p.aw.length > 1) {
+    p.aw.shift();
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  if (bytes > limit && Array.isArray(p.ft) && p.ft.length > 0) {
+    p.ft = [];
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  if (bytes > limit && Array.isArray(p.aw) && p.aw.length > 0) {
+    p.aw = [];
+  }
+  return p;
+}
+
+function compactRimworldMedQualForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+    const inner = trimRimworldMedQualPayloadObject(obj.p as Record<string, unknown>, aggressivePrune);
+    if (typeof obj.d === 'number' && Number.isFinite(obj.d) && inner.ld === undefined) {
+      inner.ld = Math.max(0, Math.floor(obj.d));
+    }
+    return inner;
+  }
+  return trimRimworldMedQualPayloadObject(obj, aggressivePrune);
+}
+
+function trimRimworldMoodMentalPayloadObject(
+  srcPayload: Record<string, unknown>,
+  aggressivePrune: boolean
+): Record<string, unknown> {
+  const limit = aggressivePrune ? 520 : WAVE62_MED_MOOD_NORMAL_MAX_BYTES;
+  const p: Record<string, unknown> = { ...srcPayload };
+  const isNotable = (row: unknown): boolean =>
+    Array.isArray(row) && (row[6] !== 0 || row[7] !== 0 || row[8] !== 0);
+
+  if (Array.isArray(srcPayload.ch)) {
+    p.ch = (tailCap(srcPayload.ch, aggressivePrune ? 1 : 2) as unknown[]).map((row) =>
+      Array.isArray(row) ? [...row] : row
+    );
+  }
+  if (Array.isArray(srcPayload.rm)) {
+    p.rm = srcPayload.rm.slice(0, aggressivePrune ? 4 : 5).map((row) =>
+      Array.isArray(row) ? [...row] : row
+    );
+  }
+  if (Array.isArray(srcPayload.co)) {
+    const notable = srcPayload.co.filter(isNotable);
+    const calm = srcPayload.co.filter((r) => !isNotable(r));
+    const maxCols = aggressivePrune ? 5 : 8;
+    p.co = [...notable, ...calm]
+      .slice(0, Math.max(notable.length, maxCols))
+      .map((row) => (Array.isArray(row) ? [...row] : row));
+  }
+
+  let bytes = getByteLength(JSON.stringify(p));
+  while (bytes > limit && Array.isArray(p.ch) && p.ch.length > 0) {
+    p.ch.shift();
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  if (bytes > limit && Array.isArray(p.rm)) {
+    for (const row of p.rm) {
+      if (Array.isArray(row) && typeof row[1] === 'string' && row[1].length > 10) {
+        row[1] = row[1].slice(0, 10).trim();
+      }
+    }
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  if (bytes > limit && Array.isArray(p.co)) {
+    for (const row of p.co) {
+      if (Array.isArray(row) && typeof row[1] === 'string' && row[1].length > 10) {
+        row[1] = row[1].slice(0, 10).trim();
+      }
+    }
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  while (bytes > limit && Array.isArray(p.rm) && p.rm.length > 2) {
+    p.rm.pop();
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  while (bytes > limit && Array.isArray(p.co) && p.co.length > 2) {
+    let dropIdx = -1;
+    for (let i = p.co.length - 1; i >= 0; i--) {
+      if (!isNotable(p.co[i])) {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) break;
+    p.co.splice(dropIdx, 1);
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  while (bytes > limit && Array.isArray(p.rm) && p.rm.length > 1) {
+    p.rm.pop();
+    bytes = getByteLength(JSON.stringify(p));
+  }
+  return p;
+}
+
+function compactRimworldMoodMentalForSave(raw: unknown, aggressivePrune: boolean): unknown {
+  if (!raw) return undefined;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) obj = parsed;
+    } catch {
+      return undefined;
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return undefined;
+  if ('p' in obj && obj.p && typeof obj.p === 'object' && !Array.isArray(obj.p)) {
+    const inner = trimRimworldMoodMentalPayloadObject(obj.p as Record<string, unknown>, aggressivePrune);
+    if (typeof obj.d === 'number' && Number.isFinite(obj.d) && inner.ld === undefined) {
+      inner.ld = Math.max(0, Math.floor(obj.d));
+    }
+    return inner;
+  }
+  return trimRimworldMoodMentalPayloadObject(obj, aggressivePrune);
+}
+
 function compactRuntimeBridgeMetadata(
   state: GameState,
   aggressivePrune: boolean
@@ -841,16 +1027,16 @@ function compactRuntimeBridgeMetadata(
     const bp = ss.berryProvenance as Record<string, unknown> | undefined;
     out.signatureStories16 = {
       ...ss,
-      weatherHistory: tailCap(ss.weatherHistory, aggressivePrune ? 16 : 24),
-      rejectedTravelers: tailCap(ss.rejectedTravelers, aggressivePrune ? 12 : 20),
+      weatherHistory: tailCap(ss.weatherHistory, aggressivePrune ? 8 : 24),
+      rejectedTravelers: tailCap(ss.rejectedTravelers, aggressivePrune ? 6 : 20),
       ...(bp && typeof bp === 'object' && !Array.isArray(bp)
         ? {
             berryProvenance: {
               ...bp,
-              seenBushTiles: tailCap(bp.seenBushTiles, 12),
-              lots: tailCap(bp.lots, 12),
-              cookedBatches: tailCap(bp.cookedBatches, 12),
-              namedRecipes: tailCap(bp.namedRecipes, 12),
+              seenBushTiles: tailCap(bp.seenBushTiles, aggressivePrune ? 6 : 12),
+              lots: tailCap(bp.lots, aggressivePrune ? 6 : 12),
+              cookedBatches: tailCap(bp.cookedBatches, aggressivePrune ? 6 : 12),
+              namedRecipes: tailCap(bp.namedRecipes, aggressivePrune ? 6 : 12),
             },
           }
         : {}),
@@ -865,27 +1051,27 @@ function compactRuntimeBridgeMetadata(
           const a = arc as Record<string, unknown>;
           return {
             ...a,
-            chronicle: tailCap(a.chronicle, aggressivePrune ? 6 : 12),
-            adaptations: tailCap(a.adaptations, 8),
+            chronicle: tailCap(a.chronicle, aggressivePrune ? 4 : 12),
+            adaptations: tailCap(a.adaptations, aggressivePrune ? 4 : 8),
           };
         })
       : eb.sariArcs;
     out.everydayBonds16 = {
       ...eb,
-      gatherings: tailCap(eb.gatherings, 12),
+      gatherings: tailCap(eb.gatherings, aggressivePrune ? 4 : 12),
       openingArcs: tailCap(eb.openingArcs, 4),
       sariArcs,
-      bedContentions: tailCap(eb.bedContentions, 12),
-      portionMisunderstandings: tailCap(eb.portionMisunderstandings, 12),
-      diningRecords: tailCap(eb.diningRecords, 16),
-      lifeWeb: tailCap(eb.lifeWeb, aggressivePrune ? 12 : 24),
-      onboardings: tailCap(eb.onboardings, 12),
-      householdFavors: tailCap(eb.householdFavors, 16),
-      leanSeasonHistory: tailCap(eb.leanSeasonHistory, 12),
-      behavioralReports: tailCap(eb.behavioralReports, 12),
-      breakthroughs: tailCap(eb.breakthroughs, 12),
-      culturalTensions: tailCap(eb.culturalTensions, 12),
-      spaceAssessments: tailCap(eb.spaceAssessments, 12),
+      bedContentions: tailCap(eb.bedContentions, aggressivePrune ? 4 : 12),
+      portionMisunderstandings: tailCap(eb.portionMisunderstandings, aggressivePrune ? 4 : 12),
+      diningRecords: tailCap(eb.diningRecords, aggressivePrune ? 6 : 16),
+      lifeWeb: tailCap(eb.lifeWeb, aggressivePrune ? 6 : 24),
+      onboardings: tailCap(eb.onboardings, aggressivePrune ? 6 : 12),
+      householdFavors: tailCap(eb.householdFavors, aggressivePrune ? 6 : 16),
+      leanSeasonHistory: tailCap(eb.leanSeasonHistory, aggressivePrune ? 4 : 12),
+      behavioralReports: tailCap(eb.behavioralReports, aggressivePrune ? 4 : 12),
+      breakthroughs: tailCap(eb.breakthroughs, aggressivePrune ? 6 : 12),
+      culturalTensions: tailCap(eb.culturalTensions, aggressivePrune ? 4 : 12),
+      spaceAssessments: tailCap(eb.spaceAssessments, aggressivePrune ? 4 : 12),
     };
   }
 
@@ -893,22 +1079,22 @@ function compactRuntimeBridgeMetadata(
   if (cp && typeof cp === 'object' && !Array.isArray(cp)) {
     out.civicPolitics16 = {
       ...cp,
-      commitments: tailCap(cp.commitments, 16),
-      griefRecords: tailCap(cp.griefRecords, 12),
-      votes: tailCap(cp.votes, 12),
-      voluntaryAids: tailCap(cp.voluntaryAids, 12),
-      betrayals: tailCap(cp.betrayals, 12),
-      tributeMemories: tailCap(cp.tributeMemories, 12),
-      hvacPromises: tailCap(cp.hvacPromises, 12),
-      patronageDebts: tailCap(cp.patronageDebts, 16),
-      enterpriseLedger: tailCap(cp.enterpriseLedger, aggressivePrune ? 10 : 16),
-      apprenticeships: tailCap(cp.apprenticeships, 12),
-      lifeStageTransitions: tailCap(cp.lifeStageTransitions, 16),
+      commitments: tailCap(cp.commitments, aggressivePrune ? 8 : 16),
+      griefRecords: tailCap(cp.griefRecords, aggressivePrune ? 6 : 12),
+      votes: tailCap(cp.votes, aggressivePrune ? 6 : 12),
+      voluntaryAids: tailCap(cp.voluntaryAids, aggressivePrune ? 6 : 12),
+      betrayals: tailCap(cp.betrayals, aggressivePrune ? 6 : 12),
+      tributeMemories: tailCap(cp.tributeMemories, aggressivePrune ? 6 : 12),
+      hvacPromises: tailCap(cp.hvacPromises, aggressivePrune ? 6 : 12),
+      patronageDebts: tailCap(cp.patronageDebts, aggressivePrune ? 6 : 16),
+      enterpriseLedger: tailCap(cp.enterpriseLedger, aggressivePrune ? 5 : 16),
+      apprenticeships: tailCap(cp.apprenticeships, aggressivePrune ? 6 : 12),
+      lifeStageTransitions: tailCap(cp.lifeStageTransitions, aggressivePrune ? 6 : 16),
       ...(Array.isArray(cp.festivalHistory)
-        ? { festivalHistory: tailCap(cp.festivalHistory, aggressivePrune ? 4 : 8) }
+        ? { festivalHistory: tailCap(cp.festivalHistory, aggressivePrune ? 3 : 8) }
         : {}),
       ...(Array.isArray(cp.hearingHistory)
-        ? { hearingHistory: tailCap(cp.hearingHistory, aggressivePrune ? 4 : 6) }
+        ? { hearingHistory: tailCap(cp.hearingHistory, aggressivePrune ? 3 : 6) }
         : {}),
     };
   }
@@ -917,10 +1103,10 @@ function compactRuntimeBridgeMetadata(
   if (cs && typeof cs === 'object' && !Array.isArray(cs)) {
     out.civicSystems14 = {
       ...cs,
-      schoolSessions: tailCap(cs.schoolSessions, 12),
-      utilityNodes: tailCap(cs.utilityNodes, aggressivePrune ? 16 : 24),
-      utilityConduits: tailCap(cs.utilityConduits, aggressivePrune ? 16 : 24),
-      discoveries: tailCap(cs.discoveries, 24),
+      schoolSessions: tailCap(cs.schoolSessions, aggressivePrune ? 6 : 12),
+      utilityNodes: tailCap(cs.utilityNodes, aggressivePrune ? 8 : 24),
+      utilityConduits: tailCap(cs.utilityConduits, aggressivePrune ? 8 : 24),
+      discoveries: tailCap(cs.discoveries, aggressivePrune ? 10 : 24),
     };
   }
 
@@ -950,12 +1136,12 @@ function compactRuntimeBridgeMetadata(
   const geo = raw.geopoliticsLegacy17 as Record<string, unknown> | undefined;
   if (geo && typeof geo === 'object' && !Array.isArray(geo)) {
     const cities = Array.isArray(geo.autonomousCities)
-      ? geo.autonomousCities.slice(-8).map((city) => {
+      ? geo.autonomousCities.slice(-(aggressivePrune ? 5 : 8)).map((city) => {
           if (!city || typeof city !== 'object' || Array.isArray(city)) return city;
           const c = city as Record<string, unknown>;
           return {
             ...c,
-            leadershipHistory: tailCap(c.leadershipHistory, aggressivePrune ? 4 : 6),
+            leadershipHistory: tailCap(c.leadershipHistory, aggressivePrune ? 2 : 6),
           };
         })
       : geo.autonomousCities;
@@ -972,13 +1158,13 @@ function compactRuntimeBridgeMetadata(
       guests = [...staying, ...departed];
     }
     const histfigs = Array.isArray(geo.histfigs)
-      ? geo.histfigs.slice(-8).map((fig) => {
+      ? geo.histfigs.slice(-(aggressivePrune ? 4 : 8)).map((fig) => {
           if (!fig || typeof fig !== 'object' || Array.isArray(fig)) return fig;
           const f = fig as Record<string, unknown>;
           return {
             ...f,
-            ...(Array.isArray(f.actionLog) ? { actionLog: tailCap(f.actionLog, aggressivePrune ? 2 : 4) } : {}),
-            ...(Array.isArray(f.deeds) ? { deeds: tailCap(f.deeds, aggressivePrune ? 2 : 6) } : {}),
+            ...(Array.isArray(f.actionLog) ? { actionLog: tailCap(f.actionLog, aggressivePrune ? 1 : 4) } : {}),
+            ...(Array.isArray(f.deeds) ? { deeds: tailCap(f.deeds, aggressivePrune ? 1 : 6) } : {}),
           };
         })
       : geo.histfigs;
@@ -989,18 +1175,18 @@ function compactRuntimeBridgeMetadata(
       for (const [fk, fv] of Object.entries(rawFavorLedger)) {
         nextLedger[fk] =
           fv && typeof fv === 'object' && !Array.isArray(fv)
-            ? { ...fv, recentEvents: tailCap(fv.recentEvents, aggressivePrune ? 3 : 5) }
+            ? { ...fv, recentEvents: tailCap(fv.recentEvents, aggressivePrune ? 2 : 5) }
             : fv;
       }
       favorLedger = nextLedger;
     }
     out.geopoliticsLegacy17 = {
       ...geo,
-      historicalArcs: tailCap(geo.historicalArcs, aggressivePrune ? 6 : 12),
-      followUpEvents: tailCap(geo.followUpEvents, aggressivePrune ? 6 : 12),
-      regionalTradeHistory: tailCap(geo.regionalTradeHistory, aggressivePrune ? 8 : 16),
-      eyewitnessIntel: tailCap(geo.eyewitnessIntel, aggressivePrune ? 6 : 12),
-      compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, aggressivePrune ? 6 : 12),
+      historicalArcs: tailCap(geo.historicalArcs, aggressivePrune ? 3 : 12),
+      followUpEvents: tailCap(geo.followUpEvents, aggressivePrune ? 3 : 12),
+      regionalTradeHistory: tailCap(geo.regionalTradeHistory, aggressivePrune ? 4 : 16),
+      eyewitnessIntel: tailCap(geo.eyewitnessIntel, aggressivePrune ? 3 : 12),
+      compoundOutcomeTraces: tailCap(geo.compoundOutcomeTraces, aggressivePrune ? 3 : 12),
       ...(Array.isArray(geo.frontlineEvents) ? { frontlineEvents: tailCap(geo.frontlineEvents, aggressivePrune ? 2 : 6) } : {}),
       autonomousCities: cities,
       lodgingGuests: guests,
@@ -1345,8 +1531,20 @@ function compactRuntimeBridgeMetadata(
         compactedLe.rivalGeopolitics = compactRg;
       }
     }
+    if (le.rimworldMedQual !== undefined) {
+      const compactMq = compactRimworldMedQualForSave(le.rimworldMedQual, aggressivePrune);
+      if (compactMq !== undefined) {
+        compactedLe.rimworldMedQual = compactMq;
+      }
+    }
+    if (le.rimworldMoodMental !== undefined) {
+      const compactMm = compactRimworldMoodMentalForSave(le.rimworldMoodMental, aggressivePrune);
+      if (compactMm !== undefined) {
+        compactedLe.rimworldMoodMental = compactMm;
+      }
+    }
 
-    // Wave 56 Track 3: Enforce strict < 9.6 KB (< 10 KB) livingExpansion save budget across all 20+ subsystems
+    // Wave 56 Track 3 + Wave 62 Track 1: Enforce strict < 9.6 KB (< 10 KB) livingExpansion save budget across all 22+ subsystems
     let leBytes = getByteLength(JSON.stringify(compactedLe));
     if (aggressivePrune || leBytes > 7600) {
       const livingColonyIds = new Set<string>();
@@ -1460,10 +1658,16 @@ function compactRuntimeBridgeMetadata(
       if (compactedLe.rivalGeopolitics !== undefined) {
         compactedLe.rivalGeopolitics = compactRivalGeopoliticsForSave(compactedLe.rivalGeopolitics, true);
       }
+      if (compactedLe.rimworldMedQual !== undefined) {
+        compactedLe.rimworldMedQual = compactRimworldMedQualForSave(compactedLe.rimworldMedQual, true);
+      }
+      if (compactedLe.rimworldMoodMental !== undefined) {
+        compactedLe.rimworldMoodMental = compactRimworldMoodMentalForSave(compactedLe.rimworldMoodMental, true);
+      }
 
       leBytes = getByteLength(JSON.stringify(compactedLe));
-      // Stage 2 history-only trim if STILL > 9200 B
-      if (leBytes > 9200) {
+      // Stage 2 history-only trim if STILL > 8750 B
+      if (leBytes > 8750) {
         if (compactedLe.ideoligion && typeof compactedLe.ideoligion === 'object' && !Array.isArray(compactedLe.ideoligion)) {
           const idObj = compactedLe.ideoligion as Record<string, unknown>;
           const creed = idObj.colonyCreed;
@@ -1567,11 +1771,34 @@ function compactRuntimeBridgeMetadata(
             compactedLe.townMemoirs = { ...tm, p: nextTp };
           }
         }
+        if (compactedLe.rimworldMedQual && typeof compactedLe.rimworldMedQual === 'object' && !Array.isArray(compactedLe.rimworldMedQual)) {
+          const mq = compactedLe.rimworldMedQual as Record<string, unknown>;
+          compactedLe.rimworldMedQual = {
+            ...mq,
+            ...(Array.isArray(mq.ev) ? { ev: tailCap(mq.ev, 1) } : {}),
+            ...(Array.isArray(mq.ft) ? { ft: tailCap(mq.ft, 1) } : {}),
+            ...(Array.isArray(mq.aw) ? { aw: tailCap(mq.aw, 2) } : {}),
+          };
+        }
+        if (compactedLe.rimworldMoodMental && typeof compactedLe.rimworldMoodMental === 'object' && !Array.isArray(compactedLe.rimworldMoodMental)) {
+          const mm = compactedLe.rimworldMoodMental as Record<string, unknown>;
+          const isNotable = (row: unknown): boolean =>
+            Array.isArray(row) && (row[6] !== 0 || row[7] !== 0 || row[8] !== 0);
+          const coArr = Array.isArray(mm.co) ? mm.co : [];
+          const notable = coArr.filter(isNotable);
+          const calm = coArr.filter((r) => !isNotable(r));
+          compactedLe.rimworldMoodMental = {
+            ...mm,
+            ...(Array.isArray(mm.ch) ? { ch: tailCap(mm.ch, 1) } : {}),
+            ...(Array.isArray(mm.rm) ? { rm: mm.rm.slice(0, 3) } : {}),
+            co: [...notable, ...calm].slice(0, Math.max(notable.length, 4)),
+          };
+        }
         leBytes = getByteLength(JSON.stringify(compactedLe));
       }
 
-      // Final Stage 2B chronicle/history-only safety guard if still > 9500 B
-      if (leBytes > 9500) {
+      // Final Stage 2B chronicle/history-only safety guard if still > 8950 B
+      if (leBytes > 8950) {
         const trimHistorySteps: Array<() => void> = [
           () => {
             const sObj = compactedLe.structuresTemp as Record<string, unknown> | undefined;
@@ -1626,8 +1853,42 @@ function compactRuntimeBridgeMetadata(
             if (gwObj && Array.isArray(gwObj.ch)) compactedLe.grandWorld = { ...gwObj, ch: [] };
           },
           () => {
+            const mqObj = compactedLe.rimworldMedQual as Record<string, unknown> | undefined;
+            if (mqObj && typeof mqObj === 'object') {
+              compactedLe.rimworldMedQual = {
+                ...mqObj,
+                ev: [],
+                ...(Array.isArray(mqObj.ft) ? { ft: tailCap(mqObj.ft, 1) } : {}),
+                ...(Array.isArray(mqObj.aw) ? { aw: tailCap(mqObj.aw, 1) } : {}),
+              };
+            }
+          },
+          () => {
+            const mmObj = compactedLe.rimworldMoodMental as Record<string, unknown> | undefined;
+            if (mmObj && typeof mmObj === 'object') {
+              const isNotable = (row: unknown): boolean =>
+                Array.isArray(row) && (row[6] !== 0 || row[7] !== 0 || row[8] !== 0);
+              const coArr = Array.isArray(mmObj.co) ? mmObj.co : [];
+              const notable = coArr.filter(isNotable);
+              const calm = coArr.filter((r) => !isNotable(r));
+              compactedLe.rimworldMoodMental = {
+                ...mmObj,
+                ch: [],
+                ...(Array.isArray(mmObj.rm) ? { rm: mmObj.rm.slice(0, 2) } : {}),
+                co: [...notable, ...calm].slice(0, Math.max(notable.length, 3)),
+              };
+            }
+          },
+          () => {
             const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
-            if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [], fc: [], pm: [] };
+            if (cObj) {
+              compactedLe.commsOrbital = {
+                ...cObj,
+                tr: [],
+                ...(Array.isArray(cObj.fc) ? { fc: tailCap(cObj.fc, 2) } : {}),
+                ...(Array.isArray(cObj.pm) ? { pm: tailCap(cObj.pm, 2) } : {}),
+              };
+            }
           },
           () => {
             const aObj = compactedLe.anomalyOdyssey as Record<string, unknown> | undefined;
@@ -1639,7 +1900,13 @@ function compactRuntimeBridgeMetadata(
           },
           () => {
             const fObj = compactedLe.federation as Record<string, unknown> | undefined;
-            if (fObj) compactedLe.federation = { ...fObj, rc: [], vt: [] };
+            if (fObj) {
+              compactedLe.federation = {
+                ...fObj,
+                rc: [],
+                ...(Array.isArray(fObj.vt) ? { vt: tailCap(fObj.vt, 2) } : {}),
+              };
+            }
           },
           () => {
             const ncObj = compactedLe.norlandCourt as Record<string, unknown> | undefined;
@@ -1649,15 +1916,28 @@ function compactRuntimeBridgeMetadata(
               if (Array.isArray(nextNc.m) && typeof nextNc.d === 'number') {
                 nextNc.m = (nextNc.m as Array<{ e?: number }>).filter((md) => (md?.e ?? 0) >= (nextNc.d as number));
               }
+              if (Array.isArray(nextNc.b) && nextNc.b.length > 2) {
+                nextNc.b = nextNc.b.slice(-2);
+              }
               compactedLe.norlandCourt = nextNc;
             }
           },
           () => {
-            const di = compactedLe.dynastyInnov as Record<string, unknown> | undefined;
+            const di = compactedLe.dynastyInnov as {
+              m?: unknown[];
+              c?: Array<{ st?: number; ap?: string }>;
+              i?: unknown[];
+              tg?: number;
+              tb?: number;
+            } | undefined;
             if (di) {
+              const canClear =
+                (Array.isArray(di.c) && di.c.length >= 2) ||
+                (typeof di.tg === 'number' && di.tg >= 2) ||
+                (typeof di.tb === 'number' && di.tb >= 2);
               compactedLe.dynastyInnov = {
                 ...di,
-                m: [],
+                ...(Array.isArray(di.m) ? { m: canClear ? [] : tailCap(di.m, 1) } : {}),
                 ...(Array.isArray(di.i) ? { i: tailCap(di.i, 1) } : {}),
               };
             }
@@ -1681,16 +1961,93 @@ function compactRuntimeBridgeMetadata(
             }
           },
           () => {
+            const aaObj = compactedLe.alienAscension as { p?: Record<string, unknown> } | undefined;
+            if (aaObj?.p && Array.isArray(aaObj.p.ch)) {
+              compactedLe.alienAscension = { ...aaObj, p: { ...aaObj.p, ch: [], pr: [] } };
+            }
+          },
+          () => {
             const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
             if (tmObj?.p && Array.isArray(tmObj.p.lm) && tmObj.p.lm.length > 2) {
               compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, lm: tmObj.p.lm.slice(0, 2) } };
             }
           },
+          () => {
+            const deObj = compactedLe.domesticEconomy as Record<string, unknown> | undefined;
+            const wallets = deObj?.wallets as Record<string, number> | undefined;
+            if (deObj && wallets && typeof wallets === 'object') {
+              const entries = Object.entries(wallets).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+              if (entries.length > 4) {
+                const topWallets: Record<string, number> = {};
+                for (const [k, v] of entries.slice(0, 4)) topWallets[k] = v;
+                compactedLe.domesticEconomy = { ...deObj, wallets: topWallets };
+              }
+            }
+          },
+          () => {
+            const tmObj = compactedLe.townMemoirs as { p?: Record<string, unknown> } | undefined;
+            if (tmObj?.p && Array.isArray(tmObj.p.lm) && tmObj.p.lm.length > 1) {
+              compactedLe.townMemoirs = { ...tmObj, p: { ...tmObj.p, lm: tmObj.p.lm.slice(0, 1) } };
+            }
+          },
+          () => {
+            if (compactedLe.professionsByColonist && typeof compactedLe.professionsByColonist === 'object' && !Array.isArray(compactedLe.professionsByColonist)) {
+              const prof = compactedLe.professionsByColonist as Record<string, unknown>;
+              if (hasLivingColony) {
+                const nextProf: Record<string, unknown> = {};
+                for (const [cid, val] of Object.entries(prof)) {
+                  if (livingColonyIds.has(cid)) nextProf[cid] = val;
+                }
+                compactedLe.professionsByColonist = nextProf;
+              }
+            }
+          },
+          () => {
+            const mqObj = compactedLe.rimworldMedQual as Record<string, unknown> | undefined;
+            if (mqObj && Array.isArray(mqObj.ft) && mqObj.ft.length > 0) {
+              compactedLe.rimworldMedQual = { ...mqObj, ft: [] };
+            }
+          },
+          () => {
+            const mmObj = compactedLe.rimworldMoodMental as Record<string, unknown> | undefined;
+            if (mmObj && typeof mmObj === 'object') {
+              const isNotable = (row: unknown): boolean =>
+                Array.isArray(row) && (row[6] !== 0 || row[7] !== 0 || row[8] !== 0);
+              const coArr = Array.isArray(mmObj.co) ? mmObj.co : [];
+              const notable = coArr.filter(isNotable);
+              const calm = coArr.filter((r) => !isNotable(r));
+              compactedLe.rimworldMoodMental = {
+                ...mmObj,
+                ch: [],
+                ...(Array.isArray(mmObj.rm) ? { rm: mmObj.rm.slice(0, 1) } : {}),
+                co: notable.length > 0 ? notable : calm.slice(0, 1),
+              };
+            }
+          },
+          () => {
+            const di = compactedLe.dynastyInnov as { m?: unknown[]; c?: Array<{ st?: number; ap?: string; ad?: number }> } | undefined;
+            if (di && Array.isArray(di.c) && di.c.length > 1 && (!Array.isArray(di.m) || di.m.length === 0)) {
+              const currentDay = Math.max(1, Math.floor(state.day ?? 1));
+              const preservedKids = di.c.filter(
+                (ch) => (ch?.st ?? 0) < 3 || !ch?.ap || (typeof ch?.ad === 'number' && currentDay - ch.ad < 3)
+              );
+              const nextKids = preservedKids.length > 0 ? preservedKids : di.c.slice(-1);
+              if (nextKids.length < di.c.length) {
+                compactedLe.dynastyInnov = { ...di, c: nextKids };
+              }
+            }
+          },
+          () => {
+            const cObj = compactedLe.commsOrbital as Record<string, unknown> | undefined;
+            if (cObj) compactedLe.commsOrbital = { ...cObj, tr: [], fc: [], pm: [] };
+            const fObj = compactedLe.federation as Record<string, unknown> | undefined;
+            if (fObj) compactedLe.federation = { ...fObj, rc: [], vt: [] };
+          },
         ];
         for (const step of trimHistorySteps) {
           step();
           leBytes = getByteLength(JSON.stringify(compactedLe));
-          if (leBytes <= 9200) break;
+          if (leBytes <= 8750) break;
         }
       }
     }
@@ -1714,6 +2071,16 @@ function compactRuntimeBridgeMetadata(
     if (compactedLe.alienAscension) out.wave46AlienAscension = undefined;
     if (compactedLe.storyteller) out.wave47Storyteller = undefined;
     if (compactedLe.offworld) out.wave50Offworld = undefined;
+    if (compactedLe.rimworldMedQual) {
+      out.wave61MedicalQuality = undefined;
+      out.wave62RimworldMedQual = undefined;
+      out.rimworldMedQual = undefined;
+    }
+    if (compactedLe.rimworldMoodMental) {
+      out.wave61MoodMental = undefined;
+      out.wave62RimworldMoodMental = undefined;
+      out.rimworldMoodMental = undefined;
+    }
   }
 
   return out;

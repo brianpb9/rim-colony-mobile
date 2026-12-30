@@ -321,6 +321,10 @@ import { runWave61RimworldMedQualTests } from './wave61RimworldMedQual.test';
 import { runWave61RimworldMoodMentalTests } from './wave61RimworldMoodMental.test';
 import { runWave61MultiUniverseCoreTests } from './wave61MultiUniverseCore.test';
 import { runWave61RendererMedQualFxTests } from './wave61RendererMedQualFx.test';
+import { runWave62LiveMedMoodBridgeTests } from './wave62LiveMedMoodBridge.test';
+import { runWave62UiMedMoodQualTests } from './wave62UiMedMoodQual.test';
+import { runWave62AutoLlmMedMoodTests } from './wave62AutoLlmMedMood.test';
+import { runWave62RimworldAgriTamingTests } from './wave62RimworldAgriTaming.test';
 import { runCampLifeTests, runCampMatrix, runCouncilTests } from './campLife.test';
 import { runRescueTestsLiving } from './rescue.test';
 import { runSocialLivingTests } from './socialLiving.test';
@@ -6230,6 +6234,10 @@ const SUITES: Array<{ name: string; fn: () => string | Promise<string> }> = [
   {name:'Suite 369 (Wave 61 RimWorld 3-Tier Mental Breaks + Catharsis, 7-Kind Joy Variety/Tolerance, 7-Tier Room Impressiveness & 6 High-Mood Inspirations Core — <2.5KB Save)',fn:async()=>{const r=await runWave61RimworldMoodMentalTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 370 (Wave 61 Galactic Star-Sectors, 5 Alien Civilizations, Orbital Megastructures & 4 Parallel Universes Multiverse Expansion Core — Zero Arbitrage & <3KB Save)',fn:async()=>{const r=await runWave61MultiUniverseCoreTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
   {name:'Suite 371 (Wave 61 2.5D Volumetric Med/Quality/Inspiration/Multiverse Rift FX & 390x844 Plans/Watch Speech Clearance in renderer.ts — 0 Math.random & Suite 203 Clean)',fn:async()=>{const r=await runWave61RendererMedQualFxTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 372 (Wave 62 Live RimWorld Disease/Immunity, Bionic Organs, 7-Tier Quality & Mood/Mental/Rooms/Joy/Inspirations Bridge + <9.6KB Diet — 30Hz===60Hz & <115KB Save)',fn:async()=>{const r=await runWave62LiveMedMoodBridgeTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 373 (Wave 62 Mobile Clinic/Disease/Bionics/Joy/Mental/Inspirations UI in CharacterProfileModal & Room Impressiveness/Quality Card in TileContextCard — SSR, >=44px & Zero Mutation)',fn:async()=>{const r=await runWave62UiMedMoodQualTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 374 (Wave 62 Autopilot Outbreak Tending, Inspired Masterwork Crafting, Bionic Surgery & Leader LLM Medical/Mood Directives in autoIndustry.ts & adviser.ts — <=1650 Brief & Crew Isolation)',fn:async()=>{const r=await runWave62AutoLlmMedMoodTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
+  {name:'Suite 375 (Wave 62 Deep RimWorld Soil Fertility, Crop Blight, Toxic Fallout/Volcanic Winter, 4-Tier Animal Training/Bonding & Pack-Animal World Caravans/Quests Core — <2.5KB Save)',fn:async()=>{const r=await runWave62RimworldAgriTamingTests();if(!r.passed)throw new Error(r.summary);currentSuiteAssertions+=r.assertions;return r.summary}},
 ];
 
 export async function runAllTests() {

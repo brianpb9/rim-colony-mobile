@@ -175,6 +175,27 @@ import {
   type StrategicSiegeState,
   type WallMaterialKind,
 } from '../game/systems/strategicSiegeAi';
+import {
+  CRAFT_CATEGORY_LABELS,
+  QUALITY_TIER_CATALOG,
+  computeQualityMarketValue,
+  deserializeMedicalQualityFromSave,
+  type CraftItemCategory,
+  type CraftQualityTier,
+  type CraftedMasterworkRecord,
+  type RimworldMedicalQualityState,
+} from '../game/systems/rimworldMedicalQuality';
+import {
+  ROOM_IMPRESSIVENESS_CATALOG,
+  calculateRoomImpressiveness,
+  deserializeMoodMentalFromSave,
+  sanitizePlainEnglishLabel,
+  type RimworldMoodMentalState,
+  type RoomImpressivenessTier,
+  type RoomRole,
+  type RoomStatFactor,
+  type TrackedColonyRoom,
+} from '../game/systems/rimworldMoodMental';
 import type { GameState, SeasonType, ShipModuleType, StructureType, Tile } from '../game/types';
 import { getRelicEffectModifiers } from '../game/world/livingWorld';
 import { BuildIcon } from './BuildIcon';
@@ -6766,6 +6787,894 @@ export function buildWave54TilePowerAndRoleClarity(
   return null;
 }
 
+// ============================================================================
+// Wave 62 Track 2: 1-Tap RimWorld 7-Tier Room Impressiveness & Masterwork Engraving
+// Pure zero-mutation view-model backed strictly by rimworldMoodMental &
+// rimworldMedicalQuality (zero runtime-bridge imports, sparse-legacy safe).
+// ============================================================================
+
+type Wave62TileAugmentedState = GameState & {
+  livingExpansion?: {
+    rimworldMedQual?: unknown;
+    rimworldMoodMental?: unknown;
+    structuresTemp?: StructuresTempState;
+    [key: string]: unknown;
+  };
+};
+
+export interface Wave62RoomImpressivenessVm {
+  roomId: string;
+  roomName: string;
+  role: RoomRole;
+  roleLabel: string;
+  roomCategoryLabel: string;
+  tier: RoomImpressivenessTier;
+  tierLabel: string;
+  tierIndex: number;
+  tierRankLabel: string;
+  score: number;
+  areaTiles: number;
+  wealthSilver: number;
+  beautyValue: number;
+  cleanlinessValue: number;
+  filthyTileCount: number;
+  subscores: {
+    spacePct: number;
+    wealthPct: number;
+    beautyPct: number;
+    cleanlinessPct: number;
+  };
+  bottleneckFactor: RoomStatFactor;
+  bottleneckLabel: string;
+  dampedByBottleneck: boolean;
+  filthBottleneckActive: boolean;
+  bottleneckAlert: string | null;
+  moodDelta: number;
+  workSpeedBonusPct: number;
+  joyGainBonusPct: number;
+  medicalTendBonusPct: number;
+  immunityGainBonusPct: number;
+  royalPrestigeBonus: number;
+  thoughtLabel: string;
+  activeBonusBadges: string[];
+  summary: string;
+}
+
+export interface Wave62TileEngravingVm {
+  quality: CraftQualityTier;
+  qualityLabel: string;
+  itemName: string;
+  categoryLabel: string;
+  title: string;
+  description: string;
+  crafterName: string;
+  commemoratedDay: number;
+  beautyMultiplierLabel: string;
+  marketValueSilver: number;
+}
+
+export interface Wave62TileRoomQualityViewModel {
+  tx: number;
+  ty: number;
+  hasContext: boolean;
+  headerTitle: string;
+  room: Wave62RoomImpressivenessVm | null;
+  engraving: Wave62TileEngravingVm | null;
+}
+
+function wave62TileSafeNum(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function wave62TilePlainEnglish(raw: unknown, fallback: string, maxLen = 160): string {
+  const base = String(raw ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b/g, (token) =>
+      token
+        .split('_')
+        .filter((part) => part.length > 0)
+        .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+        .join(' ')
+    )
+    .replace(/_/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const clean = sanitizePlainEnglishLabel(base, fallback, maxLen);
+  return clean || fallback;
+}
+
+function readWave62TileMedQualState(
+  state: GameState | null | undefined
+): RimworldMedicalQualityState | null {
+  const host = state as Wave62TileAugmentedState | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.rimworldMedQual;
+  if (!candidate) return null;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeMedicalQualityFromSave(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') return deserializeMedicalQualityFromSave(inner);
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const rec = inner as Record<string, unknown>;
+          if (Array.isArray(rec.artWorks)) return rec as unknown as RimworldMedicalQualityState;
+          return deserializeMedicalQualityFromSave(JSON.stringify(rec));
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.artWorks)) {
+      return obj as unknown as RimworldMedicalQualityState;
+    }
+    if (Array.isArray(obj.ac) || Array.isArray(obj.aw) || Array.isArray(obj.st)) {
+      try {
+        return deserializeMedicalQualityFromSave(JSON.stringify(obj));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function readWave62TileMoodMentalState(
+  state: GameState | null | undefined
+): RimworldMoodMentalState | null {
+  const host = state as Wave62TileAugmentedState | null | undefined;
+  const candidate: unknown = host?.livingExpansion?.rimworldMoodMental;
+  if (!candidate) return null;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return deserializeMoodMentalFromSave(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const obj = candidate as Record<string, unknown>;
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = obj.p;
+      try {
+        if (typeof inner === 'string') return deserializeMoodMentalFromSave(inner);
+        if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+          const rec = inner as Record<string, unknown>;
+          if (Array.isArray(rec.rooms)) return rec as unknown as RimworldMoodMentalState;
+          return deserializeMoodMentalFromSave(rec);
+        }
+      } catch {
+        return null;
+      }
+    }
+    if (Array.isArray(obj.rooms)) {
+      return obj as unknown as RimworldMoodMentalState;
+    }
+    if (Array.isArray(obj.co) || Array.isArray(obj.rm) || Array.isArray(obj.st)) {
+      try {
+        return deserializeMoodMentalFromSave(obj);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+const WAVE62_ROOM_BOUNDARY_TYPES: ReadonlySet<string> = new Set([
+  'wood_wall',
+  'stone_wall',
+  'bio_alloy_wall',
+  'door',
+  'autodoor',
+]);
+
+const WAVE62_WALL_ONLY_TYPES: ReadonlySet<string> = new Set([
+  'wood_wall',
+  'stone_wall',
+  'bio_alloy_wall',
+]);
+
+const WAVE62_WORKSHOP_STRUCTURE_TYPES: ReadonlySet<string> = new Set([
+  'forge',
+  'mill',
+  'loom',
+  'sewing_table',
+  'herb_bench',
+  'stonecutter',
+  'machining_table',
+  'butcher_table',
+  'nutrient_paste',
+  'brewery',
+  'hydroponics_basin',
+  'biofuel_refinery',
+  'fabrication_bench',
+  'electric_smelter',
+  'deep_drill',
+  'drug_lab',
+  'art_bench',
+  'research_bench',
+  'multi_analyzer',
+  'tool_cabinet',
+  'xeno_lab',
+  'xeno_forge',
+  'android_cradle',
+  'synth_kitchen',
+  'school_desk',
+  'armor_bench',
+  'weapons_bench',
+]);
+
+function isWave62RoomBoundaryTile(tile: Tile | undefined): boolean {
+  if (!tile) return true;
+  if (tile.natural === 'rock' || tile.natural === 'steel_ore') return true;
+  const stType = tile.structure?.type as string | undefined;
+  return Boolean(stType && WAVE62_ROOM_BOUNDARY_TYPES.has(stType));
+}
+
+function normalizeWave62QualityTier(raw: unknown): CraftQualityTier | null {
+  const s = String(raw ?? '').toLowerCase().trim();
+  if (
+    s === 'awful' ||
+    s === 'poor' ||
+    s === 'normal' ||
+    s === 'good' ||
+    s === 'excellent' ||
+    s === 'masterwork' ||
+    s === 'legendary'
+  ) {
+    return s;
+  }
+  return null;
+}
+
+function estimateWave62StructureValueAndBeauty(
+  stType: string,
+  quality: CraftQualityTier | null
+): { wealth: number; beauty: number } {
+  const qSpec = QUALITY_TIER_CATALOG[quality ?? 'normal'] ?? QUALITY_TIER_CATALOG.normal;
+  let baseWealth = 95;
+  let baseBeauty = 0.6;
+  if (stType === 'royal_bed' || stType === 'throne') {
+    baseWealth = 480;
+    baseBeauty = 4.2;
+  } else if (
+    stType === 'sculpture' ||
+    stType === 'grand_sculpture' ||
+    stType === 'large_sculpture' ||
+    stType === 'small_sculpture'
+  ) {
+    baseWealth = 360;
+    baseBeauty = 5.5;
+  } else if (stType === 'art_bench') {
+    baseWealth = 260;
+    baseBeauty = 2.6;
+  } else if (stType === 'med_bed' || stType === 'hospital_bed' || stType === 'vitals_monitor') {
+    baseWealth = 290;
+    baseBeauty = 1.6;
+  } else if (stType === 'double_bed' || stType === 'bed') {
+    baseWealth = 180;
+    baseBeauty = 1.4;
+  } else if (stType === 'tavern_bar' || stType === 'hearth_cafe' || stType === 'dream_dome') {
+    baseWealth = 320;
+    baseBeauty = 3.2;
+  } else if (
+    stType === 'game_hall' ||
+    stType === 'billiards_table' ||
+    stType === 'chess_table' ||
+    stType === 'horseshoe_pin'
+  ) {
+    baseWealth = 230;
+    baseBeauty = 2.2;
+  } else if (stType === 'table' || stType === 'dresser' || stType === 'end_table') {
+    baseWealth = 140;
+    baseBeauty = 1.4;
+  } else if (stType === 'weapon_rack' || stType === 'shelf') {
+    baseWealth = 170;
+    baseBeauty = 1.1;
+  } else if (WAVE62_WORKSHOP_STRUCTURE_TYPES.has(stType)) {
+    baseWealth = 240;
+    baseBeauty = 0.8;
+  } else if (stType === 'lamp' || stType === 'heater' || stType === 'cooler') {
+    baseWealth = 110;
+    baseBeauty = 0.7;
+  }
+
+  return {
+    wealth: Math.round(baseWealth * qSpec.marketValueMultiplier),
+    beauty: baseBeauty * (stType.includes('sculpture') ? qSpec.statMultipliers.sculptureBeauty : qSpec.marketValueMultiplier),
+  };
+}
+
+function resolveWave62TileCategoryForEngraving(stType: string): CraftItemCategory | null {
+  const lower = stType.toLowerCase();
+  if (lower.includes('sculpture') || lower === 'art_bench') return 'sculpture';
+  if (lower.includes('bed')) return 'bed';
+  if (lower === 'weapon_rack' || lower === 'weapons_bench' || lower === 'forge') return 'weapon';
+  if (lower === 'armor_bench') return 'armor';
+  if (lower === 'shelf' || lower === 'table' || lower === 'tavern_bar') return 'sculpture';
+  return null;
+}
+
+function resolveWave62TileEngraving(
+  state: GameState,
+  tile: Tile,
+  tx: number,
+  ty: number,
+  medQual: RimworldMedicalQualityState | null
+): Wave62TileEngravingVm | null {
+  const st = tile.structure;
+  const stType = st ? String(st.type ?? '') : '';
+  const host = state as Wave62TileAugmentedState;
+  const placements = Array.isArray(host?.livingExpansion?.structuresTemp?.placements)
+    ? host.livingExpansion!.structuresTemp!.placements
+    : [];
+  const placementAtTile = placements.find(
+    (p) => p && p.hp > 0 && Math.floor(p.x) === tx && Math.floor(p.y) === ty
+  );
+
+  // Skip plain perimeter walls (including Reinforced Steel Citadel Wall) unless an explicit engraving exists
+  const stRec = st as unknown as Record<string, unknown> | null;
+  const explicitEngraving =
+    stRec && stRec.engraving && typeof stRec.engraving === 'object'
+      ? (stRec.engraving as Record<string, unknown>)
+      : null;
+
+  if (!explicitEngraving && stType && WAVE62_WALL_ONLY_TYPES.has(stType)) {
+    return null;
+  }
+
+  const effectiveType = stType || String(placementAtTile?.id ?? '');
+  if (!effectiveType && !explicitEngraving) return null;
+
+  const structQuality =
+    normalizeWave62QualityTier(stRec?.quality) ??
+    normalizeWave62QualityTier(placementAtTile?.quality) ??
+    normalizeWave62QualityTier(explicitEngraving?.quality);
+
+  const isSculptureOrRack =
+    effectiveType.includes('sculpture') ||
+    effectiveType === 'art_bench' ||
+    effectiveType === 'weapon_rack';
+
+  // 1. Explicit engraving attached directly on tile.structure
+  if (explicitEngraving) {
+    const qTier = structQuality ?? 'masterwork';
+    const qSpec = QUALITY_TIER_CATALOG[qTier];
+    const cat = resolveWave62TileCategoryForEngraving(effectiveType) ?? 'sculpture';
+    const itemName = wave62TilePlainEnglish(
+      explicitEngraving.itemName ?? st?.qualityTitle ?? effectiveType,
+      CRAFT_CATEGORY_LABELS[cat],
+      36
+    );
+    const title = wave62TilePlainEnglish(explicitEngraving.title, `Engraving of ${itemName}`, 52);
+    const crafterName = wave62TilePlainEnglish(
+      explicitEngraving.crafterName ?? st?.history?.builtByName,
+      'Master Artisan',
+      28
+    );
+    const commDay = Math.max(
+      1,
+      Math.floor(wave62TileSafeNum(explicitEngraving.commemoratedDay ?? st?.history?.builtDay, state.day || 1))
+    );
+    const description = wave62TilePlainEnglish(
+      explicitEngraving.description,
+      `This ${qSpec.label} ${itemName} by ${crafterName} commemorates frontier triumph on Day ${commDay}.`,
+      180
+    );
+    const val = computeQualityMarketValue({ baseValue: 280, quality: qTier, itemCategory: cat });
+    return {
+      quality: qTier,
+      qualityLabel: qSpec.label,
+      itemName,
+      categoryLabel: CRAFT_CATEGORY_LABELS[cat],
+      title,
+      description,
+      crafterName,
+      commemoratedDay: commDay,
+      beautyMultiplierLabel: `${qSpec.statMultipliers.sculptureBeauty.toFixed(1)}× Beauty`,
+      marketValueSilver: val.marketValue,
+    };
+  }
+
+  // 2. Match against RimWorld Medical/Quality ArtWorks for Masterwork/Legendary sculptures, beds & weapon racks
+  const desiredCat = resolveWave62TileCategoryForEngraving(effectiveType);
+  const titleHint = String(st?.qualityTitle ?? '').trim().toLowerCase();
+  const hasHighQuality =
+    structQuality === 'masterwork' ||
+    structQuality === 'legendary' ||
+    structQuality === 'excellent';
+
+  if (medQual && Array.isArray(medQual.artWorks) && medQual.artWorks.length > 0) {
+    let matched: CraftedMasterworkRecord | null = null;
+    if (titleHint.length > 0) {
+      matched =
+        medQual.artWorks.find(
+          (w) =>
+            w.engraving?.title?.toLowerCase() === titleHint ||
+            w.itemName?.toLowerCase() === titleHint
+        ) ?? null;
+    }
+    if (!matched && desiredCat && (isSculptureOrRack || hasHighQuality)) {
+      const catCandidates = medQual.artWorks
+        .filter((w) => w.itemCategory === desiredCat)
+        .sort(
+          (a, b) =>
+            QUALITY_TIER_CATALOG[b.quality].index - QUALITY_TIER_CATALOG[a.quality].index ||
+            b.day - a.day
+        );
+      matched = catCandidates[0] ?? null;
+    }
+    if (!matched && isSculptureOrRack) {
+      const sorted = [...medQual.artWorks].sort(
+        (a, b) =>
+          QUALITY_TIER_CATALOG[b.quality].index - QUALITY_TIER_CATALOG[a.quality].index ||
+          b.day - a.day
+      );
+      matched = sorted[0] ?? null;
+    }
+
+    if (matched) {
+      const qSpec = QUALITY_TIER_CATALOG[matched.quality];
+      const itemName = wave62TilePlainEnglish(
+        matched.itemName,
+        CRAFT_CATEGORY_LABELS[matched.itemCategory] ?? 'Crafted Work',
+        36
+      );
+      const val = computeQualityMarketValue({
+        baseValue: 280,
+        quality: matched.quality,
+        itemCategory: matched.itemCategory,
+      });
+      return {
+        quality: matched.quality,
+        qualityLabel: qSpec.label,
+        itemName,
+        categoryLabel: CRAFT_CATEGORY_LABELS[matched.itemCategory] ?? 'Art',
+        title: wave62TilePlainEnglish(matched.engraving?.title, `Chronicle of ${itemName}`, 52),
+        description: wave62TilePlainEnglish(
+          matched.engraving?.description,
+          `This ${qSpec.label} ${itemName} honors colony resilience on Day ${matched.day}.`,
+          180
+        ),
+        crafterName: wave62TilePlainEnglish(matched.crafterName, 'Master Artisan', 28),
+        commemoratedDay: Math.max(1, Math.floor(matched.day)),
+        beautyMultiplierLabel: `${qSpec.statMultipliers.sculptureBeauty.toFixed(1)}× Beauty`,
+        marketValueSilver: val.marketValue,
+      };
+    }
+  }
+
+  // 3. Colony sculptures array when inspecting a sculpture or art_bench tile
+  if (
+    (effectiveType.includes('sculpture') || effectiveType === 'art_bench') &&
+    Array.isArray(state.sculptures) &&
+    state.sculptures.length > 0
+  ) {
+    const sorted = [...state.sculptures].sort((a, b) => {
+      const qa = QUALITY_TIER_CATALOG[normalizeWave62QualityTier(a.quality) ?? 'normal'].index;
+      const qb = QUALITY_TIER_CATALOG[normalizeWave62QualityTier(b.quality) ?? 'normal'].index;
+      return qb - qa || (b.createdDay ?? 0) - (a.createdDay ?? 0);
+    });
+    const top = sorted[0];
+    const qTier = normalizeWave62QualityTier(top.quality) ?? 'normal';
+    if (qTier === 'excellent' || qTier === 'masterwork' || qTier === 'legendary') {
+      const qSpec = QUALITY_TIER_CATALOG[qTier];
+      const artist = wave62TilePlainEnglish(top.artist, 'Colony Sculptor', 28);
+      const title = wave62TilePlainEnglish(top.title, 'Frontier Sculpture', 52);
+      const createdDay = Math.max(1, Math.floor(wave62TileSafeNum(top.createdDay, state.day || 1)));
+      return {
+        quality: qTier,
+        qualityLabel: qSpec.label,
+        itemName: 'Frontier Sculpture',
+        categoryLabel: 'Sculpture',
+        title,
+        description: `Carved by ${artist} on Day ${createdDay}, this ${qSpec.label} sculpture radiates +${Math.round(wave62TileSafeNum(top.beauty, 20))} beauty across the room.`,
+        crafterName: artist,
+        commemoratedDay: createdDay,
+        beautyMultiplierLabel: `${qSpec.statMultipliers.sculptureBeauty.toFixed(1)}× Beauty`,
+        marketValueSilver: Math.max(10, Math.round(wave62TileSafeNum(top.silverValue, 672))),
+      };
+    }
+  }
+
+  // 4. Direct Masterwork / Legendary structure (bed, weapon rack, furniture) without external artWorks entry
+  if (structQuality === 'masterwork' || structQuality === 'legendary') {
+    const qSpec = QUALITY_TIER_CATALOG[structQuality];
+    const cat = desiredCat ?? 'bed';
+    const fallbackLabel =
+      effectiveType in STRUCTURES
+        ? STRUCTURES[effectiveType as StructureType].name
+        : effectiveType in STRUCTURE_CATALOG
+          ? STRUCTURE_CATALOG[effectiveType as StructureId].name
+          : wave62TilePlainEnglish(effectiveType, 'Fine Furnishings', 32);
+    const title = wave62TilePlainEnglish(
+      st?.qualityTitle,
+      `Finest ${fallbackLabel} of ${wave62TilePlainEnglish(state.colonyName, 'Frontier Haven', 24)}`,
+      52
+    );
+    const crafterName = wave62TilePlainEnglish(st?.history?.builtByName, 'Colony Artisan', 28);
+    const commDay = Math.max(1, Math.floor(wave62TileSafeNum(st?.history?.builtDay, state.day || 1)));
+    const val = computeQualityMarketValue({ baseValue: 260, quality: structQuality, itemCategory: cat });
+    return {
+      quality: structQuality,
+      qualityLabel: qSpec.label,
+      itemName: fallbackLabel,
+      categoryLabel: CRAFT_CATEGORY_LABELS[cat],
+      title,
+      description: `Hand-finished by ${crafterName} on Day ${commDay}, this ${qSpec.label} ${fallbackLabel} bears fine frontier relief work celebrating colony endurance.`,
+      crafterName,
+      commemoratedDay: commDay,
+      beautyMultiplierLabel: `${qSpec.statMultipliers.sculptureBeauty.toFixed(1)}× Beauty`,
+      marketValueSilver: val.marketValue,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Pure zero-mutation Wave 62 view-model builder for TileContextCard:
+ * Computes live 7-tier RimWorld Room Impressiveness (Awful -> Unbelievably Impressive)
+ * using calculateRoomImpressiveness from rimworldMoodMental.ts for enclosed rooms,
+ * plus any Masterwork/Legendary Quality Tier & Art Engraving on the inspected tile.
+ */
+export function buildWave62TileRoomQualityViewModel(
+  state: GameState | null | undefined,
+  tx: number,
+  ty: number
+): Wave62TileRoomQualityViewModel | null {
+  if (!isValidGrid(state)) return null;
+  if (!Number.isInteger(tx) || !Number.isInteger(ty)) return null;
+  if (tx < 0 || ty < 0 || tx >= state.width || ty >= state.height) return null;
+
+  const tile = state.tiles[ty]?.[tx];
+  if (!tile) return null;
+
+  const medQual = readWave62TileMedQualState(state);
+  const moodMental = readWave62TileMoodMentalState(state);
+  const engraving = resolveWave62TileEngraving(state, tile, tx, ty, medQual);
+
+  // Live zero-mutation BFS to detect enclosed room containing (tx, ty)
+  let roomVm: Wave62RoomImpressivenessVm | null = null;
+  if (!isWave62RoomBoundaryTile(tile)) {
+    const w = state.width;
+    const h = state.height;
+    const visited = new Set<number>([ty * w + tx]);
+    const queue: Array<{ x: number; y: number }> = [{ x: tx, y: ty }];
+    let head = 0;
+    let touchesEdge = false;
+
+    while (head < queue.length && queue.length <= 400) {
+      const cur = queue[head++];
+      if (cur.x === 0 || cur.y === 0 || cur.x === w - 1 || cur.y === h - 1) {
+        touchesEdge = true;
+        break;
+      }
+      const neighbors: ReadonlyArray<readonly [number, number]> = [
+        [cur.x + 1, cur.y],
+        [cur.x - 1, cur.y],
+        [cur.x, cur.y + 1],
+        [cur.x, cur.y - 1],
+      ];
+      for (let i = 0; i < 4; i += 1) {
+        const nx = neighbors[i][0];
+        const ny = neighbors[i][1];
+        if (nx < 0 || ny < 0 || nx >= w || ny >= h) {
+          touchesEdge = true;
+          break;
+        }
+        const key = ny * w + nx;
+        if (visited.has(key)) continue;
+        const nt = state.tiles[ny]?.[nx];
+        if (isWave62RoomBoundaryTile(nt)) continue;
+        visited.add(key);
+        queue.push({ x: nx, y: ny });
+      }
+    }
+
+    if (!touchesEdge && queue.length >= 1 && queue.length <= 400) {
+      const area = queue.length;
+      const host = state as Wave62TileAugmentedState;
+      const placements = Array.isArray(host?.livingExpansion?.structuresTemp?.placements)
+        ? host.livingExpansion!.structuresTemp!.placements
+        : [];
+      const placementByCoord = new Map<number, PlacedStructure>();
+      for (const pl of placements) {
+        if (!pl || pl.hp <= 0) continue;
+        const key = Math.floor(pl.y) * w + Math.floor(pl.x);
+        placementByCoord.set(key, pl);
+      }
+
+      let beds = 0;
+      let medBeds = 0;
+      let royalBeds = 0;
+      let tavernCount = 0;
+      let cafeCount = 0;
+      let recCount = 0;
+      let tableCount = 0;
+      let workshopCount = 0;
+      let storageCount = 0;
+      let stoneFloors = 0;
+      let woodFloors = 0;
+      let filthSum = 0;
+      let filthyTileCount = 0;
+      let hasExplicitTileFilth = false;
+      let wealthSum = 0;
+      let beautySum = 0;
+      let hasSculptureOrArt = false;
+
+      for (let i = 0; i < queue.length; i += 1) {
+        const pt = queue[i];
+        const rt = state.tiles[pt.y]?.[pt.x];
+        if (!rt) continue;
+
+        if (rt.terrain === 'stone_floor') {
+          stoneFloors += 1;
+          wealthSum += 32;
+          beautySum += 0.9;
+        } else if (rt.terrain === 'wood_floor') {
+          woodFloors += 1;
+          wealthSum += 18;
+          beautySum += 0.5;
+        } else {
+          beautySum -= 0.25;
+        }
+
+        if (typeof rt.filth === 'number' && Number.isFinite(rt.filth)) {
+          hasExplicitTileFilth = true;
+          const fv = Math.max(0, Math.min(1, rt.filth));
+          filthSum += fv;
+          if (fv >= 0.25) filthyTileCount += 1;
+        }
+
+        const st = rt.structure;
+        const pl = placementByCoord.get(pt.y * w + pt.x);
+        const stType = st ? String(st.type) : pl ? String(pl.id) : '';
+        const qTier =
+          normalizeWave62QualityTier((st as unknown as Record<string, unknown> | null)?.quality) ??
+          normalizeWave62QualityTier(pl?.quality);
+
+        if (stType) {
+          const est = estimateWave62StructureValueAndBeauty(stType, qTier);
+          wealthSum += est.wealth;
+          beautySum += est.beauty;
+
+          if (stType === 'med_bed' || stType === 'hospital_bed' || stType === 'vitals_monitor') {
+            medBeds += 1;
+          } else if (stType === 'royal_bed' || stType === 'throne') {
+            royalBeds += 1;
+          } else if (stType === 'bed' || stType === 'double_bed') {
+            beds += 1;
+          } else if (stType === 'tavern_bar') {
+            tavernCount += 1;
+          } else if (stType === 'hearth_cafe') {
+            cafeCount += 1;
+          } else if (
+            stType === 'game_hall' ||
+            stType === 'dream_dome' ||
+            stType === 'horseshoe_pin' ||
+            stType === 'chess_table' ||
+            stType === 'billiards_table'
+          ) {
+            recCount += 1;
+          } else if (stType === 'table' || stType === 'stove') {
+            tableCount += 1;
+          } else if (WAVE62_WORKSHOP_STRUCTURE_TYPES.has(stType)) {
+            workshopCount += 1;
+          } else if (stType === 'shelf' || stType === 'cooler') {
+            storageCount += 1;
+          }
+
+          if (stType.includes('sculpture') || stType === 'art_bench') {
+            hasSculptureOrArt = true;
+          }
+        }
+        if (rt.zone === 'stockpile') {
+          storageCount += 1;
+        }
+      }
+
+      // Add sculpture beauty/wealth when colony art graces an art/rec/royal room
+      if (
+        (hasSculptureOrArt || royalBeds > 0 || tavernCount > 0 || recCount > 0) &&
+        Array.isArray(state.sculptures) &&
+        state.sculptures.length > 0
+      ) {
+        const topSc = state.sculptures[0];
+        wealthSum += Math.max(120, Math.round(wave62TileSafeNum(topSc.silverValue, 320)));
+        beautySum += Math.max(2, wave62TileSafeNum(topSc.beauty, 12) * 0.45);
+      }
+      if (engraving) {
+        wealthSum += engraving.marketValueSilver;
+        beautySum +=
+          engraving.quality === 'legendary' ? 10 : engraving.quality === 'masterwork' ? 6 : 3;
+      }
+
+      let role: RoomRole = 'bedroom';
+      let roomCategoryLabel = 'Enclosed Chamber';
+      if (medBeds > 0) {
+        role = 'hospital';
+        roomCategoryLabel = 'Hospital';
+      } else if (royalBeds > 0) {
+        role = 'throne_room';
+        roomCategoryLabel = 'Throne Room';
+      } else if (beds > 0) {
+        role = 'bedroom';
+        roomCategoryLabel = beds >= 2 ? 'Barracks' : 'Bedroom';
+      } else if (tavernCount > 0) {
+        role = 'rec_room';
+        roomCategoryLabel = 'Frontier Tavern';
+      } else if (cafeCount > 0) {
+        role = 'rec_room';
+        roomCategoryLabel = 'Hearth Cafe';
+      } else if (recCount > 0) {
+        role = 'rec_room';
+        roomCategoryLabel = 'Recreation Room';
+      } else if (tableCount > 0) {
+        role = 'dining_room';
+        roomCategoryLabel = 'Dining Hall';
+      } else if (workshopCount > 0) {
+        role = 'dining_room';
+        roomCategoryLabel = 'Workshop';
+      } else if (storageCount > 0) {
+        role = 'dining_room';
+        roomCategoryLabel = 'Storage Hall';
+      }
+
+      const floorRatio = (stoneFloors + woodFloors) / Math.max(1, area);
+      const stoneRatio = stoneFloors / Math.max(1, area);
+      const baseClean =
+        role === 'hospital' && stoneRatio >= 0.5
+          ? 0.85
+          : stoneRatio >= 0.5
+            ? 0.55
+            : floorRatio >= 0.5
+              ? 0.25
+              : -0.2;
+      const avgFilth = filthSum / Math.max(1, area);
+      let cleanliness =
+        avgFilth <= 0.02
+          ? baseClean
+          : Math.max(-6, baseClean - avgFilth * 4.2 - Math.min(2.0, (filthyTileCount / area) * 2.4));
+
+      let effectiveWealth = wealthSum;
+      let effectiveBeauty = Math.round((beautySum / Math.max(1, Math.sqrt(area))) * 100) / 100;
+
+      // Cross-check tracked RimWorld rooms when no explicit tile filth override exists
+      const trackedMatch: TrackedColonyRoom | undefined = moodMental?.rooms?.find(
+        (r) => r.role === role
+      );
+      if (trackedMatch) {
+        if (!hasExplicitTileFilth) {
+          cleanliness = Math.min(cleanliness, trackedMatch.cleanliness);
+        }
+        effectiveWealth = Math.max(effectiveWealth, trackedMatch.wealth);
+        effectiveBeauty = Math.max(effectiveBeauty, trackedMatch.beauty);
+      }
+
+      const report = calculateRoomImpressiveness({
+        id: `room-${role}-${tx}-${ty}`,
+        name: roomCategoryLabel,
+        role,
+        area,
+        wealth: effectiveWealth,
+        beauty: effectiveBeauty,
+        cleanliness,
+      });
+
+      let bottleneckAlert: string | null = null;
+      if (report.filthBottleneckActive || avgFilth >= 0.25) {
+        bottleneckAlert = 'Filthy floor dragging room down — clean for instant mood boost!';
+      } else if (report.dampedByBottleneck) {
+        if (report.bottleneckFactor === 'area') {
+          bottleneckAlert = 'Cramped floor space dragging room down — expand walls for a higher tier.';
+        } else if (report.bottleneckFactor === 'wealth') {
+          bottleneckAlert = 'Low furnishings value holding room back — add fine furniture or art.';
+        } else if (report.bottleneckFactor === 'beauty') {
+          bottleneckAlert = 'Plain interior limiting room tier — place sculptures or finished flooring.';
+        } else {
+          bottleneckAlert = 'Floor dirtiness lowering room score — sweep for an immediate boost.';
+        }
+      }
+
+      const buff = report.roleBuff;
+      const activeBonusBadges: string[] = [];
+      const moodSign = buff.moodDelta >= 0 ? `+${buff.moodDelta}` : `${buff.moodDelta}`;
+      activeBonusBadges.push(`${moodSign} Mood`);
+      if (buff.workSpeedBonusPct !== 0) {
+        activeBonusBadges.push(
+          `${buff.workSpeedBonusPct > 0 ? '+' : ''}${buff.workSpeedBonusPct}% Work Speed`
+        );
+      }
+      if (buff.joyGainBonusPct !== 0) {
+        activeBonusBadges.push(
+          `${buff.joyGainBonusPct > 0 ? '+' : ''}${buff.joyGainBonusPct}% Joy Gain`
+        );
+      }
+      if (buff.medicalTendBonusPct !== 0 || buff.immunityGainBonusPct !== 0) {
+        activeBonusBadges.push(
+          `${buff.medicalTendBonusPct >= 0 ? '+' : ''}${buff.medicalTendBonusPct}% Tend · ${
+            buff.immunityGainBonusPct >= 0 ? '+' : ''
+          }${buff.immunityGainBonusPct}% Immunity`
+        );
+      }
+      if (buff.royalPrestigeBonus !== 0) {
+        activeBonusBadges.push(
+          `${buff.royalPrestigeBonus > 0 ? '+' : ''}${buff.royalPrestigeBonus} Prestige`
+        );
+      }
+
+      const tierSpec = ROOM_IMPRESSIVENESS_CATALOG[report.tier];
+      roomVm = {
+        roomId: report.id,
+        roomName: roomCategoryLabel,
+        role: report.role,
+        roleLabel: report.roleLabel,
+        roomCategoryLabel,
+        tier: report.tier,
+        tierLabel: report.tierLabel,
+        tierIndex: tierSpec.index,
+        tierRankLabel: `Tier ${tierSpec.index + 1}/7`,
+        score: Math.round(report.score),
+        areaTiles: area,
+        wealthSilver: Math.round(effectiveWealth),
+        beautyValue: Math.round(effectiveBeauty * 10) / 10,
+        cleanlinessValue: Math.round(cleanliness * 100) / 100,
+        filthyTileCount,
+        subscores: {
+          spacePct: Math.round(report.subscores.area),
+          wealthPct: Math.round(report.subscores.wealth),
+          beautyPct: Math.round(report.subscores.beauty),
+          cleanlinessPct: Math.round(report.subscores.cleanliness),
+        },
+        bottleneckFactor: report.bottleneckFactor,
+        bottleneckLabel: report.bottleneckLabel,
+        dampedByBottleneck: report.dampedByBottleneck,
+        filthBottleneckActive: report.filthBottleneckActive,
+        bottleneckAlert,
+        moodDelta: buff.moodDelta,
+        workSpeedBonusPct: buff.workSpeedBonusPct,
+        joyGainBonusPct: buff.joyGainBonusPct,
+        medicalTendBonusPct: buff.medicalTendBonusPct,
+        immunityGainBonusPct: buff.immunityGainBonusPct,
+        royalPrestigeBonus: buff.royalPrestigeBonus,
+        thoughtLabel: buff.thoughtLabel,
+        activeBonusBadges,
+        summary: wave62TilePlainEnglish(report.summary, `${roomCategoryLabel}: ${report.tierLabel}.`, 160),
+      };
+    }
+  }
+
+  if (!roomVm && !engraving) return null;
+
+  const headerTitle = engraving
+    ? `${engraving.qualityLabel} ${engraving.itemName}`
+    : roomVm
+      ? `${roomVm.roomCategoryLabel} Interior`
+      : 'Room Inspector';
+
+  return {
+    tx,
+    ty,
+    hasContext: true,
+    headerTitle,
+    room: roomVm,
+    engraving,
+  };
+}
+
 export interface TileContextCardProps {
   state: GameState;
   tx: number;
@@ -6793,9 +7702,11 @@ export function TileContextCard({
 }: TileContextCardProps) {
   const [actionTick, setActionTick] = useState(0);
   const [machineFeedback, setMachineFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [wave62ShowDetails, setWave62ShowDetails] = useState(false);
 
   useEffect(() => {
     setMachineFeedback(null);
+    setWave62ShowDetails(false);
   }, [tx, ty]);
 
   const inspectedStruct = state.tiles?.[ty]?.[tx]?.structure ?? null;
@@ -6988,6 +7899,206 @@ export function TileContextCard({
     );
   };
 
+  const livingExpansionWave62 = (state as unknown as Wave62TileAugmentedState)?.livingExpansion;
+  const inspectedTileFilth = state.tiles?.[ty]?.[tx]?.filth ?? 0;
+
+  const wave62RoomVm = useMemo(
+    () => buildWave62TileRoomQualityViewModel(state, tx, ty),
+    [
+      state,
+      tx,
+      ty,
+      actionTick,
+      state.gridVersion,
+      inspectedStruct?.type,
+      inspectedStruct?.quality,
+      inspectedStruct?.qualityTitle,
+      inspectedTileFilth,
+      state.sculptures?.length,
+      livingExpansionWave62?.rimworldMedQual,
+      livingExpansionWave62?.rimworldMoodMental,
+      livingExpansionWave62?.structuresTemp,
+    ]
+  );
+
+  const renderWave62RoomQualityCard = () => {
+    if (!wave62RoomVm || !wave62RoomVm.hasContext) return null;
+    const room = wave62RoomVm.room;
+    const eng = wave62RoomVm.engraving;
+    return (
+      <div
+        data-testid="wave62-room-quality-card"
+        className="rounded-lg bg-[#11191C]/90 border border-[#E8AD55]/50 px-2.5 py-2 space-y-2 text-[11px] min-w-0"
+      >
+        {room && (
+          <div data-testid="wave62-room-impressiveness-section" className="space-y-1.5 min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+              <span className="flex items-center gap-1.5 font-semibold text-[#F1EDE2] min-w-0">
+                <Home className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                <span data-testid="wave62-room-name" className="break-words">
+                  {room.roomCategoryLabel} · Room Impressiveness
+                </span>
+              </span>
+              <span
+                data-testid="wave62-room-tier-badge"
+                className={`inline-flex items-center self-start sm:self-auto px-1.5 py-0.5 rounded-md border text-[10px] font-bold leading-none shrink-0 ${
+                  room.tier === 'awful' || room.tier === 'dull'
+                    ? 'bg-[#351E19] border-[#E56358]/70 text-[#FFB4AC]'
+                    : room.tier === 'unbelievably_impressive' || room.tier === 'very_impressive'
+                      ? 'bg-[#2A2210] border-[#FDE047]/70 text-[#FDE047]'
+                      : room.tier === 'slightly_impressive' || room.tier === 'decent'
+                        ? 'bg-[#172821] border-[#71BD88]/60 text-[#9CE3B2]'
+                        : 'bg-[#13262E] border-[#65B5CE]/55 text-[#98DBEC]'
+                }`}
+              >
+                {room.tierLabel} · {room.score}/100 ({room.tierRankLabel})
+              </span>
+            </div>
+
+            {/* 4-Factor Subscore Grid: Space, Wealth, Beauty, Cleanliness */}
+            <div
+              data-testid="wave62-room-factors-grid"
+              className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 min-w-0"
+            >
+              {[
+                {
+                  key: 'area' as const,
+                  label: 'Space',
+                  pct: room.subscores.spacePct,
+                  detail: `${room.areaTiles} tiles`,
+                },
+                {
+                  key: 'wealth' as const,
+                  label: 'Wealth',
+                  pct: room.subscores.wealthPct,
+                  detail: `${room.wealthSilver} Ag`,
+                },
+                {
+                  key: 'beauty' as const,
+                  label: 'Beauty',
+                  pct: room.subscores.beautyPct,
+                  detail: `${room.beautyValue}`,
+                },
+                {
+                  key: 'cleanliness' as const,
+                  label: 'Cleanliness',
+                  pct: room.subscores.cleanlinessPct,
+                  detail: `${room.cleanlinessValue >= 0 ? '+' : ''}${room.cleanlinessValue}`,
+                },
+              ].map((fac) => {
+                const isBottleneck =
+                  (room.dampedByBottleneck || room.filthBottleneckActive) &&
+                  room.bottleneckFactor === fac.key;
+                return (
+                  <div
+                    key={fac.key}
+                    className={`rounded-md border px-2 py-1 min-w-0 ${
+                      isBottleneck
+                        ? 'bg-[#2B1B18]/90 border-[#E56358]/65'
+                        : 'bg-[#182327]/85 border-[#3E5056]/60'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[10px]">
+                      <span className="font-semibold text-[#CBD8D9]">{fac.label}</span>
+                      <span className="rf-nums font-bold text-[#F1EDE2]">{fac.pct}%</span>
+                    </div>
+                    <div className="text-[10px] text-[#8FA3A8] rf-nums break-words">
+                      {fac.detail}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Bottleneck Alert (e.g. Filthy Floor dragging room down) */}
+            {room.bottleneckAlert && (
+              <div
+                data-testid="wave62-room-bottleneck-alert"
+                className="rounded-md bg-[#2B2016]/90 border border-[#F1A543]/65 px-2 py-1.5 flex items-start gap-1.5 text-[#FFD08A] font-semibold leading-snug min-w-0"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-[#F1A543] shrink-0 mt-0.5" aria-hidden />
+                <span className="break-words">{room.bottleneckAlert}</span>
+              </div>
+            )}
+
+            {/* Active Mood / Work / Joy / Medical Bonus Chips */}
+            <div
+              data-testid="wave62-room-bonuses"
+              className="flex flex-wrap items-center gap-1.5 min-w-0"
+            >
+              <span className="text-[10px] font-semibold text-[#AEC0C1] break-words">
+                {room.thoughtLabel}:
+              </span>
+              {room.activeBonusBadges.map((badge, idx) => (
+                <span
+                  key={`${badge}-${idx}`}
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-bold rf-nums ${
+                    badge.startsWith('-')
+                      ? 'bg-[#351E19] border-[#E56358]/60 text-[#FFB4AC]'
+                      : 'bg-[#172821] border-[#71BD88]/55 text-[#9CE3B2]'
+                  }`}
+                >
+                  {badge}
+                </span>
+              ))}
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 pt-0.5 min-w-0">
+              <span className="text-[10px] text-[#8FA3A8] break-words">
+                Lowest factor: <strong className="text-[#CBD8D9]">{room.bottleneckLabel}</strong>
+                {room.filthyTileCount > 0 ? ` · ${room.filthyTileCount} dirty floor tiles` : ''}
+              </span>
+              <button
+                type="button"
+                data-testid="wave62-room-details-toggle"
+                onClick={() => setWave62ShowDetails((prev) => !prev)}
+                className="min-h-[44px] w-full sm:w-auto px-2.5 rounded-xl bg-[#182327] hover:bg-[#223238] border border-[#3E5056]/80 text-[11px] font-bold text-[#CBD8D9] flex items-center justify-center gap-1.5 shrink-0 disabled:text-slate-400 disabled:bg-slate-800/80 disabled:border-slate-700/80"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                <span>{wave62ShowDetails ? 'Hide Room Summary' : 'Room Details'}</span>
+              </button>
+            </div>
+
+            {wave62ShowDetails && (
+              <p
+                data-testid="wave62-room-summary-detail"
+                className="rounded-md bg-[#182327]/85 border border-white/10 px-2 py-1.5 text-[#CBD8D9] leading-snug break-words"
+              >
+                {room.summary}
+              </p>
+            )}
+          </div>
+        )}
+
+        {eng && (
+          <div
+            data-testid="wave62-tile-engraving-card"
+            className="rounded-md bg-[#221C10]/90 border border-[#E8AD55]/65 px-2.5 py-2 space-y-1 min-w-0"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 min-w-0">
+              <span className="flex items-center gap-1.5 font-bold text-[#FDE047] min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-[#E8AD55] shrink-0" aria-hidden />
+                <span className="break-words">
+                  {eng.qualityLabel} {eng.itemName} — &ldquo;{eng.title}&rdquo;
+                </span>
+              </span>
+              <span className="text-[10px] font-bold rf-nums text-[#9CE3B2] shrink-0">
+                {eng.beautyMultiplierLabel} · {eng.marketValueSilver} Silver
+              </span>
+            </div>
+            <p className="text-[11px] text-[#F1EDE2] leading-snug break-words">
+              {eng.description}
+            </p>
+            <div className="text-[10px] text-[#CBD8D9] break-words">
+              Engraved by <strong className="text-[#F1EDE2]">{eng.crafterName}</strong> · Day{' '}
+              {eng.commemoratedDay} · {eng.categoryLabel}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   if (!vm) {
     if (
       wave54Clarity &&
@@ -7029,9 +8140,51 @@ export function TileContextCard({
             </button>
           </div>
           {renderWave54ClarityPill()}
+          {renderWave62RoomQualityCard()}
         </section>
       );
     }
+
+    if (wave62RoomVm && wave62RoomVm.hasContext) {
+      return (
+        <section
+          data-testid="tile-context-card"
+          data-tile-context-kind="room_quality"
+          aria-label={`${wave62RoomVm.headerTitle} inspector`}
+          style={{
+            maxHeight: 'min(58dvh, calc(100dvh - 148px - var(--sat) - var(--sab)))',
+            overflowY: 'auto',
+            overscrollBehavior: 'contain',
+          }}
+          className={`pointer-events-auto w-full rim-panel-warm rounded-2xl border border-[#E8AD55]/75 px-3 py-2.5 shadow-2xl space-y-2 text-xs ${
+            compactLandscape
+              ? 'max-w-[min(560px,calc(100vw-84px))] self-start mr-[68px]'
+              : 'max-w-[min(374px,calc(100vw-16px))] sm:max-w-xl'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-2 min-w-0">
+            <div className="min-w-0 flex-1 flex items-center gap-1.5 flex-wrap">
+              <Home className="w-4 h-4 text-[#E8AD55] shrink-0" aria-hidden />
+              <span className="rim-display text-sm font-bold text-[#F1EDE2] leading-tight break-words">
+                {wave62RoomVm.headerTitle}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="tile-context-close-btn"
+              onClick={onClose}
+              aria-label="Close tile inspector"
+              className="min-h-[44px] min-w-[44px] -mr-1 -mt-1 rounded-lg flex items-center justify-center text-[#AEC0C1] hover:text-[#F1EDE2] shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          {renderWave54ClarityPill()}
+          {renderWave62RoomQualityCard()}
+        </section>
+      );
+    }
+
     return null;
   }
 
@@ -8756,6 +9909,9 @@ export function TileContextCard({
           )}
         </div>
       )}
+
+      {/* Wave 62: 1-Tap Room Impressiveness (7-Tier) & Masterwork Engraving Card */}
+      {renderWave62RoomQualityCard()}
 
       {/* Wave 42: District Quarter & Siege Fortification Tile Inspector */}
       {wave42Vm && (

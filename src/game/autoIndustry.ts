@@ -199,6 +199,36 @@ import {
   type ColonyMaterialPool,
   type RivalVaultTier,
 } from './systems/alienTechAscension';
+import {
+  BIONIC_IMPLANT_CATALOG,
+  BIONIC_IMPLANT_IDS,
+  DISEASE_CATALOG,
+  MEDICAL_QUALITY_MAX_SAVE_BYTES,
+  computeSurgerySuccessChance,
+  createMedicalSupplyPool,
+  createRimworldMedicalQualityState,
+  createSurgerySupplyPool,
+  deserializeMedicalQualityFromSave,
+  performBionicSurgery,
+  rollCraftQualityWithEngraving,
+  serializeMedicalQualityForSave,
+  tendColonistDisease,
+  type BionicImplantId,
+  type CraftItemCategory,
+  type CraftQualityTier,
+  type DiseaseId,
+  type MedicineTier,
+  type RimworldMedicalQualityState,
+  type SurgeryOutcomeKind,
+} from './systems/rimworldMedicalQuality';
+import {
+  MOOD_MENTAL_SAVE_MAX_BYTES,
+  consumeColonistInspiration,
+  createRimworldMoodMentalState,
+  deserializeMoodMentalFromSave,
+  serializeMoodMentalForSave,
+  type RimworldMoodMentalState,
+} from './systems/rimworldMoodMental';
 import type { GameState, Pawn, Tile, RoleType, StructureType, TechId, WeaponType } from './types';
 
 type Tool=KitKind;
@@ -280,6 +310,9 @@ const alienRaidCooldown=new WeakMap<GameState,{nextTime:number;nextDay:number}>(
 const alienDecodeCraftCooldown=new WeakMap<GameState,number>();
 const compFabCraftCooldown=new WeakMap<GameState,number>();
 const compFabTradeCooldown=new WeakMap<GameState,number>();
+const medTendCooldown=new WeakMap<GameState,number>();
+const inspiredCraftCooldown=new WeakMap<GameState,number>();
+const bionicSurgeryCooldown=new WeakMap<GameState,number>();
 const tag='workroom-sewing';
 const role=(p:Pawn,k:RoleType)=>p.roles[k] && p.priorities?.[k]!==0;
 const local=(p:Pawn)=>p.faction==='colony'&&!p.dead&&isAtCamp(p);
@@ -369,6 +402,9 @@ export function releaseIndustry(s:GameState) {
   alienDecodeCraftCooldown.delete(s);
   compFabCraftCooldown.delete(s);
   compFabTradeCooldown.delete(s);
+  medTendCooldown.delete(s);
+  inspiredCraftCooldown.delete(s);
+  bionicSurgeryCooldown.delete(s);
   clearCivilizationMissionState(s);
   if(Array.isArray(s.stockDelivery?.items))for(const o of s.stockDelivery.items) {
     if(o.gear && o.autoEquip)delete o.autoEquip;
@@ -6739,6 +6775,1078 @@ export function stepAutopilotAlienAscension(s: GameState): AutoAlienAscensionRes
   }
 }
 
+// ── Wave 62 Track 3: Autopilot Medical Outbreak Tending, Inspired Creativity & Bionic Care ──
+
+export const AUTO_MED_MOOD_MIN_DAY = 8;
+export const AUTO_MED_TEND_COOLDOWN_SEC = 30;
+export const AUTO_INSPIRED_CRAFT_COOLDOWN_SEC = 45;
+export const AUTO_INSPIRED_CRAFT_STEEL_COST = 24;
+export const AUTO_INSPIRED_CRAFT_WOOD_COST = 12;
+export const AUTO_INSPIRED_CRAFT_CLOTH_COST = 2;
+export const AUTO_INSPIRED_CRAFT_APPAREL_WOOD_COST = 10;
+export const AUTO_INSPIRED_CRAFT_SCULPTURE_STEEL_COST = 10;
+export const AUTO_INSPIRED_CRAFT_SCULPTURE_WOOD_COST = 30;
+export const AUTO_INSPIRED_CRAFT_MIN_STEEL_RESERVE = 50;
+export const AUTO_INSPIRED_CRAFT_MIN_WOOD_RESERVE = 60;
+export const AUTO_INSPIRED_CRAFT_MIN_CLOTH_RESERVE = 2;
+export const AUTO_BIONIC_SURGERY_MIN_DAY = 16;
+export const AUTO_BIONIC_SURGERY_COOLDOWN_SEC = 180;
+export const AUTO_BIONIC_MIN_DOCTOR_SKILL = 8;
+export const AUTO_BIONIC_STEEL_RESERVE = 80;
+export const AUTO_BIONIC_COMPONENT_RESERVE = 4;
+export const AUTO_BIONIC_ALIEN_COMPONENT_RESERVE = 6;
+export const AUTO_BIONIC_MEDICINE_RESERVE = 4;
+export const AUTO_BIONIC_SILVER_RESERVE = 120;
+export const AUTO_BIONIC_MAX_IMPLANTS_PER_COLONIST = 2;
+export const AUTO_BIONIC_MIN_SUCCESS_CHANCE = 0.72;
+const AUTO_WAVE62_COMPACT_MAX_BYTES = 900;
+
+export interface AutoMedMoodCareResult {
+  acted: boolean;
+  kind?: 'outbreak_tend' | 'inspired_craft' | 'bionic_surgery';
+  colonistId?: string;
+  colonistName?: string;
+  doctorId?: string;
+  doctorName?: string;
+  diseaseId?: DiseaseId;
+  medicineTier?: MedicineTier;
+  tendQuality?: number;
+  craftItemName?: string;
+  craftQuality?: CraftQualityTier;
+  engravingTitle?: string;
+  implantId?: BionicImplantId;
+  surgeryOutcome?: SurgeryOutcomeKind;
+  surgeryInstalled?: boolean;
+  surgerySuccessChance?: number;
+  medicineSpent?: number;
+  steelSpent?: number;
+  woodSpent?: number;
+  clothSpent?: number;
+  componentSpent?: number;
+  silverSpent?: number;
+  note?: string;
+  reason?: string;
+}
+
+interface AutoMedQualReadResult {
+  state: RimworldMedicalQualityState;
+  persisted: boolean;
+  bridgeMeta: { ld?: number; od?: number };
+}
+
+interface AutoMoodMentalReadResult {
+  state: RimworldMoodMentalState;
+  persisted: boolean;
+  bridgeMeta: { ld?: number };
+}
+
+interface AutoClinicBonuses {
+  hasHospitalBed: boolean;
+  hasVitalsMonitor: boolean;
+  cleanRoom: boolean;
+  roomCleanliness: number;
+  roomLight: number;
+}
+
+/** Pure read-only decoder for `livingExpansion.rimworldMedQual` (supports compact obj, wrapped {v,d,p}, JSON string, or full state). */
+function readAutoMedQualState(s: GameState): AutoMedQualReadResult {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6201));
+  const colonyName = sanitizeAutoPlainEnglish(s.colonyName || 'Frontier Haven', 22) || 'Frontier Haven';
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+  };
+  const raw =
+    aug.livingExpansion?.rimworldMedQual ??
+    aug.livingExpansion?.medicalQuality ??
+    aug.livingExpansion?.rimworldMedicalQuality;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeMedicalQualityFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta: { ld?: number; od?: number } = {};
+    if (typeof obj.ld === 'number' && Number.isFinite(obj.ld)) bridgeMeta.ld = Math.floor(obj.ld);
+    if (typeof obj.od === 'number' && Number.isFinite(obj.od)) bridgeMeta.od = Math.floor(obj.od);
+
+    if ('p' in obj && obj.p !== undefined) {
+      const inner = typeof obj.p === 'string' ? obj.p : JSON.stringify(obj.p);
+      return {
+        state: deserializeMedicalQualityFromSave(inner),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.st) && (Array.isArray(obj.ac) || typeof obj.v === 'number')) {
+      return {
+        state: deserializeMedicalQualityFromSave(JSON.stringify(obj)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.activeCases)) {
+      const base = createRimworldMedicalQualityState(
+        typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+        typeof obj.colonyName === 'string' && obj.colonyName.trim() ? obj.colonyName : colonyName
+      );
+      const merged: RimworldMedicalQualityState = {
+        ...base,
+        ...(obj as Partial<RimworldMedicalQualityState>),
+        activeCases: (obj.activeCases as RimworldMedicalQualityState['activeCases']).map((c) => ({ ...c })),
+        bionicLoadouts: Array.isArray(obj.bionicLoadouts)
+          ? (obj.bionicLoadouts as RimworldMedicalQualityState['bionicLoadouts']).map((b) => ({
+              ...b,
+              implants: Array.isArray(b.implants) ? [...b.implants] : [],
+            }))
+          : [],
+        fatalities: Array.isArray(obj.fatalities)
+          ? (obj.fatalities as RimworldMedicalQualityState['fatalities']).map((f) => ({ ...f }))
+          : [],
+        artWorks: Array.isArray(obj.artWorks)
+          ? (obj.artWorks as RimworldMedicalQualityState['artWorks']).map((a) => ({
+              ...a,
+              engraving: a.engraving ? { ...a.engraving } : a.engraving,
+            }))
+          : [],
+        recentEvents: Array.isArray(obj.recentEvents)
+          ? (obj.recentEvents as RimworldMedicalQualityState['recentEvents']).map((e) => ({ ...e }))
+          : [],
+        stats: obj.stats && typeof obj.stats === 'object' ? { ...base.stats, ...(obj.stats as RimworldMedicalQualityState['stats']) } : base.stats,
+      };
+      return {
+        state: deserializeMedicalQualityFromSave(serializeMedicalQualityForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createRimworldMedicalQualityState(fallbackSeed, fallbackDay, colonyName),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 900 B`) under `livingExpansion.rimworldMedQual`, preserving optional bridge metadata (`ld`, `od`). */
+function persistAutoMedQualState(
+  s: GameState,
+  nextSt: RimworldMedicalQualityState,
+  bridgeMeta?: { ld?: number; od?: number }
+): void {
+  const payloadObj = JSON.parse(serializeMedicalQualityForSave(nextSt)) as Record<string, unknown>;
+  if (bridgeMeta?.ld !== undefined) payloadObj.ld = bridgeMeta.ld;
+  if (bridgeMeta?.od !== undefined) payloadObj.od = bridgeMeta.od;
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  while (bytes > AUTO_WAVE62_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ev) && payloadObj.ev.length > 0) {
+    payloadObj.ev.shift();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+  while (bytes > AUTO_WAVE62_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ft) && payloadObj.ft.length > 1) {
+    payloadObj.ft.shift();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+  while (bytes > AUTO_WAVE62_COMPACT_MAX_BYTES && Array.isArray(payloadObj.aw) && payloadObj.aw.length > 2) {
+    payloadObj.aw.shift();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+  while (bytes > AUTO_WAVE62_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ft) && payloadObj.ft.length > 0) {
+    payloadObj.ft.shift();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+  while (bytes > MEDICAL_QUALITY_MAX_SAVE_BYTES && Array.isArray(payloadObj.aw) && payloadObj.aw.length > 0) {
+    payloadObj.aw.shift();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.rimworldMedQual = payloadObj;
+}
+
+/** Pure read-only decoder for `livingExpansion.rimworldMoodMental` (supports compact obj, wrapped {v,d,p}, JSON string, or full state). */
+function readAutoMoodMentalState(s: GameState): AutoMoodMentalReadResult {
+  const fallbackDay = Math.max(1, Math.floor(s.day ?? 1));
+  const fallbackSeed = Math.max(1, Math.floor(s.mapSeed ?? 6202));
+  const aug = s as GameState & {
+    livingExpansion?: Record<string, unknown>;
+  };
+  const raw = aug.livingExpansion?.rimworldMoodMental ?? aug.livingExpansion?.moodMental;
+
+  if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+    return {
+      state: deserializeMoodMentalFromSave(raw),
+      persisted: true,
+      bridgeMeta: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const bridgeMeta: { ld?: number } = {};
+    if (typeof obj.ld === 'number' && Number.isFinite(obj.ld)) bridgeMeta.ld = Math.floor(obj.ld);
+
+    if ('p' in obj && obj.p !== undefined) {
+      return {
+        state: deserializeMoodMentalFromSave(obj.p),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.co) && Array.isArray(obj.st)) {
+      return {
+        state: deserializeMoodMentalFromSave(obj),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+    if (Array.isArray(obj.colonists)) {
+      const base = createRimworldMoodMentalState({
+        seed: typeof obj.seed === 'number' && Number.isFinite(obj.seed) ? obj.seed >>> 0 : fallbackSeed,
+        day: typeof obj.day === 'number' && Number.isFinite(obj.day) ? Math.max(1, Math.floor(obj.day)) : fallbackDay,
+      });
+      const merged: RimworldMoodMentalState = {
+        ...base,
+        ...(obj as Partial<RimworldMoodMentalState>),
+        colonists: (obj.colonists as RimworldMoodMentalState['colonists']).map((c) => ({
+          ...c,
+          joyTolerance: { ...c.joyTolerance },
+          activeBreak: c.activeBreak ? { ...c.activeBreak } : null,
+          catharsis: c.catharsis ? { ...c.catharsis } : null,
+          inspiration: c.inspiration ? { ...c.inspiration } : null,
+        })),
+        rooms: Array.isArray(obj.rooms)
+          ? (obj.rooms as RimworldMoodMentalState['rooms']).map((r) => ({ ...r }))
+          : [],
+        chronicle: Array.isArray(obj.chronicle)
+          ? (obj.chronicle as RimworldMoodMentalState['chronicle']).map((e) => ({ ...e }))
+          : [],
+      };
+      return {
+        state: deserializeMoodMentalFromSave(serializeMoodMentalForSave(merged)),
+        persisted: true,
+        bridgeMeta,
+      };
+    }
+  }
+  return {
+    state: createRimworldMoodMentalState({ seed: fallbackSeed, day: fallbackDay }),
+    persisted: false,
+    bridgeMeta: {},
+  };
+}
+
+/** Persists compact JSON object (`<= 900 B`) under `livingExpansion.rimworldMoodMental`, preserving optional bridge metadata (`ld`). */
+function persistAutoMoodMentalState(
+  s: GameState,
+  nextSt: RimworldMoodMentalState,
+  bridgeMeta?: { ld?: number }
+): void {
+  const payloadObj = JSON.parse(serializeMoodMentalForSave(nextSt)) as Record<string, unknown>;
+  if (bridgeMeta?.ld !== undefined) payloadObj.ld = bridgeMeta.ld;
+
+  const encoder = new TextEncoder();
+  let bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  while (bytes > AUTO_WAVE62_COMPACT_MAX_BYTES && Array.isArray(payloadObj.ch) && payloadObj.ch.length > 0) {
+    payloadObj.ch.shift();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+  if (bytes > AUTO_WAVE62_COMPACT_MAX_BYTES) {
+    if (Array.isArray(payloadObj.co)) {
+      for (const row of payloadObj.co as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') {
+          row[1] = row[1].slice(0, 12);
+        }
+      }
+    }
+    if (Array.isArray(payloadObj.rm)) {
+      for (const row of payloadObj.rm as Array<unknown[]>) {
+        if (Array.isArray(row) && typeof row[1] === 'string') {
+          row[1] = row[1].slice(0, 14);
+        }
+      }
+    }
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+  while (bytes > AUTO_WAVE62_COMPACT_MAX_BYTES && Array.isArray(payloadObj.rm) && payloadObj.rm.length > 3) {
+    payloadObj.rm.pop();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+  while (bytes > MOOD_MENTAL_SAVE_MAX_BYTES && Array.isArray(payloadObj.rm) && payloadObj.rm.length > 0) {
+    payloadObj.rm.pop();
+    bytes = encoder.encode(JSON.stringify(payloadObj)).length;
+  }
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  if (!aug.livingExpansion || typeof aug.livingExpansion !== 'object') {
+    aug.livingExpansion = {};
+  }
+  aug.livingExpansion.rimworldMoodMental = payloadObj;
+}
+
+/** Pure read-only clinic infrastructure detector for Hospital Bed, Vitals Monitor, Cleanliness & Lighting. */
+function detectAutoColonyClinicBonuses(
+  s: GameState,
+  moodState?: RimworldMoodMentalState
+): AutoClinicBonuses {
+  const idx = getColonyIndex(s);
+  const gridMedBeds = (idx.structureTiles.med_bed ?? []).filter(isOperationalAutoTile);
+  const stTemp = getAutoStructuresTempState(s);
+  const gridPowered = getColonyPower(s).powered && !isColonyLoadShedActive(s);
+
+  let tempHasHospitalBed = false;
+  let tempHasVitalsMonitor = false;
+  if (stTemp) {
+    const hospBeds = stTemp.placements.filter((p) => p.id === 'hospital_bed' && p.hp > 0);
+    tempHasHospitalBed = hospBeds.length > 0;
+    if (hospBeds.length > 0) {
+      tempHasVitalsMonitor = hospBeds.some((b) =>
+        Boolean(evaluateBedComfortAndLinks(b.uid, stTemp, { gridPowered })?.vitalsMonitorPowered)
+      );
+    }
+    if (!tempHasVitalsMonitor && gridPowered) {
+      tempHasVitalsMonitor = stTemp.placements.some((p) => p.id === 'vitals_monitor' && p.hp > 0);
+    }
+  }
+
+  const hasHospitalBed = gridMedBeds.length > 0 || tempHasHospitalBed;
+  const hasVitalsMonitor = tempHasVitalsMonitor;
+
+  const hospitalRoom = moodState?.rooms?.find((r) => r.role === 'hospital');
+  const enclosedMedBed = gridMedBeds.some((t) => isTileEnclosed(s, t.x, t.y));
+  const cleanRoom = hospitalRoom
+    ? hospitalRoom.cleanliness >= 0
+    : hasHospitalBed && (enclosedMedBed || tempHasHospitalBed) && idx.fireTiles.length === 0;
+
+  const roomCleanliness = hospitalRoom
+    ? Math.max(-2.0, Math.min(1.0, hospitalRoom.cleanliness))
+    : cleanRoom
+      ? 0.5
+      : 0.0;
+
+  const daylight = s.hour >= 6 && s.hour <= 20;
+  const roomLight = hasHospitalBed && (gridPowered || daylight) ? 1.0 : daylight ? 0.85 : 0.65;
+
+  return {
+    hasHospitalBed,
+    hasVitalsMonitor,
+    cleanRoom,
+    roomCleanliness,
+    roomLight,
+  };
+}
+
+function selectAutoMedicineTier(s: GameState, diseaseId: DiseaseId, availMed: number): MedicineTier {
+  const idx = getColonyIndex(s);
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (
+    dayInt >= 24 &&
+    availMed >= 6 &&
+    (idx.structureTiles.xeno_lab ?? []).some(isOperationalAutoTile) &&
+    DISEASE_CATALOG[diseaseId].lethal
+  ) {
+    return 'glitterworld';
+  }
+  if (
+    DISEASE_CATALOG[diseaseId].lethal ||
+    Boolean(s.research.unlocked.medicine_craft) ||
+    (idx.structureTiles.drug_lab ?? []).some(isOperationalAutoTile)
+  ) {
+    return 'industrial';
+  }
+  return 'herbal';
+}
+
+function selectAutoBestDoctor(
+  s: GameState,
+  capableCrew: readonly Pawn[],
+  excludeColonistId?: string
+): Pawn | null {
+  if (capableCrew.length === 0) return null;
+  const scoreDoctor = (p: Pawn, preferNonSelf: boolean): number => {
+    const isRoleDoc = role(p, 'doctor') ? 100 : 0;
+    const nonSelf = preferNonSelf && excludeColonistId && p.id !== excludeColonistId ? 50 : 0;
+    const skill = Math.max(0, Math.min(20, Math.floor(p.skills.medical ?? 0)));
+    return isRoleDoc + nonSelf + skill;
+  };
+  const ranked = [...capableCrew].sort((a, b) => {
+    const diff = scoreDoctor(b, true) - scoreDoctor(a, true);
+    if (diff !== 0) return diff;
+    const skillDiff = (b.skills.medical ?? 0) - (a.skills.medical ?? 0);
+    if (skillDiff !== 0) return skillDiff;
+    return a.id.localeCompare(b.id);
+  });
+  return ranked[0] ?? null;
+}
+
+function selectAutoBionicImplantOrder(p: Pawn, medState: RimworldMedicalQualityState, dayInt: number): BionicImplantId[] {
+  const hasActiveIllness = medState.activeCases.some((c) => c.colonistId === p.id);
+  const woundedOrOlder = p.hp < p.maxHp || hasActiveIllness || (p.age ?? 25) >= 45;
+  const base: BionicImplantId[] = woundedOrOlder
+    ? ['bionic_heart', 'bionic_spine', 'bionic_eyes', 'bionic_arm', 'bionic_leg']
+    : (p.skills.shooting ?? 0) >= 8 || (p.skills.intellectual ?? 0) >= 8
+      ? ['bionic_eyes', 'bionic_heart', 'bionic_arm', 'bionic_leg', 'bionic_spine']
+      : (p.skills.construction ?? 0) >= 8 || (p.skills.medical ?? 0) >= 8
+        ? ['bionic_arm', 'bionic_heart', 'bionic_eyes', 'bionic_spine', 'bionic_leg']
+        : ['bionic_heart', 'bionic_eyes', 'bionic_arm', 'bionic_leg', 'bionic_spine'];
+  if (dayInt >= 26) {
+    base.push('archotech_neural_core');
+  }
+  return base;
+}
+
+/**
+ * Wave 62 Track 3 — Autopilot Medical Outbreak Tending, Inspired Creativity Masterwork Crafting & Late-Game Bionic Care.
+ * Strictly Day 1-7 untouched (zero mutations), requires Autopilot (`permitted(s)`), `!s.care?.active` (Suite 61),
+ * `!unsafeForBiomeResilience(s)`, and enforces `weaponQueue` + all resource reserve shields (Suite 106/110/358/364) with ZERO freebies:
+ *
+ * - Priority 1 (Day 8+): Outbreak Auto-Tending — tends untended RimWorld disease cases (lethal first: Plague/Malaria/Flu,
+ *   then worst immunity gap) spending `1` real `s.resources.medicine` with the colony's best available doctor + Hospital Bed /
+ *   Vitals Monitor / Clean Room bonuses so autopilot colonies defeat Plague & Malaria.
+ * - Priority 2 (Day 8+, empty `weaponQueue`): Inspired Creativity Utilization — when a living colonist holds `inspired_creativity`
+ *   and colony has surplus Steel/Cloth/Wood strictly above safety reserves, rolls a real-cost Masterwork/Legendary quality craft
+ *   (`rollCraftQualityWithEngraving`) and consumes the single-use inspiration cleanly (`consumeColonistInspiration`).
+ * - Priority 3 (Day 16+, empty `weaponQueue`): Late-Game Bionic Surgery — when colony has an operational Hospital Bed, a skilled
+ *   doctor (`medical >= 8`), safe surgical odds (`>= 72%`), and surplus Steel/Components/Medicine/Silver strictly above all reserve
+ *   shields (including Wave 57 Alien 6-component reserve), sponsors a real-cost Bionic Organ upgrade for a wounded/high-value colonist.
+ */
+export function stepAutopilotMedMoodCare(s: GameState): AutoMedMoodCareResult {
+  if (s.gameOver || s.victory) {
+    return { acted: false, reason: 'game_ended' };
+  }
+  const dayInt = Math.max(1, Math.floor(s.day ?? 1));
+  if (dayInt < AUTO_MED_MOOD_MIN_DAY) {
+    return { acted: false, reason: 'day_gate' };
+  }
+  if (!permitted(s)) {
+    return { acted: false, reason: 'not_permitted' };
+  }
+  if (s.care?.active) {
+    return { acted: false, reason: 'care_active' };
+  }
+  if (unsafeForBiomeResilience(s)) {
+    return { acted: false, reason: 'unsafe' };
+  }
+
+  const localCrew = s.pawns.filter(local);
+  const capableCrew = localCrew.filter(
+    (p) => !p.downed && !p.drafted && p.mentalBreakUntil <= s.gameTime
+  );
+  if (capableCrew.length === 0) {
+    return { acted: false, reason: 'no_actor' };
+  }
+
+  const localById = new Map<string, Pawn>(localCrew.map((p) => [p.id, p]));
+  const readMed = readAutoMedQualState(s);
+  const readMood = readAutoMoodMentalState(s);
+  const clinic = detectAutoColonyClinicBonuses(s, readMood.persisted ? readMood.state : undefined);
+
+  const medBefore = Number(s.resources.medicine ?? 0);
+  const steelBefore = Number(s.resources.steel ?? 0);
+  const woodBefore = Number(s.resources.wood ?? 0);
+  const compBefore = Number(s.resources.component ?? 0);
+  const silverBefore = Number(s.resources.silver ?? 0);
+  const availMed = Math.max(0, Math.floor(medBefore));
+  const availSteel = Math.max(0, Math.floor(steelBefore));
+  const availWood = Math.max(0, Math.floor(woodBefore));
+  const availComp = Math.max(0, Math.floor(compBefore));
+  const availSilver = Math.max(0, Math.floor(silverBefore));
+
+  const aug = s as GameState & { livingExpansion?: Record<string, unknown> };
+  let blockedByCooldown = false;
+
+  // ── Priority 1 (Day 8+): Outbreak Auto-Tending (lethal diseases first, spends 1 real Medicine) ──
+  if (readMed.persisted && readMed.state.activeCases.length > 0) {
+    const needingTend = readMed.state.activeCases
+      .filter((c) => {
+        const patient = localById.get(c.colonistId);
+        if (!patient || patient.dead) return false;
+        return c.tendRemainingDays <= 0 || c.lastTendedDay < dayInt;
+      })
+      .sort((a, b) => {
+        const aLethal = DISEASE_CATALOG[a.diseaseId]?.lethal ? 1 : 0;
+        const bLethal = DISEASE_CATALOG[b.diseaseId]?.lethal ? 1 : 0;
+        if (aLethal !== bLethal) return bLethal - aLethal;
+        const gapDiff = (b.severity - b.immunity) - (a.severity - a.immunity);
+        if (Math.abs(gapDiff) > 1e-6) return gapDiff;
+        if (Math.abs(b.severity - a.severity) > 1e-6) return b.severity - a.severity;
+        return a.colonistId.localeCompare(b.colonistId) || a.diseaseId.localeCompare(b.diseaseId);
+      });
+
+    if (needingTend.length > 0) {
+      if (s.gameTime < (medTendCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else if (availMed >= 1) {
+        const target = needingTend[0];
+        const patient = localById.get(target.colonistId);
+        const doctor = selectAutoBestDoctor(s, capableCrew, target.colonistId);
+        if (patient && doctor) {
+          const medTier = selectAutoMedicineTier(s, target.diseaseId, availMed);
+          const prevLivingExisted = Boolean(aug.livingExpansion);
+          const prevMedEntry = aug.livingExpansion?.rimworldMedQual;
+          const patientMoodBefore = patient.mood;
+          const patientThoughtsBefore = patient.thoughts.map((th) => ({ ...th }));
+
+          const rollbackTend = () => {
+            s.resources.medicine = medBefore;
+            patient.mood = patientMoodBefore;
+            patient.thoughts = patientThoughtsBefore;
+            try {
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevMedEntry === undefined) {
+                  if ('rimworldMedQual' in aug.livingExpansion) delete aug.livingExpansion.rimworldMedQual;
+                } else if (aug.livingExpansion.rimworldMedQual !== prevMedEntry) {
+                  aug.livingExpansion.rimworldMedQual = prevMedEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 1) {
+                delete aug.livingExpansion;
+              }
+            } catch {
+              // Property already failed to mutate; resources and pawn state are atomically restored above.
+            }
+          };
+
+          try {
+            const stockPool = createMedicalSupplyPool({ [medTier]: availMed });
+            const doctorSkill = Math.max(0, Math.min(20, Math.floor(doctor.skills.medical ?? 0)));
+            const tendRes = tendColonistDisease(readMed.state, {
+              colonistId: target.colonistId,
+              diseaseId: target.diseaseId,
+              medicineTier: medTier,
+              doctorSkill,
+              doctorName: sanitizeAutoPlainEnglish(doctor.name, 20) || 'Colony Medic',
+              inHospitalBed: clinic.hasHospitalBed,
+              hasVitalsMonitor: clinic.hasVitalsMonitor,
+              cleanRoom: clinic.cleanRoom,
+              medicineStock: stockPool,
+              day: dayInt,
+            });
+            if (!tendRes.ok || !tendRes.medicineConsumed) {
+              rollbackTend();
+              return { acted: false, reason: 'tend_rejected' };
+            }
+
+            s.resources.medicine = Math.max(0, Math.round((medBefore - 1) * 100) / 100);
+            persistAutoMedQualState(s, readMed.state, readMed.bridgeMeta);
+
+            patient.mood = Math.max(0, Math.min(100, Math.round((patient.mood ?? 65) + 2)));
+            addThought(
+              patient,
+              'auto_disease_tended',
+              'Hospital Disease Care',
+              2,
+              SECONDS_PER_DAY * 1.0,
+              s.gameTime
+            );
+            medTendCooldown.set(s, s.gameTime + AUTO_MED_TEND_COOLDOWN_SEC);
+
+            const diseaseLabel = DISEASE_CATALOG[target.diseaseId].label;
+            const docClean = sanitizeAutoPlainEnglish(doctor.name, 20) || 'Colony Medic';
+            const patClean = sanitizeAutoPlainEnglish(patient.name, 20) || 'Settler';
+            const qualPct = Math.round(tendRes.tendQuality * 100);
+            const note = `${docClean} tended ${patClean} for ${diseaseLabel} (${qualPct}% quality, -1 Medicine).`;
+            if (s.living) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: doctor.id,
+                other: patient.id,
+                plan: `auto-med-tend-${target.diseaseId.replace(/_/g, '-')}-d${dayInt}`,
+                action: 'medical_tend',
+                text: note,
+                x: Math.floor(patient.x),
+                y: Math.floor(patient.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'outbreak_tend',
+              colonistId: patient.id,
+              colonistName: patClean,
+              doctorId: doctor.id,
+              doctorName: docClean,
+              diseaseId: target.diseaseId,
+              medicineTier: medTier,
+              tendQuality: tendRes.tendQuality,
+              medicineSpent: 1,
+              note,
+            };
+          } catch {
+            rollbackTend();
+            return { acted: false, reason: 'persist_failed_rollback' };
+          }
+        }
+      }
+    }
+  }
+
+  // Strict Suite 106 / Suite 110 weaponQueue steel & material shield for crafting and bionic surgery
+  if (weaponQueue(s).length > 0) {
+    return { acted: false, reason: 'weapon_queue_shield' };
+  }
+
+  // ── Priority 2 (Day 8+): Inspired Creativity Masterwork/Legendary Utilization ──
+  if (readMood.persisted && readMood.state.colonists.length > 0) {
+    const inspiredCandidates = readMood.state.colonists
+      .filter((rec) => {
+        if (!rec.inspiration || rec.inspiration.id !== 'inspired_creativity' || rec.inspiration.remainingDays <= 0) {
+          return false;
+        }
+        const pawn = localById.get(rec.id);
+        return Boolean(pawn && !pawn.downed && !pawn.drafted && pawn.mentalBreakUntil <= s.gameTime);
+      })
+      .map((rec) => {
+        const pawn = localById.get(rec.id)!;
+        const craftSkill = Math.min(
+          20,
+          Math.max(
+            0,
+            Math.round(
+              Math.max(pawn.skills.construction ?? 0, pawn.skills.intellectual ?? 0, pawn.skills.mining ?? 0)
+            )
+          )
+        );
+        return { rec, pawn, craftSkill };
+      })
+      .sort((a, b) => b.craftSkill - a.craftSkill || a.pawn.id.localeCompare(b.pawn.id));
+
+    if (inspiredCandidates.length > 0) {
+      if (s.gameTime < (inspiredCraftCooldown.get(s) ?? -Infinity)) {
+        blockedByCooldown = true;
+      } else {
+        const steelReserveFloor = Math.max(
+          AUTO_INSPIRED_CRAFT_MIN_STEEL_RESERVE,
+          computeWeaponForgeSteelShield(s).baseReserve
+        );
+        const woodReserveFloor = Math.max(
+          AUTO_INSPIRED_CRAFT_MIN_WOOD_RESERVE,
+          Math.floor(s.autonomy?.policy.reserve ?? 0)
+        );
+        const wStock = clothStock(s);
+        const availCloth = Math.max(0, Math.floor(wStock.cloth ?? 0));
+
+        let recipe: {
+          itemName: string;
+          category: CraftItemCategory;
+          baseMarketValue: number;
+          steelCost: number;
+          woodCost: number;
+          clothCost: number;
+        } | null = null;
+
+        if (
+          availSteel >= steelReserveFloor + AUTO_INSPIRED_CRAFT_STEEL_COST &&
+          availWood >= woodReserveFloor + AUTO_INSPIRED_CRAFT_WOOD_COST
+        ) {
+          recipe = {
+            itemName: 'Frontier Precision Rifle',
+            category: 'weapon',
+            baseMarketValue: 340,
+            steelCost: AUTO_INSPIRED_CRAFT_STEEL_COST,
+            woodCost: AUTO_INSPIRED_CRAFT_WOOD_COST,
+            clothCost: 0,
+          };
+        } else if (
+          availCloth >= AUTO_INSPIRED_CRAFT_MIN_CLOTH_RESERVE + AUTO_INSPIRED_CRAFT_CLOTH_COST &&
+          availWood >= woodReserveFloor + AUTO_INSPIRED_CRAFT_APPAREL_WOOD_COST
+        ) {
+          recipe = {
+            itemName: 'Artisan Frontier Duster',
+            category: 'apparel',
+            baseMarketValue: 220,
+            steelCost: 0,
+            woodCost: AUTO_INSPIRED_CRAFT_APPAREL_WOOD_COST,
+            clothCost: AUTO_INSPIRED_CRAFT_CLOTH_COST,
+          };
+        } else if (
+          availSteel >= steelReserveFloor + AUTO_INSPIRED_CRAFT_SCULPTURE_STEEL_COST &&
+          availWood >= woodReserveFloor + AUTO_INSPIRED_CRAFT_SCULPTURE_WOOD_COST
+        ) {
+          recipe = {
+            itemName: 'Grand Frontier Sculpture',
+            category: 'sculpture',
+            baseMarketValue: 280,
+            steelCost: AUTO_INSPIRED_CRAFT_SCULPTURE_STEEL_COST,
+            woodCost: AUTO_INSPIRED_CRAFT_SCULPTURE_WOOD_COST,
+            clothCost: 0,
+          };
+        }
+
+        if (recipe) {
+          const { pawn, craftSkill } = inspiredCandidates[0];
+          const prevLivingExisted = Boolean(aug.livingExpansion);
+          const prevMedEntry = aug.livingExpansion?.rimworldMedQual;
+          const prevMoodEntry = aug.livingExpansion?.rimworldMoodMental;
+          const clothBefore = s.wardrobe ? s.wardrobe.cloth : undefined;
+          const pawnMoodBefore = pawn.mood;
+          const pawnThoughtsBefore = pawn.thoughts.map((th) => ({ ...th }));
+
+          const rollbackCraft = () => {
+            s.resources.steel = steelBefore;
+            s.resources.wood = woodBefore;
+            if (s.wardrobe && clothBefore !== undefined) {
+              s.wardrobe.cloth = clothBefore;
+            }
+            pawn.mood = pawnMoodBefore;
+            pawn.thoughts = pawnThoughtsBefore;
+            try {
+              if (prevLivingExisted && aug.livingExpansion) {
+                if (prevMedEntry === undefined) {
+                  if ('rimworldMedQual' in aug.livingExpansion) delete aug.livingExpansion.rimworldMedQual;
+                } else if (aug.livingExpansion.rimworldMedQual !== prevMedEntry) {
+                  aug.livingExpansion.rimworldMedQual = prevMedEntry;
+                }
+                if (prevMoodEntry === undefined) {
+                  if ('rimworldMoodMental' in aug.livingExpansion) delete aug.livingExpansion.rimworldMoodMental;
+                } else if (aug.livingExpansion.rimworldMoodMental !== prevMoodEntry) {
+                  aug.livingExpansion.rimworldMoodMental = prevMoodEntry;
+                }
+              } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 2) {
+                delete aug.livingExpansion;
+              }
+            } catch {
+              // Property already failed to mutate; resources and pawn state are atomically restored above.
+            }
+          };
+
+          try {
+            const crafterClean = sanitizeAutoPlainEnglish(pawn.name, 20) || 'Master Artisan';
+            const colonyClean = sanitizeAutoPlainEnglish(s.colonyName || 'Frontier Haven', 22) || 'Frontier Haven';
+            const craftRes = rollCraftQualityWithEngraving(readMed.state, {
+              itemName: recipe.itemName,
+              itemCategory: recipe.category,
+              baseMarketValue: recipe.baseMarketValue,
+              crafterSkill: craftSkill,
+              crafterName: crafterClean,
+              inspiredCreativity: true,
+              colonyName: colonyClean,
+              day: dayInt,
+              milestone: `the Day ${dayInt} inspired workshop breakthrough`,
+              commemoratedColonist: crafterClean,
+            });
+
+            const consumeRes = consumeColonistInspiration(readMood.state, {
+              colonistId: pawn.id,
+              expectedInspiration: 'inspired_creativity',
+              baseQualityTier: craftRes.baseQuality,
+            });
+            if (!consumeRes.result.ok || !consumeRes.result.consumed) {
+              rollbackCraft();
+              return { acted: false, reason: 'inspiration_consume_failed' };
+            }
+
+            if (recipe.steelCost > 0) {
+              s.resources.steel = Math.max(0, Math.round((steelBefore - recipe.steelCost) * 100) / 100);
+            }
+            if (recipe.woodCost > 0) {
+              s.resources.wood = Math.max(0, Math.round((woodBefore - recipe.woodCost) * 100) / 100);
+            }
+            if (recipe.clothCost > 0 && s.wardrobe) {
+              s.wardrobe.cloth = Math.max(0, Math.floor(s.wardrobe.cloth) - recipe.clothCost);
+            }
+
+            persistAutoMedQualState(s, readMed.state, readMed.bridgeMeta);
+            persistAutoMoodMentalState(s, consumeRes.state, readMood.bridgeMeta);
+
+            const moodGain = craftRes.quality === 'legendary' || craftRes.quality === 'masterwork' ? 4 : 2;
+            pawn.mood = Math.max(0, Math.min(100, Math.round((pawn.mood ?? 70) + moodGain)));
+            addThought(
+              pawn,
+              'inspired_masterwork_pride',
+              `Crafted ${craftRes.qualityLabel} Work`,
+              moodGain,
+              SECONDS_PER_DAY * 2.0,
+              s.gameTime
+            );
+            inspiredCraftCooldown.set(s, s.gameTime + AUTO_INSPIRED_CRAFT_COOLDOWN_SEC);
+
+            const spentParts: string[] = [];
+            if (recipe.steelCost > 0) spentParts.push(`-${recipe.steelCost} Steel`);
+            if (recipe.clothCost > 0) spentParts.push(`-${recipe.clothCost} Cloth`);
+            if (recipe.woodCost > 0) spentParts.push(`-${recipe.woodCost} Wood`);
+            const titleClause = craftRes.engraving ? ` titled "${craftRes.engraving.title}"` : '';
+            const note = `${crafterClean} channeled Inspired Creativity into a ${craftRes.qualityLabel} ${recipe.itemName}${titleClause} (${spentParts.join(', ')}).`;
+            if (s.living) {
+              emitLiving(s, {
+                kind: 'effect',
+                actor: pawn.id,
+                plan: `auto-inspired-craft-${recipe.category}-d${dayInt}`,
+                action: 'inspired_craft',
+                text: note,
+                x: Math.floor(pawn.x),
+                y: Math.floor(pawn.y),
+              });
+            }
+
+            return {
+              acted: true,
+              kind: 'inspired_craft',
+              colonistId: pawn.id,
+              colonistName: crafterClean,
+              craftItemName: recipe.itemName,
+              craftQuality: craftRes.quality,
+              ...(craftRes.engraving ? { engravingTitle: craftRes.engraving.title } : {}),
+              steelSpent: recipe.steelCost,
+              woodSpent: recipe.woodCost,
+              clothSpent: recipe.clothCost,
+              note,
+            };
+          } catch {
+            rollbackCraft();
+            return { acted: false, reason: 'persist_failed_rollback' };
+          }
+        }
+      }
+    }
+  }
+
+  // ── Priority 3 (Day 16+): Late-Game Bionic Organ Surgery (strictly shielded reserves + Hospital Bed + Doctor >= 8) ──
+  if (dayInt >= AUTO_BIONIC_SURGERY_MIN_DAY && clinic.hasHospitalBed) {
+    if (s.gameTime < (bionicSurgeryCooldown.get(s) ?? -Infinity)) {
+      blockedByCooldown = true;
+    } else {
+      const skilledDoctors = capableCrew
+        .filter((p) => (p.skills.medical ?? 0) >= AUTO_BIONIC_MIN_DOCTOR_SKILL)
+        .sort((a, b) => (b.skills.medical ?? 0) - (a.skills.medical ?? 0) || a.id.localeCompare(b.id));
+
+      if (skilledDoctors.length > 0) {
+        const leadSurgeon = skilledDoctors[0];
+        const eligiblePatients = capableCrew
+          .filter((p) => {
+            if (p.isYouth || (p.age ?? 18) < 18) return false;
+            // Avoid operating on the sole surgeon when another adult can receive the implant
+            if (skilledDoctors.length === 1 && p.id === leadSurgeon.id) return false;
+            const rec = readMed.state.bionicLoadouts.find((b) => b.colonistId === p.id);
+            return (rec?.implants.length ?? 0) < AUTO_BIONIC_MAX_IMPLANTS_PER_COLONIST;
+          })
+          .sort((a, b) => {
+            const aWounded = a.hp < a.maxHp ? 1 : 0;
+            const bWounded = b.hp < b.maxHp ? 1 : 0;
+            if (aWounded !== bWounded) return bWounded - aWounded;
+            const aCount = readMed.state.bionicLoadouts.find((r) => r.colonistId === a.id)?.implants.length ?? 0;
+            const bCount = readMed.state.bionicLoadouts.find((r) => r.colonistId === b.id)?.implants.length ?? 0;
+            if (aCount !== bCount) return aCount - bCount;
+            const aVal =
+              (a.skills.shooting ?? 0) +
+              (a.skills.construction ?? 0) +
+              (a.skills.intellectual ?? 0) +
+              (a.skills.medical ?? 0) +
+              (a.skills.melee ?? 0);
+            const bVal =
+              (b.skills.shooting ?? 0) +
+              (b.skills.construction ?? 0) +
+              (b.skills.intellectual ?? 0) +
+              (b.skills.medical ?? 0) +
+              (b.skills.melee ?? 0);
+            return bVal - aVal || a.id.localeCompare(b.id);
+          });
+
+        if (eligiblePatients.length > 0) {
+          const patient = eligiblePatients[0];
+          const surgeon =
+            skilledDoctors.find((d) => d.id !== patient.id) ?? leadSurgeon;
+          const surgeonSkill = Math.max(0, Math.min(20, Math.floor(surgeon.skills.medical ?? 0)));
+          const installedSet = new Set<BionicImplantId>(
+            readMed.state.bionicLoadouts.find((r) => r.colonistId === patient.id)?.implants ?? []
+          );
+
+          const steelShield = Math.max(AUTO_BIONIC_STEEL_RESERVE, computeWeaponForgeSteelShield(s).baseReserve);
+          const compShield = hasAutonomousAlienComponentDemand(s)
+            ? AUTO_BIONIC_ALIEN_COMPONENT_RESERVE
+            : AUTO_BIONIC_COMPONENT_RESERVE;
+          const medTier: MedicineTier =
+            dayInt >= 24 && availMed >= 8 && (getColonyIndex(s).structureTiles.xeno_lab ?? []).some(isOperationalAutoTile)
+              ? 'glitterworld'
+              : 'industrial';
+          const surgeonMoodRec = readMood.persisted
+            ? readMood.state.colonists.find((c) => c.id === surgeon.id)
+            : undefined;
+          const hasInspiredSurgery = Boolean(
+            surgeonMoodRec?.inspiration?.id === 'inspired_surgery' &&
+              surgeonMoodRec.inspiration.remainingDays > 0
+          );
+
+          const implantPriority = selectAutoBionicImplantOrder(patient, readMed.state, dayInt);
+          const chosenImplant = implantPriority.find((id) => {
+            if (installedSet.has(id)) return false;
+            const spec = BIONIC_IMPLANT_CATALOG[id];
+            if (!spec) return false;
+            if (availSteel - spec.cost.steel < steelShield) return false;
+            if (availComp - spec.cost.component < compShield) return false;
+            if (availMed - spec.cost.medicine < AUTO_BIONIC_MEDICINE_RESERVE) return false;
+            if (availSilver - spec.cost.silver < AUTO_BIONIC_SILVER_RESERVE) return false;
+            const chance = computeSurgerySuccessChance({
+              implantId: id,
+              doctorSkill: surgeonSkill,
+              inHospitalBed: true,
+              hasVitalsMonitor: clinic.hasVitalsMonitor,
+              roomCleanliness: clinic.roomCleanliness,
+              roomLight: clinic.roomLight,
+              medicineTier: medTier,
+              inspiredSurgery: hasInspiredSurgery,
+            });
+            return chance >= AUTO_BIONIC_MIN_SUCCESS_CHANCE;
+          });
+
+          if (chosenImplant) {
+            const prevLivingExisted = Boolean(aug.livingExpansion);
+            const prevMedEntry = aug.livingExpansion?.rimworldMedQual;
+            const prevMoodEntry = aug.livingExpansion?.rimworldMoodMental;
+            const patientHpBefore = patient.hp;
+            const patientMoodBefore = patient.mood;
+            const patientThoughtsBefore = patient.thoughts.map((th) => ({ ...th }));
+
+            const rollbackSurgery = () => {
+              s.resources.steel = steelBefore;
+              s.resources.component = compBefore;
+              s.resources.medicine = medBefore;
+              s.resources.silver = silverBefore;
+              patient.hp = patientHpBefore;
+              patient.mood = patientMoodBefore;
+              patient.thoughts = patientThoughtsBefore;
+              try {
+                if (prevLivingExisted && aug.livingExpansion) {
+                  if (prevMedEntry === undefined) {
+                    if ('rimworldMedQual' in aug.livingExpansion) delete aug.livingExpansion.rimworldMedQual;
+                  } else if (aug.livingExpansion.rimworldMedQual !== prevMedEntry) {
+                    aug.livingExpansion.rimworldMedQual = prevMedEntry;
+                  }
+                  if (prevMoodEntry === undefined) {
+                    if ('rimworldMoodMental' in aug.livingExpansion) delete aug.livingExpansion.rimworldMoodMental;
+                  } else if (aug.livingExpansion.rimworldMoodMental !== prevMoodEntry) {
+                    aug.livingExpansion.rimworldMoodMental = prevMoodEntry;
+                  }
+                } else if (!prevLivingExisted && aug.livingExpansion && Object.keys(aug.livingExpansion).length <= 2) {
+                  delete aug.livingExpansion;
+                }
+              } catch {
+                // Property already failed to mutate; resources and pawn state are atomically restored above.
+              }
+            };
+
+            try {
+              const supplies = createSurgerySupplyPool({
+                steel: availSteel,
+                component: availComp,
+                medicine: availMed,
+                silver: availSilver,
+              });
+              const patClean = sanitizeAutoPlainEnglish(patient.name, 20) || 'Settler';
+              const docClean = sanitizeAutoPlainEnglish(surgeon.name, 20) || 'Colony Surgeon';
+              const surgRes = performBionicSurgery(readMed.state, {
+                colonistId: patient.id,
+                colonistName: patClean,
+                implantId: chosenImplant,
+                doctorSkill: surgeonSkill,
+                doctorName: docClean,
+                supplies,
+                inHospitalBed: true,
+                hasVitalsMonitor: clinic.hasVitalsMonitor,
+                roomCleanliness: clinic.roomCleanliness,
+                roomLight: clinic.roomLight,
+                medicineTier: medTier,
+                inspiredSurgery: hasInspiredSurgery,
+                day: dayInt,
+              });
+
+              if (
+                surgRes.outcome === 'rejected_insufficient_resources' ||
+                surgRes.outcome === 'rejected_already_installed' ||
+                surgRes.outcome === 'rejected_invalid_implant'
+              ) {
+                rollbackSurgery();
+                return { acted: false, reason: surgRes.outcome };
+              }
+
+              // Deduct exact real costs (even on genuine surgical failure — zero freebies!)
+              s.resources.steel = Math.max(0, Math.round((steelBefore - surgRes.costPaid.steel) * 100) / 100);
+              s.resources.component = Math.max(0, Math.floor(compBefore - surgRes.costPaid.component));
+              s.resources.medicine = Math.max(0, Math.round((medBefore - surgRes.costPaid.medicine) * 100) / 100);
+              s.resources.silver = Math.max(0, Math.round((silverBefore - surgRes.costPaid.silver) * 100) / 100);
+
+              if (hasInspiredSurgery) {
+                const consumed = consumeColonistInspiration(readMood.state, {
+                  colonistId: surgeon.id,
+                  expectedInspiration: 'inspired_surgery',
+                  baseSurgerySuccessChance: surgRes.successChance,
+                });
+                if (consumed.result.ok && consumed.result.consumed) {
+                  persistAutoMoodMentalState(s, consumed.state, readMood.bridgeMeta);
+                }
+              }
+
+              if (surgRes.installed) {
+                patient.mood = Math.max(0, Math.min(100, Math.round((patient.mood ?? 70) + 4)));
+                addThought(
+                  patient,
+                  'bionic_upgrade_installed',
+                  `${surgRes.implantLabel} Implanted`,
+                  4,
+                  SECONDS_PER_DAY * 2.5,
+                  s.gameTime
+                );
+              } else if (surgRes.injuryDamage > 0) {
+                patient.hp = Math.max(15, Math.round(patient.hp - surgRes.injuryDamage));
+              }
+
+              persistAutoMedQualState(s, readMed.state, readMed.bridgeMeta);
+              bionicSurgeryCooldown.set(s, s.gameTime + AUTO_BIONIC_SURGERY_COOLDOWN_SEC);
+
+              const costSummary = `-${surgRes.costPaid.steel} Steel, -${surgRes.costPaid.component} Components, -${surgRes.costPaid.medicine} Medicine, -${surgRes.costPaid.silver} Silver`;
+              const note = surgRes.installed
+                ? `${docClean} implanted a ${surgRes.implantLabel} in ${patClean} (${costSummary}).`
+                : `${surgRes.outcomeLabel}: ${docClean} could not complete ${surgRes.implantLabel} surgery for ${patClean} (${costSummary}).`;
+              if (s.living) {
+                emitLiving(s, {
+                  kind: 'effect',
+                  actor: surgeon.id,
+                  other: patient.id,
+                  plan: `auto-bionic-${chosenImplant.replace(/_/g, '-')}-d${dayInt}`,
+                  action: 'bionic_surgery',
+                  text: note,
+                  x: Math.floor(patient.x),
+                  y: Math.floor(patient.y),
+                });
+              }
+
+              return {
+                acted: true,
+                kind: 'bionic_surgery',
+                colonistId: patient.id,
+                colonistName: patClean,
+                doctorId: surgeon.id,
+                doctorName: docClean,
+                implantId: chosenImplant,
+                surgeryOutcome: surgRes.outcome,
+                surgeryInstalled: surgRes.installed,
+                surgerySuccessChance: surgRes.successChance,
+                steelSpent: surgRes.costPaid.steel,
+                componentSpent: surgRes.costPaid.component,
+                medicineSpent: surgRes.costPaid.medicine,
+                silverSpent: surgRes.costPaid.silver,
+                note,
+              };
+            } catch {
+              rollbackSurgery();
+              return { acted: false, reason: 'persist_failed_rollback' };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { acted: false, reason: blockedByCooldown ? 'cooldown' : 'no_med_mood_action' };
+}
+
 export function stepAutoIndustry(s:GameState) {
   stepIndoorWardrobeAndArmoryPickup(s);
   stepAutoEquip(s,unsafeForBiomeResilience);
@@ -6869,6 +7977,10 @@ export function stepAutoIndustry(s:GameState) {
   const alienAsc=stepAutopilotAlienAscension(s);
   if(alienAsc.acted && alienAsc.note){
     r.note=alienAsc.note;
+  }
+  const medMoodCare=stepAutopilotMedMoodCare(s);
+  if(medMoodCare.acted && medMoodCare.note){
+    r.note=medMoodCare.note;
   }
   const civMission=stepAutonomousCivilizationMission(s);
   if(civMission.acted && civMission.note){
